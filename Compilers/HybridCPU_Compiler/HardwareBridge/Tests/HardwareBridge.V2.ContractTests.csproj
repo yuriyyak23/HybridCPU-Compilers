@@ -10,6 +10,8 @@
   <ItemGroup>
     <!-- Real production codec source files, compiled without the parent compiler project. -->
     <Compile Include="..\SourceSnapshot\BridgeSourceSnapshotV1.cs" />
+    <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
+    <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />
     <Compile Include="..\SourceSnapshot\BridgeSidecarCodecV1.cs" />
     <Compile Include="..\SourceSnapshot\BridgeSegmentIndexV2.cs" />
     <Compile Include="..\SourceSnapshot\BridgeV2OwnedWorkspacePublisher.cs" />
@@ -17,6 +19,8 @@
     <Compile Include="..\CompilerFacts\BridgeCompilerFactsV1.cs" />
     <Compile Include="..\GoldenOracle\TrustedAddWordOracleV1.cs" />
     <Compile Include="BridgeIndexV2Tests.cs" />
+    <Compile Include="CoreCSharpHlsRequestV2Tests.cs" />
+    <Compile Include="CoreHlsSdkProjectCaptureAdapterV1Tests.cs" />
     <Compile Include="BridgeV2OwnedWorkspaceTests.cs" />
     <Compile Include="BridgeIndexV2TestHost.cs" />
   </ItemGroup>

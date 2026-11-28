@@ -5,16 +5,22 @@ using CircuitWeave.Backend;
 using CircuitWeave.Backend.Circt;
 using CircuitWeave.Contracts;
 using CircuitWeave.HWIR;
+using CircuitWeave.Visualization;
+using CircuitWeave.Visualization.Export;
 
+bool staged = OperatingSystem.IsLinux() && args.Length == 1 && args[0] == "--staged-add";
 const string artifactsRoot = @"C:\Users\Yuriy\Desktop\CircuitWeave-main\artifacts\8080";
-if (args.Length != 2 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]))
-    throw new ArgumentException("Usage: <absolute-add-behavior-projection.json> <new-absolute-output-directory>");
-string projectionPath = Path.GetFullPath(args[0]);
-string outputDirectory = Path.GetFullPath(args[1]);
-string allowedPrefix = Path.GetFullPath(artifactsRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-if (!projectionPath.StartsWith(allowedPrefix, StringComparison.OrdinalIgnoreCase) ||
-    !outputDirectory.StartsWith(allowedPrefix, StringComparison.OrdinalIgnoreCase))
-    throw new InvalidOperationException("Projection input and outputs must remain under artifacts/8080.");
+if (!staged && (args.Length is not (2 or 3) || args.Any(x => !Path.IsPathFullyQualified(x))))
+    throw new ArgumentException("Usage: <absolute-add-behavior-projection.json> <new-absolute-output-directory> [absolute-draft-export-manifest.json]");
+string projectionPath = staged ? "/input/add-behavior-projection.json" : Path.GetFullPath(args[0]);
+string outputDirectory = staged ? "/output/result" : Path.GetFullPath(args[1]);
+if (!staged)
+{
+    string allowedPrefix = Path.GetFullPath(artifactsRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+    if (!projectionPath.StartsWith(allowedPrefix, StringComparison.OrdinalIgnoreCase) ||
+        !outputDirectory.StartsWith(allowedPrefix, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Projection input and outputs must remain under artifacts/8080.");
+}
 if (!File.Exists(projectionPath)) throw new FileNotFoundException("ADD behavior projection is missing.", projectionPath);
 foreach (string candidate in new[] { projectionPath, outputDirectory })
     for (DirectoryInfo? current = new(Path.GetDirectoryName(candidate)!); current is not null; current = current.Parent)
@@ -45,7 +51,35 @@ if (root.GetProperty("equations").EnumerateArray().Count(e => e.GetProperty("Nam
 
 JsonElement addTrace = root.GetProperty("sourceTrace").EnumerateArray()
     .Single(e => e.GetProperty("symbol").GetString() == "ADD");
-string sourceFile = addTrace.GetProperty("file").GetString()!;
+var expectedSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+{
+    ["Ops.cs"] = "b8ec21f18890df180b9c9cbddb54f6bff48cbf0f47759156ef04463c1414b44a",
+    ["Flags.cs"] = "1074eb1636b4ed44bd55689516ad3cc1b00c7b18f106ef7acfff55d33f7239fd",
+    ["Utils.cs"] = "1f8e84a067973e2629bf33d8ae128984a25ade69bab9c21fec1e0b114caf77b6"
+};
+var checkedSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+foreach (JsonElement trace in root.GetProperty("sourceTrace").EnumerateArray())
+{
+    string declaredPath = trace.GetProperty("file").GetString() ?? throw new InvalidDataException("Missing source path.");
+    string path = staged ? Path.Combine("/input/sources", Path.GetFileName(declaredPath.Replace('\\', '/'))) : declaredPath;
+    string declared = trace.GetProperty("sha256").GetString() ?? throw new InvalidDataException("Missing source digest.");
+    string name = Path.GetFileName(path);
+    if (!Path.IsPathFullyQualified(path) || !expectedSources.TryGetValue(name, out string? expected) ||
+        !string.Equals(expected, declared, StringComparison.OrdinalIgnoreCase) ||
+        checkedSources.TryGetValue(name, out string? prior) && !string.Equals(prior, path, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidDataException("ADD source trace is not the reviewed source set.");
+    if (!checkedSources.ContainsKey(name))
+    {
+        if (!File.Exists(path) || !string.Equals(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))), expected, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("ADD source trace differs from reviewed bytes.");
+        checkedSources.Add(name, path);
+    }
+}
+if (checkedSources.Count != expectedSources.Count)
+    throw new InvalidDataException("ADD source trace is incomplete.");
+DraftInputSnapshot? draft = staged ? DraftInputSnapshot.Read("/input/draft/export-manifest.json", checkedSources)
+    : args.Length == 3 ? DraftInputSnapshot.Read(args[2], checkedSources) : null;
+string sourceFile = staged ? checkedSources["Ops.cs"] : addTrace.GetProperty("file").GetString()!;
 string sourceSha = addTrace.GetProperty("sha256").GetString()!;
 int sourceLine = addTrace.GetProperty("startLine").GetInt32();
 if (!File.Exists(sourceFile) || sourceLine < 1 || !StringComparer.Ordinal.Equals(
@@ -111,4 +145,54 @@ It was constructed as typed HWIR, admitted by `ScalarCombinationalHardwareIrVali
 - This is a candidate artifact, not Golden, verified RTL, or a complete ADD instruction implementation.
 """;
 File.WriteAllText(Path.Combine(outputDirectory, "README.md"), report, new UTF8Encoding(false));
+// Core owns the graph projection and manifest; this is a separate candidate
+// publication and makes no assertion that the entire CPU was compiled.
+string studioDirectory = Path.Combine(outputDirectory, "studio");
+Directory.CreateDirectory(studioDirectory);
+var bundle = new StudioArtifactBundleExporter().Export(design,
+    new StudioExportOptions("intel8080-add-sum9-candidate", "Intel 8080 ADD sum9 candidate (not full CPU)"));
+await new StudioArtifactWriter().WriteAsync(bundle, studioDirectory);
+if (draft is not null)
+{
+    draft.RequireUnchanged(checkedSources);
+    string producerAssembly = typeof(DraftInputSnapshot).Assembly.Location;
+    byte[] assemblyBytes = File.ReadAllBytes(producerAssembly);
+    byte[] studioManifest = File.ReadAllBytes(Path.Combine(studioDirectory, "studio.project.json"));
+    byte[] preview = File.ReadAllBytes(Path.Combine(studioDirectory, "hwir-preview.json"));
+    string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+    byte[] receipt = JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        schema = "hardwarebridge.intel8080.draft-add-receipt/v1",
+        disposition = "candidate-only-unqualified", executionAuthentication = "not-established",
+        draftManifestSha256 = draft.ManifestSha256, inputs = draft.Inputs,
+        selection = new { assembly = "emu8080.Core", type = "Ops", member = "ADD", operation = "widened-sum9" },
+        producer = new { assemblySha256 = Sha(assemblyBytes), assemblyVersion = typeof(DraftInputSnapshot).Assembly.GetName().Version?.ToString(),
+            runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription },
+        output = new { projectId = "intel8080-add-sum9-candidate", manifestSha256 = Sha(studioManifest),
+            hwirArtifactId = "hwir", hwirPreviewSha256 = Sha(preview), canonicalHwirSha256 = Sha(canonicalHwir) },
+        limitations = new[] { "Input byte matching only; no Csc capture or independent equivalence.",
+            "ADD sum only; flags, CPU and RTL not produced.", "No isolated-host execution claim." }
+    }, new JsonSerializerOptions { WriteIndented = true });
+    using var receiptStream = new FileStream(Path.Combine(outputDirectory, "draft-add-receipt.json"), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    receiptStream.Write(receipt);
+    receiptStream.Flush(true);
+}
+Console.WriteLine("Studio candidate publication: " + Path.Combine(studioDirectory, "studio.project.json"));
 Console.WriteLine($"PASS scalar ADD sum HWIR admitted; canonical={validation.Validated.CanonicalDigest}; MLIR={mlir.ContentDigest}; outputs={outputDirectory}");
+if (staged)
+{
+    // Fixed bounded output envelope allows a host to keep /output on tmpfs.
+    string[] names = ["add-sum9.hwir.json", "add-sum9.mlir", "draft-add-receipt.json",
+        "studio/studio.project.json", "studio/hwir-preview.json", "studio/graph.json", "studio/graph.dot", "studio/source-map.json"];
+    var payload = new SortedDictionary<string, string>(StringComparer.Ordinal);
+    long total = 0;
+    foreach (string name in names)
+    {
+        byte[] bytes = File.ReadAllBytes(Path.Combine(outputDirectory, name.Replace('/', Path.DirectorySeparatorChar)));
+        total = checked(total + bytes.Length);
+        if (bytes.Length is < 1 or > 1024 * 1024 || total > 2 * 1024 * 1024)
+            throw new InvalidDataException("Candidate output envelope exceeds its bound.");
+        payload.Add(name, Convert.ToBase64String(bytes));
+    }
+    Console.WriteLine("CW8080_RESULT_V1:" + JsonSerializer.Serialize(payload));
+}
