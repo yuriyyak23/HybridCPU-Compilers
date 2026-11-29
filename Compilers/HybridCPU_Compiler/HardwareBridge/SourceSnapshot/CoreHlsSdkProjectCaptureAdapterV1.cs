@@ -5,14 +5,24 @@ using System.Text.Json.Serialization;
 namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 /// <summary>
-/// Maps only Core's bounded SDK project-capture v1/v2 envelope into the existing Core HLS
+/// Maps only Core's bounded SDK project-capture v1-v7 envelope into the existing Core HLS
 /// request. It does not evaluate MSBuild or reinterpret raw HardwareBridge Csc captures.
 /// </summary>
 public static class CoreHlsSdkProjectCaptureAdapterV1
 {
     public const string Schema = "circuitweave.csharp-hls-sdk-project-capture/v1";
     public const string SchemaWithGeneratorAttestations = "circuitweave.csharp-hls-sdk-project-capture/v2";
+    public const string SchemaWithCompilerProfile = "circuitweave.csharp-hls-sdk-project-capture/v3";
+    public const string SchemaWithExplicitGraphRoot = "circuitweave.csharp-hls-sdk-project-capture/v4";
+    public const string SchemaWithPinnedRoslynBuildProperty = "circuitweave.csharp-hls-sdk-project-capture/v5";
+    public const string SchemaWithProjectLanguageVersion = "circuitweave.csharp-hls-sdk-project-capture/v6";
+    public const string SchemaWithProjectOutputType = "circuitweave.csharp-hls-sdk-project-capture/v7";
     public const string CapturedStatus = "CapturedSdkEvaluatedCompileItems";
+    private const int MaxBuildImportRows = 128;
+    private const int MaxBuildImportBytes = 4 * 1024;
+    private const string ApprovedBuildPropsSha256 = "71571d1d9e049febfd0d7b025984b566bc6b19ab13b4a86fbf4850279f221fa9";
+    private const string ApprovedBuildTargetsSha256 = "f04194038e80d29464b02ae9eacae1ef1cfc80ca5a0f713de1f62b4debca0309";
+    private const string ApprovedSdkRoslynHostTargetsSha256 = "dfcb7a2a9d2411eb5c8091133c1e2fd555a1e6c880ea0650332afef500b2e8b2";
     private static readonly JsonSerializerOptions StrictJson = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -30,7 +40,9 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         CaptureGeneratorInputs? GeneratorInputs = null,
         IReadOnlyList<CaptureGeneratedSource>? GeneratedSources = null,
         CaptureGeneratorObservation? GeneratorObservation = null,
-        CaptureGeneratorAttestation? GeneratorAttestation = null);
+        CaptureGeneratorAttestation? GeneratorAttestation = null,
+        string? NullableMode = null, string? ImplicitUsingsMode = null,
+        string? LanguageVersion = null, string? OutputType = null);
     private sealed record CaptureGeneratorInputs(IReadOnlyList<CaptureFile> Analyzers,
         IReadOnlyList<CaptureFile> AdditionalFiles, IReadOnlyList<CaptureFile> AnalyzerConfigs,
         IReadOnlyList<CaptureFile> EmbeddedFiles, IReadOnlyList<CaptureFile>? AnalyzerDependencies = null);
@@ -44,6 +56,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         string ManifestSha256, string HostBudgetAttestationSha256, string IsolationReceiptSha256,
         int GeneratedSourceCount, string HostId, string KernelRelease, string IssuedUtc,
         string SignatureBase64);
+    private sealed record CaptureBuildImport(string ProjectSha256, string Path, string Sha256, string Base64);
     private sealed record CaptureSnapshot(string Coverage, string AssemblyName, string PrimarySourcePath,
         IReadOnlyList<CaptureFile> Sources, IReadOnlyList<CaptureFile> MetadataReferences,
         IReadOnlyList<string> Defines, string SourceRoot, string TargetFramework,
@@ -52,14 +65,17 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         CaptureGeneratorInputs? GeneratorInputs = null,
         IReadOnlyList<CaptureGeneratedSource>? GeneratedSources = null,
         CaptureGeneratorObservation? GeneratorObservation = null,
-        CaptureGeneratorAttestation? GeneratorAttestation = null);
+        CaptureGeneratorAttestation? GeneratorAttestation = null,
+        string? NullableMode = null, string? ImplicitUsingsMode = null,
+        string? LanguageVersion = null, string? OutputType = null);
     private sealed record Capture(string SchemaVersion, string Status, string Coverage,
         string TargetFramework, string Configuration, string SdkVersion, string ProjectSha256,
-        CaptureSnapshot Snapshot);
+        CaptureSnapshot Snapshot, IReadOnlyList<CaptureBuildImport>? BuildImports = null,
+        string? GraphRoot = null, bool? UseSdkRoslynForCompanion = null);
 
     /// <summary>
-    /// Requires the external capture SHA supplied by the host. Semantic/root/target/Companion
-    /// fields remain explicit caller inputs; project capture supplies only compiler inputs.
+/// Requires the external capture SHA supplied by the host. Semantic/root/target/Companion
+/// fields remain explicit caller inputs; project capture supplies only compiler inputs.
     /// </summary>
     public static (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) AdaptAndWrite(
         ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256,
@@ -87,7 +103,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (capture.SchemaVersion is not (Schema or SchemaWithGeneratorAttestations) || capture.Status != CapturedStatus ||
+        if (capture.SchemaVersion is not (Schema or SchemaWithGeneratorAttestations or SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType) || capture.Status != CapturedStatus ||
             capture.Coverage != "ProjectEvaluated" || capture.Snapshot is null ||
             capture.Snapshot.Coverage != "ProjectEvaluated" ||
             capture.TargetFramework is not ("net10.0" or "net11.0") ||
@@ -101,6 +117,14 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             capture.Snapshot.CompileItemMode is not ("ExplicitIncludes" or "SdkDefaults") ||
             !PortableAbsolutePath(capture.Snapshot.SourceRoot))
             throw new InvalidDataException("Core SDK project capture status, TFM, configuration, project identity, SDK or snapshot metadata is inconsistent.");
+        bool requireCompilerProfile = capture.SchemaVersion is SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType;
+        if (requireCompilerProfile)
+            ValidateCompilerProfile(capture.Snapshot.NullableMode, capture.Snapshot.ImplicitUsingsMode);
+        else if (capture.Snapshot.NullableMode is not null || capture.Snapshot.ImplicitUsingsMode is not null)
+            throw new InvalidDataException("Core SDK project capture v1/v2 cannot carry v3 compiler profile fields.");
+        ValidateBuildImportClosure(capture);
+        ValidateGraphRoot(capture);
+        ValidatePinnedRoslynBuildProperty(capture);
         if (capture.SchemaVersion == Schema &&
             (capture.Snapshot.GeneratorAttestation is not null || CaptureNodesHaveAttestation(capture.Snapshot.ProjectReferences)))
             throw new InvalidDataException("Core SDK project capture v1 cannot carry a generator execution attestation; use capture v2.");
@@ -120,8 +144,12 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
                                    !file.Path.StartsWith("refs/project/", StringComparison.Ordinal) &&
                                    !file.Path.StartsWith("refs/packages/", StringComparison.Ordinal)))
             throw new InvalidDataException("Core SDK capture metadata reference path does not match its target framework or project reference role.");
+        bool requireProjectLanguageVersion = capture.SchemaVersion is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType;
+        ValidateProjectLanguageVersion(capture.Snapshot.LanguageVersion, requireProjectLanguageVersion, "root");
+        bool requireProjectOutputType = capture.SchemaVersion == SchemaWithProjectOutputType;
+        ValidateProjectOutputType(capture.Snapshot.OutputType, requireProjectOutputType, "root");
         CoreHlsProjectNodeInputV1[] projectReferences = (capture.Snapshot.ProjectReferences ?? [])
-            .Select(node => DecodeProjectNode(node, capture.Configuration, capture.TargetFramework, 1,
+            .Select(node => DecodeProjectNode(node, capture.Configuration, capture.TargetFramework, 1, requireCompilerProfile, requireProjectLanguageVersion, requireProjectOutputType,
                 new HashSet<string>(StringComparer.Ordinal), cancellationToken)).ToArray();
         CoreHlsGeneratorInputsInputV1? generatorInputs = capture.Snapshot.GeneratorInputs is null
             ? null : DecodeGeneratorInputs(capture.Snapshot.GeneratorInputs, cancellationToken);
@@ -146,7 +174,12 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             GeneratorInputs = generatorInputs,
             GeneratedSources = generatedSources,
             GeneratorObservation = observation,
-            GeneratorAttestation = capture.Snapshot.GeneratorAttestation is null ? null : ConvertAttestation(capture.Snapshot.GeneratorAttestation)
+            GeneratorAttestation = capture.Snapshot.GeneratorAttestation is null ? null : ConvertAttestation(capture.Snapshot.GeneratorAttestation),
+            NullableMode = capture.Snapshot.NullableMode,
+            ImplicitUsingsMode = capture.Snapshot.ImplicitUsingsMode,
+            LanguageVersion = capture.Snapshot.LanguageVersion,
+            OutputType = capture.Snapshot.OutputType,
+            CaptureSha256 = expectedCaptureSha256.ToLowerInvariant()
         };
         var request = CoreCSharpHlsRequestV2.Write(requestInput, cancellationToken);
         return (request.RequestBytes, request.Sha256, request.Artifact with
@@ -157,7 +190,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     }
 
     private static CoreHlsProjectNodeInputV1 DecodeProjectNode(CaptureProjectNode node,
-        string configuration, string targetFramework, int depth, HashSet<string> projectIds,
+        string configuration, string targetFramework, int depth, bool requireCompilerProfile, bool requireProjectLanguageVersion, bool requireProjectOutputType,
+        HashSet<string> projectIds,
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -171,19 +205,186 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             !node.Defines.SequenceEqual(node.Defines.OrderBy(x => x, StringComparer.Ordinal), StringComparer.Ordinal) ||
             node.Defines.Distinct(StringComparer.Ordinal).Count() != node.Defines.Count)
             throw new InvalidDataException("Core project-reference node identity or capture metadata is inconsistent.");
+        if (requireCompilerProfile)
+            ValidateCompilerProfile(node.NullableMode, node.ImplicitUsingsMode);
+        else if (node.NullableMode is not null || node.ImplicitUsingsMode is not null)
+            throw new InvalidDataException("Core SDK project capture v1/v2 cannot carry v3 project-node compiler profile fields.");
+        ValidateProjectLanguageVersion(node.LanguageVersion, requireProjectLanguageVersion, "project-reference node");
+        ValidateProjectOutputType(node.OutputType, requireProjectOutputType, "project-reference node");
         CoreHlsFileV1[] sources = DecodeFiles(node.Sources, 2048, 4 * 1024 * 1024,
             16 * 1024 * 1024, true, cancellationToken);
         CoreHlsFileV1[] references = DecodeFiles(node.MetadataReferences, 2048, 32 * 1024 * 1024,
             128 * 1024 * 1024, false, cancellationToken);
         CoreHlsProjectNodeInputV1[] children = node.ProjectReferences.Select(child =>
-            DecodeProjectNode(child, configuration, targetFramework, depth + 1, projectIds, cancellationToken)).ToArray();
+            DecodeProjectNode(child, configuration, targetFramework, depth + 1, requireCompilerProfile,
+                requireProjectLanguageVersion, requireProjectOutputType, projectIds, cancellationToken)).ToArray();
         return new(node.ProjectId, node.SourceRoot, node.AssemblyName, node.ProjectSha256,
             node.TargetFramework, node.Configuration, node.CompileItemMode, sources, references,
             node.Defines, children,
             node.GeneratorInputs is null ? null : DecodeGeneratorInputs(node.GeneratorInputs, cancellationToken),
             node.GeneratedSources?.Select(ConvertGeneratedSource).ToArray(),
             node.GeneratorObservation is null ? null : ConvertObservation(node.GeneratorObservation),
-            node.GeneratorAttestation is null ? null : ConvertAttestation(node.GeneratorAttestation));
+            node.GeneratorAttestation is null ? null : ConvertAttestation(node.GeneratorAttestation),
+            node.NullableMode, node.ImplicitUsingsMode, node.LanguageVersion, node.OutputType);
+    }
+
+    private static void ValidateProjectLanguageVersion(string? languageVersion, bool required, string owner)
+    {
+        if (required ? languageVersion is not ("13.0" or "15.0") : languageVersion is not null)
+            throw new InvalidDataException(required
+                ? $"Core SDK capture v6 {owner} requires languageVersion 13.0 or 15.0."
+                : "Core SDK project capture v1-v5 cannot carry languageVersion fields.");
+    }
+
+    private static void ValidateProjectOutputType(string? outputType, bool required, string owner)
+    {
+        if (required ? outputType is not ("Library" or "Exe") : outputType is not null)
+            throw new InvalidDataException(required
+                ? $"Core SDK capture v7 {owner} requires outputType Library or Exe."
+                : "Core SDK project capture v1-v6 cannot carry outputType fields.");
+    }
+
+    private static void ValidateCompilerProfile(string? nullableMode, string? implicitUsingsMode)
+    {
+        if (nullableMode is not ("disable" or "enable") || implicitUsingsMode is not ("disable" or "enable"))
+            throw new InvalidDataException("Core SDK project capture v3 requires nullableMode and implicitUsingsMode to be disable or enable.");
+    }
+
+    private static void ValidateBuildImportClosure(Capture capture)
+    {
+        if (capture.SchemaVersion is not (SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType))
+        {
+            if (capture.BuildImports is not null)
+            throw new InvalidDataException("Core SDK project capture v1/v2 cannot carry a v3 buildImports closure.");
+            return;
+        }
+        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType && capture.BuildImports is null)
+            throw new InvalidDataException("Core SDK project capture v5/v6 requires an explicit buildImports array.");
+        if (capture.BuildImports is null) return;
+        if (capture.BuildImports.Count > MaxBuildImportRows)
+            throw new InvalidDataException("Core SDK project capture v3 buildImports must be a bounded array.");
+
+        HashSet<string> projectShas = new(StringComparer.OrdinalIgnoreCase) { capture.ProjectSha256.ToLowerInvariant() };
+        int nodeCount = 0;
+        void AddProjectNodes(IReadOnlyList<CaptureProjectNode>? nodes, int depth)
+        {
+            foreach (CaptureProjectNode node in nodes ?? [])
+            {
+                if (node is null || ++nodeCount > 64 || depth > 6 || !IsSha(node.ProjectSha256))
+                    throw new InvalidDataException("Core SDK build-import owner project identity is invalid or outside graph bounds.");
+                projectShas.Add(node.ProjectSha256.ToLowerInvariant());
+                AddProjectNodes(node.ProjectReferences, depth + 1);
+            }
+        }
+        AddProjectNodes(capture.Snapshot.ProjectReferences, 1);
+
+        string? previousProject = null;
+        string? previousPath = null;
+        long totalBytes = 0;
+        HashSet<string> unique = new(StringComparer.OrdinalIgnoreCase);
+        foreach (CaptureBuildImport row in capture.BuildImports)
+        {
+            bool approvedPath = row?.Path is "Directory.Build.props" or "Directory.Build.targets" ||
+                capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType && row?.Path == "SdkRoslynHost.targets";
+            if (row is null || !IsSha(row.ProjectSha256) || !projectShas.Contains(row.ProjectSha256) ||
+                !approvedPath ||
+                !IsSha(row.Sha256) || string.IsNullOrWhiteSpace(row.Base64) ||
+                !unique.Add(row.ProjectSha256.ToLowerInvariant() + "/" + row.Path))
+                throw new InvalidDataException("Core SDK build-import row has an unknown owner, path, duplicate or malformed SHA.");
+            byte[] bytes;
+            try { bytes = Convert.FromBase64String(row.Base64); }
+            catch (FormatException error) { throw new InvalidDataException("Core SDK build-import bytes are not valid base64.", error); }
+            string approvedSha = row.Path switch
+            {
+                "Directory.Build.props" => ApprovedBuildPropsSha256,
+                "Directory.Build.targets" => ApprovedBuildTargetsSha256,
+                "SdkRoslynHost.targets" when capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType => ApprovedSdkRoslynHostTargetsSha256,
+                _ => string.Empty
+            };
+            if (bytes.Length is < 1 or > MaxBuildImportBytes || Convert.ToBase64String(bytes) != row.Base64 ||
+                !string.Equals(row.Sha256, approvedSha, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), approvedSha, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Core SDK build-import bytes differ from the exact approved path/content SHA-256 pin or size limit.");
+            totalBytes += bytes.Length;
+            if (totalBytes > (long)MaxBuildImportRows * MaxBuildImportBytes)
+                throw new InvalidDataException("Core SDK build-import closure exceeds its aggregate byte cap.");
+            string owner = row.ProjectSha256.ToLowerInvariant();
+            if (previousProject is not null && (StringComparer.Ordinal.Compare(previousProject, owner) > 0 ||
+                (previousProject == owner && StringComparer.Ordinal.Compare(previousPath, row.Path) >= 0)))
+                throw new InvalidDataException("Core SDK build-import rows must be sorted by project SHA and virtual path.");
+            previousProject = owner;
+            previousPath = row.Path;
+        }
+    }
+
+    private static void ValidateGraphRoot(Capture capture)
+    {
+        if (capture.SchemaVersion is not (SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType))
+        {
+            if (capture.GraphRoot is not null)
+                throw new InvalidDataException("Core SDK project capture v1-v3 cannot carry a v4 graphRoot.");
+            return;
+        }
+
+        if (capture.GraphRoot is null || !IsCanonicalAbsoluteDirectoryPath(capture.GraphRoot) ||
+            !IsPathWithin(capture.GraphRoot, capture.Snapshot.SourceRoot))
+            throw new InvalidDataException("Core SDK project capture v4/v5 requires a canonical absolute graphRoot containing the root project sourceRoot.");
+
+        void ValidateNodes(IReadOnlyList<CaptureProjectNode>? nodes)
+        {
+            foreach (CaptureProjectNode node in nodes ?? [])
+            {
+                if (node is null || !IsCanonicalAbsoluteDirectoryPath(node.SourceRoot) ||
+                    !IsPathWithin(capture.GraphRoot, node.SourceRoot))
+                    throw new InvalidDataException("Core SDK project capture v4/v5 graphRoot must contain every canonical project-reference sourceRoot.");
+                ValidateNodes(node.ProjectReferences);
+            }
+        }
+        ValidateNodes(capture.Snapshot.ProjectReferences);
+    }
+
+    private static void ValidatePinnedRoslynBuildProperty(Capture capture)
+    {
+        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
+        {
+            if (capture.UseSdkRoslynForCompanion is not false)
+                throw new InvalidDataException("Core SDK project capture v5 requires the pinned UseSdkRoslynForCompanion=false profile.");
+            return;
+        }
+        if (capture.UseSdkRoslynForCompanion is not null)
+            throw new InvalidDataException("Only Core SDK project capture v5/v6 can carry useSdkRoslynForCompanion.");
+    }
+
+    private static bool IsCanonicalAbsoluteDirectoryPath(string value)
+    {
+        if (!PortableAbsolutePath(value) || value.Length == 0) return false;
+        bool windows = value.Length >= 3 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] == '\\' ||
+            value.StartsWith("\\\\", StringComparison.Ordinal);
+        char separator = windows ? '\\' : '/';
+        if (windows ? value.Contains('/') : value.Contains('\\')) return false;
+        bool isRoot = windows && value.Length == 3 && value[1] == ':' && value[2] == '\\' ||
+            !windows && value == "/";
+        if (!isRoot && value.EndsWith(separator)) return false;
+        if (value.Contains(new string(separator, 2), StringComparison.Ordinal))
+        {
+            bool uncPrefix = windows && value.StartsWith("\\\\", StringComparison.Ordinal);
+            if (!uncPrefix || value.AsSpan(2).Contains(new string(separator, 2), StringComparison.Ordinal)) return false;
+        }
+        return true;
+    }
+
+    private static bool IsPathWithin(string root, string candidate)
+    {
+        if (!IsCanonicalAbsoluteDirectoryPath(root) || !IsCanonicalAbsoluteDirectoryPath(candidate)) return false;
+        bool windows = root.Length >= 3 && char.IsAsciiLetter(root[0]) && root[1] == ':' && root[2] == '\\' ||
+            root.StartsWith("\\\\", StringComparison.Ordinal);
+        bool candidateWindows = candidate.Length >= 3 && char.IsAsciiLetter(candidate[0]) && candidate[1] == ':' && candidate[2] == '\\' ||
+            candidate.StartsWith("\\\\", StringComparison.Ordinal);
+        if (windows != candidateWindows) return false;
+        StringComparison comparison = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (string.Equals(root, candidate, comparison)) return true;
+        string prefix = root.EndsWith(windows ? '\\' : '/') ? root : root + (windows ? '\\' : '/');
+        return candidate.StartsWith(prefix, comparison);
     }
 
     private static CoreHlsGeneratorInputsInputV1 DecodeGeneratorInputs(CaptureGeneratorInputs inputs,

@@ -23,7 +23,9 @@ public sealed record CoreHlsProjectNodeInputV1(string ProjectId, string SourceRo
     CoreHlsGeneratorInputsInputV1? GeneratorInputs = null,
     IReadOnlyList<CoreHlsGeneratedSourceInputV1>? GeneratedSources = null,
     CoreHlsGeneratorObservationInputV1? GeneratorObservation = null,
-    CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null);
+    CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null,
+    string? NullableMode = null, string? ImplicitUsingsMode = null,
+    string? LanguageVersion = null, string? OutputType = null);
 public sealed record CoreHlsGeneratorInputsInputV1(IReadOnlyList<CoreHlsFileV1> Analyzers,
     IReadOnlyList<CoreHlsFileV1> AdditionalFiles, IReadOnlyList<CoreHlsFileV1> AnalyzerConfigs,
     IReadOnlyList<CoreHlsFileV1> EmbeddedFiles, IReadOnlyList<CoreHlsFileV1>? AnalyzerDependencies = null);
@@ -48,7 +50,9 @@ public sealed record CoreHlsRequestInputV2(string AssemblyName, string SourceRoo
     CoreHlsGeneratorInputsInputV1? GeneratorInputs = null,
     IReadOnlyList<CoreHlsGeneratedSourceInputV1>? GeneratedSources = null,
     CoreHlsGeneratorObservationInputV1? GeneratorObservation = null,
-    CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null);
+    CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null,
+    string? CaptureSha256 = null, string? NullableMode = null, string? ImplicitUsingsMode = null,
+    string? LanguageVersion = null, string? OutputType = null);
 public sealed record CoreHlsRequestArtifactV2(string Schema, string ProfileId,
     string Configuration, object Snapshot, CoreHlsRootV1 Root, CoreHlsIntentV1 Intent,
     CoreHlsTargetV1 Target, CoreHlsToolchainV1 Toolchain, CoreHlsSourceIdentityV1 SourceIdentity,
@@ -69,6 +73,10 @@ public static class CoreCSharpHlsRequestV2
     public const string SchemaWithProjectNodeGeneratorInputs = "circuitweave.csharp-hls-request/v7";
     public const string SchemaWithGeneratorObservations = "circuitweave.csharp-hls-request/v8";
     public const string SchemaWithGeneratorAttestations = "circuitweave.csharp-hls-request/v9";
+    public const string SchemaWithCaptureIdentity = "circuitweave.csharp-hls-request/v10";
+    public const string SchemaWithCompilerProfile = "circuitweave.csharp-hls-request/v11";
+    public const string SchemaWithProjectLanguageVersion = "circuitweave.csharp-hls-request/v12";
+    public const string SchemaWithProjectOutputType = "circuitweave.csharp-hls-request/v13";
     public const string Profile = "hwp-scalar-v1";
     public const int MaxRequestBytes = 384 * 1024 * 1024;
     private const int MaxSources = 2048, MaxSourceBytes = 4 * 1024 * 1024;
@@ -167,7 +175,38 @@ public static class CoreCSharpHlsRequestV2
         bool hasProjectGraph = projectReferences.Count > 0;
         if (hasAttestations && !hasObservations)
             throw new InvalidDataException("Signed generator attestations require explicit root or ProjectReference observation records.");
-        string schema = hasAttestations ? SchemaWithGeneratorAttestations :
+        bool hasCaptureIdentity = input.CaptureSha256 is not null;
+        if (hasCaptureIdentity && (!Digest(input.CaptureSha256!) || input.Coverage != "ProjectEvaluated"))
+            throw new InvalidDataException("Capture identity requires a valid SHA-256 and project-evaluated request.");
+        bool hasCompilerProfile = input.NullableMode is not null || input.ImplicitUsingsMode is not null || HasNodeCompilerProfile(projectReferences);
+        if (hasCompilerProfile && !hasCaptureIdentity)
+            throw new InvalidDataException("Compiler profile fields require a pinned project capture.");
+        if (hasCompilerProfile)
+        {
+            ValidateCompilerProfile(input.NullableMode, input.ImplicitUsingsMode);
+            ValidateNodeCompilerProfiles(projectReferences);
+        }
+        bool hasProjectLanguageVersion = input.LanguageVersion is not null || HasNodeLanguageVersion(projectReferences);
+        if (hasProjectLanguageVersion && (!hasCaptureIdentity || !hasCompilerProfile))
+            throw new InvalidDataException("Project languageVersion fields require a pinned capture identity and compiler profile.");
+        if (hasProjectLanguageVersion)
+        {
+            ValidateProjectLanguageVersion(input.LanguageVersion);
+            ValidateNodeLanguageVersions(projectReferences);
+        }
+        else if (HasAnyNodeLanguageVersion(projectReferences))
+            throw new InvalidDataException("Project languageVersion fields require request v12.");
+        bool hasProjectOutputType = input.OutputType is not null || HasNodeOutputType(projectReferences);
+        if (hasProjectOutputType && (!hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion))
+            throw new InvalidDataException("Project outputType fields require a pinned capture identity, compiler profile and languageVersion.");
+        if (hasProjectOutputType)
+        {
+            ValidateOutputType(input.OutputType);
+            ValidateNodeOutputTypes(projectReferences);
+        }
+        else if (HasAnyNodeOutputType(projectReferences))
+            throw new InvalidDataException("Project outputType fields require request v13.");
+        string schema = hasProjectOutputType ? SchemaWithProjectOutputType : hasProjectLanguageVersion ? SchemaWithProjectLanguageVersion : hasCompilerProfile ? SchemaWithCompilerProfile : hasCaptureIdentity ? SchemaWithCaptureIdentity : hasAttestations ? SchemaWithGeneratorAttestations :
             hasObservations ? SchemaWithGeneratorObservations :
             hasProjectGraph && (graphGeneratorInputs || graphGenerated) ? SchemaWithProjectNodeGeneratorInputs :
             input.GeneratorInputs?.AnalyzerDependencies is { Count: > 0 } ? SchemaWithAnalyzerDependencies :
@@ -176,18 +215,27 @@ public static class CoreCSharpHlsRequestV2
         if (hasGeneratorData && !hasGenerated && !hasObservations)
             throw new InvalidDataException("CWHLS1017: captured generator inputs require attached generated-source rows or a zero-output observation; run Core generator-request, execute the selected host, then attach-generated before produce.");
         bool generatedSchema = schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or
-            SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations;
+            SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType;
         foreach (CoreHlsProjectNodeInputV1 node in projectReferences)
             projectRows.Add(SerializeProjectNode(node, input.Configuration, input.TargetFramework, 1,
                 ref graphCount, ref graphFileCount, ref graphSourceBytes, ref graphMetadataBytes, graphIds, generatedSchema,
-                schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations,
+                schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType,
+                schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType,
+                schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType,
+                schema == SchemaWithProjectOutputType,
                 cancellationToken));
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
         object snapshot = BuildSnapshot(input, sources, references, projectRows, schema);
-        object request = new { SchemaVersion = schema, ProfileId = Profile,
-            input.Configuration, Snapshot = snapshot,
-            input.Root, input.Intent, input.Target, Toolchain = toolchain, input.SourceIdentity, Companion = companionPayload };
+        Dictionary<string, object?> request = new()
+        {
+            ["schemaVersion"] = schema, ["profileId"] = Profile,
+            ["configuration"] = input.Configuration, ["snapshot"] = snapshot,
+            ["root"] = input.Root, ["intent"] = input.Intent, ["target"] = input.Target,
+            ["toolchain"] = toolchain, ["sourceIdentity"] = input.SourceIdentity,
+            ["companion"] = companionPayload
+        };
+        if (hasCaptureIdentity) request["captureSha256"] = input.CaptureSha256!.ToLowerInvariant();
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(request, CoreWireJson);
         if (bytes.Length is < 1 or > MaxRequestBytes)
             throw new InvalidDataException("Serialized Core HLS request exceeds the 384 MiB wire limit.");
@@ -238,12 +286,31 @@ public static class CoreCSharpHlsRequestV2
         };
         if (input.ProjectReferences is { Count: > 0 }) fields["projectReferences"] = projectRows;
         if (schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or SchemaWithAnalyzerDependencies or
-            SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations)
+            SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
             fields["generatedSources"] = (input.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (input.GeneratorInputs is not null) fields["generatorInputs"] = SerializeGeneratorInputs(input.GeneratorInputs,
-            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations);
+            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity);
         if (input.GeneratorObservation is not null) fields["generatorObservation"] = SerializeObservation(input.GeneratorObservation);
         if (input.GeneratorAttestation is not null) fields["generatorAttestation"] = SerializeAttestation(input.GeneratorAttestation);
+        if (schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
+        {
+            fields["nullableMode"] = input.NullableMode;
+            fields["implicitUsingsMode"] = input.ImplicitUsingsMode;
+        }
+        if (schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
+        {
+            ValidateProjectLanguageVersion(input.LanguageVersion);
+            fields["languageVersion"] = input.LanguageVersion;
+        }
+        else if (input.LanguageVersion is not null)
+            throw new InvalidDataException("Project languageVersion fields require request v12.");
+        if (schema == SchemaWithProjectOutputType)
+        {
+            ValidateOutputType(input.OutputType);
+            fields["outputType"] = input.OutputType;
+        }
+        else if (input.OutputType is not null)
+            throw new InvalidDataException("Project outputType fields require request v13.");
         return fields;
     }
 
@@ -297,7 +364,7 @@ public static class CoreCSharpHlsRequestV2
     private static object SerializeProjectNode(CoreHlsProjectNodeInputV1 node, string configuration,
         string targetFramework, int depth, ref int graphCount, ref int graphFileCount,
         ref long sourceTotal, ref long metadataTotal, HashSet<string> graphIds,
-        bool generatedSchema, bool includeGeneratorV2, CancellationToken token)
+        bool generatedSchema, bool includeGeneratorV2, bool includeCompilerProfile, bool includeLanguageVersion, bool includeOutputType, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (node is null || depth > 6 || ++graphCount > 64 || node.ProjectId is not { Length: > 0 and <= 128 } ||
@@ -327,7 +394,7 @@ public static class CoreCSharpHlsRequestV2
         foreach (CoreHlsProjectNodeInputV1 child in node.ProjectReferences)
             children.Add(SerializeProjectNode(child, configuration, targetFramework, depth + 1,
                 ref graphCount, ref graphFileCount, ref sourceTotal, ref metadataTotal, graphIds,
-                generatedSchema, includeGeneratorV2, token));
+                generatedSchema, includeGeneratorV2, includeCompilerProfile, includeLanguageVersion, includeOutputType, token));
         var row = new Dictionary<string, object?>
         {
             ["projectId"] = node.ProjectId, ["sourceRoot"] = node.SourceRoot,
@@ -336,6 +403,28 @@ public static class CoreCSharpHlsRequestV2
             ["compileItemMode"] = node.CompileItemMode, ["sources"] = sources,
             ["metadataReferences"] = metadata, ["defines"] = node.Defines, ["projectReferences"] = children
         };
+        if (includeCompilerProfile)
+        {
+            ValidateCompilerProfile(node.NullableMode, node.ImplicitUsingsMode);
+            row["nullableMode"] = node.NullableMode;
+            row["implicitUsingsMode"] = node.ImplicitUsingsMode;
+        }
+        else if (node.NullableMode is not null || node.ImplicitUsingsMode is not null)
+            throw new InvalidDataException("Project compiler-profile fields require request v11 or later.");
+        if (includeLanguageVersion)
+        {
+            ValidateProjectLanguageVersion(node.LanguageVersion);
+            row["languageVersion"] = node.LanguageVersion;
+        }
+        else if (node.LanguageVersion is not null)
+            throw new InvalidDataException("Project languageVersion fields require request v12.");
+        if (includeOutputType)
+        {
+            ValidateOutputType(node.OutputType);
+            row["outputType"] = node.OutputType;
+        }
+        else if (node.OutputType is not null)
+            throw new InvalidDataException("Project outputType fields require request v13.");
         if (generatedSchema) row["generatedSources"] = (node.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
             includeGeneratorV2);
@@ -350,6 +439,56 @@ public static class CoreCSharpHlsRequestV2
         nodes.Any(node => node.GeneratedSources is { Count: > 0 } || HasNodeGeneratedSources(node.ProjectReferences));
     private static bool HasNodeObservations(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
         nodes.Any(node => node.GeneratorObservation is not null || HasNodeObservations(node.ProjectReferences));
+    private static bool HasNodeCompilerProfile(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.NullableMode is not null || node.ImplicitUsingsMode is not null || HasNodeCompilerProfile(node.ProjectReferences));
+    private static bool HasNodeLanguageVersion(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.LanguageVersion is not null || HasNodeLanguageVersion(node.ProjectReferences));
+    private static bool HasAnyNodeLanguageVersion(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.LanguageVersion is not null || HasAnyNodeLanguageVersion(node.ProjectReferences));
+    private static bool HasNodeOutputType(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.OutputType is not null || HasNodeOutputType(node.ProjectReferences));
+    private static bool HasAnyNodeOutputType(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) => HasNodeOutputType(nodes);
+    private static void ValidateNodeOutputTypes(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes)
+    {
+        foreach (CoreHlsProjectNodeInputV1 node in nodes)
+        {
+            ValidateOutputType(node.OutputType);
+            ValidateNodeOutputTypes(node.ProjectReferences);
+        }
+    }
+    private static void ValidateOutputType(string? outputType)
+    {
+        if (outputType is not ("Library" or "Exe"))
+            throw new InvalidDataException("Project outputType must be the captured Library or Exe profile.");
+    }
+    private static void ValidateNodeCompilerProfiles(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes)
+    {
+        foreach (CoreHlsProjectNodeInputV1 node in nodes)
+        {
+            ValidateCompilerProfile(node.NullableMode, node.ImplicitUsingsMode);
+            ValidateNodeCompilerProfiles(node.ProjectReferences);
+        }
+    }
+    private static void ValidateCompilerProfile(string? nullableMode, string? implicitUsingsMode)
+    {
+        if (nullableMode is not ("disable" or "enable") || implicitUsingsMode is not ("disable" or "enable"))
+            throw new InvalidDataException("Core compiler profile requires nullableMode and implicitUsingsMode to be disable or enable.");
+    }
+
+    private static void ValidateNodeLanguageVersions(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes)
+    {
+        foreach (CoreHlsProjectNodeInputV1 node in nodes)
+        {
+            ValidateProjectLanguageVersion(node.LanguageVersion);
+            ValidateNodeLanguageVersions(node.ProjectReferences);
+        }
+    }
+
+    private static void ValidateProjectLanguageVersion(string? languageVersion)
+    {
+        if (languageVersion is not ("13.0" or "15.0"))
+            throw new InvalidDataException("Project languageVersion must be the captured 13.0 or 15.0 profile.");
+    }
 
     private static bool PortableAbsolutePath(string value)
     {

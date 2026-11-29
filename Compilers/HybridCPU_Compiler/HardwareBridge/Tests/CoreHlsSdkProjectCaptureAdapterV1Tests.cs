@@ -30,12 +30,12 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             using JsonDocument signedRequest = JsonDocument.Parse(signedAdapted.RequestBytes);
             JsonElement signedSnapshot = signedRequest.RootElement.GetProperty("snapshot");
             if (signedRequest.RootElement.GetProperty("schemaVersion").GetString() !=
-                    CoreCSharpHlsRequestV2.SchemaWithGeneratorAttestations ||
+                    CoreCSharpHlsRequestV2.SchemaWithCaptureIdentity ||
                 signedSnapshot.GetProperty("generatorAttestation").GetProperty("keyId").GetString() !=
                     captureDocument.RootElement.GetProperty("snapshot").GetProperty("generatorAttestation").GetProperty("keyId").GetString() ||
                 signedSnapshot.GetProperty("generatorObservation").GetProperty("generatedSourceCount").GetInt32() != 0 ||
                 signedAdapted.Artifact.UpstreamCaptureSha256 != pin.ToLowerInvariant())
-                throw new InvalidOperationException("Live signed capture was not preserved in Core request v9.");
+                throw new InvalidOperationException("Live signed capture was not preserved in Core request v10.");
             if (Environment.GetEnvironmentVariable("HB_CORE_HLS_PROJECT_REQUEST_OUT") is { Length: > 0 } signedOutput)
             {
                 string fullOutput = Path.GetFullPath(signedOutput);
@@ -43,7 +43,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
                 File.WriteAllBytes(fullOutput, signedAdapted.RequestBytes);
                 File.WriteAllText(fullOutput + ".sha256", signedAdapted.Sha256);
             }
-            Console.WriteLine("CORE LIVE SIGNED PROJECT CAPTURE PASS v9 root observation/attestation + capture/request SHA binding");
+            Console.WriteLine("CORE LIVE SIGNED PROJECT CAPTURE PASS v10 root observation/attestation + capture/request SHA binding");
             return;
         }
         string projectPin = captureDocument.RootElement.GetProperty("projectSha256").GetString()!;
@@ -94,12 +94,268 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         {
             JsonElement graphSnapshot = graphRequest.RootElement.GetProperty("snapshot");
             JsonElement child = graphSnapshot.GetProperty("projectReferences")[0];
-            if (graphRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithProjectGraph ||
+            if (graphRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCaptureIdentity ||
+                graphRequest.RootElement.GetProperty("captureSha256").GetString() != Sha(graphCapture) ||
                 child.GetProperty("projectId").GetString() != "p-fixture-lib" ||
                 child.GetProperty("sources")[0].GetProperty("path").GetString() != "Lib.cs" ||
                 child.GetProperty("metadataReferences").GetArrayLength() != 1)
-                throw new InvalidOperationException("Core project graph capture was not preserved in request v3.");
+                throw new InvalidOperationException("Core project graph capture v10 identity or graph was not preserved.");
         }
+        JsonObject profileCaptureObject = JsonNode.Parse(graphCapture)!.AsObject();
+        profileCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithCompilerProfile;
+        profileCaptureObject["snapshot"]!["nullableMode"] = "enable";
+        profileCaptureObject["snapshot"]!["implicitUsingsMode"] = "disable";
+        SetNodeCompilerProfile(profileCaptureObject["snapshot"]!["projectReferences"]!.AsArray());
+        byte[] profileCapture = JsonSerializer.SerializeToUtf8Bytes(profileCaptureObject);
+        var profileAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(profileCapture,
+            Sha(profileCapture), ContextForCapture(profileCapture));
+        using (JsonDocument profileRequest = JsonDocument.Parse(profileAdapted.RequestBytes))
+        {
+            JsonElement profileRoot = profileRequest.RootElement;
+            JsonElement profileSnapshot = profileRoot.GetProperty("snapshot");
+            JsonElement profileNode = profileSnapshot.GetProperty("projectReferences")[0];
+            if (profileRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCompilerProfile ||
+                profileSnapshot.GetProperty("nullableMode").GetString() != "enable" ||
+                profileSnapshot.GetProperty("implicitUsingsMode").GetString() != "disable" ||
+                profileNode.GetProperty("nullableMode").GetString() != "enable" ||
+                profileNode.GetProperty("implicitUsingsMode").GetString() != "disable")
+                throw new InvalidOperationException("Capture v3 compiler profile was not mapped into request v11 root and graph.");
+        }
+        CoreHlsRequestInputV2 profileContext = ContextForCapture(profileCapture) with
+        {
+            CaptureSha256 = Sha(profileCapture), NullableMode = "enable",
+            ImplicitUsingsMode = "disable", ProjectReferences = []
+        };
+        var profileDigestA = CoreCSharpHlsRequestV2.Write(profileContext);
+        var profileDigestB = CoreCSharpHlsRequestV2.Write(profileContext with { NullableMode = "disable" });
+        if (profileDigestA.Sha256 == profileDigestB.Sha256)
+            throw new InvalidOperationException("Compiler profile fields did not participate in request SHA-256.");
+
+        JsonObject graphRootCaptureObject = JsonNode.Parse(graphCapture)!.AsObject();
+        graphRootCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithExplicitGraphRoot;
+        graphRootCaptureObject["graphRoot"] = @"C:\capture";
+        graphRootCaptureObject["snapshot"]!["sourceRoot"] = @"C:\capture\project";
+        graphRootCaptureObject["snapshot"]!["nullableMode"] = "enable";
+        graphRootCaptureObject["snapshot"]!["implicitUsingsMode"] = "disable";
+        graphRootCaptureObject["snapshot"]!["projectReferences"]![0]!["sourceRoot"] = @"C:\capture\project\lib";
+        SetNodeCompilerProfile(graphRootCaptureObject["snapshot"]!["projectReferences"]!.AsArray());
+        byte[] explicitGraphRootCapture = JsonSerializer.SerializeToUtf8Bytes(graphRootCaptureObject);
+        var explicitGraphRootAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(explicitGraphRootCapture,
+            Sha(explicitGraphRootCapture), ContextForCapture(explicitGraphRootCapture));
+        using (JsonDocument explicitGraphRootRequest = JsonDocument.Parse(explicitGraphRootAdapted.RequestBytes))
+        {
+            JsonElement explicitGraphRootRequestRoot = explicitGraphRootRequest.RootElement;
+            string actualRequestSchema = explicitGraphRootRequestRoot.GetProperty("schemaVersion").GetString()!;
+            string actualRequestCaptureSha = explicitGraphRootRequestRoot.TryGetProperty("captureSha256", out JsonElement boundCaptureSha)
+                ? boundCaptureSha.GetString()! : "missing";
+            string expectedCaptureSha = Sha(explicitGraphRootCapture);
+            if (actualRequestSchema != CoreCSharpHlsRequestV2.SchemaWithCompilerProfile ||
+                actualRequestCaptureSha != expectedCaptureSha ||
+                explicitGraphRootAdapted.Artifact.UpstreamCaptureSha256 != expectedCaptureSha)
+                throw new InvalidOperationException($"Capture v4 graphRoot handoff SHA mismatch: schema={actualRequestSchema}, requestSha={actualRequestCaptureSha}, artifactSha={explicitGraphRootAdapted.Artifact.UpstreamCaptureSha256}, expected={expectedCaptureSha}.");
+        }
+
+        JsonObject missingGraphRoot = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        missingGraphRoot.Remove("graphRoot");
+        RefuseCaptureObject(missingGraphRoot, "v4 capture with missing graphRoot");
+        JsonObject relativeGraphRoot = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        relativeGraphRoot["graphRoot"] = "..\\repo";
+        RefuseCaptureObject(relativeGraphRoot, "v4 capture with relative graphRoot");
+        JsonObject nonContainingGraphRoot = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        nonContainingGraphRoot["graphRoot"] = @"C:\other";
+        RefuseCaptureObject(nonContainingGraphRoot, "v4 graphRoot outside root project sourceRoot");
+        JsonObject escapingGraphNode = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        escapingGraphNode["snapshot"]!["projectReferences"]![0]!["sourceRoot"] = @"C:\outside\lib";
+        RefuseCaptureObject(escapingGraphNode, "v4 graphRoot outside child project sourceRoot");
+        JsonObject nonCanonicalGraphRoot = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        nonCanonicalGraphRoot["graphRoot"] = @"C:\capture\";
+        RefuseCaptureObject(nonCanonicalGraphRoot, "v4 graphRoot with noncanonical trailing separator");
+        JsonObject legacyGraphRoot = JsonNode.Parse(profileCapture)!.AsObject();
+        legacyGraphRoot["graphRoot"] = @"C:\capture";
+        RefuseCaptureObject(legacyGraphRoot, "v3 capture carrying an unversioned graphRoot");
+
+        JsonObject pinnedRoslynCaptureObject = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        pinnedRoslynCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithPinnedRoslynBuildProperty;
+        pinnedRoslynCaptureObject["useSdkRoslynForCompanion"] = false;
+        pinnedRoslynCaptureObject["buildImports"] = new JsonArray();
+        byte[] pinnedRoslynCapture = JsonSerializer.SerializeToUtf8Bytes(pinnedRoslynCaptureObject);
+        var pinnedRoslynAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(pinnedRoslynCapture,
+            Sha(pinnedRoslynCapture), ContextForCapture(pinnedRoslynCapture));
+        using (JsonDocument pinnedRoslynRequest = JsonDocument.Parse(pinnedRoslynAdapted.RequestBytes))
+        {
+            JsonElement requestRoot = pinnedRoslynRequest.RootElement;
+            string expectedCaptureSha = Sha(pinnedRoslynCapture);
+            if (requestRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCompilerProfile ||
+                requestRoot.GetProperty("captureSha256").GetString() != expectedCaptureSha ||
+                pinnedRoslynAdapted.Artifact.UpstreamCaptureSha256 != expectedCaptureSha ||
+                requestRoot.TryGetProperty("useSdkRoslynForCompanion", out _))
+                throw new InvalidOperationException("Capture v5 pinned property was not bound solely through the original capture SHA in request v11.");
+        }
+        JsonObject missingPinnedRoslynProfile = JsonNode.Parse(pinnedRoslynCapture)!.AsObject();
+        missingPinnedRoslynProfile.Remove("useSdkRoslynForCompanion");
+        RefuseCaptureObject(missingPinnedRoslynProfile, "v5 capture missing pinned Roslyn property");
+        JsonObject enabledPinnedRoslynProfile = JsonNode.Parse(pinnedRoslynCapture)!.AsObject();
+        enabledPinnedRoslynProfile["useSdkRoslynForCompanion"] = true;
+        RefuseCaptureObject(enabledPinnedRoslynProfile, "v5 capture enabling the unsupported SDK Roslyn host branch");
+        JsonObject unversionedPinnedRoslynProfile = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        unversionedPinnedRoslynProfile["useSdkRoslynForCompanion"] = false;
+        RefuseCaptureObject(unversionedPinnedRoslynProfile, "v4 capture carrying an unversioned Roslyn property marker");
+
+        JsonObject languageVersionCaptureObject = JsonNode.Parse(pinnedRoslynCapture)!.AsObject();
+        languageVersionCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithProjectLanguageVersion;
+        languageVersionCaptureObject["snapshot"]!["languageVersion"] = "15.0";
+        languageVersionCaptureObject["snapshot"]!["projectReferences"]![0]!["languageVersion"] = "13.0";
+        byte[] languageVersionCapture = JsonSerializer.SerializeToUtf8Bytes(languageVersionCaptureObject);
+        var languageVersionAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(languageVersionCapture,
+            Sha(languageVersionCapture), ContextForCapture(languageVersionCapture));
+        using (JsonDocument languageVersionRequest = JsonDocument.Parse(languageVersionAdapted.RequestBytes))
+        {
+            JsonElement requestRoot = languageVersionRequest.RootElement;
+            JsonElement requestSnapshot = requestRoot.GetProperty("snapshot");
+            JsonElement requestNode = requestSnapshot.GetProperty("projectReferences")[0];
+            string expectedCaptureSha = Sha(languageVersionCapture);
+            if (requestRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithProjectLanguageVersion ||
+                requestRoot.GetProperty("captureSha256").GetString() != expectedCaptureSha ||
+                languageVersionAdapted.Artifact.UpstreamCaptureSha256 != expectedCaptureSha ||
+                requestRoot.GetProperty("toolchain").GetProperty("languageVersion").GetString() != "15.0" ||
+                requestSnapshot.GetProperty("languageVersion").GetString() != "15.0" ||
+                requestNode.GetProperty("languageVersion").GetString() != "13.0")
+                throw new InvalidOperationException("Capture v6 per-project language versions were not mapped to request v12 independently of the host compiler pin.");
+        }
+        JsonObject missingRootLanguageVersion = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        missingRootLanguageVersion["snapshot"]!.AsObject().Remove("languageVersion");
+        RefuseCaptureObject(missingRootLanguageVersion, "v6 capture missing root languageVersion");
+        JsonObject missingNodeLanguageVersion = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        missingNodeLanguageVersion["snapshot"]!["projectReferences"]![0]!.AsObject().Remove("languageVersion");
+        RefuseCaptureObject(missingNodeLanguageVersion, "v6 capture missing graph-node languageVersion");
+        JsonObject invalidRootLanguageVersion = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        invalidRootLanguageVersion["snapshot"]!["languageVersion"] = "14.0";
+        RefuseCaptureObject(invalidRootLanguageVersion, "v6 capture unsupported root languageVersion");
+        JsonObject invalidNodeLanguageVersion = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        invalidNodeLanguageVersion["snapshot"]!["projectReferences"]![0]!["languageVersion"] = "preview";
+        RefuseCaptureObject(invalidNodeLanguageVersion, "v6 capture unsupported graph-node languageVersion");
+        JsonObject unversionedLanguageVersion = JsonNode.Parse(pinnedRoslynCapture)!.AsObject();
+        unversionedLanguageVersion["snapshot"]!["languageVersion"] = "13.0";
+        RefuseCaptureObject(unversionedLanguageVersion, "v5 capture carrying an unversioned languageVersion");
+        JsonObject changedLanguageVersionCaptureObject = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        changedLanguageVersionCaptureObject["snapshot"]!["languageVersion"] = "13.0";
+        byte[] changedLanguageVersionCapture = JsonSerializer.SerializeToUtf8Bytes(changedLanguageVersionCaptureObject);
+        var changedLanguageVersionAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(changedLanguageVersionCapture,
+            Sha(changedLanguageVersionCapture), ContextForCapture(changedLanguageVersionCapture));
+        if (changedLanguageVersionAdapted.Sha256 == languageVersionAdapted.Sha256)
+            throw new InvalidOperationException("Changing a captured per-project languageVersion did not change the canonical request SHA.");
+
+        JsonObject outputTypeCaptureObject = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        outputTypeCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithProjectOutputType;
+        outputTypeCaptureObject["snapshot"]!["outputType"] = "Library";
+        outputTypeCaptureObject["snapshot"]!["projectReferences"]![0]!["outputType"] = "Exe";
+        byte[] outputTypeCapture = JsonSerializer.SerializeToUtf8Bytes(outputTypeCaptureObject);
+        string outputTypeCaptureSha = Sha(outputTypeCapture);
+        var outputTypeAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(outputTypeCapture,
+            outputTypeCaptureSha, ContextForCapture(outputTypeCapture));
+        using (JsonDocument outputTypeRequest = JsonDocument.Parse(outputTypeAdapted.RequestBytes))
+        {
+            JsonElement outputRoot = outputTypeRequest.RootElement;
+            JsonElement outputSnapshot = outputRoot.GetProperty("snapshot");
+            if (outputRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithProjectOutputType ||
+                outputRoot.GetProperty("captureSha256").GetString() != outputTypeCaptureSha ||
+                outputTypeAdapted.Artifact.UpstreamCaptureSha256 != outputTypeCaptureSha ||
+                outputRoot.GetProperty("toolchain").GetProperty("languageVersion").GetString() != "15.0" ||
+                outputSnapshot.GetProperty("outputType").GetString() != "Library" ||
+                outputSnapshot.GetProperty("projectReferences")[0].GetProperty("outputType").GetString() != "Exe")
+                throw new InvalidOperationException("Capture v7 root Library and child Exe output types were not mapped to request v13 with the original capture SHA.");
+        }
+        JsonObject missingRootOutputType = JsonNode.Parse(outputTypeCapture)!.AsObject();
+        missingRootOutputType["snapshot"]!.AsObject().Remove("outputType");
+        RefuseCaptureObject(missingRootOutputType, "v7 capture missing root outputType");
+        JsonObject missingNodeOutputType = JsonNode.Parse(outputTypeCapture)!.AsObject();
+        missingNodeOutputType["snapshot"]!["projectReferences"]![0]!.AsObject().Remove("outputType");
+        RefuseCaptureObject(missingNodeOutputType, "v7 capture missing graph-node outputType");
+        JsonObject invalidOutputType = JsonNode.Parse(outputTypeCapture)!.AsObject();
+        invalidOutputType["snapshot"]!["projectReferences"]![0]!["outputType"] = "WinExe";
+        RefuseCaptureObject(invalidOutputType, "v7 capture unsupported graph-node outputType");
+        JsonObject unversionedRootOutputType = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        unversionedRootOutputType["snapshot"]!["outputType"] = "Library";
+        RefuseCaptureObject(unversionedRootOutputType, "v6 capture carrying root outputType");
+        JsonObject unversionedNodeOutputType = JsonNode.Parse(languageVersionCapture)!.AsObject();
+        unversionedNodeOutputType["snapshot"]!["projectReferences"]![0]!["outputType"] = "Exe";
+        RefuseCaptureObject(unversionedNodeOutputType, "v6 capture carrying graph-node outputType");
+        JsonObject oldestSchemaOutputType = JsonNode.Parse(capture)!.AsObject();
+        oldestSchemaOutputType["snapshot"]!["outputType"] = "Library";
+        RefuseCaptureObject(oldestSchemaOutputType, "v1 capture carrying unversioned outputType");
+
+        const string sdkRoslynHostTargetsBase64 = "PFByb2plY3Q+CiAgPCEtLSBUaGUgb3B0aW9uYWwgY29tcGFuaW9uIGFuZCBpdHMgY29uc3VtZXIgbXVzdCBiaW5kIHRoZSBzYW1lIGFjdHVhbCBTREsgY29tcGlsZXIuIC0tPgogIDxUYXJnZXQgTmFtZT0iQmluZENvbXBhbmlvblNka1Jvc2x5bkhvc3QiIEJlZm9yZVRhcmdldHM9IlJlc29sdmVBc3NlbWJseVJlZmVyZW5jZXMiCiAgICAgICAgICBDb25kaXRpb249IickKFVzZVNka1Jvc2x5bkZvckNvbXBhbmlvbiknID09ICd0cnVlJyI+CiAgICA8SXRlbUdyb3VwPgogICAgICA8X0NvbXBhbmlvblNka0NvbXBpbGVyRmlsZSBJbmNsdWRlPSIkKE1TQnVpbGRTREtzUGF0aCkvLi4vUm9zbHluL2JpbmNvcmUvTWljcm9zb2Z0LkNvZGVBbmFseXNpcy5kbGwiIC8+CiAgICAgIDxfQ29tcGFuaW9uU2RrQ29tcGlsZXJGaWxlIEluY2x1ZGU9IiQoTVNCdWlsZFNES3NQYXRoKS8uLi9Sb3NseW4vYmluY29yZS9NaWNyb3NvZnQuQ29kZUFuYWx5c2lzLkNTaGFycC5kbGwiIC8+CiAgICA8L0l0ZW1Hcm91cD4KICAgIDxFcnJvciBDb25kaXRpb249IickKE5FVENvcmVTZGtWZXJzaW9uKScgPT0gJyciIFRleHQ9IkNvbXBhbmlvbiBTREsgUm9zbHluIGhvc3QgcmVxdWlyZXMgYnVpbGQtZGVyaXZlZCBORVRDb3JlU2RrVmVyc2lvbi4iIC8+CiAgICA8R2V0QXNzZW1ibHlJZGVudGl0eSBBc3NlbWJseUZpbGVzPSJAKF9Db21wYW5pb25TZGtDb21waWxlckZpbGUpIj4KICAgICAgPE91dHB1dCBUYXNrUGFyYW1ldGVyPSJBc3NlbWJsaWVzIiBJdGVtTmFtZT0iX0NvbXBhbmlvblNka0NvbXBpbGVySWRlbnRpdHkiIC8+CiAgICA8L0dldEFzc2VtYmx5SWRlbnRpdHk+CiAgICA8SXRlbUdyb3VwPgogICAgICA8UmVmZXJlbmNlIEluY2x1ZGU9IkAoX0NvbXBhbmlvblNka0NvbXBpbGVySWRlbnRpdHkpIj4KICAgICAgICA8SGludFBhdGg+JShfQ29tcGFuaW9uU2RrQ29tcGlsZXJJZGVudGl0eS5PcmlnaW5hbEl0ZW1TcGVjKTwvSGludFBhdGg+CiAgICAgICAgPFNwZWNpZmljVmVyc2lvbj50cnVlPC9TcGVjaWZpY1ZlcnNpb24+CiAgICAgICAgPFByaXZhdGU+dHJ1ZTwvUHJpdmF0ZT4KICAgICAgPC9SZWZlcmVuY2U+CiAgICA8L0l0ZW1Hcm91cD4KICA8L1RhcmdldD4KPC9Qcm9qZWN0Pgo=";
+        JsonObject v5WithSdkRoslynImport = JsonNode.Parse(pinnedRoslynCapture)!.AsObject();
+        v5WithSdkRoslynImport["buildImports"] = new JsonArray(JsonSerializer.SerializeToNode(new
+        {
+            projectSha256 = new string('b', 64), path = "SdkRoslynHost.targets",
+            sha256 = "dfcb7a2a9d2411eb5c8091133c1e2fd555a1e6c880ea0650332afef500b2e8b2",
+            @base64 = sdkRoslynHostTargetsBase64
+        }));
+        byte[] v5WithSdkRoslynImportBytes = JsonSerializer.SerializeToUtf8Bytes(v5WithSdkRoslynImport);
+        var v5WithSdkRoslynImportAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(v5WithSdkRoslynImportBytes,
+            Sha(v5WithSdkRoslynImportBytes), ContextForCapture(v5WithSdkRoslynImportBytes));
+        using (JsonDocument v5WithSdkRoslynImportRequest = JsonDocument.Parse(v5WithSdkRoslynImportAdapted.RequestBytes))
+            if (v5WithSdkRoslynImportRequest.RootElement.GetProperty("captureSha256").GetString() != Sha(v5WithSdkRoslynImportBytes) ||
+                v5WithSdkRoslynImportAdapted.Artifact.UpstreamCaptureSha256 != Sha(v5WithSdkRoslynImportBytes))
+                throw new InvalidOperationException("Validated v5 SdkRoslynHost.targets bytes were not bound by the external capture SHA.");
+
+        JsonObject v4WithSdkRoslynImport = JsonNode.Parse(explicitGraphRootCapture)!.AsObject();
+        v4WithSdkRoslynImport["buildImports"] = v5WithSdkRoslynImport["buildImports"]!.DeepClone();
+        RefuseCaptureObject(v4WithSdkRoslynImport, "v4 capture carrying the v5-only SdkRoslynHost.targets import");
+        JsonObject v5WithForeignSdkRoslynImportOwner = JsonNode.Parse(v5WithSdkRoslynImportBytes)!.AsObject();
+        v5WithForeignSdkRoslynImportOwner["buildImports"]![0]!["projectSha256"] = new string('f', 64);
+        RefuseCaptureObject(v5WithForeignSdkRoslynImportOwner, "v5 SdkRoslynHost.targets with an owner outside the project graph");
+        JsonObject v5WithTamperedSdkRoslynImport = JsonNode.Parse(v5WithSdkRoslynImportBytes)!.AsObject();
+        v5WithTamperedSdkRoslynImport["buildImports"]![0]!["base64"] = sdkRoslynHostTargetsBase64[..^4] + "AAAA";
+        RefuseCaptureObject(v5WithTamperedSdkRoslynImport, "v5 SdkRoslynHost.targets with mismatched pinned bytes");
+
+        JsonObject importsCaptureObject = JsonNode.Parse(profileCapture)!.AsObject();
+        importsCaptureObject["buildImports"] = new JsonArray(
+            JsonSerializer.SerializeToNode(new
+            {
+                projectSha256 = new string('a', 64), path = "Directory.Build.props",
+                sha256 = "71571d1d9e049febfd0d7b025984b566bc6b19ab13b4a86fbf4850279f221fa9",
+                @base64 = "PCEtLSBLZWVwIGV2ZXJ5IGNvbXBhbmlvbiBidWlsZCBhcnRpZmFjdCB3aXRoaW4gSGFyZHdhcmVCcmlkZ2UuIFN0dWRpbyBpcyBhIHJlYWQtb25seSBjb25zdW1lci4gLS0+DQo8UHJvamVjdD4NCiAgPFByb3BlcnR5R3JvdXA+DQogICAgPEJhc2VJbnRlcm1lZGlhdGVPdXRwdXRQYXRoPiQoTVNCdWlsZFRoaXNGaWxlRGlyZWN0b3J5KS5hcnRpZmFjdHNcb2JqXCQoTVNCdWlsZFByb2plY3ROYW1lKVw8L0Jhc2VJbnRlcm1lZGlhdGVPdXRwdXRQYXRoPg0KICAgIDxPdXRwdXRQYXRoPiQoTVNCdWlsZFRoaXNGaWxlRGlyZWN0b3J5KS5hcnRpZmFjdHNcYmluXCQoTVNCdWlsZFByb2plY3ROYW1lKVw8L091dHB1dFBhdGg+DQogICAgPEdlbmVyYXRlQXNzZW1ibHlJbmZvPmZhbHNlPC9HZW5lcmF0ZUFzc2VtYmx5SW5mbz4NCiAgICA8R2VuZXJhdGVUYXJnZXRGcmFtZXdvcmtBdHRyaWJ1dGU+ZmFsc2U8L0dlbmVyYXRlVGFyZ2V0RnJhbWV3b3JrQXR0cmlidXRlPg0KICAgIDwhLS0gSG9ub3IgdGhlIGNhbGxlcidzIGlzb2xhdGVkIGFydGlmYWN0cyByb290IHdoZW4gYSBicmlkZ2UgY2FuZGlkYXRlIGlzIGJ1aWx0IGZyb20gUHJvZHVjZXIuIC0tPg0KICAgIDxCYXNlSW50ZXJtZWRpYXRlT3V0cHV0UGF0aCBDb25kaXRpb249IickKEFydGlmYWN0c1BhdGgpJyAhPSAnJyI+JChBcnRpZmFjdHNQYXRoKVxvYmpcJChNU0J1aWxkUHJvamVjdE5hbWUpXDwvQmFzZUludGVybWVkaWF0ZU91dHB1dFBhdGg+DQogICAgPE91dHB1dFBhdGggQ29uZGl0aW9uPSInJChBcnRpZmFjdHNQYXRoKScgIT0gJyciPiQoQXJ0aWZhY3RzUGF0aClcYmluXCQoTVNCdWlsZFByb2plY3ROYW1lKVw8L091dHB1dFBhdGg+DQogICAgPERlZmF1bHRJdGVtRXhjbHVkZXM+JChEZWZhdWx0SXRlbUV4Y2x1ZGVzKTskKE1TQnVpbGRUaGlzRmlsZURpcmVjdG9yeSkuYXJ0aWZhY3RzXCoqPC9EZWZhdWx0SXRlbUV4Y2x1ZGVzPg0KICA8L1Byb3BlcnR5R3JvdXA+DQo8L1Byb2plY3Q+DQo="
+            }),
+            JsonSerializer.SerializeToNode(new
+            {
+                projectSha256 = new string('b', 64), path = "Directory.Build.targets",
+                sha256 = "f04194038e80d29464b02ae9eacae1ef1cfc80ca5a0f713de1f62b4debca0309",
+                @base64 = "PFByb2plY3Q+DQogIDxJdGVtR3JvdXA+DQoJPENvbXBpbGUgUmVtb3ZlPSIkKE1TQnVpbGRUaGlzRmlsZURpcmVjdG9yeSkuYXJ0aWZhY3RzXCoqXCouY3MiIC8+DQoJPENvbXBpbGUgUmVtb3ZlPSIuLlwuLlwuYXJ0aWZhY3RzXCoqXCouY3MiIC8+DQoJPENvbXBpbGUgUmVtb3ZlPSIuLlwuLlwuLlwuYXJ0aWZhY3RzXCoqXCouY3MiIC8+DQoJPENvbXBpbGUgUmVtb3ZlPSIuLlwuLlwuLlwuLlwuYXJ0aWZhY3RzXCoqXCouY3MiIC8+DQoJPENvbXBpbGUgUmVtb3ZlPSIuLlwuLlwuLlwuLlwuLlwuYXJ0aWZhY3RzXCoqXCouY3MiIC8+DQoJPE5vbmUgUmVtb3ZlPSIkKE1TQnVpbGRUaGlzRmlsZURpcmVjdG9yeSkuYXJ0aWZhY3RzXCoqXCoiIC8+DQogIDwvSXRlbUdyb3VwPg0KPC9Qcm9qZWN0Pg0K"
+            }));
+        byte[] importsCapture = JsonSerializer.SerializeToUtf8Bytes(importsCaptureObject);
+        var importsAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(importsCapture,
+            Sha(importsCapture), ContextForCapture(importsCapture));
+        using (JsonDocument importsRequest = JsonDocument.Parse(importsAdapted.RequestBytes))
+            if (importsRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCompilerProfile ||
+                importsRequest.RootElement.GetProperty("captureSha256").GetString() != Sha(importsCapture) ||
+                importsRequest.RootElement.GetProperty("snapshot").TryGetProperty("buildImports", out _))
+                throw new InvalidOperationException("Validated capture build-import closure was not bound by capture SHA alone in request v11.");
+
+        JsonObject tamperedImport = JsonNode.Parse(importsCapture)!.AsObject();
+        JsonObject tamperedImportRow = tamperedImport["buildImports"]![0]!.AsObject();
+        string validImportBase64 = tamperedImportRow["base64"]!.GetValue<string>();
+        tamperedImportRow["base64"] = (validImportBase64[0] == 'P' ? "Q" : "P") + validImportBase64[1..];
+        byte[] tamperedImportBytes = JsonSerializer.SerializeToUtf8Bytes(tamperedImport);
+        Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(tamperedImportBytes,
+            Sha(tamperedImportBytes), ContextForCapture(tamperedImportBytes)), "tampered v3 build-import bytes");
+
+        JsonObject missingImportOwner = JsonNode.Parse(importsCapture)!.AsObject();
+        missingImportOwner["buildImports"]![0]!["projectSha256"] = new string('f', 64);
+        byte[] missingImportOwnerBytes = JsonSerializer.SerializeToUtf8Bytes(missingImportOwner);
+        Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(missingImportOwnerBytes,
+            Sha(missingImportOwnerBytes), ContextForCapture(missingImportOwnerBytes)), "v3 build-import with missing owner project");
+        JsonObject missingProfile = JsonNode.Parse(profileCapture)!.AsObject();
+        missingProfile["snapshot"]!.AsObject().Remove("nullableMode");
+        byte[] missingProfileBytes = JsonSerializer.SerializeToUtf8Bytes(missingProfile);
+        Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(missingProfileBytes,
+            Sha(missingProfileBytes), ContextForCapture(missingProfileBytes)), "v3 capture missing root nullableMode");
+        JsonObject invalidNodeProfile = JsonNode.Parse(profileCapture)!.AsObject();
+        invalidNodeProfile["snapshot"]!["projectReferences"]![0]!["implicitUsingsMode"] = "default";
+        byte[] invalidNodeProfileBytes = JsonSerializer.SerializeToUtf8Bytes(invalidNodeProfile);
+        Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(invalidNodeProfileBytes,
+            Sha(invalidNodeProfileBytes), ContextForCapture(invalidNodeProfileBytes)), "v3 capture with invalid project-node profile");
         JsonObject badGraphPinObject = JsonNode.Parse(graphCapture)!.AsObject();
         badGraphPinObject["snapshot"]!["projectReferences"]![0]!["sources"]![0]!["sha256"] = new string('0', 64);
         byte[] badGraphPin = JsonSerializer.SerializeToUtf8Bytes(badGraphPinObject);
@@ -112,7 +368,8 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         using (JsonDocument generatorRequest = JsonDocument.Parse(generatorAdapted.RequestBytes))
         {
             JsonElement snapshot = generatorRequest.RootElement.GetProperty("snapshot");
-            if (generatorRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithGeneratorObservations ||
+            if (generatorRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCaptureIdentity ||
+                generatorRequest.RootElement.GetProperty("captureSha256").GetString() != Sha(generatorCapture) ||
                 snapshot.GetProperty("generatedSources").GetArrayLength() != 0 ||
                 snapshot.GetProperty("generatorInputs").GetProperty("additionalFiles").GetArrayLength() != 1 ||
                 snapshot.GetProperty("generatorInputs").GetProperty("analyzerDependencies").GetArrayLength() != 0 ||
@@ -126,7 +383,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         {
             schema = "circuitweave.roslyn-generator-execution-attestation/v1", keyId = "fixture-key",
             requestDocumentSha256 = fixtureDigest, requestDigest = new string('d', 64),
-            inputSnapshotSha256 = new string('c', 64), manifestSha256 = fixtureDigest,
+            inputSnapshotSha256 = attestedCaptureObject["snapshot"]!["generatorObservation"]!["inputSnapshotSha256"]!.GetValue<string>(), manifestSha256 = fixtureDigest,
             hostBudgetAttestationSha256 = fixtureDigest, isolationReceiptSha256 = fixtureDigest,
             generatedSourceCount = 0, hostId = "fixture-host", kernelRelease = "fixture-kernel",
             issuedUtc = "2026-11-28T00:00:00Z", signatureBase64 = Convert.ToBase64String(new byte[64])
@@ -135,9 +392,16 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         var attestedAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(attestedCapture,
             Sha(attestedCapture), ContextForCapture(attestedCapture));
         using (JsonDocument attestedRequest = JsonDocument.Parse(attestedAdapted.RequestBytes))
-            if (attestedRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithGeneratorAttestations ||
+            if (attestedRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCaptureIdentity ||
                 attestedRequest.RootElement.GetProperty("snapshot").GetProperty("generatorAttestation").GetProperty("keyId").GetString() != "fixture-key")
-                throw new InvalidOperationException("Signed v2 capture attestation was not preserved in Core request v9.");
+                throw new InvalidOperationException("Signed v2 capture attestation was not preserved in Core request v10.");
+        if (Environment.GetEnvironmentVariable("HB_CORE_HLS_ATTESTED_V10_REQUEST_OUT") is { Length: > 0 } attestedOutput)
+        {
+            string fullOutput = Path.GetFullPath(attestedOutput);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullOutput)!);
+            File.WriteAllBytes(fullOutput, attestedAdapted.RequestBytes);
+            File.WriteAllText(fullOutput + ".sha256", attestedAdapted.Sha256);
+        }
         JsonObject v1WithAttestationObject = JsonNode.Parse(attestedCapture)!.AsObject();
         v1WithAttestationObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.Schema;
         byte[] v1WithAttestation = JsonSerializer.SerializeToUtf8Bytes(v1WithAttestationObject);
@@ -151,7 +415,8 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         using (JsonDocument graphGeneratorRequest = JsonDocument.Parse(graphGeneratorAdapted.RequestBytes))
         {
             JsonElement child = graphGeneratorRequest.RootElement.GetProperty("snapshot").GetProperty("projectReferences")[0];
-            if (graphGeneratorRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithGeneratorObservations ||
+            if (graphGeneratorRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCaptureIdentity ||
+                graphGeneratorRequest.RootElement.GetProperty("captureSha256").GetString() != Sha(graphGeneratorCapture) ||
                 child.GetProperty("generatedSources").GetArrayLength() != 0 ||
                 child.GetProperty("generatorInputs").GetProperty("additionalFiles").GetArrayLength() != 1 ||
                 child.GetProperty("generatorObservation").GetProperty("generatedSourceCount").GetInt32() != 0)
@@ -176,10 +441,11 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         {
             JsonElement graphRoot = graphAttestedRequest.RootElement;
             JsonElement attestedChild = graphRoot.GetProperty("snapshot").GetProperty("projectReferences")[0];
-            if (graphRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithGeneratorAttestations ||
+            if (graphRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithCaptureIdentity ||
+                graphRoot.GetProperty("captureSha256").GetString() != Sha(graphAttestedCapture) ||
                 attestedChild.GetProperty("generatorAttestation").GetProperty("keyId").GetString() != "node-fixture-key" ||
                 attestedChild.GetProperty("generatorObservation").GetProperty("generatedSourceCount").GetInt32() != 0)
-                throw new InvalidOperationException("Signed ProjectReference capture attestation was not preserved in Core request v9.");
+                throw new InvalidOperationException("Signed ProjectReference capture attestation was not preserved in Core request v10.");
         }
 
         Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(capture, new string('0', 64), context),
@@ -216,7 +482,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             File.WriteAllBytes(fullOutput, adapted.RequestBytes);
             File.WriteAllText(fullOutput + ".sha256", adapted.Sha256);
         }
-        Console.WriteLine("CORE HLS PROJECT CAPTURE ADAPTER PASS direct/v3 graph/v8 observations/v9 root+node attestations + SHA/schema/cancel refusals");
+        Console.WriteLine("CORE HLS PROJECT CAPTURE ADAPTER PASS capture v1-v7 + v10 identity/attestations + v11 compiler-profile/build-import/graphRoot/pinned-property + v12 language-version + v13 mixed Library/Exe mapping, original capture SHA binding and legacy-schema refusal");
     }
 
     private static bool HasUnobservedGeneratorInputs(JsonElement snapshot)
@@ -473,7 +739,10 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         byte[] additional = "name = value"u8.ToArray();
         capture["snapshot"]!["generatorInputs"] = MakeGeneratorInputs(additional);
         capture["snapshot"]!["generatedSources"] = new JsonArray();
-        capture["snapshot"]!["generatorObservation"] = MakeGeneratorObservation();
+        string preGeneratorDigest;
+        using (JsonDocument context = JsonDocument.Parse(ContextForCapture(JsonSerializer.SerializeToUtf8Bytes(capture)).CanonicalCompanionJson))
+            preGeneratorDigest = context.RootElement.GetProperty("snapshotSha256").GetString()!;
+        capture["snapshot"]!["generatorObservation"] = MakeGeneratorObservation(preGeneratorDigest);
         return JsonSerializer.SerializeToUtf8Bytes(capture);
     }
 
@@ -504,12 +773,22 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         };
     }
 
-    private static JsonObject MakeGeneratorObservation() => new()
+    private static JsonObject MakeGeneratorObservation(string inputSnapshotSha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc") => new()
     {
-        ["inputSnapshotSha256"] = new string('c', 64),
+        ["inputSnapshotSha256"] = inputSnapshotSha256,
         ["sandboxRequestSha256"] = new string('d', 64),
         ["generatedSourceCount"] = 0, ["evidence"] = "StructuralOnly", ["execution"] = "NotEstablished"
     };
+
+    private static void SetNodeCompilerProfile(JsonArray nodes)
+    {
+        foreach (JsonObject node in nodes.Cast<JsonObject>())
+        {
+            node["nullableMode"] = "enable";
+            node["implicitUsingsMode"] = "disable";
+            if (node["projectReferences"] is JsonArray children) SetNodeCompilerProfile(children);
+        }
+    }
 
     private static byte[] MakeCapture(byte[] source, byte[] helper, byte[] reference,
         string? sourceShaOverride, string targetFramework, string? snapshotTargetFramework = null)
@@ -545,6 +824,12 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         catch (InvalidDataException) { return; }
         catch (JsonException) { return; }
         throw new InvalidOperationException("Project capture adapter accepted " + label + ".");
+    }
+
+    private static void RefuseCaptureObject(JsonObject capture, string label)
+    {
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(capture);
+        Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(bytes, Sha(bytes), ContextForCapture(bytes)), label);
     }
 
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
