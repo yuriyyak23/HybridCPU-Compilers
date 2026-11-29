@@ -1,0 +1,388 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
+
+/// <summary>One caller-supplied byte file for Core's ExplicitFilesOnly request.</summary>
+public sealed record CoreHlsFileV1(string Path, ReadOnlyMemory<byte> Bytes);
+public sealed record CoreHlsRootV1(string MetadataType, string Member,
+    IReadOnlyList<string> ParameterTypes, string ReturnType, int GenericArity = 0);
+public sealed record CoreHlsIntentV1(string ModuleName, string SemanticId, int ResultWidth,
+    string Signedness, string Overflow = "wrap", int LatencyCycles = 0, int InitiationInterval = 1);
+public sealed record CoreHlsTargetV1(string Name, string Family, string Backend = "circt");
+public sealed record CoreHlsToolchainV1(string SdkVersion, string LanguageVersion,
+    string RoslynVersion, string BackendId = "circt", string? CirctExecutablePath = null,
+    string? CirctExecutableSha256 = null);
+public sealed record CoreHlsSourceIdentityV1(string Repository, string Commit);
+public sealed record CoreHlsCompanionPayloadV1(string Sha256, string Base64);
+public sealed record CoreHlsProjectNodeInputV1(string ProjectId, string SourceRoot, string AssemblyName,
+    string ProjectSha256, string TargetFramework, string Configuration, string CompileItemMode,
+    IReadOnlyList<CoreHlsFileV1> Sources, IReadOnlyList<CoreHlsFileV1> MetadataReferences,
+    IReadOnlyList<string> Defines, IReadOnlyList<CoreHlsProjectNodeInputV1> ProjectReferences,
+    CoreHlsGeneratorInputsInputV1? GeneratorInputs = null,
+    IReadOnlyList<CoreHlsGeneratedSourceInputV1>? GeneratedSources = null,
+    CoreHlsGeneratorObservationInputV1? GeneratorObservation = null,
+    CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null);
+public sealed record CoreHlsGeneratorInputsInputV1(IReadOnlyList<CoreHlsFileV1> Analyzers,
+    IReadOnlyList<CoreHlsFileV1> AdditionalFiles, IReadOnlyList<CoreHlsFileV1> AnalyzerConfigs,
+    IReadOnlyList<CoreHlsFileV1> EmbeddedFiles, IReadOnlyList<CoreHlsFileV1>? AnalyzerDependencies = null);
+public sealed record CoreHlsGeneratedSourceInputV1(string Path, string HintName,
+    string GeneratorTypeIdentity, string AnalyzerPath, string AnalyzerSha256, string Sha256,
+    string InputSnapshotSha256, string SandboxRequestSha256, string Evidence, string Execution);
+public sealed record CoreHlsGeneratorObservationInputV1(string InputSnapshotSha256,
+    string SandboxRequestSha256, int GeneratedSourceCount, string Evidence, string Execution);
+public sealed record CoreHlsGeneratorAttestationInputV1(string Schema, string KeyId,
+    string RequestDocumentSha256, string RequestDigest, string InputSnapshotSha256,
+    string ManifestSha256, string HostBudgetAttestationSha256, string IsolationReceiptSha256,
+    int GeneratedSourceCount, string HostId, string KernelRelease, string IssuedUtc,
+    string SignatureBase64);
+public sealed record CoreHlsRequestInputV2(string AssemblyName, string SourceRoot, string PrimarySourcePath,
+    IReadOnlyList<CoreHlsFileV1> Sources, IReadOnlyList<CoreHlsFileV1> MetadataReferences,
+    IReadOnlyList<string> Defines, CoreHlsRootV1 Root, CoreHlsIntentV1 Intent, CoreHlsTargetV1 Target,
+    CoreHlsToolchainV1 Toolchain, CoreHlsSourceIdentityV1 SourceIdentity,
+    ReadOnlyMemory<byte> CanonicalCompanionJson,
+    string Configuration = "ExplicitFilesOnly", string TargetFramework = "unspecified",
+    string Coverage = "ExplicitFilesOnly", string? ProjectSha256 = null, string? CompileItemMode = null,
+    IReadOnlyList<CoreHlsProjectNodeInputV1>? ProjectReferences = null,
+    CoreHlsGeneratorInputsInputV1? GeneratorInputs = null,
+    IReadOnlyList<CoreHlsGeneratedSourceInputV1>? GeneratedSources = null,
+    CoreHlsGeneratorObservationInputV1? GeneratorObservation = null,
+    CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null);
+public sealed record CoreHlsRequestArtifactV2(string Schema, string ProfileId,
+    string Configuration, object Snapshot, CoreHlsRootV1 Root, CoreHlsIntentV1 Intent,
+    CoreHlsTargetV1 Target, CoreHlsToolchainV1 Toolchain, CoreHlsSourceIdentityV1 SourceIdentity,
+    CoreHlsCompanionPayloadV1 Companion, string RequestSha256, string Status, string Admission,
+    string? UpstreamCaptureSha256 = null, string? CapturedProjectSha256 = null);
+
+/// <summary>
+/// Serializes only explicit byte inputs. It never interprets an evaluated capture or
+/// promotes its roles; callers must select and supply all semantic request fields.
+/// </summary>
+public static class CoreCSharpHlsRequestV2
+{
+    public const string Schema = "circuitweave.csharp-hls-request/v2";
+    public const string SchemaWithProjectGraph = "circuitweave.csharp-hls-request/v3";
+    public const string SchemaWithGeneratedSources = "circuitweave.csharp-hls-request/v4";
+    public const string SchemaWithGeneratorInputs = "circuitweave.csharp-hls-request/v5";
+    public const string SchemaWithAnalyzerDependencies = "circuitweave.csharp-hls-request/v6";
+    public const string SchemaWithProjectNodeGeneratorInputs = "circuitweave.csharp-hls-request/v7";
+    public const string SchemaWithGeneratorObservations = "circuitweave.csharp-hls-request/v8";
+    public const string SchemaWithGeneratorAttestations = "circuitweave.csharp-hls-request/v9";
+    public const string Profile = "hwp-scalar-v1";
+    public const int MaxRequestBytes = 384 * 1024 * 1024;
+    private const int MaxSources = 2048, MaxSourceBytes = 4 * 1024 * 1024;
+    private const int MaxReferences = 2048, MaxReferenceBytes = 32 * 1024 * 1024;
+    private const long MaxSourceTotal = 16 * 1024 * 1024, MaxReferenceTotal = 128 * 1024 * 1024;
+    private const int MaxCompanionBytes = 1024 * 1024;
+    private static readonly JsonSerializerOptions CoreWireJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = false
+    };
+
+    public static (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) Write(
+        CoreHlsRequestInputV2 input, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        cancellationToken.ThrowIfCancellationRequested();
+        Identity(input.AssemblyName, nameof(input.AssemblyName));
+        if (string.IsNullOrWhiteSpace(input.SourceRoot) || !PortableAbsolutePath(input.SourceRoot) ||
+            input.SourceRoot.Length > 4096 || input.SourceRoot.Any(char.IsControl))
+            throw new InvalidDataException("Core HLS source root must be an explicit absolute path.");
+        ArgumentNullException.ThrowIfNull(input.Sources);
+        ArgumentNullException.ThrowIfNull(input.MetadataReferences);
+        ArgumentNullException.ThrowIfNull(input.Defines);
+        if (input.Sources.Count is < 1 or > MaxSources || input.MetadataReferences.Count is < 1 or > MaxReferences)
+            throw new InvalidDataException("Core HLS source/reference count is outside bounds.");
+        List<object> sources = Files(input.Sources, MaxSources, MaxSourceBytes, MaxSourceTotal, cancellationToken, requireUtf8Source: true);
+        List<object> references = Files(input.MetadataReferences, MaxReferences, MaxReferenceBytes, MaxReferenceTotal, cancellationToken);
+        var sourcePaths = input.Sources.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (input.MetadataReferences.Any(f => sourcePaths.Contains(f.Path)))
+            throw new InvalidDataException("Source and metadata virtual paths must not collide across roles.");
+        if (!sourcePaths.Contains(input.PrimarySourcePath) || input.Sources.Count(f =>
+                string.Equals(f.Path, input.PrimarySourcePath, StringComparison.Ordinal)) != 1)
+            throw new InvalidDataException("Primary source path must identify exactly one explicit source.");
+        if (input.Defines.Count > 32 || input.Defines.Any(d => string.IsNullOrWhiteSpace(d) || d.Length > 256 || d.Any(char.IsControl)) ||
+            !input.Defines.SequenceEqual(input.Defines.OrderBy(d => d, StringComparer.Ordinal), StringComparer.Ordinal) ||
+            input.Defines.Distinct(StringComparer.Ordinal).Count() != input.Defines.Count)
+            throw new InvalidDataException("Define list must be unique, ordinal-sorted and within Core's 32-symbol bound.");
+        ValidateRoot(input.Root);
+        ValidateIntentTarget(input.Intent, input.Target);
+        if (input.Toolchain is null || string.IsNullOrWhiteSpace(input.Toolchain.SdkVersion) || input.Toolchain.SdkVersion.Length > 64 ||
+            input.Toolchain.LanguageVersion != "15.0" || string.IsNullOrWhiteSpace(input.Toolchain.RoslynVersion) ||
+            input.Toolchain.RoslynVersion.Length > 64 || input.Toolchain.BackendId != "circt")
+            throw new InvalidDataException("Toolchain is outside the current Core request contract.");
+        if (input.SourceIdentity is null || string.IsNullOrWhiteSpace(input.SourceIdentity.Repository) || input.SourceIdentity.Repository.Length > 512 ||
+            input.SourceIdentity.Commit is null || input.SourceIdentity.Commit.Length != 40 || input.SourceIdentity.Commit.Any(c => !Uri.IsHexDigit(c)))
+            throw new InvalidDataException("Full source repository and commit identity are required.");
+        if (input.Configuration is not ("ExplicitFilesOnly" or "Debug" or "Release") ||
+            input.TargetFramework is not ("unspecified" or "net10.0" or "net11.0") ||
+            input.Configuration is "Debug" or "Release" && input.TargetFramework is not ("net10.0" or "net11.0"))
+            throw new InvalidDataException("Configuration and target framework are outside Core's bounded request contract.");
+        if (input.Coverage is not ("ExplicitFilesOnly" or "ProjectEvaluated") ||
+            (input.Coverage == "ExplicitFilesOnly" && (input.ProjectSha256 is not null || input.CompileItemMode is not null)) ||
+            (input.Coverage == "ProjectEvaluated" && (input.TargetFramework == "unspecified" ||
+                input.ProjectSha256 is null || input.CompileItemMode is not ("ExplicitIncludes" or "SdkDefaults"))) ||
+            (input.ProjectSha256 is not null && !Digest(input.ProjectSha256)))
+            throw new InvalidDataException("Capture coverage, project SHA or Compile item mode is inconsistent.");
+        if (input.TargetFramework != "unspecified" && input.MetadataReferences.Any(f =>
+                !f.Path.StartsWith("refs/" + input.TargetFramework + "/", StringComparison.Ordinal) &&
+                !f.Path.StartsWith("refs/project/", StringComparison.Ordinal) &&
+                !f.Path.StartsWith("refs/packages/", StringComparison.Ordinal)))
+            throw new InvalidDataException("Metadata reference paths must agree with the request target framework or project-reference role.");
+        if ((input.Configuration == "Debug" && !input.Defines.Contains("DEBUG", StringComparer.Ordinal)) ||
+            (input.Configuration == "Release" && !input.Defines.Contains("RELEASE", StringComparer.Ordinal)))
+            throw new InvalidDataException("Snapshot defines must include the selected MSBuild configuration symbol.");
+        if ((input.Toolchain.CirctExecutablePath is null) != (input.Toolchain.CirctExecutableSha256 is null) ||
+            input.Toolchain.CirctExecutablePath is { } circtPath &&
+                (!PortableAbsolutePath(circtPath) || circtPath.Length > 4096 || circtPath.Any(char.IsControl)) ||
+            input.Toolchain.CirctExecutableSha256 is { } circtSha && !Digest(circtSha))
+            throw new InvalidDataException("Optional CIRCT executable path/SHA pin is incomplete or malformed.");
+        if (input.CanonicalCompanionJson.IsEmpty || input.CanonicalCompanionJson.Length > MaxCompanionBytes)
+            throw new InvalidDataException("Canonical companion bytes are required and limited to 1 MiB.");
+        byte[] companion = input.CanonicalCompanionJson.ToArray();
+        CoreHlsToolchainV1 toolchain = input.Toolchain with
+        { CirctExecutableSha256 = input.Toolchain.CirctExecutableSha256?.ToLowerInvariant() };
+        var companionPayload = new CoreHlsCompanionPayloadV1(
+            Convert.ToHexString(SHA256.HashData(companion)).ToLowerInvariant(), Convert.ToBase64String(companion));
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<CoreHlsProjectNodeInputV1> projectReferences = input.ProjectReferences ?? [];
+        if (projectReferences.Count > 0 && input.Coverage != "ProjectEvaluated")
+            throw new InvalidDataException("Project-reference nodes require a project-evaluated request.");
+        List<object> projectRows = [];
+        int graphCount = 0;
+        int graphFileCount = sources.Count + references.Count;
+        long graphSourceBytes = input.Sources.Sum(file => (long)file.Bytes.Length);
+        long graphMetadataBytes = input.MetadataReferences.Sum(file => (long)file.Bytes.Length);
+        HashSet<string> graphIds = new(StringComparer.Ordinal);
+        bool graphGeneratorInputs = HasNodeGeneratorInputs(projectReferences);
+        bool graphGenerated = HasNodeGeneratedSources(projectReferences);
+        bool graphObservations = HasNodeObservations(projectReferences);
+        bool hasAttestations = input.GeneratorAttestation is not null || HasNodeAttestations(projectReferences);
+        bool rootGenerated = input.GeneratedSources is { Count: > 0 };
+        bool hasGeneratorData = input.GeneratorInputs is not null || graphGeneratorInputs;
+        bool hasGenerated = rootGenerated || graphGenerated;
+        bool hasObservations = input.GeneratorObservation is not null || graphObservations;
+        bool hasProjectGraph = projectReferences.Count > 0;
+        if (hasAttestations && !hasObservations)
+            throw new InvalidDataException("Signed generator attestations require explicit root or ProjectReference observation records.");
+        string schema = hasAttestations ? SchemaWithGeneratorAttestations :
+            hasObservations ? SchemaWithGeneratorObservations :
+            hasProjectGraph && (graphGeneratorInputs || graphGenerated) ? SchemaWithProjectNodeGeneratorInputs :
+            input.GeneratorInputs?.AnalyzerDependencies is { Count: > 0 } ? SchemaWithAnalyzerDependencies :
+            input.GeneratorInputs is not null ? SchemaWithGeneratorInputs :
+            hasGenerated ? SchemaWithGeneratedSources : hasProjectGraph ? SchemaWithProjectGraph : Schema;
+        if (hasGeneratorData && !hasGenerated && !hasObservations)
+            throw new InvalidDataException("CWHLS1017: captured generator inputs require attached generated-source rows or a zero-output observation; run Core generator-request, execute the selected host, then attach-generated before produce.");
+        bool generatedSchema = schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or
+            SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations;
+        foreach (CoreHlsProjectNodeInputV1 node in projectReferences)
+            projectRows.Add(SerializeProjectNode(node, input.Configuration, input.TargetFramework, 1,
+                ref graphCount, ref graphFileCount, ref graphSourceBytes, ref graphMetadataBytes, graphIds, generatedSchema,
+                schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations,
+                cancellationToken));
+        if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
+            throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
+        object snapshot = BuildSnapshot(input, sources, references, projectRows, schema);
+        object request = new { SchemaVersion = schema, ProfileId = Profile,
+            input.Configuration, Snapshot = snapshot,
+            input.Root, input.Intent, input.Target, Toolchain = toolchain, input.SourceIdentity, Companion = companionPayload };
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(request, CoreWireJson);
+        if (bytes.Length is < 1 or > MaxRequestBytes)
+            throw new InvalidDataException("Serialized Core HLS request exceeds the 384 MiB wire limit.");
+        string sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+        var artifact = new CoreHlsRequestArtifactV2(schema, Profile, input.Configuration,
+            snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
+            sha, "CandidateOnly", "NotAdmitted");
+        return (bytes, sha, artifact);
+    }
+
+    private static List<object> Files(IReadOnlyList<CoreHlsFileV1> files, int maxCount,
+        int maxFile, long maxTotal, CancellationToken token, bool requireUtf8Source = false)
+    {
+        if (files.Count is < 1 || files.Count > maxCount) throw new InvalidDataException("File count outside bounds.");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<object>(files.Count); long total = 0;
+        foreach (CoreHlsFileV1 file in files)
+        {
+            token.ThrowIfCancellationRequested();
+            if (file is null || !SafePath(file.Path) || !seen.Add(file.Path))
+                throw new InvalidDataException("Empty, noncanonical, traversing, or colliding virtual path.");
+            if (file.Bytes.IsEmpty || file.Bytes.Length > maxFile || (total += file.Bytes.Length) > maxTotal)
+                throw new InvalidDataException("File bytes exceed per-file or aggregate request budget.");
+            byte[] owned = file.Bytes.ToArray();
+            if (requireUtf8Source)
+            {
+                if (owned.Length >= 3 && owned[0] == 0xef && owned[1] == 0xbb && owned[2] == 0xbf)
+                    throw new InvalidDataException("Core HLS source inputs must be BOM-free UTF-8.");
+                try { _ = new UTF8Encoding(false, true).GetString(owned); }
+                catch (DecoderFallbackException error) { throw new InvalidDataException("Core HLS source input is not strict UTF-8.", error); }
+            }
+            result.Add(new { Path = file.Path, Sha256 = Convert.ToHexString(SHA256.HashData(owned)).ToLowerInvariant(),
+                Base64 = Convert.ToBase64String(owned) });
+        }
+        return result;
+    }
+
+    private static object BuildSnapshot(CoreHlsRequestInputV2 input, List<object> sources,
+        List<object> references, List<object> projectRows, string schema)
+    {
+        var fields = new Dictionary<string, object?>
+        {
+            ["coverage"] = input.Coverage, ["assemblyName"] = input.AssemblyName,
+            ["primarySourcePath"] = input.PrimarySourcePath, ["sources"] = sources,
+            ["metadataReferences"] = references, ["defines"] = input.Defines,
+            ["sourceRoot"] = input.SourceRoot, ["targetFramework"] = input.TargetFramework,
+            ["projectSha256"] = input.ProjectSha256?.ToLowerInvariant(), ["compileItemMode"] = input.CompileItemMode
+        };
+        if (input.ProjectReferences is { Count: > 0 }) fields["projectReferences"] = projectRows;
+        if (schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or SchemaWithAnalyzerDependencies or
+            SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations)
+            fields["generatedSources"] = (input.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
+        if (input.GeneratorInputs is not null) fields["generatorInputs"] = SerializeGeneratorInputs(input.GeneratorInputs,
+            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations);
+        if (input.GeneratorObservation is not null) fields["generatorObservation"] = SerializeObservation(input.GeneratorObservation);
+        if (input.GeneratorAttestation is not null) fields["generatorAttestation"] = SerializeAttestation(input.GeneratorAttestation);
+        return fields;
+    }
+
+    private static object SerializeGeneratorInputs(CoreHlsGeneratorInputsInputV1 inputs, bool includeDependencies)
+    {
+        static object Rows(IReadOnlyList<CoreHlsFileV1> rows, string prefix, int maxCount,
+            int maxFile, long maxTotal)
+        {
+            if (rows is null || rows.Count > maxCount || rows.Any(row =>
+                    !row.Path.StartsWith(prefix + "/", StringComparison.Ordinal)))
+                throw new InvalidDataException("Generator input category path or count is invalid: " + prefix);
+            return rows.Count == 0 ? Array.Empty<object>() :
+                Files(rows, maxCount, maxFile, maxTotal, default);
+        }
+        var result = new Dictionary<string, object?>
+        {
+            ["analyzers"] = Rows(inputs.Analyzers, "analyzers", 256, 32 * 1024 * 1024, 64 * 1024 * 1024),
+            ["additionalFiles"] = Rows(inputs.AdditionalFiles, "additional", 2048, 16 * 1024 * 1024, 16 * 1024 * 1024),
+            ["analyzerConfigs"] = Rows(inputs.AnalyzerConfigs, "analyzer-configs", 256, 4 * 1024 * 1024, 4 * 1024 * 1024),
+            ["embeddedFiles"] = Rows(inputs.EmbeddedFiles, "embedded", 256, 16 * 1024 * 1024, 16 * 1024 * 1024)
+        };
+        if (includeDependencies) result["analyzerDependencies"] = Rows(inputs.AnalyzerDependencies ?? [],
+            "analyzer-dependencies", 2048, 32 * 1024 * 1024, 64 * 1024 * 1024);
+        else if (inputs.AnalyzerDependencies is { Count: > 0 })
+            throw new InvalidDataException("Analyzer dependencies require Core request schema v6 or later.");
+        return result;
+    }
+
+    private static object SerializeGeneratedSource(CoreHlsGeneratedSourceInputV1 row) => new
+    {
+        row.Path, row.HintName, row.GeneratorTypeIdentity, row.AnalyzerPath, row.AnalyzerSha256,
+        row.Sha256, row.InputSnapshotSha256, row.SandboxRequestSha256, row.Evidence, row.Execution
+    };
+
+    private static object SerializeObservation(CoreHlsGeneratorObservationInputV1 row) => new
+    {
+        row.InputSnapshotSha256, row.SandboxRequestSha256, row.GeneratedSourceCount, row.Evidence, row.Execution
+    };
+
+    private static object SerializeAttestation(CoreHlsGeneratorAttestationInputV1 row) => new
+    {
+        row.Schema, row.KeyId, row.RequestDocumentSha256, row.RequestDigest, row.InputSnapshotSha256,
+        row.ManifestSha256, row.HostBudgetAttestationSha256, row.IsolationReceiptSha256,
+        row.GeneratedSourceCount, row.HostId, row.KernelRelease, row.IssuedUtc,
+        row.SignatureBase64
+    };
+
+    private static bool HasNodeAttestations(IReadOnlyList<CoreHlsProjectNodeInputV1> rows) =>
+        rows.Any(row => row.GeneratorAttestation is not null || HasNodeAttestations(row.ProjectReferences));
+
+    private static object SerializeProjectNode(CoreHlsProjectNodeInputV1 node, string configuration,
+        string targetFramework, int depth, ref int graphCount, ref int graphFileCount,
+        ref long sourceTotal, ref long metadataTotal, HashSet<string> graphIds,
+        bool generatedSchema, bool includeGeneratorV2, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (node is null || depth > 6 || ++graphCount > 64 || node.ProjectId is not { Length: > 0 and <= 128 } ||
+            node.ProjectId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) || !graphIds.Add(node.ProjectId) ||
+            !PortableAbsolutePath(node.SourceRoot) || node.SourceRoot.Length > 4096 ||
+            string.IsNullOrWhiteSpace(node.AssemblyName) || node.AssemblyName.Length > 128 ||
+            !Digest(node.ProjectSha256) || node.TargetFramework != targetFramework || node.Configuration != configuration ||
+            node.CompileItemMode is not ("ExplicitIncludes" or "SdkDefaults") || node.ProjectReferences is null ||
+            node.Defines is null || node.Defines.Count > 32 ||
+            !node.Defines.SequenceEqual(node.Defines.OrderBy(x => x, StringComparer.Ordinal), StringComparer.Ordinal) ||
+            node.Defines.Distinct(StringComparer.Ordinal).Count() != node.Defines.Count ||
+            (configuration == "Debug" && !node.Defines.Contains("DEBUG")) ||
+            (configuration == "Release" && !node.Defines.Contains("RELEASE")))
+            throw new InvalidDataException("Project-reference node identity or evaluated compiler properties are invalid.");
+        List<object> sources = Files(node.Sources, MaxSources, MaxSourceBytes, MaxSourceTotal,
+            token, requireUtf8Source: true);
+        List<object> metadata = Files(node.MetadataReferences, MaxReferences, MaxReferenceBytes,
+            MaxReferenceTotal, token);
+        graphFileCount += node.Sources.Count + node.MetadataReferences.Count;
+        sourceTotal += node.Sources.Sum(file => (long)file.Bytes.Length);
+        metadataTotal += node.MetadataReferences.Sum(file => (long)file.Bytes.Length);
+        if (node.MetadataReferences.Any(file => !file.Path.StartsWith("refs/" + targetFramework + "/", StringComparison.Ordinal) &&
+                !file.Path.StartsWith("refs/project/", StringComparison.Ordinal) &&
+                !file.Path.StartsWith("refs/packages/", StringComparison.Ordinal)))
+            throw new InvalidDataException("Project-reference metadata path does not match framework, project or package role.");
+        List<object> children = [];
+        foreach (CoreHlsProjectNodeInputV1 child in node.ProjectReferences)
+            children.Add(SerializeProjectNode(child, configuration, targetFramework, depth + 1,
+                ref graphCount, ref graphFileCount, ref sourceTotal, ref metadataTotal, graphIds,
+                generatedSchema, includeGeneratorV2, token));
+        var row = new Dictionary<string, object?>
+        {
+            ["projectId"] = node.ProjectId, ["sourceRoot"] = node.SourceRoot,
+            ["assemblyName"] = node.AssemblyName, ["projectSha256"] = node.ProjectSha256.ToLowerInvariant(),
+            ["targetFramework"] = node.TargetFramework, ["configuration"] = node.Configuration,
+            ["compileItemMode"] = node.CompileItemMode, ["sources"] = sources,
+            ["metadataReferences"] = metadata, ["defines"] = node.Defines, ["projectReferences"] = children
+        };
+        if (generatedSchema) row["generatedSources"] = (node.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
+        if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
+            includeGeneratorV2);
+        if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
+        if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);
+        return row;
+    }
+
+    private static bool HasNodeGeneratorInputs(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.GeneratorInputs is not null || HasNodeGeneratorInputs(node.ProjectReferences));
+    private static bool HasNodeGeneratedSources(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.GeneratedSources is { Count: > 0 } || HasNodeGeneratedSources(node.ProjectReferences));
+    private static bool HasNodeObservations(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.GeneratorObservation is not null || HasNodeObservations(node.ProjectReferences));
+
+    private static bool PortableAbsolutePath(string value)
+    {
+        bool drive = value.Length >= 3 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] is '\\' or '/';
+        bool unc = value.StartsWith("\\\\", StringComparison.Ordinal) || value.StartsWith("//", StringComparison.Ordinal);
+        bool posix = value.StartsWith('/');
+        return (drive || unc || posix) && !value.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
+            .Any(part => part is "." or "..");
+    }
+
+    private static bool SafePath(string? path) => path is { Length: > 0 and <= 4096 } &&
+        path.IsNormalized(NormalizationForm.FormC) && path[0] != '/' &&
+        !path.Contains('\\') && !path.Contains(':') && !path.Any(char.IsControl) &&
+        path.Split('/').All(p => p.Length > 0 && p is not ("." or "..") && !p.StartsWith(' ') && !p.EndsWith(' '));
+    private static void Identity(string? value, string name)
+    { if (string.IsNullOrWhiteSpace(value) || value.Length > 128 || value.Any(char.IsControl)) throw new InvalidDataException("Invalid " + name + "."); }
+    private static void ValidateRoot(CoreHlsRootV1? root)
+    {
+        if (root is null || !Identifier(root.MetadataType) || !Identifier(root.Member) || root.GenericArity != 0 ||
+            root.ParameterTypes is null || root.ParameterTypes.Count > 16 || root.ParameterTypes.Any(t => string.IsNullOrWhiteSpace(t) || t.Length > 256) ||
+            string.IsNullOrWhiteSpace(root.ReturnType) || root.ReturnType.Length > 256)
+            throw new InvalidDataException("Root selector is outside the bounded non-generic Core contract.");
+    }
+    private static bool Identifier(string? value) => value is { Length: > 0 and <= 512 } &&
+        value.Split('.').All(p => p.Length > 0 && (char.IsLetter(p[0]) || p[0] == '_') && p.All(c => char.IsLetterOrDigit(c) || c == '_'));
+    private static bool Digest(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    private static void ValidateIntentTarget(CoreHlsIntentV1? intent, CoreHlsTargetV1? target)
+    {
+        if (intent is null || !Identifier(intent.ModuleName) || string.IsNullOrWhiteSpace(intent.SemanticId) || intent.SemanticId.Length > 256 ||
+            intent.ResultWidth is not (1 or 8 or 16 or 32 or 64) || intent.Signedness is not ("signed" or "unsigned") ||
+            intent.Overflow != "wrap" || intent.LatencyCycles != 0 || intent.InitiationInterval != 1 ||
+            target is null || string.IsNullOrWhiteSpace(target.Name) || target.Name.Length > 128 ||
+            string.IsNullOrWhiteSpace(target.Family) || target.Family.Length > 128 || target.Backend != "circt")
+            throw new InvalidDataException("Intent/target is outside current Core scalar profile bounds.");
+    }
+}
