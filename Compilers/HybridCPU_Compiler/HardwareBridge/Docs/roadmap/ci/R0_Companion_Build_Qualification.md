@@ -1,6 +1,6 @@
 # R0-01 — Companion production build qualification
 
-> **Baseline 2026-11-25.** Historical Debug and Release receipt remains scoped to its own commit. At current baseline the independent Windows HB-INT-06 job also fails in Core. Review current tracked source absence and #38 before any fresh production build claim. See [current status](current/STATUS.md).
+> **Baseline 2026-11-25.** Historical Debug and Release receipt remains scoped to its own commit. At current baseline the independent Windows HB-INT-06 job also fails in Core. Review current tracked source absence and #38 before any fresh production build claim. See [current status](../../current/STATUS.md).
 
 ## Scope and trust boundary
 

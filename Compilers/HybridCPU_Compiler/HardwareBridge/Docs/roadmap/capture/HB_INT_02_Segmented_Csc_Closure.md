@@ -1,6 +1,6 @@
 # HB-INT-02 — segmented Csc closure transport v2
 
-> **Baseline 2026-11-25.** Capture can transport large unqualified source lists, including generated/analyzer artifacts if supplied and ordered by the capture contract. Canonical manifest ordering is separate from actual Csc argument ordering. Complete Processor and independent replay remain distinct gates. See [current status](current/STATUS.md).
+> **Baseline 2026-11-25.** Capture can transport large unqualified source lists, including generated/analyzer artifacts if supplied and ordered by the capture contract. Canonical manifest ordering is separate from actual Csc argument ordering. Complete Processor and independent replay remain distinct gates. See [current status](../../current/STATUS.md).
 
 **Owner:** HybridCPU-Compilers / HardwareBridge. **Seam:** S2. **Partner:** [CircuitWeave CW-INT-03](https://github.com/yuriyyak23/CircuitWeave/blob/master/docs/roadmap/circuitweave/12_CW_INT_Execution_Packages.md). **Status:** partial, unqualified software observation; full CPU closure and independent Core ingestion BLOCKED.
 
@@ -144,4 +144,4 @@ The deprecated `project_csc_to_core_v2.py` and staged `stage_core_v2.py` also re
 
 ## Golden evidence
 
-The .NET writer reproduced the archived segmented Windows capture and Core independently staged the bytes as CandidateOnly. See the [current status](current/STATUS.md) and [historical execution receipts](https://github.com/yuriyyak23/HybridCPU-Compilers/blob/8749de2c1c5cefbae82c22ab7d418f57d640bd71/Compilers/HybridCPU_Compiler/HardwareBridge/Docs/HB_INT_02_Segmented_Csc_Closure.md).
+The .NET writer reproduced the archived segmented Windows capture and Core independently staged the bytes as CandidateOnly. See the [current status](../../current/STATUS.md) and [historical execution receipts](https://github.com/yuriyyak23/HybridCPU-Compilers/blob/8749de2c1c5cefbae82c22ab7d418f57d640bd71/Compilers/HybridCPU_Compiler/HardwareBridge/Docs/HB_INT_02_Segmented_Csc_Closure.md).

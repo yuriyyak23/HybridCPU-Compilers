@@ -1,6 +1,6 @@
 # HB-INT-03 — opt-in strict source/facts v2 interchange
 
-> **Baseline 2026-11-25.** Canonical HB description of the two v2 formats. At the reviewed CW HEAD there is an implemented source-index reader. The HB provenance envelope still has no confirmed matching CW reader. Historical pins below remain scoped to their original fixtures. The reviewed CW root SDK is stable `11.0.100`; historical paired and RC2 capture pins remain distinct. See [current status](current/STATUS.md).
+> **Baseline 2026-11-25.** Canonical HB description of the two v2 formats. At the reviewed CW HEAD there is an implemented source-index reader. The HB provenance envelope still has no confirmed matching CW reader. Historical pins below remain scoped to their original fixtures. The reviewed CW root SDK is stable `11.0.100`; historical paired and RC2 capture pins remain distinct. See [current status](../../current/STATUS.md).
 
 Status: **Candidate producer, unqualified; Core v2 facts acceptance Blocked**. This is not a hardware or Processor qualification.
 

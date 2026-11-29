@@ -1,6 +1,6 @@
 # HB-INT-03: opt-in executed Csc → PE/PDB method linkage (v1)
 
-> **Baseline 2026-11-25.** The executed link binds independently pinned captured arguments/input bytes, emitted PE/PDB and supported method/map facts. The observation logger, launch/response witness and byte snapshot are separate inputs. A standalone response replay matching hashes still leaves original task consumption unestablished. See [current status](current/STATUS.md).
+> **Baseline 2026-11-25.** The executed link binds independently pinned captured arguments/input bytes, emitted PE/PDB and supported method/map facts. The observation logger, launch/response witness and byte snapshot are separate inputs. A standalone response replay matching hashes still leaves original task consumption unestablished. See [current status](../../current/STATUS.md).
 
 ## Observed Csc output body import
 
@@ -322,4 +322,4 @@ until a separate Core-owned acceptance.
 
 ## Golden evidence
 
-The .NET writer reproduced the archived segmented Windows capture and Core independently staged the bytes as CandidateOnly. See the [current status](current/STATUS.md) and [historical execution receipts](https://github.com/yuriyyak23/HybridCPU-Compilers/blob/8749de2c1c5cefbae82c22ab7d418f57d640bd71/Compilers/HybridCPU_Compiler/HardwareBridge/Docs/HB_INT_03_Executed_Csc_Link.md).
+The .NET writer reproduced the archived segmented Windows capture and Core independently staged the bytes as CandidateOnly. See the [current status](../../current/STATUS.md) and [historical execution receipts](https://github.com/yuriyyak23/HybridCPU-Compilers/blob/8749de2c1c5cefbae82c22ab7d418f57d640bd71/Compilers/HybridCPU_Compiler/HardwareBridge/Docs/HB_INT_03_Executed_Csc_Link.md).

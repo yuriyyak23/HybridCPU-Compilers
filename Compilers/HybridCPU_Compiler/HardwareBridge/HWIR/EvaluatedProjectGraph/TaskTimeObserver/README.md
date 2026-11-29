@@ -111,5 +111,5 @@ missing raw evidence as **Failed/Blocked/NotRun**, never \`Passed\`.
 Use the .NET 11 tools in this directory for task event projection, task/RSP joining, source argument mapping, source byte snapshots and Observation V2 assembly. Each output binds the supplied inputs by hash. MSBuild evaluation, observed process launch, post-build byte snapshots and actual compiler reads are separate evidence.
 
 - [Current capture and replay status](../../../Docs/current/STATUS.md)
-- [Segmented Csc capture contract](../../../Docs/HB_INT_02_Segmented_Csc_Closure.md)
+- [Segmented Csc capture contract](../../../Docs/roadmap/capture/HB_INT_02_Segmented_Csc_Closure.md)
 - [Historical commands and receipts](https://github.com/yuriyyak23/HybridCPU-Compilers/blob/8749de2c1c5cefbae82c22ab7d418f57d640bd71/Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/README.md)

@@ -75,7 +75,7 @@ The project defaults to a portable, source-snapshot-only DTO assembly without
 any Core ProjectReference. To enable the old source-linked BridgeHwir regression
 compilers, set EnableBridgeHwirLegacyFixtures=true and provide the reviewed Core
 root, frontend project, exact HEAD SHA and .NET SDK version as described in
-[HB-INT-01 pinned opt-in migration](../Docs/HB_INT_01_Pinned_OptIn.md).
+[HB-INT-01 pinned opt-in migration](../Docs/roadmap/qualification/HB_INT_01_Pinned_OptIn.md).
 No sibling directory name is inferred. Golden/ISE source is never an output tree.
 For the current Core launcher and compatibility evidence, see the [status register](../Docs/current/STATUS.md).
 Run the **original bounded P14 fixture suite** only through the explicit
