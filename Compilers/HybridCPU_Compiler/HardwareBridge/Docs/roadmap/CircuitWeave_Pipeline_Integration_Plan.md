@@ -11,7 +11,7 @@
 | HB-INT-05 | CW-INT-06/13 | Core производит typed HWIR и native RTL. Сохранить AddWord regression, проверить каждый заявленный scope и отдельно перечислить символы без elaboration. |
 | HB-INT-06 | CW-INT-01/02/03/10 | Подтвердить защищённый handoff, Windows no-write, hosted runs на точных SHA и независимый результат. Для опубликованного scope проверить существующий Studio consumer. |
 
-Актуальные результаты и условия устранения ведутся в [статусе](current/STATUS.md), [реестре доказательств](current/evidence-index.json) и [списке блокеров](current/blockers.md). Обновляйте их после каждого проверенного среза. Записывайте команды, commits, SDK, хэши, артефакты и предел доказанного scope. Для Golden указывайте закреплённые байты либо снимок dirty tree. `Verified` требует независимого результата.
+Актуальные результаты и условия устранения ведутся в [статусе](../current/STATUS.md), [реестре доказательств](../current/evidence-index.json) и [списке блокеров](blockers.md). Обновляйте их после каждого проверенного среза. Записывайте команды, commits, SDK, хэши, артефакты и предел доказанного scope. Для Golden указывайте закреплённые байты либо снимок dirty tree. `Verified` требует независимого результата.
 
 [История плана на 25 ноября и ссылки на ранние эксперименты](https://github.com/yuriyyak23/HybridCPU-Compilers/blob/8749de2c1c5cefbae82c22ab7d418f57d640bd71/Compilers/HybridCPU_Compiler/HardwareBridge/Docs/CircuitWeave_Pipeline_Integration_Plan.md).
 

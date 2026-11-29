@@ -1,6 +1,6 @@
-# HardwareBridge open gates
+# HardwareBridge gates: historical audit
 
-Statuses apply to the reviewed baseline in [STATUS](STATUS.md). Owner entries identify the component responsible for action, independently of issue assignment.
+These entries record the 2026-11-25 audit baseline. They have not been revalidated against the current tree or hosted CI and must not be read as current failures. See [current status](../current/STATUS.md) for the C# HLS integration. Owner entries identify the component responsible for action, independently of issue assignment.
 
 | Priority / state | Owner and dependency | Exit criteria |
 | --- | --- | --- |

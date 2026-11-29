@@ -4,7 +4,7 @@
 
 **Scope:** HardwareBridge read-only software facts -> portable Core CW-INT-03 transport. The new publisher is not a compiler, Core reader, independent source verifier, EDA runner or verification authority.
 
-Baseline for this follow-up: HybridCPU-Compilers `master@77947f82cd61ed5248c0ae48d722d7fbfdf29a9a` after merged [HB-INT-03 PR #10](https://github.com/yuriyyak23/HybridCPU-Compilers/pull/10); CircuitWeave `master@26724fc70a1cb7c403aa50d8e0f41383202a22ac`. [Six-package HardwareBridge plan](CircuitWeave_Pipeline_Integration_Plan.md), [Core CW-INT-03 reader](https://github.com/yuriyyak23/CircuitWeave/pull/3).
+Baseline for this follow-up: HybridCPU-Compilers `master@77947f82cd61ed5248c0ae48d722d7fbfdf29a9a` after merged [HB-INT-03 PR #10](https://github.com/yuriyyak23/HybridCPU-Compilers/pull/10); CircuitWeave `master@26724fc70a1cb7c403aa50d8e0f41383202a22ac`. [Six-package HardwareBridge plan](roadmap/CircuitWeave_Pipeline_Integration_Plan.md), [Core CW-INT-03 reader](https://github.com/yuriyyak23/CircuitWeave/pull/3).
 
 ## Production interface
 

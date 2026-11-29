@@ -109,4 +109,4 @@ actual command exit and stdout/stderr hashes. A failed build leaves runtime
 tests `NotRun` and keeps the gate red. Existing v1/v2/mutation commands remain
 independent and execute even when the Companion build is blocked.
 
-See the [Companion blocker and acceptance criteria](../Docs/current/blockers.md).
+See the [Companion blocker and acceptance criteria](../Docs/roadmap/blockers.md).

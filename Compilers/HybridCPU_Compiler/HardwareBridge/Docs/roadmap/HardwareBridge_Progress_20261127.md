@@ -9,4 +9,4 @@
 | Защищённый handoff и hosted receipt для согласованных pins остаются открыты. | Владельцы CI подтверждают защиту ref, полномочия dispatch, Windows no-write и положительный receipt Core. |
 | Полный Processor и Studio остаются открыты. | Core подтверждает HWIR, RTL и независимые stateful трассы. Studio проверяет загрузку опубликованных snapshots. |
 
-[Статус и пределы доказательств](current/STATUS.md) · [Владельцы и условия закрытия](current/blockers.md).
+[Статус и пределы доказательств](../current/STATUS.md) · [Владельцы и условия закрытия](blockers.md).

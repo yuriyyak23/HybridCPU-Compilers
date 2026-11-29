@@ -1,9 +1,11 @@
-# HardwareBridge
+# HardwareBridge documentation
 
-HardwareBridge экспортирует байты исходников, параметры компиляции и программные факты для независимого потребителя CircuitWeave. Core владеет аппаратным lowering, проверкой и публикацией для Studio. Целевая среда — Windows и .NET/C#. Вспомогательные скрипты используются для запуска и воспроизведения проверок.
+- [Текущее состояние и границы](current/STATUS.md)
+- [Дорожная карта и задачи](roadmap/README.md)
+- [Интеграция C# HLS с Core](architecture/csharp-hls.md)
+- [Проверка и передача capture](implementation/csharp-hls-handoff.md)
+- [SourceSnapshot](../SourceSnapshot/README.md), [CompilerFacts](../CompilerFacts/README.md), [GoldenOracle](../GoldenOracle/README.md), [проверки](../Tests/README.md)
+- [Sidecar v1](sidecar-v1.md), [source transport v2](source-transport-v2-release.md), [interchange v2](HB_INT_03_V2_Interchange.md)
+- [Историческая матрица совместимости](current/COMPATIBILITY.md) и [доказательства](current/evidence-index.json)
 
-- [Текущее состояние](current/STATUS.md) и [открытые требования](current/blockers.md)
-- [План интеграции](CircuitWeave_Pipeline_Integration_Plan.md) и [краткий отчёт](HardwareBridge_Progress_20261127.md)
-- [Матрица совместимости](current/COMPATIBILITY.md) и [реестр доказательств](current/evidence-index.json)
-- [SourceSnapshot](../SourceSnapshot/README.md), [CompilerFacts](../CompilerFacts/README.md), [GoldenOracle](../GoldenOracle/README.md) и [проверки](../Tests/README.md)
-- [Sidecar v1](sidecar-v1.md), [interchange v2](HB_INT_03_V2_Interchange.md), [перечень документов](current/document-inventory.md)
+Документы HB-INT, R0 и ранее опубликованные планы описывают отдельные протоколы и исторические проверки на указанных в них ревизиях. Их отчёты о сборках и блокерах не являются текущим статусом C# HLS. При изменении контрактов обновляйте тематические страницы и сохраняйте точные версии, входные SHA и границы проверок.
