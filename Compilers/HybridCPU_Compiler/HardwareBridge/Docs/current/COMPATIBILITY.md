@@ -1,6 +1,6 @@
 # HardwareBridge ↔ CircuitWeave compatibility
 
-Static comparison at the exact commits in [current status](STATUS.md). The producer and consumer source and protocol pages own their respective checks. See [evidence](evidence-index.json) for scoped execution. None of these rows has a verified current positive protected paired run.
+Static comparison at the exact commits in [current status](STATUS.md). The producer and consumer source and protocol pages own their respective checks. See [evidence](evidence-index.json) for scoped execution. The sidecar and protected paired-run claims in this table have no verified current positive protected paired receipt here. This does not negate the separate, narrowly scoped SDK project-capture candidate path in [handoff](../implementation/csharp-hls-handoff.md), or the downstream owners’ later reports. Neither establishes a protected paired receipt for every contract below.
 
 | Contract / owner and symbols | Fields, byte identity and limits | Reader, disposition and refusal |
 | --- | --- | --- |
