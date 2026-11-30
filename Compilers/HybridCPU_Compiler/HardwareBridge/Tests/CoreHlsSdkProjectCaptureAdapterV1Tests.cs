@@ -336,6 +336,104 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
                 edgeNode.GetProperty("globalPropertiesToRemove")[1].GetString() != "OutputPath")
                 throw new InvalidOperationException("Capture v9 per-node TFM and ProjectReference edge metadata were not preserved in request v15.");
         }
+        JsonObject frameworkProfileCaptureObject = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        frameworkProfileCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithFrameworkReferenceProfile;
+        JsonObject frameworkNode = frameworkProfileCaptureObject["snapshot"]!["projectReferences"]![0]!.AsObject();
+        JsonArray frameworkRows = SyntheticFrameworkReferenceRows();
+        frameworkNode["metadataReferences"] = frameworkRows;
+        JsonObject frameworkProfile = new()
+        {
+            ["schema"] = "circuitweave.csharp-hls-framework-reference-profile/v1",
+            ["frameworkIdentifier"] = ".NETStandard", ["packageId"] = "NETStandard.Library",
+            ["packageVersion"] = "2.0.3",
+            ["packageArchiveSha256"] = "3eb87644f79bcffb3c0331dbdac3c7837265f2cdf58a7bfd93e431776f77c9ba",
+            ["packageArchiveSha512"] = "e78f0cea69c14895b1b089644077dbce8631a626055d96522f4d29e061d8bfc3e48aa1419e74faf265b998612c03f721f5f0cef4690f824150a5689764dee601",
+            ["packageContentHash"] = "st47PosZSHrjECdjeIzZQbzivYBJFv6P2nv4cj2ypdI204DO+vZ7l5raGMiX4eXMJ53RfOIg+/s4DHVZ54Nu2A==",
+            ["assetsSha256"] = new string('a', 64),
+            ["targetsSha256"] = "7a23f0ce3bed999c432e9f786855795dfba6533b4fb33bdaf387f32215f2060d",
+            ["referenceClosureSha256"] = FrameworkReferenceClosureSha256(frameworkRows),
+            ["referenceCount"] = 113, ["referenceBytes"] = 3803656
+        };
+        frameworkNode["frameworkReferenceProfile"] = frameworkProfile.DeepClone();
+        byte[] frameworkProfileCapture = JsonSerializer.SerializeToUtf8Bytes(frameworkProfileCaptureObject);
+        var frameworkProfileAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(frameworkProfileCapture,
+            Sha(frameworkProfileCapture), ContextForCapture(frameworkProfileCapture));
+        using (JsonDocument frameworkRequest = JsonDocument.Parse(frameworkProfileAdapted.RequestBytes))
+        {
+            JsonElement fwRequestRoot = frameworkRequest.RootElement;
+            JsonElement fwNode = fwRequestRoot.GetProperty("snapshot").GetProperty("projectReferences")[0];
+            if (fwRequestRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithFrameworkReferenceProfile ||
+                !JsonNode.DeepEquals(JsonNode.Parse(fwNode.GetProperty("frameworkReferenceProfile").GetRawText()), frameworkProfile))
+                throw new InvalidOperationException("Capture v10 frameworkReferenceProfile was not passed through exactly to request v16.");
+        }
+        JsonObject incomingPropertiesCaptureObject = JsonNode.Parse(frameworkProfileCapture)!.AsObject();
+        incomingPropertiesCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithIncomingGlobalProperties;
+        JsonObject incomingPropertiesNode = incomingPropertiesCaptureObject["snapshot"]!["projectReferences"]![0]!.AsObject();
+        incomingPropertiesNode["globalPropertiesToAdd"] = new JsonArray(
+            new JsonObject { ["name"] = "LangVersion", ["value"] = "13.0" },
+            new JsonObject { ["name"] = "Nullable", ["value"] = "enable" });
+        JsonObject nestedIncomingNode = incomingPropertiesNode.DeepClone().AsObject();
+        nestedIncomingNode["projectId"] = "p-fixture-lib-nested";
+        nestedIncomingNode["assemblyName"] = "CapturedLibNested";
+        nestedIncomingNode["projectSha256"] = new string('c', 64);
+        nestedIncomingNode["sourceRoot"] = incomingPropertiesNode["sourceRoot"]!.DeepClone();
+        nestedIncomingNode["globalPropertiesToAdd"] = new JsonArray(
+            new JsonObject { ["name"] = "OutputType", ["value"] = "Library" });
+        nestedIncomingNode["projectReferences"] = new JsonArray();
+        incomingPropertiesNode["projectReferences"] = new JsonArray(nestedIncomingNode);
+        byte[] incomingPropertiesCapture = JsonSerializer.SerializeToUtf8Bytes(incomingPropertiesCaptureObject);
+        string incomingPropertiesCaptureSha = Sha(incomingPropertiesCapture);
+        var incomingPropertiesAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(incomingPropertiesCapture,
+            incomingPropertiesCaptureSha, ContextForCapture(incomingPropertiesCapture));
+        using (JsonDocument incomingPropertiesRequest = JsonDocument.Parse(incomingPropertiesAdapted.RequestBytes))
+        {
+            JsonElement requestRoot = incomingPropertiesRequest.RootElement;
+            JsonElement parent = requestRoot.GetProperty("snapshot").GetProperty("projectReferences")[0];
+            JsonElement nested = parent.GetProperty("projectReferences")[0];
+            if (requestRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithIncomingGlobalProperties ||
+                requestRoot.GetProperty("captureSha256").GetString() != incomingPropertiesCaptureSha ||
+                incomingPropertiesAdapted.Sha256 != Sha(incomingPropertiesAdapted.RequestBytes) ||
+                parent.GetProperty("globalPropertiesToAdd").EnumerateArray().Select(property =>
+                    property.GetProperty("name").GetString() + "=" + property.GetProperty("value").GetString())
+                    .SequenceEqual(["LangVersion=13.0", "Nullable=enable"]) is false ||
+                nested.GetProperty("globalPropertiesToAdd")[0].GetProperty("name").GetString() != "OutputType" ||
+                nested.GetProperty("globalPropertiesToAdd")[0].GetProperty("value").GetString() != "Library")
+                throw new InvalidOperationException("Capture v11 typed incoming properties or nested graph edge were not preserved in request v17 identity.");
+        }
+        JsonObject missingIncomingProperties = JsonNode.Parse(incomingPropertiesCapture)!.AsObject();
+        missingIncomingProperties["snapshot"]!["projectReferences"]![0]!.AsObject().Remove("globalPropertiesToAdd");
+        RefuseCaptureObject(missingIncomingProperties, "v11 capture missing a node globalPropertiesToAdd array");
+        JsonObject dynamicIncomingProperties = JsonNode.Parse(incomingPropertiesCapture)!.AsObject();
+        dynamicIncomingProperties["snapshot"]!["projectReferences"]![0]!["globalPropertiesToAdd"]![0]!["value"] = "$(LangVersion)";
+        RefuseCaptureObject(dynamicIncomingProperties, "v11 capture with dynamic incoming global property");
+        JsonObject unsupportedIncomingProperties = JsonNode.Parse(incomingPropertiesCapture)!.AsObject();
+        unsupportedIncomingProperties["snapshot"]!["projectReferences"]![0]!["globalPropertiesToAdd"]![0]!["name"] = "Configuration";
+        RefuseCaptureObject(unsupportedIncomingProperties, "v11 capture with unsupported incoming property");
+        JsonObject duplicateIncomingProperties = JsonNode.Parse(incomingPropertiesCapture)!.AsObject();
+        duplicateIncomingProperties["snapshot"]!["projectReferences"]![0]!["globalPropertiesToAdd"] = new JsonArray(
+            new JsonObject { ["name"] = "LangVersion", ["value"] = "13.0" },
+            new JsonObject { ["name"] = "LangVersion", ["value"] = "15.0" });
+        RefuseCaptureObject(duplicateIncomingProperties, "v11 capture with duplicate incoming properties");
+        JsonObject unsortedIncomingProperties = JsonNode.Parse(incomingPropertiesCapture)!.AsObject();
+        unsortedIncomingProperties["snapshot"]!["projectReferences"]![0]!["globalPropertiesToAdd"] = new JsonArray(
+            new JsonObject { ["name"] = "Nullable", ["value"] = "enable" },
+            new JsonObject { ["name"] = "LangVersion", ["value"] = "13.0" });
+        RefuseCaptureObject(unsortedIncomingProperties, "v11 capture with unsorted incoming properties");
+        JsonObject legacyIncomingPropertySmuggle = JsonNode.Parse(frameworkProfileCapture)!.AsObject();
+        legacyIncomingPropertySmuggle["snapshot"]!["projectReferences"]![0]!["globalPropertiesToAdd"] = new JsonArray();
+        RefuseCaptureObject(legacyIncomingPropertySmuggle, "v10 capture smuggling globalPropertiesToAdd");
+        JsonObject missingFrameworkProfile = JsonNode.Parse(frameworkProfileCapture)!.AsObject();
+        missingFrameworkProfile["snapshot"]!["projectReferences"]![0]!.AsObject().Remove("frameworkReferenceProfile");
+        RefuseCaptureObject(missingFrameworkProfile, "v10 capture missing netstandard frameworkReferenceProfile");
+        JsonObject malformedFrameworkProfile = JsonNode.Parse(frameworkProfileCapture)!.AsObject();
+        malformedFrameworkProfile["snapshot"]!["projectReferences"]![0]!["frameworkReferenceProfile"]!["packageArchiveSha256"] = new string('b', 64);
+        RefuseCaptureObject(malformedFrameworkProfile, "v10 capture malformed frameworkReferenceProfile pin");
+        JsonObject otherTfmFrameworkProfile = JsonNode.Parse(frameworkProfileCapture)!.AsObject();
+        otherTfmFrameworkProfile["snapshot"]!["projectReferences"]![0]!["targetFramework"] = "net11.0";
+        RefuseCaptureObject(otherTfmFrameworkProfile, "v10 capture frameworkReferenceProfile on non-netstandard node");
+        JsonObject legacyFrameworkProfile = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        legacyFrameworkProfile["snapshot"]!["projectReferences"]![0]!["frameworkReferenceProfile"] = frameworkProfile.DeepClone();
+        RefuseCaptureObject(legacyFrameworkProfile, "v9 capture smuggling frameworkReferenceProfile");
         JsonObject missingEdgeMetadata = JsonNode.Parse(projectEdgeCapture)!.AsObject();
         missingEdgeMetadata["snapshot"]!["projectReferences"]![0]!.AsObject().Remove("globalPropertiesToRemove");
         RefuseCaptureObject(missingEdgeMetadata, "v9 capture missing edge metadata");
@@ -573,7 +671,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             File.WriteAllBytes(fullOutput, adapted.RequestBytes);
             File.WriteAllText(fullOutput + ".sha256", adapted.Sha256);
         }
-        Console.WriteLine("CORE HLS PROJECT CAPTURE ADAPTER PASS capture v1-v9 + v10 identity/attestations + v11 compiler-profile/build-import/graphRoot/pinned-property + v12 language-version + v13 mixed Library/Exe mapping + v14 NuGet build-effect profile + v15 mixed-TFM/ProjectReference edge metadata, original capture SHA binding and legacy-schema refusal");
+        Console.WriteLine("CORE HLS PROJECT CAPTURE ADAPTER PASS capture v1-v11 + request v17 incoming typed ProjectReference properties + v16 framework-reference-profile + v2-v11 identity/attestations/compiler/build-import/graphRoot/profile mappings + v15 mixed-TFM/edge metadata, capture SHA binding and legacy refusals");
     }
 
     private static bool HasUnobservedGeneratorInputs(JsonElement snapshot)
@@ -957,5 +1055,32 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
     }
 
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static JsonArray SyntheticFrameworkReferenceRows()
+    {
+        JsonArray rows = [];
+        for (int index = 0; index < 113; index++)
+        {
+            byte[] bytes = new byte[index == 112 ? 33736 : 33660];
+            bytes[0] = (byte)(index + 1);
+            rows.Add(new JsonObject
+            {
+                ["path"] = $"refs/netstandard2.0/reference{index:D3}.dll",
+                ["sha256"] = Sha(bytes), ["base64"] = Convert.ToBase64String(bytes)
+            });
+        }
+        return rows;
+    }
+
+    private static string FrameworkReferenceClosureSha256(JsonArray rows)
+    {
+        StringBuilder canonical = new("CircuitWeave/csharp-hls-framework-reference-closure/v1\n");
+        foreach (JsonObject row in rows.Select(value => value!.AsObject()).OrderBy(value => value["path"]!.GetValue<string>(), StringComparer.Ordinal))
+        {
+            string path = row["path"]!.GetValue<string>();
+            canonical.Append(path).Append('\n').Append(row["sha256"]!.GetValue<string>().ToLowerInvariant()).Append('\n');
+        }
+        return Sha(Encoding.UTF8.GetBytes(canonical.ToString()));
+    }
 }
 #endif

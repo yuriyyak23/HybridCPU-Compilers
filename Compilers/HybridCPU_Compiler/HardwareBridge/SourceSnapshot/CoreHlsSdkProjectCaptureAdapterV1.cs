@@ -5,7 +5,7 @@ using System.Text.Json.Serialization;
 namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 /// <summary>
-/// Maps only Core's bounded SDK project-capture v1-v9 envelope into the existing Core HLS
+/// Maps only Core's bounded SDK project-capture v1-v11 envelope into the existing Core HLS
 /// request. It does not evaluate MSBuild or reinterpret raw HardwareBridge Csc captures.
 /// </summary>
 public static class CoreHlsSdkProjectCaptureAdapterV1
@@ -19,6 +19,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     public const string SchemaWithProjectOutputType = "circuitweave.csharp-hls-sdk-project-capture/v7";
     public const string SchemaWithNuGetBuildEffects = "circuitweave.csharp-hls-sdk-project-capture/v8";
     public const string SchemaWithProjectEdgeMetadata = "circuitweave.csharp-hls-sdk-project-capture/v9";
+    public const string SchemaWithFrameworkReferenceProfile = "circuitweave.csharp-hls-sdk-project-capture/v10";
+    public const string SchemaWithIncomingGlobalProperties = "circuitweave.csharp-hls-sdk-project-capture/v11";
     public const string CapturedStatus = "CapturedSdkEvaluatedCompileItems";
     private const int MaxBuildImportRows = 128;
     private const int MaxBuildImportBytes = 4 * 1024;
@@ -45,7 +47,9 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         CaptureGeneratorAttestation? GeneratorAttestation = null,
         string? NullableMode = null, string? ImplicitUsingsMode = null,
         string? LanguageVersion = null, string? OutputType = null,
-        IReadOnlyList<string>? GlobalPropertiesToRemove = null);
+        IReadOnlyList<string>? GlobalPropertiesToRemove = null,
+        CoreHlsFrameworkReferenceProfileInputV1? FrameworkReferenceProfile = null,
+        IReadOnlyList<CoreHlsProjectGlobalPropertyInputV1>? GlobalPropertiesToAdd = null);
     private sealed record CaptureGeneratorInputs(IReadOnlyList<CaptureFile> Analyzers,
         IReadOnlyList<CaptureFile> AdditionalFiles, IReadOnlyList<CaptureFile> AnalyzerConfigs,
         IReadOnlyList<CaptureFile> EmbeddedFiles, IReadOnlyList<CaptureFile>? AnalyzerDependencies = null,
@@ -93,13 +97,21 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             throw new InvalidDataException("Core SDK project capture is empty, oversized or differs from its external SHA-256 pin.");
 
         Capture capture;
+        bool containsFrameworkReferenceProfile;
+        bool containsIncomingGlobalProperties;
         try
         {
             using JsonDocument document = JsonDocument.Parse(captureBytes, new JsonDocumentOptions
             { MaxDepth = 16, AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
             RejectDuplicateProperties(document.RootElement);
+            containsFrameworkReferenceProfile = ContainsProperty(document.RootElement, "frameworkReferenceProfile");
+            containsIncomingGlobalProperties = ContainsProperty(document.RootElement, "globalPropertiesToAdd");
             capture = JsonSerializer.Deserialize<Capture>(captureBytes.Span, StrictJson) ??
                 throw new InvalidDataException("Core SDK project capture is missing.");
+            if (capture.SchemaVersion is SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
+                ValidateFrameworkReferencePropertyPlacement(document.RootElement.GetProperty("snapshot"), required: true);
+            if (capture.SchemaVersion == SchemaWithIncomingGlobalProperties)
+                ValidateIncomingGlobalPropertiesPlacement(document.RootElement.GetProperty("snapshot"), required: true);
         }
         catch (JsonException error)
         {
@@ -107,7 +119,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        if (capture.SchemaVersion is not (Schema or SchemaWithGeneratorAttestations or SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata) || capture.Status != CapturedStatus ||
+        if (capture.SchemaVersion is not (Schema or SchemaWithGeneratorAttestations or SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties) || capture.Status != CapturedStatus ||
             capture.Coverage != "ProjectEvaluated" || capture.Snapshot is null ||
             capture.Snapshot.Coverage != "ProjectEvaluated" ||
             capture.TargetFramework is not ("net10.0" or "net11.0") ||
@@ -121,7 +133,13 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             capture.Snapshot.CompileItemMode is not ("ExplicitIncludes" or "SdkDefaults") ||
             !PortableAbsolutePath(capture.Snapshot.SourceRoot))
             throw new InvalidDataException("Core SDK project capture status, TFM, configuration, project identity, SDK or snapshot metadata is inconsistent.");
-        bool requireCompilerProfile = capture.SchemaVersion is SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata;
+        bool frameworkReferenceSchema = capture.SchemaVersion is SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
+        if (containsFrameworkReferenceProfile && !frameworkReferenceSchema)
+            throw new InvalidDataException("frameworkReferenceProfile is accepted only in Core SDK project capture v10/v11.");
+        bool incomingGlobalPropertiesSchema = capture.SchemaVersion == SchemaWithIncomingGlobalProperties;
+        if (containsIncomingGlobalProperties && !incomingGlobalPropertiesSchema)
+            throw new InvalidDataException("globalPropertiesToAdd is accepted only in Core SDK project capture v11.");
+        bool requireCompilerProfile = capture.SchemaVersion is SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         if (requireCompilerProfile)
             ValidateCompilerProfile(capture.Snapshot.NullableMode, capture.Snapshot.ImplicitUsingsMode);
         else if (capture.Snapshot.NullableMode is not null || capture.Snapshot.ImplicitUsingsMode is not null)
@@ -129,10 +147,10 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         ValidateBuildImportClosure(capture);
         ValidateGraphRoot(capture);
         ValidatePinnedRoslynBuildProperty(capture);
-        bool requireNuGetBuildEffects = capture.SchemaVersion is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata;
+        bool requireNuGetBuildEffects = capture.SchemaVersion is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         bool hasNuGetBuildEffects = HasNuGetBuildEffects(capture.Snapshot.GeneratorInputs) ||
             HasNodeNuGetBuildEffects(capture.Snapshot.ProjectReferences);
-        if (capture.SchemaVersion == SchemaWithProjectEdgeMetadata && !hasNuGetBuildEffects)
+        if (capture.SchemaVersion is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties && !hasNuGetBuildEffects)
             throw new InvalidDataException("Core SDK project capture v9 requires the v8 NuGet build-effect profile.");
         if (hasNuGetBuildEffects && !requireNuGetBuildEffects)
             throw new InvalidDataException("Core SDK project capture v1-v7 cannot carry nuGetBuildEffects.");
@@ -156,15 +174,16 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
                                    !file.Path.StartsWith("refs/project/", StringComparison.Ordinal) &&
                                    !file.Path.StartsWith("refs/packages/", StringComparison.Ordinal)))
             throw new InvalidDataException("Core SDK capture metadata reference path does not match its target framework or project reference role.");
-        bool requireProjectLanguageVersion = capture.SchemaVersion is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata;
+        bool requireProjectLanguageVersion = capture.SchemaVersion is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         ValidateProjectLanguageVersion(capture.Snapshot.LanguageVersion, requireProjectLanguageVersion, "root");
-        bool requireProjectOutputType = capture.SchemaVersion is SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata;
+        bool requireProjectOutputType = capture.SchemaVersion is SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         ValidateProjectOutputType(capture.Snapshot.OutputType, requireProjectOutputType, "root");
         CoreHlsProjectNodeInputV1[] projectReferences = (capture.Snapshot.ProjectReferences ?? [])
-            .Select(node => DecodeProjectNode(node, capture.Configuration, capture.TargetFramework, 1, requireCompilerProfile, requireProjectLanguageVersion, requireProjectOutputType, requireNuGetBuildEffects, capture.SchemaVersion == SchemaWithProjectEdgeMetadata,
+            .Select(node => DecodeProjectNode(node, capture.Configuration, capture.TargetFramework, 1, requireCompilerProfile, requireProjectLanguageVersion, requireProjectOutputType, requireNuGetBuildEffects, capture.SchemaVersion is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties, frameworkReferenceSchema, incomingGlobalPropertiesSchema,
                 new HashSet<string>(StringComparer.Ordinal), cancellationToken)).ToArray();
-        if (capture.SchemaVersion == SchemaWithProjectEdgeMetadata)
+        if (capture.SchemaVersion is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
             ValidateProjectEdgeMetadata(capture.Snapshot.ProjectReferences ?? [], required: true);
+        if (frameworkReferenceSchema) ValidateFrameworkReferenceProfiles(capture.Snapshot.ProjectReferences ?? [], required: true);
         CoreHlsGeneratorInputsInputV1? generatorInputs = capture.Snapshot.GeneratorInputs is null
             ? null : DecodeGeneratorInputs(capture.Snapshot.GeneratorInputs, requireNuGetBuildEffects, cancellationToken);
         CoreHlsGeneratedSourceInputV1[]? generatedSources = capture.Snapshot.GeneratedSources?.Select(ConvertGeneratedSource).ToArray();
@@ -206,7 +225,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     private static CoreHlsProjectNodeInputV1 DecodeProjectNode(CaptureProjectNode node,
         string configuration, string targetFramework, int depth, bool requireCompilerProfile,
         bool requireProjectLanguageVersion, bool requireProjectOutputType, bool requireNuGetBuildEffects,
-        bool allowProjectEdgeMetadata,
+        bool allowProjectEdgeMetadata, bool allowFrameworkReferenceProfile, bool allowIncomingGlobalProperties,
         HashSet<string> projectIds,
         CancellationToken cancellationToken)
     {
@@ -242,10 +261,24 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         if (allowProjectEdgeMetadata) ValidateProjectEdgeProperties(node.GlobalPropertiesToRemove, required: true);
         else if (node.GlobalPropertiesToRemove is not null)
             throw new InvalidDataException("Project edge metadata fields require capture v9.");
+        ValidateProjectGlobalPropertiesToAdd(node.GlobalPropertiesToAdd, required: allowIncomingGlobalProperties);
+        CoreHlsFrameworkReferenceProfileInputV1? frameworkProfile = null;
+        if (allowFrameworkReferenceProfile)
+        {
+            if (node.TargetFramework == "netstandard2.0")
+            {
+                ValidateFrameworkReferenceProfile(node.FrameworkReferenceProfile, references);
+                frameworkProfile = node.FrameworkReferenceProfile;
+            }
+            else if (node.FrameworkReferenceProfile is not null)
+                throw new InvalidDataException("frameworkReferenceProfile is only valid on netstandard2.0 nodes.");
+        }
+        else if (node.FrameworkReferenceProfile is not null)
+            throw new InvalidDataException("frameworkReferenceProfile requires capture v10.");
         CoreHlsProjectNodeInputV1[] children = node.ProjectReferences.Select(child =>
             DecodeProjectNode(child, configuration, allowProjectEdgeMetadata ? node.TargetFramework : targetFramework,
                 depth + 1, requireCompilerProfile, requireProjectLanguageVersion, requireProjectOutputType, requireNuGetBuildEffects,
-                allowProjectEdgeMetadata,
+                allowProjectEdgeMetadata, allowFrameworkReferenceProfile, allowIncomingGlobalProperties,
                 projectIds, cancellationToken)).ToArray();
         return new(node.ProjectId, node.SourceRoot, node.AssemblyName, node.ProjectSha256,
             node.TargetFramework, node.Configuration, node.CompileItemMode, sources, references,
@@ -255,7 +288,9 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             node.GeneratorObservation is null ? null : ConvertObservation(node.GeneratorObservation),
             node.GeneratorAttestation is null ? null : ConvertAttestation(node.GeneratorAttestation),
             node.NullableMode, node.ImplicitUsingsMode, node.LanguageVersion, node.OutputType,
-            allowProjectEdgeMetadata ? node.GlobalPropertiesToRemove!.ToArray() : null);
+            allowProjectEdgeMetadata ? node.GlobalPropertiesToRemove!.ToArray() : null, frameworkProfile,
+            allowIncomingGlobalProperties ? node.GlobalPropertiesToAdd!.Select(property =>
+                new CoreHlsProjectGlobalPropertyInputV1(property.Name, property.Value)).ToArray() : null);
     }
 
     private static void ValidateProjectLanguageVersion(string? languageVersion, bool required, string owner)
@@ -298,6 +333,140 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             throw new InvalidDataException("globalPropertiesToRemove must contain at most 32 ordinal-sorted unique ASCII property identifiers.");
     }
 
+    private static void ValidateFrameworkReferenceProfiles(IReadOnlyList<CaptureProjectNode> nodes, bool required)
+    {
+        foreach (CaptureProjectNode node in nodes)
+        {
+            if (node.TargetFramework == "netstandard2.0")
+            {
+                if (required && node.FrameworkReferenceProfile is null)
+                    throw new InvalidDataException("Core SDK project capture v10 requires frameworkReferenceProfile on every netstandard2.0 node.");
+            }
+            else if (node.FrameworkReferenceProfile is not null)
+                throw new InvalidDataException("frameworkReferenceProfile is forbidden unless node targetFramework is netstandard2.0.");
+            ValidateFrameworkReferenceProfiles(node.ProjectReferences, required);
+        }
+    }
+
+    private static void ValidateFrameworkReferenceProfile(CoreHlsFrameworkReferenceProfileInputV1? profile,
+        IReadOnlyList<CoreHlsFileV1> references)
+    {
+        if (profile is null || profile.Schema != "circuitweave.csharp-hls-framework-reference-profile/v1" ||
+            profile.FrameworkIdentifier != ".NETStandard" || profile.PackageId != "NETStandard.Library" ||
+            profile.PackageVersion != "2.0.3" || profile.PackageArchiveSha256 != "3eb87644f79bcffb3c0331dbdac3c7837265f2cdf58a7bfd93e431776f77c9ba" ||
+            profile.PackageArchiveSha512 != "e78f0cea69c14895b1b089644077dbce8631a626055d96522f4d29e061d8bfc3e48aa1419e74faf265b998612c03f721f5f0cef4690f824150a5689764dee601" ||
+            profile.PackageContentHash != "st47PosZSHrjECdjeIzZQbzivYBJFv6P2nv4cj2ypdI204DO+vZ7l5raGMiX4eXMJ53RfOIg+/s4DHVZ54Nu2A==" ||
+            !IsSha(profile.AssetsSha256) || profile.TargetsSha256 != "7a23f0ce3bed999c432e9f786855795dfba6533b4fb33bdaf387f32215f2060d" ||
+            !IsSha(profile.ReferenceClosureSha256) || profile.ReferenceCount != 113 || profile.ReferenceBytes != 3803656 ||
+            references.Count != profile.ReferenceCount || references.Sum(file => (long)file.Bytes.Length) != profile.ReferenceBytes ||
+            !StringComparer.Ordinal.Equals(profile.ReferenceClosureSha256, FrameworkReferenceClosureSha256(references)))
+            throw new InvalidDataException("netstandard2.0 frameworkReferenceProfile is malformed or does not match its pinned reference closure.");
+    }
+
+    private static string FrameworkReferenceClosureSha256(IReadOnlyList<CoreHlsFileV1> references)
+    {
+        var builder = new System.Text.StringBuilder("CircuitWeave/csharp-hls-framework-reference-closure/v1\n");
+        foreach (CoreHlsFileV1 file in references.OrderBy(file => file.Path, StringComparer.Ordinal))
+        {
+            if (!file.Path.StartsWith("refs/netstandard2.0/", StringComparison.Ordinal))
+                throw new InvalidDataException("Framework reference closure contains a path outside refs/netstandard2.0/.");
+            builder.Append(file.Path).Append('\n')
+                .Append(Convert.ToHexString(SHA256.HashData(file.Bytes.Span)).ToLowerInvariant()).Append('\n');
+        }
+        return Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(builder.ToString()))).ToLowerInvariant();
+    }
+
+    private static bool ContainsProperty(JsonElement element, string name) => element.ValueKind switch
+    {
+        JsonValueKind.Object => element.EnumerateObject().Any(property => property.NameEquals(name) || ContainsProperty(property.Value, name)),
+        JsonValueKind.Array => element.EnumerateArray().Any(item => ContainsProperty(item, name)),
+        _ => false
+    };
+
+    private static void ValidateFrameworkReferencePropertyPlacement(JsonElement snapshot, bool required)
+    {
+        if (snapshot.TryGetProperty("frameworkReferenceProfile", out _))
+            throw new InvalidDataException("frameworkReferenceProfile belongs only on a netstandard2.0 project node.");
+        if (!snapshot.TryGetProperty("projectReferences", out JsonElement nodes)) return;
+        ValidateNode(nodes);
+
+        void ValidateNode(JsonElement rows)
+        {
+            if (rows.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("Project graph nodes must be an array.");
+            foreach (JsonElement node in rows.EnumerateArray())
+            {
+                bool isStandard = node.TryGetProperty("targetFramework", out JsonElement tfm) && tfm.GetString() == "netstandard2.0";
+                bool hasProfile = node.TryGetProperty("frameworkReferenceProfile", out _);
+                if (isStandard ? required && !hasProfile : hasProfile)
+                    throw new InvalidDataException(isStandard
+                        ? "Core SDK project capture v10 requires frameworkReferenceProfile on every netstandard2.0 node."
+                        : "frameworkReferenceProfile is forbidden unless node targetFramework is netstandard2.0.");
+                if (hasProfile && node.GetProperty("frameworkReferenceProfile").ValueKind == JsonValueKind.Null)
+                    throw new InvalidDataException("frameworkReferenceProfile must be an object, not null.");
+                if (node.TryGetProperty("projectReferences", out JsonElement children)) ValidateNode(children);
+            }
+        }
+    }
+
+    private static void ValidateIncomingGlobalPropertiesPlacement(JsonElement snapshot, bool required)
+    {
+        if (snapshot.TryGetProperty("globalPropertiesToAdd", out _))
+            throw new InvalidDataException("globalPropertiesToAdd belongs only on a ProjectReference node.");
+        if (!snapshot.TryGetProperty("projectReferences", out JsonElement nodes) ||
+            nodes.ValueKind != JsonValueKind.Array || required && nodes.GetArrayLength() == 0)
+        {
+            if (required)
+                throw new InvalidDataException("Core SDK project capture v11 requires ProjectReference nodes with globalPropertiesToAdd.");
+            return;
+        }
+        ValidateNode(nodes);
+
+        void ValidateNode(JsonElement rows)
+        {
+            if (rows.ValueKind != JsonValueKind.Array)
+                throw new InvalidDataException("Project graph nodes must be an array.");
+            foreach (JsonElement node in rows.EnumerateArray())
+            {
+                if (!node.TryGetProperty("globalPropertiesToAdd", out JsonElement properties) ||
+                    properties.ValueKind != JsonValueKind.Array)
+                    throw new InvalidDataException("Core SDK project capture v11 requires an array-valued globalPropertiesToAdd on every project node.");
+                if (node.TryGetProperty("projectReferences", out JsonElement children)) ValidateNode(children);
+            }
+        }
+    }
+
+    private static void ValidateProjectGlobalPropertiesToAdd(
+        IReadOnlyList<CoreHlsProjectGlobalPropertyInputV1>? properties, bool required)
+    {
+        if (properties is null)
+        {
+            if (required)
+                throw new InvalidDataException("Core SDK project capture v11 requires globalPropertiesToAdd on every project node.");
+            return;
+        }
+        if (!required)
+            throw new InvalidDataException("globalPropertiesToAdd is accepted only in Core SDK project capture v11.");
+        if (properties.Count > 8 ||
+            !properties.SequenceEqual(properties.OrderBy(property => property?.Name, StringComparer.Ordinal),
+                EqualityComparer<CoreHlsProjectGlobalPropertyInputV1>.Default) ||
+            properties.Select(property => property?.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != properties.Count ||
+            properties.Any(property => property is null || !SupportedProjectGlobalProperty(property.Name, property.Value)))
+            throw new InvalidDataException("globalPropertiesToAdd must be ordinal-sorted, unique and inside the typed v1 allowlist.");
+    }
+
+    private static bool SupportedProjectGlobalProperty(string? name, string? value)
+    {
+        if (name is null || value is null || value.Length > 512 || value.Any(char.IsControl)) return false;
+        return name switch
+        {
+            "LangVersion" => value is "13.0" or "15.0",
+            "Nullable" or "ImplicitUsings" => value is "disable" or "enable",
+            "OutputType" => value is "Library" or "Exe",
+            _ => false
+        };
+    }
+
     private static bool HasNuGetBuildEffects(CaptureGeneratorInputs? inputs) => inputs?.NuGetBuildEffects is not null;
 
     private static bool HasNodeNuGetBuildEffects(IReadOnlyList<CaptureProjectNode>? nodes) =>
@@ -320,13 +489,13 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
 
     private static void ValidateBuildImportClosure(Capture capture)
     {
-        if (capture.SchemaVersion is not (SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata))
+        if (capture.SchemaVersion is not (SchemaWithCompilerProfile or SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties))
         {
             if (capture.BuildImports is not null)
             throw new InvalidDataException("Core SDK project capture v1/v2 cannot carry a v3 buildImports closure.");
             return;
         }
-        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata && capture.BuildImports is null)
+        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties && capture.BuildImports is null)
             throw new InvalidDataException("Core SDK project capture v5/v6 requires an explicit buildImports array.");
         if (capture.BuildImports is null) return;
         if (capture.BuildImports.Count > MaxBuildImportRows)
@@ -353,7 +522,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         foreach (CaptureBuildImport row in capture.BuildImports)
         {
             bool approvedPath = row?.Path is "Directory.Build.props" or "Directory.Build.targets" ||
-                capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata && row?.Path == "SdkRoslynHost.targets";
+                capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties && row?.Path == "SdkRoslynHost.targets";
             if (row is null || !IsSha(row.ProjectSha256) || !projectShas.Contains(row.ProjectSha256) ||
                 !approvedPath ||
                 !IsSha(row.Sha256) || string.IsNullOrWhiteSpace(row.Base64) ||
@@ -366,7 +535,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             {
                 "Directory.Build.props" => ApprovedBuildPropsSha256,
                 "Directory.Build.targets" => ApprovedBuildTargetsSha256,
-                "SdkRoslynHost.targets" when capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata => ApprovedSdkRoslynHostTargetsSha256,
+                "SdkRoslynHost.targets" when capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties => ApprovedSdkRoslynHostTargetsSha256,
                 _ => string.Empty
             };
             if (bytes.Length is < 1 or > MaxBuildImportBytes || Convert.ToBase64String(bytes) != row.Base64 ||
@@ -387,7 +556,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
 
     private static void ValidateGraphRoot(Capture capture)
     {
-        if (capture.SchemaVersion is not (SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata))
+        if (capture.SchemaVersion is not (SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties))
         {
             if (capture.GraphRoot is not null)
                 throw new InvalidDataException("Core SDK project capture v1-v3 cannot carry a v4 graphRoot.");
@@ -413,7 +582,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
 
     private static void ValidatePinnedRoslynBuildProperty(Capture capture)
     {
-        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata)
+        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
         {
             if (capture.UseSdkRoslynForCompanion is not false)
                 throw new InvalidDataException("Core SDK project capture v5 requires the pinned UseSdkRoslynForCompanion=false profile.");
