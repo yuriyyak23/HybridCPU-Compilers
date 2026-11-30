@@ -265,6 +265,97 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
                 outputSnapshot.GetProperty("projectReferences")[0].GetProperty("outputType").GetString() != "Exe")
                 throw new InvalidOperationException("Capture v7 root Library and child Exe output types were not mapped to request v13 with the original capture SHA.");
         }
+        JsonObject nuGetEffectsCaptureObject = JsonNode.Parse(outputTypeCapture)!.AsObject();
+        nuGetEffectsCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithNuGetBuildEffects;
+        nuGetEffectsCaptureObject["snapshot"]!["generatorInputs"] = new JsonObject
+        {
+            ["analyzers"] = new JsonArray(), ["additionalFiles"] = new JsonArray(),
+            ["analyzerConfigs"] = new JsonArray(), ["embeddedFiles"] = new JsonArray(),
+            ["analyzerDependencies"] = new JsonArray(), ["nuGetBuildEffects"] = MakeNuGetBuildEffectProfile()
+        };
+        nuGetEffectsCaptureObject["snapshot"]!["generatedSources"] = new JsonArray();
+        byte[] nuGetEffectsWithoutObservation = JsonSerializer.SerializeToUtf8Bytes(nuGetEffectsCaptureObject);
+        string nuGetEffectsSnapshotSha;
+        using (JsonDocument captureContext = JsonDocument.Parse(ContextForCapture(nuGetEffectsWithoutObservation).CanonicalCompanionJson))
+            nuGetEffectsSnapshotSha = captureContext.RootElement.GetProperty("snapshotSha256").GetString()!;
+        nuGetEffectsCaptureObject["snapshot"]!["generatorObservation"] = MakeGeneratorObservation(nuGetEffectsSnapshotSha);
+        byte[] nuGetEffectsCapture = JsonSerializer.SerializeToUtf8Bytes(nuGetEffectsCaptureObject);
+        string nuGetEffectsCaptureSha = Sha(nuGetEffectsCapture);
+        var nuGetEffectsAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(nuGetEffectsCapture,
+            nuGetEffectsCaptureSha, ContextForCapture(nuGetEffectsCapture));
+        using (JsonDocument nuGetEffectsRequest = JsonDocument.Parse(nuGetEffectsAdapted.RequestBytes))
+        {
+            JsonElement requestRoot = nuGetEffectsRequest.RootElement;
+            JsonElement profile = requestRoot.GetProperty("snapshot").GetProperty("generatorInputs").GetProperty("nuGetBuildEffects");
+            JsonNode? capturedProfile = nuGetEffectsCaptureObject["snapshot"]!["generatorInputs"]!["nuGetBuildEffects"];
+            JsonNode? mappedProfile = JsonNode.Parse(profile.GetRawText());
+            if (requestRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithNuGetBuildEffects ||
+                requestRoot.GetProperty("captureSha256").GetString() != nuGetEffectsCaptureSha ||
+                nuGetEffectsAdapted.Artifact.UpstreamCaptureSha256 != nuGetEffectsCaptureSha ||
+                !JsonNode.DeepEquals(capturedProfile, mappedProfile) ||
+                profile.GetProperty("profileId").GetString() != "microsoft-codeanalysis-analyzers-no-added-inputs-v1" ||
+                profile.GetProperty("packages")[0].GetProperty("archiveSha256").GetString() != "3a1ff7ec1de65781d47c9c60742f7163a4e9ce9c09c701cd8202ded9a20d4995" ||
+                profile.GetProperty("status").GetString() != "NoAdditionalInputs" ||
+                profile.GetProperty("addedAdditionalFilePaths").GetArrayLength() != 0)
+                throw new InvalidOperationException("Capture v8 NuGet build-effect profile was not mapped to request v14 with the original capture SHA.");
+        }
+        JsonObject v7WithNuGetBuildEffects = JsonNode.Parse(outputTypeCapture)!.AsObject();
+        v7WithNuGetBuildEffects["snapshot"]!["generatorInputs"] = nuGetEffectsCaptureObject["snapshot"]!["generatorInputs"]!.DeepClone();
+        RefuseCaptureObject(v7WithNuGetBuildEffects, "v7 capture carrying nuGetBuildEffects");
+        JsonObject missingNuGetBuildEffects = JsonNode.Parse(nuGetEffectsCapture)!.AsObject();
+        missingNuGetBuildEffects["snapshot"]!["generatorInputs"]!.AsObject().Remove("nuGetBuildEffects");
+        byte[] optionalNuGetProfileCapture = JsonSerializer.SerializeToUtf8Bytes(missingNuGetBuildEffects);
+        var optionalNuGetProfileAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(optionalNuGetProfileCapture,
+            Sha(optionalNuGetProfileCapture), ContextForCapture(optionalNuGetProfileCapture));
+        using (JsonDocument optionalProfileRequest = JsonDocument.Parse(optionalNuGetProfileAdapted.RequestBytes))
+            if (optionalProfileRequest.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithProjectOutputType)
+                throw new InvalidOperationException("Capture v8 without the optional NuGet effect profile did not remain request v13.");
+
+        JsonObject projectEdgeCaptureObject = JsonNode.Parse(nuGetEffectsCapture)!.AsObject();
+        projectEdgeCaptureObject["schemaVersion"] = CoreHlsSdkProjectCaptureAdapterV1.SchemaWithProjectEdgeMetadata;
+        JsonObject standardChild = projectEdgeCaptureObject["snapshot"]!["projectReferences"]![0]!.AsObject();
+        standardChild["targetFramework"] = "netstandard2.0";
+        standardChild["globalPropertiesToRemove"] = new JsonArray("BaseIntermediateOutputPath", "OutputPath");
+        foreach (JsonObject standardReference in standardChild["metadataReferences"]!.AsArray().Select(node => node!.AsObject()))
+        {
+            string path = standardReference["path"]!.GetValue<string>();
+            standardReference["path"] = path.Replace("refs/net11.0/", "refs/netstandard2.0/", StringComparison.Ordinal);
+        }
+        byte[] projectEdgeCapture = JsonSerializer.SerializeToUtf8Bytes(projectEdgeCaptureObject);
+        string projectEdgeCaptureSha = Sha(projectEdgeCapture);
+        var projectEdgeAdapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(projectEdgeCapture,
+            projectEdgeCaptureSha, ContextForCapture(projectEdgeCapture));
+        using (JsonDocument projectEdgeRequest = JsonDocument.Parse(projectEdgeAdapted.RequestBytes))
+        {
+            JsonElement requestRoot = projectEdgeRequest.RootElement;
+            JsonElement edgeNode = requestRoot.GetProperty("snapshot").GetProperty("projectReferences")[0];
+            if (requestRoot.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithProjectEdgeMetadata ||
+                requestRoot.GetProperty("captureSha256").GetString() != projectEdgeCaptureSha ||
+                edgeNode.GetProperty("targetFramework").GetString() != "netstandard2.0" ||
+                edgeNode.GetProperty("globalPropertiesToRemove")[0].GetString() != "BaseIntermediateOutputPath" ||
+                edgeNode.GetProperty("globalPropertiesToRemove")[1].GetString() != "OutputPath")
+                throw new InvalidOperationException("Capture v9 per-node TFM and ProjectReference edge metadata were not preserved in request v15.");
+        }
+        JsonObject missingEdgeMetadata = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        missingEdgeMetadata["snapshot"]!["projectReferences"]![0]!.AsObject().Remove("globalPropertiesToRemove");
+        RefuseCaptureObject(missingEdgeMetadata, "v9 capture missing edge metadata");
+        JsonObject unsortedEdgeMetadata = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        unsortedEdgeMetadata["snapshot"]!["projectReferences"]![0]!["globalPropertiesToRemove"] = new JsonArray("OutputPath", "BaseIntermediateOutputPath");
+        RefuseCaptureObject(unsortedEdgeMetadata, "v9 capture unsorted edge metadata");
+        JsonObject duplicateEdgeMetadata = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        duplicateEdgeMetadata["snapshot"]!["projectReferences"]![0]!["globalPropertiesToRemove"] = new JsonArray("OutputPath", "OutputPath");
+        RefuseCaptureObject(duplicateEdgeMetadata, "v9 capture duplicated edge metadata");
+        JsonObject unsupportedEdgeTfm = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        unsupportedEdgeTfm["snapshot"]!["projectReferences"]![0]!["targetFramework"] = "net9.0";
+        RefuseCaptureObject(unsupportedEdgeTfm, "v9 capture unsupported child TFM");
+        JsonObject mismatchedEdgeReference = JsonNode.Parse(projectEdgeCapture)!.AsObject();
+        JsonObject mismatchedReference = mismatchedEdgeReference["snapshot"]!["projectReferences"]![0]!["metadataReferences"]![0]!.AsObject();
+        mismatchedReference["path"] = mismatchedReference["path"]!.GetValue<string>().Replace(
+            "refs/netstandard2.0/", "refs/net11.0/", StringComparison.Ordinal);
+        RefuseCaptureObject(mismatchedEdgeReference, "v9 child metadata path pinned to root TFM");
+        JsonObject legacyEdgeMetadata = JsonNode.Parse(nuGetEffectsCapture)!.AsObject();
+        legacyEdgeMetadata["snapshot"]!["projectReferences"]![0]!["globalPropertiesToRemove"] = new JsonArray();
+        RefuseCaptureObject(legacyEdgeMetadata, "v8 capture smuggling edge metadata");
         JsonObject missingRootOutputType = JsonNode.Parse(outputTypeCapture)!.AsObject();
         missingRootOutputType["snapshot"]!.AsObject().Remove("outputType");
         RefuseCaptureObject(missingRootOutputType, "v7 capture missing root outputType");
@@ -482,7 +573,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             File.WriteAllBytes(fullOutput, adapted.RequestBytes);
             File.WriteAllText(fullOutput + ".sha256", adapted.Sha256);
         }
-        Console.WriteLine("CORE HLS PROJECT CAPTURE ADAPTER PASS capture v1-v7 + v10 identity/attestations + v11 compiler-profile/build-import/graphRoot/pinned-property + v12 language-version + v13 mixed Library/Exe mapping, original capture SHA binding and legacy-schema refusal");
+        Console.WriteLine("CORE HLS PROJECT CAPTURE ADAPTER PASS capture v1-v9 + v10 identity/attestations + v11 compiler-profile/build-import/graphRoot/pinned-property + v12 language-version + v13 mixed Library/Exe mapping + v14 NuGet build-effect profile + v15 mixed-TFM/ProjectReference edge metadata, original capture SHA binding and legacy-schema refusal");
     }
 
     private static bool HasUnobservedGeneratorInputs(JsonElement snapshot)
@@ -772,6 +863,39 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             ["analyzerDependencies"] = new JsonArray()
         };
     }
+
+    private static JsonObject MakeNuGetBuildEffectProfile() => new()
+    {
+        ["schema"] = "circuitweave.csharp-hls-nuget-build-effects/v1",
+        ["profileId"] = "microsoft-codeanalysis-analyzers-no-added-inputs-v1",
+        ["packages"] = new JsonArray(new JsonObject
+        {
+            ["packageId"] = "Microsoft.CodeAnalysis.Analyzers", ["packageVersion"] = "5.9.0",
+            ["archiveSha256"] = "3a1ff7ec1de65781d47c9c60742f7163a4e9ce9c09c701cd8202ded9a20d4995",
+            ["archiveSha512"] = "ktyaB3RA4bupvge2hEB02C8aezUvLXT/JXC5Mn4O7iFGRsp4d2+em4Vt/l+rl1GGB018oZZ3uv9xJjNXqzRFwQ==",
+            ["propsSha256"] = "d25190a84a35458f89cf84cec195300b240062949de184bcee55fb17991b4f23",
+            ["targetsSha256"] = "235e78ad1fc681ae0d8fe9da3e748a66339914c7be31a6aa39e86e51d22747ba"
+        }),
+        ["ruleVersionProperties"] = RuleVersionProperties(),
+        ["treatWarningsAsErrors"] = "false", ["skipGlobalAnalyzerConfigForPackage"] = "",
+        ["skipAddAllResxFilesAsAdditionalFiles"] = "", ["embeddedResourceCount"] = 0,
+        ["status"] = "NoAdditionalInputs", ["addedAnalyzerConfigPaths"] = new JsonArray(),
+        ["addedAdditionalFilePaths"] = new JsonArray()
+    };
+
+    private static JsonArray RuleVersionProperties() => new(new[]
+    {
+            "MicrosoftCodeAnalysisAnalyzersRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersCorrectnessRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersLibraryRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisCompatibilityRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisCorrectnessRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisDesignRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisDocumentationRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisLocalizationRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisPerformanceRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisReleaseTrackingRulesVersion"
+    }.Select(name => (JsonNode?)new JsonObject { ["name"] = name, ["value"] = "" }).ToArray());
 
     private static JsonObject MakeGeneratorObservation(string inputSnapshotSha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc") => new()
     {

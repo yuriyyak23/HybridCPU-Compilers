@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
@@ -7,7 +7,7 @@
     <CircuitWeaveRoot>C:\Users\Yuriy\Desktop\CircuitWeave-main</CircuitWeaveRoot>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis" Version="5.9.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis" Version="5.12.0" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(CircuitWeaveRoot)\src\CircuitWeave.Backend.Circt\CircuitWeave.Backend.Circt.csproj" />

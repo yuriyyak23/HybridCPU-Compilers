@@ -68,6 +68,11 @@
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/">
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/EvaluatedProjectGraph.csproj" />
   </Folder>
+  <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/">
+    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscExecutionCrosswalkProducer.csproj" />
+    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscObservationV2Assembler.csproj" />
+    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscWindowsTaskEventProjector.csproj" />
+  </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/ImportInventory/">
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/ImportInventory/ImportInventory.csproj" />
   </Folder>

@@ -25,10 +25,22 @@ public sealed record CoreHlsProjectNodeInputV1(string ProjectId, string SourceRo
     CoreHlsGeneratorObservationInputV1? GeneratorObservation = null,
     CoreHlsGeneratorAttestationInputV1? GeneratorAttestation = null,
     string? NullableMode = null, string? ImplicitUsingsMode = null,
-    string? LanguageVersion = null, string? OutputType = null);
+    string? LanguageVersion = null, string? OutputType = null,
+    IReadOnlyList<string>? GlobalPropertiesToRemove = null);
 public sealed record CoreHlsGeneratorInputsInputV1(IReadOnlyList<CoreHlsFileV1> Analyzers,
     IReadOnlyList<CoreHlsFileV1> AdditionalFiles, IReadOnlyList<CoreHlsFileV1> AnalyzerConfigs,
-    IReadOnlyList<CoreHlsFileV1> EmbeddedFiles, IReadOnlyList<CoreHlsFileV1>? AnalyzerDependencies = null);
+    IReadOnlyList<CoreHlsFileV1> EmbeddedFiles, IReadOnlyList<CoreHlsFileV1>? AnalyzerDependencies = null,
+    CoreHlsNuGetBuildEffectProfileInputV1? NuGetBuildEffects = null);
+public sealed record CoreHlsNuGetBuildAssetPinInputV1(string PackageId, string PackageVersion,
+    string ArchiveSha256, string ArchiveSha512, string PropsSha256, string TargetsSha256);
+public sealed record CoreHlsNuGetBuildPropertyInputV1(string Name, string Value);
+public sealed record CoreHlsNuGetBuildEffectProfileInputV1(string Schema, string ProfileId,
+    IReadOnlyList<CoreHlsNuGetBuildAssetPinInputV1> Packages,
+    IReadOnlyList<CoreHlsNuGetBuildPropertyInputV1> RuleVersionProperties,
+    string TreatWarningsAsErrors, string SkipGlobalAnalyzerConfigForPackage,
+    string SkipAddAllResxFilesAsAdditionalFiles, int EmbeddedResourceCount,
+    string Status, IReadOnlyList<string> AddedAnalyzerConfigPaths,
+    IReadOnlyList<string> AddedAdditionalFilePaths);
 public sealed record CoreHlsGeneratedSourceInputV1(string Path, string HintName,
     string GeneratorTypeIdentity, string AnalyzerPath, string AnalyzerSha256, string Sha256,
     string InputSnapshotSha256, string SandboxRequestSha256, string Evidence, string Execution);
@@ -77,6 +89,8 @@ public static class CoreCSharpHlsRequestV2
     public const string SchemaWithCompilerProfile = "circuitweave.csharp-hls-request/v11";
     public const string SchemaWithProjectLanguageVersion = "circuitweave.csharp-hls-request/v12";
     public const string SchemaWithProjectOutputType = "circuitweave.csharp-hls-request/v13";
+    public const string SchemaWithNuGetBuildEffects = "circuitweave.csharp-hls-request/v14";
+    public const string SchemaWithProjectEdgeMetadata = "circuitweave.csharp-hls-request/v15";
     public const string Profile = "hwp-scalar-v1";
     public const int MaxRequestBytes = 384 * 1024 * 1024;
     private const int MaxSources = 2048, MaxSourceBytes = 4 * 1024 * 1024;
@@ -165,6 +179,8 @@ public static class CoreCSharpHlsRequestV2
         long graphMetadataBytes = input.MetadataReferences.Sum(file => (long)file.Bytes.Length);
         HashSet<string> graphIds = new(StringComparer.Ordinal);
         bool graphGeneratorInputs = HasNodeGeneratorInputs(projectReferences);
+        bool hasNuGetBuildEffects = input.GeneratorInputs?.NuGetBuildEffects is not null ||
+            HasNodeNuGetBuildEffects(projectReferences);
         bool graphGenerated = HasNodeGeneratedSources(projectReferences);
         bool graphObservations = HasNodeObservations(projectReferences);
         bool hasAttestations = input.GeneratorAttestation is not null || HasNodeAttestations(projectReferences);
@@ -173,6 +189,7 @@ public static class CoreCSharpHlsRequestV2
         bool hasGenerated = rootGenerated || graphGenerated;
         bool hasObservations = input.GeneratorObservation is not null || graphObservations;
         bool hasProjectGraph = projectReferences.Count > 0;
+        bool hasProjectEdgeMetadata = HasNodeProjectEdgeMetadata(projectReferences);
         if (hasAttestations && !hasObservations)
             throw new InvalidDataException("Signed generator attestations require explicit root or ProjectReference observation records.");
         bool hasCaptureIdentity = input.CaptureSha256 is not null;
@@ -206,7 +223,13 @@ public static class CoreCSharpHlsRequestV2
         }
         else if (HasAnyNodeOutputType(projectReferences))
             throw new InvalidDataException("Project outputType fields require request v13.");
-        string schema = hasProjectOutputType ? SchemaWithProjectOutputType : hasProjectLanguageVersion ? SchemaWithProjectLanguageVersion : hasCompilerProfile ? SchemaWithCompilerProfile : hasCaptureIdentity ? SchemaWithCaptureIdentity : hasAttestations ? SchemaWithGeneratorAttestations :
+        if (hasNuGetBuildEffects && (!hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion || !hasProjectOutputType))
+            throw new InvalidDataException("NuGet build-effect profiles require the pinned capture, compiler, language and output-type profiles.");
+        if (hasProjectEdgeMetadata && (!hasProjectGraph || !hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion || !hasProjectOutputType || !hasNuGetBuildEffects))
+            throw new InvalidDataException("Project edge metadata requires a v9 capture graph with the complete v14 compiler and NuGet build-effect profile.");
+        if (hasProjectEdgeMetadata)
+            ValidateNodeProjectEdgeMetadata(projectReferences);
+        string schema = hasProjectEdgeMetadata ? SchemaWithProjectEdgeMetadata : hasNuGetBuildEffects ? SchemaWithNuGetBuildEffects : hasProjectOutputType ? SchemaWithProjectOutputType : hasProjectLanguageVersion ? SchemaWithProjectLanguageVersion : hasCompilerProfile ? SchemaWithCompilerProfile : hasCaptureIdentity ? SchemaWithCaptureIdentity : hasAttestations ? SchemaWithGeneratorAttestations :
             hasObservations ? SchemaWithGeneratorObservations :
             hasProjectGraph && (graphGeneratorInputs || graphGenerated) ? SchemaWithProjectNodeGeneratorInputs :
             input.GeneratorInputs?.AnalyzerDependencies is { Count: > 0 } ? SchemaWithAnalyzerDependencies :
@@ -215,14 +238,16 @@ public static class CoreCSharpHlsRequestV2
         if (hasGeneratorData && !hasGenerated && !hasObservations)
             throw new InvalidDataException("CWHLS1017: captured generator inputs require attached generated-source rows or a zero-output observation; run Core generator-request, execute the selected host, then attach-generated before produce.");
         bool generatedSchema = schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or
-            SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType;
+            SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata;
         foreach (CoreHlsProjectNodeInputV1 node in projectReferences)
             projectRows.Add(SerializeProjectNode(node, input.Configuration, input.TargetFramework, 1,
                 ref graphCount, ref graphFileCount, ref graphSourceBytes, ref graphMetadataBytes, graphIds, generatedSchema,
-                schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType,
-                schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType,
-                schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType,
-                schema == SchemaWithProjectOutputType,
+                schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata,
+                schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata,
+                schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata,
+                schema is SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata,
+                schema is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata,
+                schema == SchemaWithProjectEdgeMetadata,
                 cancellationToken));
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
@@ -286,25 +311,26 @@ public static class CoreCSharpHlsRequestV2
         };
         if (input.ProjectReferences is { Count: > 0 }) fields["projectReferences"] = projectRows;
         if (schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or SchemaWithAnalyzerDependencies or
-            SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
+            SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata)
             fields["generatedSources"] = (input.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (input.GeneratorInputs is not null) fields["generatorInputs"] = SerializeGeneratorInputs(input.GeneratorInputs,
-            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity);
+            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata,
+            schema is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata);
         if (input.GeneratorObservation is not null) fields["generatorObservation"] = SerializeObservation(input.GeneratorObservation);
         if (input.GeneratorAttestation is not null) fields["generatorAttestation"] = SerializeAttestation(input.GeneratorAttestation);
-        if (schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
+        if (schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata)
         {
             fields["nullableMode"] = input.NullableMode;
             fields["implicitUsingsMode"] = input.ImplicitUsingsMode;
         }
-        if (schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType)
+        if (schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata)
         {
             ValidateProjectLanguageVersion(input.LanguageVersion);
             fields["languageVersion"] = input.LanguageVersion;
         }
         else if (input.LanguageVersion is not null)
             throw new InvalidDataException("Project languageVersion fields require request v12.");
-        if (schema == SchemaWithProjectOutputType)
+        if (schema is SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata)
         {
             ValidateOutputType(input.OutputType);
             fields["outputType"] = input.OutputType;
@@ -314,7 +340,8 @@ public static class CoreCSharpHlsRequestV2
         return fields;
     }
 
-    private static object SerializeGeneratorInputs(CoreHlsGeneratorInputsInputV1 inputs, bool includeDependencies)
+    private static object SerializeGeneratorInputs(CoreHlsGeneratorInputsInputV1 inputs, bool includeDependencies,
+        bool includeNuGetBuildEffects)
     {
         static object Rows(IReadOnlyList<CoreHlsFileV1> rows, string prefix, int maxCount,
             int maxFile, long maxTotal)
@@ -336,6 +363,13 @@ public static class CoreCSharpHlsRequestV2
             "analyzer-dependencies", 2048, 32 * 1024 * 1024, 64 * 1024 * 1024);
         else if (inputs.AnalyzerDependencies is { Count: > 0 })
             throw new InvalidDataException("Analyzer dependencies require Core request schema v6 or later.");
+        if (includeNuGetBuildEffects && inputs.NuGetBuildEffects is not null)
+        {
+            ValidateNuGetBuildEffectProfile(inputs.NuGetBuildEffects);
+            result["nuGetBuildEffects"] = inputs.NuGetBuildEffects;
+        }
+        else if (inputs.NuGetBuildEffects is not null)
+            throw new InvalidDataException("NuGet build-effect profile requires Core request schema v14.");
         return result;
     }
 
@@ -361,17 +395,45 @@ public static class CoreCSharpHlsRequestV2
     private static bool HasNodeAttestations(IReadOnlyList<CoreHlsProjectNodeInputV1> rows) =>
         rows.Any(row => row.GeneratorAttestation is not null || HasNodeAttestations(row.ProjectReferences));
 
+    private static bool HasNodeProjectEdgeMetadata(IReadOnlyList<CoreHlsProjectNodeInputV1> rows) =>
+        rows.Any(row => row.GlobalPropertiesToRemove is not null || HasNodeProjectEdgeMetadata(row.ProjectReferences));
+
+    private static void ValidateNodeProjectEdgeMetadata(IReadOnlyList<CoreHlsProjectNodeInputV1> rows)
+    {
+        foreach (CoreHlsProjectNodeInputV1 node in rows)
+        {
+            ValidateProjectEdgeProperties(node.GlobalPropertiesToRemove);
+            ValidateNodeProjectEdgeMetadata(node.ProjectReferences);
+        }
+    }
+
+    private static void ValidateProjectEdgeProperties(IReadOnlyList<string>? names)
+    {
+        if (names is null || names.Count > 32 ||
+            !names.SequenceEqual(names.OrderBy(name => name, StringComparer.Ordinal), StringComparer.Ordinal) ||
+            names.Distinct(StringComparer.Ordinal).Count() != names.Count ||
+            names.Any(name => string.IsNullOrEmpty(name) || name.Length > 128 ||
+                !(name[0] == '_' || char.IsAsciiLetter(name[0])) ||
+                name.Skip(1).Any(character => character != '_' && !char.IsAsciiLetterOrDigit(character))))
+            throw new InvalidDataException("GlobalPropertiesToRemove must contain at most 32 ordinal-sorted unique ASCII property identifiers.");
+    }
+
     private static object SerializeProjectNode(CoreHlsProjectNodeInputV1 node, string configuration,
         string targetFramework, int depth, ref int graphCount, ref int graphFileCount,
         ref long sourceTotal, ref long metadataTotal, HashSet<string> graphIds,
-        bool generatedSchema, bool includeGeneratorV2, bool includeCompilerProfile, bool includeLanguageVersion, bool includeOutputType, CancellationToken token)
+        bool generatedSchema, bool includeGeneratorV2, bool includeCompilerProfile, bool includeLanguageVersion,
+        bool includeOutputType, bool includeNuGetBuildEffects, bool includeProjectEdgeMetadata,
+        CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (node is null || depth > 6 || ++graphCount > 64 || node.ProjectId is not { Length: > 0 and <= 128 } ||
             node.ProjectId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-')) || !graphIds.Add(node.ProjectId) ||
             !PortableAbsolutePath(node.SourceRoot) || node.SourceRoot.Length > 4096 ||
             string.IsNullOrWhiteSpace(node.AssemblyName) || node.AssemblyName.Length > 128 ||
-            !Digest(node.ProjectSha256) || node.TargetFramework != targetFramework || node.Configuration != configuration ||
+            !Digest(node.ProjectSha256) ||
+            (includeProjectEdgeMetadata
+                ? node.TargetFramework is not ("net10.0" or "net11.0" or "netstandard2.0")
+                : node.TargetFramework != targetFramework) || node.Configuration != configuration ||
             node.CompileItemMode is not ("ExplicitIncludes" or "SdkDefaults") || node.ProjectReferences is null ||
             node.Defines is null || node.Defines.Count > 32 ||
             !node.Defines.SequenceEqual(node.Defines.OrderBy(x => x, StringComparer.Ordinal), StringComparer.Ordinal) ||
@@ -386,15 +448,20 @@ public static class CoreCSharpHlsRequestV2
         graphFileCount += node.Sources.Count + node.MetadataReferences.Count;
         sourceTotal += node.Sources.Sum(file => (long)file.Bytes.Length);
         metadataTotal += node.MetadataReferences.Sum(file => (long)file.Bytes.Length);
-        if (node.MetadataReferences.Any(file => !file.Path.StartsWith("refs/" + targetFramework + "/", StringComparison.Ordinal) &&
+        if (node.MetadataReferences.Any(file => !file.Path.StartsWith("refs/" + node.TargetFramework + "/", StringComparison.Ordinal) &&
                 !file.Path.StartsWith("refs/project/", StringComparison.Ordinal) &&
                 !file.Path.StartsWith("refs/packages/", StringComparison.Ordinal)))
             throw new InvalidDataException("Project-reference metadata path does not match framework, project or package role.");
+        if (includeProjectEdgeMetadata) ValidateProjectEdgeProperties(node.GlobalPropertiesToRemove);
+        else if (node.GlobalPropertiesToRemove is not null)
+            throw new InvalidDataException("Project edge metadata fields require request v15.");
         List<object> children = [];
         foreach (CoreHlsProjectNodeInputV1 child in node.ProjectReferences)
-            children.Add(SerializeProjectNode(child, configuration, targetFramework, depth + 1,
+            children.Add(SerializeProjectNode(child, configuration,
+                includeProjectEdgeMetadata ? node.TargetFramework : targetFramework, depth + 1,
                 ref graphCount, ref graphFileCount, ref sourceTotal, ref metadataTotal, graphIds,
-                generatedSchema, includeGeneratorV2, includeCompilerProfile, includeLanguageVersion, includeOutputType, token));
+                generatedSchema, includeGeneratorV2, includeCompilerProfile, includeLanguageVersion, includeOutputType,
+                includeNuGetBuildEffects, includeProjectEdgeMetadata, token));
         var row = new Dictionary<string, object?>
         {
             ["projectId"] = node.ProjectId, ["sourceRoot"] = node.SourceRoot,
@@ -425,9 +492,11 @@ public static class CoreCSharpHlsRequestV2
         }
         else if (node.OutputType is not null)
             throw new InvalidDataException("Project outputType fields require request v13.");
+        if (includeProjectEdgeMetadata)
+            row["globalPropertiesToRemove"] = node.GlobalPropertiesToRemove!.ToArray();
         if (generatedSchema) row["generatedSources"] = (node.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
-            includeGeneratorV2);
+            includeGeneratorV2, includeNuGetBuildEffects);
         if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
         if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);
         return row;
@@ -435,6 +504,9 @@ public static class CoreCSharpHlsRequestV2
 
     private static bool HasNodeGeneratorInputs(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
         nodes.Any(node => node.GeneratorInputs is not null || HasNodeGeneratorInputs(node.ProjectReferences));
+    private static bool HasNodeNuGetBuildEffects(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
+        nodes.Any(node => node.GeneratorInputs?.NuGetBuildEffects is not null ||
+            HasNodeNuGetBuildEffects(node.ProjectReferences));
     private static bool HasNodeGeneratedSources(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
         nodes.Any(node => node.GeneratedSources is { Count: > 0 } || HasNodeGeneratedSources(node.ProjectReferences));
     private static bool HasNodeObservations(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
@@ -448,6 +520,52 @@ public static class CoreCSharpHlsRequestV2
     private static bool HasNodeOutputType(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) =>
         nodes.Any(node => node.OutputType is not null || HasNodeOutputType(node.ProjectReferences));
     private static bool HasAnyNodeOutputType(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes) => HasNodeOutputType(nodes);
+
+    internal static void ValidateNuGetBuildEffectProfile(CoreHlsNuGetBuildEffectProfileInputV1 profile)
+    {
+        const string profileSchema = "circuitweave.csharp-hls-nuget-build-effects/v1";
+        const string profileId = "microsoft-codeanalysis-analyzers-no-added-inputs-v1";
+        const string propsSha = "d25190a84a35458f89cf84cec195300b240062949de184bcee55fb17991b4f23";
+        const string targetsSha = "235e78ad1fc681ae0d8fe9da3e748a66339914c7be31a6aa39e86e51d22747ba";
+        string[] ruleVersions =
+        [
+            "MicrosoftCodeAnalysisAnalyzersRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersCorrectnessRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersLibraryRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisCompatibilityRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisCorrectnessRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisDesignRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisDocumentationRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisLocalizationRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisPerformanceRulesVersion",
+            "MicrosoftCodeAnalysisAnalyzersMicrosoftCodeAnalysisReleaseTrackingRulesVersion"
+        ];
+        static bool ValidPackage(CoreHlsNuGetBuildAssetPinInputV1? package, string props, string targets) =>
+            package is not null && package.PackageId == "Microsoft.CodeAnalysis.Analyzers" &&
+            package.PackageVersion switch
+            {
+                "5.9.0" => package.ArchiveSha256 == "3a1ff7ec1de65781d47c9c60742f7163a4e9ce9c09c701cd8202ded9a20d4995" &&
+                    package.ArchiveSha512 == "ktyaB3RA4bupvge2hEB02C8aezUvLXT/JXC5Mn4O7iFGRsp4d2+em4Vt/l+rl1GGB018oZZ3uv9xJjNXqzRFwQ==",
+                "5.9.0-1.26328.17" => package.ArchiveSha256 == "a7ef4c9b2cf403bf54e4b52eb8fb89e946a286894f148ecbe7515d81c7b0f612" &&
+                    package.ArchiveSha512 == "i6S7Z6J2u5NSiyrjyeCyFB6QiJykwMMbtf8wupHIsVkybOW48Rc7XZO7jDXl8FhyKcW0PkD9k4CCXW6Q2WUW8w==",
+                _ => false
+            } && package.PropsSha256 == props && package.TargetsSha256 == targets;
+
+        if (profile is null || profile.Schema != profileSchema || profile.ProfileId != profileId ||
+            profile.Packages is null || profile.Packages.Count is < 1 or > 16 ||
+            profile.Packages.Any(package => !ValidPackage(package, propsSha, targetsSha)) ||
+            profile.Packages.Select(package => package.PackageVersion).Distinct(StringComparer.Ordinal).Count() != profile.Packages.Count ||
+            profile.RuleVersionProperties is null || profile.RuleVersionProperties.Count != ruleVersions.Length ||
+            !profile.RuleVersionProperties.Select(row => row?.Name).SequenceEqual(ruleVersions, StringComparer.Ordinal) ||
+            profile.RuleVersionProperties.Any(row => row is null || row.Value.Length != 0) ||
+            profile.TreatWarningsAsErrors != "false" || profile.SkipGlobalAnalyzerConfigForPackage.Length != 0 ||
+            profile.SkipAddAllResxFilesAsAdditionalFiles.Length != 0 || profile.EmbeddedResourceCount != 0 ||
+            profile.Status != "NoAdditionalInputs" || profile.AddedAnalyzerConfigPaths is null ||
+            profile.AddedAnalyzerConfigPaths.Count != 0 || profile.AddedAdditionalFilePaths is null ||
+            profile.AddedAdditionalFilePaths.Count != 0)
+            throw new InvalidDataException("NuGet build-effect profile is outside the exact pinned no-added-input v1 contract.");
+    }
+
     private static void ValidateNodeOutputTypes(IReadOnlyList<CoreHlsProjectNodeInputV1> nodes)
     {
         foreach (CoreHlsProjectNodeInputV1 node in nodes)

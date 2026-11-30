@@ -7,4 +7,12 @@
 	<Compile Remove="..\..\..\..\..\.artifacts\**\*.cs" />
 	<None Remove="$(MSBuildThisFileDirectory).artifacts\**\*" />
   </ItemGroup>
+  <ItemGroup Condition="'$(EnableBridgeHwirLegacyFixtures)' == 'true'">
+	<ProjectReference Update="@(ProjectReference->WithMetadataValue('Filename', 'HardwareBridge.Hwir'))">
+	  <AdditionalProperties>EnableBridgeHwirLegacyFixtures=true;CircuitWeaveRepoRoot=$(CircuitWeaveRepoRoot);CircuitWeaveFrontendRoslynProject=$(CircuitWeaveFrontendRoslynProject);CircuitWeaveExpectedHeadSha=$(CircuitWeaveExpectedHeadSha);BridgeExpectedSdkVersion=$(BridgeExpectedSdkVersion)</AdditionalProperties>
+	</ProjectReference>
+  </ItemGroup>
+  <ItemGroup Condition="'$(EnableBridgeHwirLegacyFixtures)' == 'true' and '@(ProjectReference->WithMetadataValue('Filename', 'HardwareBridge.Hwir'))' != ''">
+	<PackageReference Update="Microsoft.CodeAnalysis" Version="5.12.0" />
+  </ItemGroup>
 </Project>

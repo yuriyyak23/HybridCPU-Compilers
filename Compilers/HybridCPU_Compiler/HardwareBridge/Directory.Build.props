@@ -9,5 +9,17 @@
     <BaseIntermediateOutputPath Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
     <OutputPath Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)\bin\$(MSBuildProjectName)\</OutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);$(MSBuildThisFileDirectory).artifacts\**</DefaultItemExcludes>
+
+    <!-- Visual Studio evaluates the HWIR project separately from its consumers. Give both
+         the same fixture configuration so design-time references contain the expected types. -->
+    <EnableBridgeHwirLegacyFixtures Condition="'$(EnableBridgeHwirLegacyFixtures)' == '' and ('$(MSBuildProjectName)' != 'HardwareBridge.Hwir' or '$(BuildingInsideVisualStudio)' == 'true') and Exists('C:\Users\Yuriy\Desktop\CircuitWeave-main\src\CircuitWeave.Frontend.Roslyn\CircuitWeave.Frontend.Roslyn.csproj')">true</EnableBridgeHwirLegacyFixtures>
+    <CircuitWeaveRepoRoot Condition="'$(CircuitWeaveRepoRoot)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">C:\Users\Yuriy\Desktop\CircuitWeave-main</CircuitWeaveRepoRoot>
+    <CircuitWeaveFrontendRoslynProject Condition="'$(CircuitWeaveFrontendRoslynProject)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">C:\Users\Yuriy\Desktop\CircuitWeave-main\src\CircuitWeave.Frontend.Roslyn\CircuitWeave.Frontend.Roslyn.csproj</CircuitWeaveFrontendRoslynProject>
+    <CircuitWeaveExpectedHeadSha Condition="'$(CircuitWeaveExpectedHeadSha)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">18d52709c151d9d6f323c6370232f2a24421dced</CircuitWeaveExpectedHeadSha>
+    <BridgeExpectedSdkVersion Condition="'$(BridgeExpectedSdkVersion)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">11.0.100</BridgeExpectedSdkVersion>
+    <AllowDirtyCircuitWeaveCore Condition="'$(AllowDirtyCircuitWeaveCore)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">true</AllowDirtyCircuitWeaveCore>
+
+    <GitExe Condition="Exists('C:\Program Files\Microsoft Visual Studio\18\Insiders\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe')">C:\Program Files\Microsoft Visual Studio\18\Insiders\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe</GitExe>
+    <GitExe Condition="'$(GitExe)' == '' and Exists('C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe')">C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\TeamFoundation\Team Explorer\Git\cmd\git.exe</GitExe>
   </PropertyGroup>
 </Project>

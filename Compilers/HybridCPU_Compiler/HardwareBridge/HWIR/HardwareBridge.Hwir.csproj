@@ -96,13 +96,20 @@
       <_HbActualFrontend>$([System.IO.Path]::GetFullPath('$(CircuitWeaveFrontendRoslynProject)'))</_HbActualFrontend>
     </PropertyGroup>
     <Error Condition="'$(_HbExpectedFrontend)' != '$(_HbActualFrontend)'" Text="HBINT0105 WrongCoreProject: frontend must belong to pinned Core root." />
-    <Exec Command="git -C &quot;$(CircuitWeaveRepoRoot)&quot; rev-parse HEAD" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+    <Exec Condition="'$(GitExe)' != ''" Command="&quot;$(GitExe)&quot; -C &quot;$(CircuitWeaveRepoRoot)&quot; rev-parse HEAD" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_HbCoreCommit" />
+    </Exec>
+    <Exec Condition="'$(GitExe)' == ''" Command="git -C &quot;$(CircuitWeaveRepoRoot)&quot; rev-parse HEAD" ConsoleToMSBuild="true" StandardOutputImportance="Low">
       <Output TaskParameter="ConsoleOutput" ItemName="_HbCoreCommit" />
     </Exec>
     <Error Condition="'@(_HbCoreCommit)' != '$(CircuitWeaveExpectedHeadSha)'" Text="HBINT0103 WrongCoreRevision: Core git HEAD differs from independently reviewed pin." />
-    <Exec Command="git -C &quot;$(CircuitWeaveRepoRoot)&quot; status --porcelain --untracked-files=all" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+    <Exec Condition="'$(GitExe)' != ''" Command="&quot;$(GitExe)&quot; -C &quot;$(CircuitWeaveRepoRoot)&quot; status --porcelain --untracked-files=all" ConsoleToMSBuild="true" StandardOutputImportance="Low">
       <Output TaskParameter="ConsoleOutput" ItemName="_HbCoreDirty" />
     </Exec>
-    <Error Condition="'@(_HbCoreDirty)' != ''" Text="HBINT0103 DirtyCoreCheckout: HEAD alone cannot identify modified or untracked Core source." />
+    <Exec Condition="'$(GitExe)' == ''" Command="git -C &quot;$(CircuitWeaveRepoRoot)&quot; status --porcelain --untracked-files=all" ConsoleToMSBuild="true" StandardOutputImportance="Low">
+      <Output TaskParameter="ConsoleOutput" ItemName="_HbCoreDirty" />
+    </Exec>
+    <Warning Condition="'@(_HbCoreDirty)' != '' and '$(AllowDirtyCircuitWeaveCore)' == 'true'" Text="HBINT0103 LocalDirtyCore: compiling legacy fixtures against dirty local Core checkout @(_HbCoreDirty)." />
+    <Error Condition="'@(_HbCoreDirty)' != '' and '$(AllowDirtyCircuitWeaveCore)' != 'true'" Text="HBINT0103 DirtyCoreCheckout: HEAD alone cannot identify modified or untracked Core source." />
   </Target>
 </Project>
