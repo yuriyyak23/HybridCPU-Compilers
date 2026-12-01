@@ -16,4 +16,7 @@
     <EmbeddedResource Remove="Samples\**\*" />
     <None Remove="Samples\**\*" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.Common" Version="5.12.0" />
+  </ItemGroup>
 </Project>

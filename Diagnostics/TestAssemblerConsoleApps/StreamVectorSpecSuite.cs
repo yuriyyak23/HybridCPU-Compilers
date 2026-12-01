@@ -280,7 +280,7 @@ internal sealed class StreamVectorSpecSuite
         return RunVectorScenario(
             id: "predicate-compress-filter",
             algorithm: "Columnar analytics filter/pack",
-            executionSurface: "Materialized comparison + predicative movement carriers",
+            executionSurface: "Materialized comparison through EX/MEM/WB + predicative movement carrier",
             workloadShape: "16 UINT32 values filtered by VCMPGT into predicate register p5, then VCOMPRESS packs active lanes in-place.",
             iterations,
             program,
@@ -682,9 +682,10 @@ internal sealed class StreamVectorSpecSuite
                     $"Instruction {index} ({OpcodeName(instruction.OpCode)}) decoded to trap: {trap.GetDescription()}");
             }
 
-            if (microOp is VectorTransferMicroOp)
+            // Transfers and predicate producers publish their effects at retirement.
+            if (microOp is VectorTransferMicroOp or IPredicateRetireProducer)
             {
-                ExecuteCanonicalVectorTransfer(ref core, instruction, microOp, index);
+                ExecuteThroughWriteBack(ref core, instruction, microOp, index);
                 continue;
             }
 
@@ -696,7 +697,7 @@ internal sealed class StreamVectorSpecSuite
         }
     }
 
-    private static void ExecuteCanonicalVectorTransfer(
+    private static void ExecuteThroughWriteBack(
         ref Processor.CPU_Core core,
         VLIW_Instruction instruction,
         MicroOp microOp,
@@ -727,7 +728,7 @@ internal sealed class StreamVectorSpecSuite
         }
 
         throw new InvalidOperationException(
-            $"Instruction {instructionIndex} ({OpcodeName(instruction.OpCode)}) exceeded the canonical vector-transfer completion watchdog.");
+            $"Instruction {instructionIndex} ({OpcodeName(instruction.OpCode)}) exceeded the vector completion watchdog.");
     }
 
     private static MicroOp MaterializeSingleSlotMicroOp(VLIW_Instruction instruction)
@@ -833,12 +834,12 @@ internal sealed class StreamVectorSpecSuite
         {
             for (int col = 0; col < MatrixN; col++)
             {
-                double expected = 0;
+                float expected = 0;
                 for (int k = 0; k < MatrixN; k++)
                 {
-                    double product = ApplyArchitecturalVectorFloatRne(
-                        SgemmA[(row * MatrixN) + k] * SgemmB[(k * MatrixN) + col]);
-                    expected = ApplyArchitecturalVectorFloatRne(expected + product);
+                    // The guest uses separate FLOAT32 VMUL and VADD operations.
+                    float product = SgemmA[(row * MatrixN) + k] * SgemmB[(k * MatrixN) + col];
+                    expected += product;
                 }
 
                 double observed = actual[(row * MatrixN) + col];

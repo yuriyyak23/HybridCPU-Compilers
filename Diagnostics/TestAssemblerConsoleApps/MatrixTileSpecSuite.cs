@@ -3579,19 +3579,40 @@ internal sealed class MatrixTileSpecSuite
 
     private static string FindRepositoryFile(string relativePath)
     {
-        DirectoryInfo? directory = new(Directory.GetCurrentDirectory());
-        while (directory is not null)
+        string? configuredRoot = Environment.GetEnvironmentVariable("HYBRIDCPU_ISE_ROOT");
+        if (!string.IsNullOrWhiteSpace(configuredRoot))
         {
-            string candidate = Path.Combine(directory.FullName, relativePath);
-            if (File.Exists(candidate))
+            string configuredPath = Path.Combine(configuredRoot, relativePath);
+            if (File.Exists(configuredPath))
             {
-                return candidate;
+                return configuredPath;
             }
 
-            directory = directory.Parent;
+            throw new FileNotFoundException($"Unable to locate repository file at configured HYBRIDCPU_ISE_ROOT: {configuredPath}");
         }
 
-        throw new FileNotFoundException($"Unable to locate repository file {relativePath}.");
+        foreach (string startPath in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
+        {
+            DirectoryInfo? directory = new(startPath);
+            while (directory is not null)
+            {
+                string candidate = Path.Combine(directory.FullName, relativePath);
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+
+                string siblingCandidate = Path.Combine(directory.FullName, "HybridCPU ISE", relativePath);
+                if (File.Exists(siblingCandidate))
+                {
+                    return siblingCandidate;
+                }
+
+                directory = directory.Parent;
+            }
+        }
+
+        throw new FileNotFoundException($"Unable to locate repository file {relativePath}. Set HYBRIDCPU_ISE_ROOT to the HybridCPU ISE repository root.");
     }
 
     private static string RequiredString(JsonElement element, string propertyName) =>

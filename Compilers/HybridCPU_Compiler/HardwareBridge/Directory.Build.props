@@ -15,7 +15,7 @@
     <EnableBridgeHwirLegacyFixtures Condition="'$(EnableBridgeHwirLegacyFixtures)' == '' and ('$(MSBuildProjectName)' != 'HardwareBridge.Hwir' or '$(BuildingInsideVisualStudio)' == 'true') and Exists('C:\Users\Yuriy\Desktop\CircuitWeave-main\src\CircuitWeave.Frontend.Roslyn\CircuitWeave.Frontend.Roslyn.csproj')">true</EnableBridgeHwirLegacyFixtures>
     <CircuitWeaveRepoRoot Condition="'$(CircuitWeaveRepoRoot)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">C:\Users\Yuriy\Desktop\CircuitWeave-main</CircuitWeaveRepoRoot>
     <CircuitWeaveFrontendRoslynProject Condition="'$(CircuitWeaveFrontendRoslynProject)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">C:\Users\Yuriy\Desktop\CircuitWeave-main\src\CircuitWeave.Frontend.Roslyn\CircuitWeave.Frontend.Roslyn.csproj</CircuitWeaveFrontendRoslynProject>
-    <CircuitWeaveExpectedHeadSha Condition="'$(CircuitWeaveExpectedHeadSha)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">18d52709c151d9d6f323c6370232f2a24421dced</CircuitWeaveExpectedHeadSha>
+    <CircuitWeaveExpectedHeadSha Condition="'$(CircuitWeaveExpectedHeadSha)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">87d4a39b2b7f95d2e934e048f8724129c2449195</CircuitWeaveExpectedHeadSha>
     <BridgeExpectedSdkVersion Condition="'$(BridgeExpectedSdkVersion)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">11.0.100</BridgeExpectedSdkVersion>
     <AllowDirtyCircuitWeaveCore Condition="'$(AllowDirtyCircuitWeaveCore)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true'">true</AllowDirtyCircuitWeaveCore>
 
