@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://circuitweave.dev/schemas/hardwarebridge.compile-source-observations.v1.schema.json",
+  "title": "HardwareBridge per-node compile source byte observations v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "disposition", "graphPath", "graphByteLength", "graphSha256", "nodes", "scope"],
+  "properties": {
+    "schema": {"const": "hardwarebridge.compile-source-observations/v1"},
+    "disposition": {"const": "unqualified-source-byte-observation"},
+    "graphPath": {"type": "string", "minLength": 1},
+    "graphByteLength": {"type": "integer", "minimum": 1},
+    "graphSha256": {"$ref": "#/$defs/sha256"},
+    "nodes": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {"$ref": "#/$defs/node"}
+    },
+    "scope": {"type": "string", "minLength": 1}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "project", "compileFiles"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "project": {"type": "string", "minLength": 1},
+        "compileFiles": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/compileFile"}
+        }
+      }
+    },
+    "compileFile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "order", "status", "reason", "byteLength", "sha256"],
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "order": {"type": "integer", "minimum": 0},
+        "status": {"enum": ["Observed", "EvidenceUnavailable"]},
+        "reason": {"type": ["string", "null"]},
+        "byteLength": {"type": ["integer", "null"], "minimum": 0},
+        "sha256": {"oneOf": [{"$ref": "#/$defs/sha256"}, {"type": "null"}]}
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "status": {"const": "Observed"},
+            "reason": {"type": "null"},
+            "byteLength": {"type": "integer", "minimum": 0},
+            "sha256": {"$ref": "#/$defs/sha256"}
+          }
+        },
+        {
+          "properties": {
+            "status": {"const": "EvidenceUnavailable"},
+            "reason": {"type": "string", "minLength": 1},
+            "byteLength": {"type": "null"},
+            "sha256": {"type": "null"}
+          }
+        }
+      ]
+    }
+  }
+}

@@ -59,6 +59,12 @@ if (args.Length > 0 && args[0] == "capture-exact-evaluation-v1")
     return;
 }
 
+if (args.Length > 0 && args[0] == "validate-compile-source-observations-v1")
+{
+    Environment.ExitCode = CompileSourceObservationReaderV1.Run(args.Skip(1).ToArray());
+    return;
+}
+
 // Evaluate only. No MSBuild target, restore or build is executed in the input tree.
 if (args.Length < 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]))
     throw new ArgumentException("Expected absolute project, SDK directory, new output path, optional prior source inventory, --global-property=NAME=VALUE and --compile-source-observations-v1=<new absolute sidecar path> options.");

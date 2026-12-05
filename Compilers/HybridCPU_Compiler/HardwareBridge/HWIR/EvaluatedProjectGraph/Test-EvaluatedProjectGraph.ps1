@@ -56,6 +56,19 @@ if ($observedGraph.schema -ne 'hardwarebridge.evaluated-project-graph/v2' -or
 }
 Write-Output 'Versioned opt-in source observation sidecar and v2 compatibility PASS.'
 
+& dotnet run --project $PSScriptRoot -- validate-compile-source-observations-v1 $sidecar $observedGraphPath
+if ($LASTEXITCODE -ne 0) { throw 'Strict compile-source observation reader rejected valid exact-byte sidecar.' }
+$unknownVersionSidecar = Join-Path $case 'unknown-observations-version.json'
+$unknownSidecarText = [IO.File]::ReadAllText($sidecar).Replace('hardwarebridge.compile-source-observations/v1', 'hardwarebridge.compile-source-observations/v99')
+[IO.File]::WriteAllText($unknownVersionSidecar, $unknownSidecarText)
+& dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $unknownVersionSidecar $observedGraphPath
+if ($LASTEXITCODE -ne 2) { throw 'Strict compile-source observation reader did not reject unknown schema version.' }
+$mutatedGraphForReader = Join-Path $case 'graph-reader-mutant.json'
+[IO.File]::WriteAllBytes($mutatedGraphForReader, [IO.File]::ReadAllBytes($observedGraphPath) + [byte[]](0x20))
+& dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $sidecar $mutatedGraphForReader
+if ($LASTEXITCODE -ne 2) { throw 'Strict compile-source observation reader did not reject graph byte mutation.' }
+Write-Output 'Strict sidecar reader exact-byte binding and unknown-version refusal PASS.'
+
 $oldHash = $node[0].projectAssets.sha256
 [IO.File]::WriteAllText($childAssets, '{"fixture":"child-mutant"}')
 $mutatedOut = Join-Path $case 'graph-mutated.json'
