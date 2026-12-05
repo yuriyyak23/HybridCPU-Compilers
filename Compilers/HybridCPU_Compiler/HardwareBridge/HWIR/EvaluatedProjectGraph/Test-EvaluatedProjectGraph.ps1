@@ -88,7 +88,7 @@ $missingSourceSidecar = Join-Path $case 'missing-source-observations-v1.json'
 if ($LASTEXITCODE -ne 0) { throw 'Missing Compile source evaluation failed.' }
 $missingSourceGraph = Get-Content -LiteralPath $missingSourceSidecar -Raw | ConvertFrom-Json
 $missingSourceNode = @($missingSourceGraph.nodes | Where-Object project -eq $childProject)
-$missingObservation = @($missingSourceNode[0].compileFileObservations | Where-Object path -eq $childSource)
+$missingObservation = @($missingSourceNode[0].compileFiles | Where-Object path -eq $childSource)
 if ($missingSourceNode.Count -ne 1 -or $missingObservation.Count -ne 1 -or
     $missingObservation[0].status -ne 'EvidenceUnavailable' -or $missingObservation[0].reason -ne 'file-missing' -or
     $null -ne $missingObservation[0].byteLength -or $null -ne $missingObservation[0].sha256) {
