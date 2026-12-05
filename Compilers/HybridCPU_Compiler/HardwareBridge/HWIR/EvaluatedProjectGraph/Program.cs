@@ -61,9 +61,10 @@ if (args.Length > 0 && args[0] == "capture-exact-evaluation-v1")
 
 // Evaluate only. No MSBuild target, restore or build is executed in the input tree.
 if (args.Length < 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]))
-    throw new ArgumentException("Expected absolute project, SDK directory, new output path, optional prior source inventory and --global-property=NAME=VALUE options.");
+    throw new ArgumentException("Expected absolute project, SDK directory, new output path, optional prior source inventory, --global-property=NAME=VALUE and --compile-source-observations-v1=<new absolute sidecar path> options.");
 string project = Path.GetFullPath(args[0]), sdk = Path.GetFullPath(args[1]), output = Path.GetFullPath(args[2]);
 string? priorInventoryPath = null;
+string? compileObservationSidecarPath = null;
 var globalOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 for (int i = 3; i < args.Length; i++)
 {
@@ -77,17 +78,67 @@ for (int i = 3; i < args.Length; i++)
         if (!globalOverrides.TryAdd(assignment[..equals], assignment[(equals + 1)..]))
             throw new ArgumentException("Duplicate global property override: " + assignment[..equals]);
     }
+    else if (args[i].StartsWith("--compile-source-observations-v1=", StringComparison.Ordinal))
+    {
+        string value = args[i]["--compile-source-observations-v1=".Length..];
+        if (!Path.IsPathFullyQualified(value) || compileObservationSidecarPath is not null)
+            throw new ArgumentException("Compile-source observation sidecar must be one new absolute path.");
+        compileObservationSidecarPath = Path.GetFullPath(value);
+    }
     else if (priorInventoryPath is null && Path.IsPathFullyQualified(args[i])) priorInventoryPath = Path.GetFullPath(args[i]);
     else throw new ArgumentException("Unrecognized evaluator argument: " + args[i]);
 }
 string modelRoot = Directory.GetParent(Path.GetDirectoryName(project)!)!.FullName;
 string compilerRoot = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "HybridCPU Compilers"));
 static bool Under(string path, string root) => path.Equals(root, StringComparison.OrdinalIgnoreCase) || path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+const long maximumObservedCompileSourceBytes = 128L * 1024 * 1024;
+static object ObserveCompileSource(string path, int order)
+{
+    // Keep compileFiles as the stable v2 path projection used by existing consumers.
+    // This additive observation records exact bytes when available without treating a
+    // missing/generated/unreadable source as an empty file or as a zero-output result.
+    if (!File.Exists(path)) return new { path, order, status = "EvidenceUnavailable", reason = "file-missing", byteLength = (long?)null, sha256 = (string?)null };
+    try
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length > maximumObservedCompileSourceBytes)
+            return new { path, order, status = "EvidenceUnavailable", reason = "source-exceeds-128MiB", byteLength = (long?)null, sha256 = (string?)null };
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[64 * 1024];
+        long length = 0;
+        int read;
+        while ((read = stream.Read(buffer, 0, buffer.Length)) != 0)
+        {
+            length += read;
+            if (length > maximumObservedCompileSourceBytes)
+                return new { path, order, status = "EvidenceUnavailable", reason = "source-exceeds-128MiB", byteLength = (long?)null, sha256 = (string?)null };
+            hash.AppendData(buffer, 0, read);
+        }
+        return new { path, order, status = "Observed", reason = (string?)null, byteLength = (long?)length, sha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() };
+    }
+    catch (IOException)
+    {
+        return new { path, order, status = "EvidenceUnavailable", reason = "source-read-failed", byteLength = (long?)null, sha256 = (string?)null };
+    }
+    catch (UnauthorizedAccessException)
+    {
+        return new { path, order, status = "EvidenceUnavailable", reason = "source-read-failed", byteLength = (long?)null, sha256 = (string?)null };
+    }
+}
 if (Under(output, modelRoot) || Under(output, compilerRoot)) throw new InvalidOperationException("Output inside an input tree is forbidden.");
 for (var parent = new DirectoryInfo(Path.GetDirectoryName(output)!); parent is not null; parent = parent.Parent)
     if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("Linked output ancestor is forbidden.");
 if (File.Exists(output) || !File.Exists(Path.Combine(sdk, "MSBuild.dll")) || !Directory.Exists(Path.Combine(sdk, "Sdks")))
     throw new InvalidOperationException("Output exists or SDK directory is invalid.");
+if (compileObservationSidecarPath is not null)
+{
+    if (File.Exists(compileObservationSidecarPath) || Directory.Exists(compileObservationSidecarPath) ||
+        Under(compileObservationSidecarPath, modelRoot) || Under(compileObservationSidecarPath, compilerRoot) ||
+        Under(compileObservationSidecarPath, sdk) || compileObservationSidecarPath.Equals(output, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Compile-source observation sidecar must be a new output outside all input trees.");
+    for (var parent = new DirectoryInfo(Path.GetDirectoryName(compileObservationSidecarPath)!); parent is not null; parent = parent.Parent)
+        if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("Linked sidecar output ancestor is forbidden.");
+}
 Environment.SetEnvironmentVariable("MSBuildSDKsPath", Path.Combine(sdk, "Sdks"));
 Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdk, "MSBuild.dll"));
 var globals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
@@ -193,6 +244,32 @@ var result = new { schema = "hardwarebridge.evaluated-project-graph/v2", disposi
     rootProjectSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(project))).ToLowerInvariant(), sdkDirectory = sdk,
     globalProperties = globals, nodes, inventoryAudit,
     scope = "MSBuild ProjectGraph evaluated nodes, items and edges; project.assets.json bytes when present. Targets, restore freshness, resolved references, complete source generators and concurrent freshness are not established." };
-using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });
+using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+{
+    JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });
+    stream.Flush(true);
+}
+if (compileObservationSidecarPath is not null)
+{
+    object[] observationNodes = nodes.Select(node => (object)new
+    {
+        id = node.id,
+        project = node.project,
+        compileFiles = node.compileFiles.Select((path, order) => ObserveCompileSource(path, order)).ToArray()
+    }).ToArray();
+    byte[] graphBytes = File.ReadAllBytes(output);
+    var sidecar = new
+    {
+        schema = "hardwarebridge.compile-source-observations/v1",
+        disposition = "unqualified-source-byte-observation",
+        graphPath = output,
+        graphByteLength = graphBytes.LongLength,
+        graphSha256 = Convert.ToHexString(SHA256.HashData(graphBytes)).ToLowerInvariant(),
+        nodes = observationNodes,
+        scope = "Opt-in per-node hashes of currently readable evaluated Compile files. This is not a Csc invocation record or generated-source zero-output observation."
+    };
+    using var sidecarStream = new FileStream(compileObservationSidecarPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    JsonSerializer.Serialize(sidecarStream, sidecar, new JsonSerializerOptions { WriteIndented = true });
+    sidecarStream.Flush(true);
+}
 Console.WriteLine($"Evaluated {nodes.Length} project graph nodes; no targets executed.");
