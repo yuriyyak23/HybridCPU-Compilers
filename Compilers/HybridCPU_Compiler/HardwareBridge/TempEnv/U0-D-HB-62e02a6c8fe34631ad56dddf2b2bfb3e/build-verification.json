@@ -1,0 +1,40 @@
+{
+  "repositoryHead": "c0c790b0e35c8f17a4c54abc553f94db71ddba06",
+  "sdk": "11.0.100",
+  "targetFramework": "net11.0",
+  "configuration": "Release",
+  "legacyFixtureProperty": "false",
+  "restoreExit": 0,
+  "buildExit": 0,
+  "warnings": 0,
+  "errors": 0,
+  "resolvedPackages": [
+    {
+      "version": "5.12.0",
+      "kind": "direct",
+      "id": "Microsoft.CodeAnalysis.Common"
+    },
+    {
+      "version": "5.9.0",
+      "kind": "transitive",
+      "id": "Microsoft.CodeAnalysis.Analyzers"
+    }
+  ],
+  "projectReferences": [
+    "CscWindowsTaskEventProjector",
+    "CscObservationV2Assembler",
+    "CscExecutionCrosswalkProducer"
+  ],
+  "coreGoldenOrLegacyReferences": false,
+  "outputDll": {
+    "byteLength": 175616,
+    "sha256": "74c1577f7b7659f10fd451908ab15697aefa81456eaa862fb3f010936677ca52",
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\U0-D-HB-62e02a6c8fe34631ad56dddf2b2bfb3e\\bin\\EvaluatedProjectGraph\\EvaluatedProjectGraph.dll"
+  },
+  "assets": {
+    "byteLength": 39306,
+    "sha256": "15746245fd1cf0a2f83f8aaeff80a6fb04b165818304ae8c10c44d5672316ced",
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\U0-D-HB-62e02a6c8fe34631ad56dddf2b2bfb3e\\obj\\EvaluatedProjectGraph\\project.assets.json"
+  },
+  "captureFixture": "C:/Users/Yuriy/Documents/ChatGPT/CircuitWeave/TempEnv/U0-D-HB-62e02a6c8fe34631ad56dddf2b2bfb3e/verification.json"
+}
