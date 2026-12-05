@@ -1,0 +1,125 @@
+{
+    "schema":  "hardwarebridge.exact-evaluation-generator-input-fixture/v1",
+    "status":  "CandidateOnly / EvidenceVerified",
+    "contractApproval":  "EvidenceUnavailable",
+    "evaluator":  {
+                      "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\EvaluatedProjectGraph.dll",
+                      "byteLength":  175616,
+                      "sha256":  "1b276c30b2bea3fde0513b5965e3ed4694fdcddf1b14f6e03cf117d7f73c66b3"
+                  },
+    "source":  {
+                   "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\ExactEvaluationV1.cs",
+                   "byteLength":  54336,
+                   "sha256":  "8a1b4e13c3e49de4ac6c3667ce8b5cbb5a90be4f542b2034cd8378583a742afd"
+               },
+    "schemaV2":  {
+                     "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\exact-evaluation-v2.schema.json",
+                     "byteLength":  10294,
+                     "sha256":  "17f4a0d4b6572b98b879a1c375e92caf3591a4fba62211ba46b79dd6e9980447"
+                 },
+    "hardwareBridgeHead":  "ba3db063654a83cbefe4a551d178cb58d1bbd70f",
+    "command":  "dotnet \"C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\EvaluatedProjectGraph.dll\" capture-exact-evaluation-v1 \"C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationGeneratorInputs-0561c0287c1a4b23983bcefafb8a8bcc\\candidate-manifest.json\" 5e4d0687fbba643cc8927ed30df75f62ede62bf5e79c5d2788c0c13bce7519cc \u003cnew-output-directory\u003e",
+    "environment":  {
+                        "os":  "Microsoft Windows NT 10.0.26300.0",
+                        "dotnetSdk":  "11.0.100",
+                        "evaluatorTargetFramework":  "net11.0"
+                    },
+    "sdkFreeFixture":  {
+                           "project":  {
+                                           "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\GeneratorInputs.csproj",
+                                           "byteLength":  674,
+                                           "sha256":  "40809497e114b873e90b02b1cd9c1898ab0dc4fe41f8884ac321161556d751c3"
+                                       },
+                           "childProject":  {
+                                                "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\Child\\Child.csproj",
+                                                "byteLength":  264,
+                                                "sha256":  "514a70e851a6a2064c5a3874ab3e8ca18d2b607551b6c26ce6851ec8b65dc7d3"
+                                            },
+                           "graphNodeCount":  2,
+                           "inputPins":  17,
+                           "sourceGeneratorExecution":  "NotRun",
+                           "targetExecution":  "NotRun"
+                       },
+    "positive":  {
+                     "status":  "Pass",
+                     "exitCode":  0,
+                     "outputAbsent":  false,
+                     "outputSha256":  "b93b50cec5dc664c4313ed39cf2dec4560d9aeb9660be91811a3f749df4d172d",
+                     "outputBytes":  18958,
+                     "typedInputCrosswalk":  [
+                                                 {
+                                                     "kind":  "analyzer",
+                                                     "itemType":  "Analyzer",
+                                                     "include":  "inputs/FixtureAnalyzer.dll",
+                                                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\FixtureAnalyzer.dll",
+                                                     "inputId":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\FixtureAnalyzer.dll",
+                                                     "byteLength":  52,
+                                                     "sha256":  "63c018f0514798adb20010dc887e47bb01c88d59a9c11d8e6778b10a8586c763"
+                                                 },
+                                                 {
+                                                     "kind":  "additional-file",
+                                                     "itemType":  "AdditionalFiles",
+                                                     "include":  "inputs/empty.rules",
+                                                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\empty.rules",
+                                                     "inputId":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\empty.rules",
+                                                     "byteLength":  0,
+                                                     "sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                                 },
+                                                 {
+                                                     "kind":  "additional-file",
+                                                     "itemType":  "AdditionalFiles",
+                                                     "include":  "inputs/rules.txt",
+                                                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\rules.txt",
+                                                     "inputId":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\rules.txt",
+                                                     "byteLength":  13,
+                                                     "sha256":  "8f5548eeaa829bf119b2301bb0051f29ccb2b8308d740e533d1375283580954b"
+                                                 },
+                                                 {
+                                                     "kind":  "analyzer-config",
+                                                     "itemType":  "AnalyzerConfigFiles",
+                                                     "include":  "inputs/.editorconfig",
+                                                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\.editorconfig",
+                                                     "inputId":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\.editorconfig",
+                                                     "byteLength":  11,
+                                                     "sha256":  "7cb60f3d0e7d3004da6fde78cda8d7bda8bd3c7d87cfded2bbf8c0d374ac892a"
+                                                 },
+                                                 {
+                                                     "kind":  "analyzer-config",
+                                                     "itemType":  "EditorConfigFiles",
+                                                     "include":  "inputs/global.editorconfig",
+                                                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\global.editorconfig",
+                                                     "inputId":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\global.editorconfig",
+                                                     "byteLength":  16,
+                                                     "sha256":  "d518e904e60ab616da856bdf1cce6f2655cbe2501b5f388a53981cf4c1731f54"
+                                                 },
+                                                 {
+                                                     "kind":  "embedded-file",
+                                                     "itemType":  "EmbeddedFiles",
+                                                     "include":  "inputs/embedded.xml",
+                                                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\embedded.xml",
+                                                     "inputId":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\embedded.xml",
+                                                     "byteLength":  11,
+                                                     "sha256":  "a0761b3a2eba4f39b7cf6dffdd47695a0531d484f2ccab84a42962b5bae2583c"
+                                                 }
+                                             ],
+                     "result":  "Candidate exact evaluation sidecar written. No target, restore, build or task was executed."
+                 },
+    "tamperedInputRefusal":  {
+                                 "status":  "ExpectedRefusalObserved",
+                                 "exitCode":  2,
+                                 "refusalCode":  "CWHB_EXACT_EVALUATION_PREFLIGHT_PIN_MISMATCH",
+                                 "outputAbsent":  true,
+                                 "result":  "REFUSED: CWHB_EXACT_EVALUATION_PREFLIGHT_PIN_MISMATCH: A manifest pin differs before evaluation: C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\rules.txt"
+                             },
+    "legacyV1Compatibility":  {
+                                  "status":  "Pass",
+                                  "exitCode":  0,
+                                  "outputAbsent":  false,
+                                  "evaluationSha256":  "d6366bdd1d121bdfdbd9200d4537dd700041e4e29bdccf756bf7552cf3aab276"
+                              },
+    "limitations":  [
+                        "Candidate evaluator records input file identities only; it does not execute generators or establish generated source bytes.",
+                        "Zero-output observation remains EvidenceUnavailable; Core must preserve CWHLS1017 until accepted generated bytes or signed zero-output evidence exist.",
+                        "Does not establish the full SDK/import closure, package assets, Update effects, production admission or fresh 8080 capture."
+                    ]
+}

@@ -1,0 +1,89 @@
+{
+  "schema": "hardwarebridge.exact-evaluation-generator-inputs-verification/v1",
+  "hardwareBridgeHead": "ba3db063654a83cbefe4a551d178cb58d1bbd70f",
+  "build": {
+    "command": "dotnet build HWIR/EvaluatedProjectGraph/EvaluatedProjectGraph.csproj -c Release --no-restore -clp:ErrorsOnly",
+    "exitCode": 0,
+    "warnings": 0,
+    "errors": 0
+  },
+  "fixture": {
+    "command": "powershell -NoProfile -ExecutionPolicy Bypass -File HWIR/EvaluatedProjectGraph/Test-ExactEvaluationGeneratorInputs.ps1",
+    "evidenceRoot": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationGeneratorInputs-ebac258161454a21a495dc5e7349ec47",
+    "receiptPath": "verification.json",
+    "receiptBytes": 10164,
+    "receiptSha256": "6664e62cc2c4dd5669decdd2e3f1b3ea25551c738f04b568b9fbec4c9131d281",
+    "result": "CandidateOnly / EvidenceVerified",
+    "graphNodeCount": 2,
+    "rootGeneratorInputCount": 5,
+    "rootGeneratedOutputsStatus": "EvidenceUnavailable",
+    "rootZeroOutputObservationStatus": "EvidenceUnavailable",
+    "childInputStatus": "NoInputsObserved",
+    "tamperedFileRefusal": "CWHB_EXACT_EVALUATION_PREFLIGHT_PIN_MISMATCH",
+    "tamperExitCode": 2,
+    "tamperOutputAbsent": true,
+    "legacyV1": "Pass"
+  },
+  "schemaValidation": {
+    "command": "wsl.exe -d Ubuntu -- python3 -c <Draft202012Validator.check_schema + validate(instance)> <schema-path> <evaluation-path>",
+    "result": "PASS for exact-evaluation-v2 and legacy exact-evaluation-v1",
+    "python": "3.14.4",
+    "jsonschema": "4.19.2",
+    "wsl": "Ubuntu 26.04"
+  },
+  "environment": {
+    "windows": "Microsoft Windows NT 10.0.26300.0",
+    "dotnetSdk": "11.0.100",
+    "targetFramework": "net11.0"
+  },
+  "artifacts": [
+    {
+      "role": "evaluator-source",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\ExactEvaluationV1.cs",
+      "bytes": 53450,
+      "sha256": "aaf1435e9b742bac0684c0f13fc012a815f5b6f84febd986ee4ca2fc10bae20e"
+    },
+    {
+      "role": "fixture-script",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\Test-ExactEvaluationGeneratorInputs.ps1",
+      "bytes": 16933,
+      "sha256": "f4edd85eee02749a89d8f29028abe2978fe1a1fc1eb253e1214de188b67f062d"
+    },
+    {
+      "role": "schema-v1",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\exact-evaluation-v1.schema.json",
+      "bytes": 8094,
+      "sha256": "c33ea1717c9aff76b5f7a8afe10051d45547e7a556aab3a72248e827f32e17af"
+    },
+    {
+      "role": "schema-v2",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\exact-evaluation-v2.schema.json",
+      "bytes": 9799,
+      "sha256": "7ce1a33ab45e00da9a5b422606b35118ccd729db8eca59c84a0fa66ccf161b8f"
+    },
+    {
+      "role": "evaluator-dll",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\EvaluatedProjectGraph.dll",
+      "bytes": 174592,
+      "sha256": "b165f66730e4e83535bb92fda606ab708dacba206059c16f5ba7c182fbd2a309"
+    },
+    {
+      "role": "evaluation-v2",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationGeneratorInputs-ebac258161454a21a495dc5e7349ec47\\positive-pack\\evaluation.json",
+      "bytes": 17864,
+      "sha256": "e72b8a834fd82bbf5d44f4b47fcfa05587e189a975f1d58c6f5e1ba1ef2835f5"
+    },
+    {
+      "role": "evaluation-v1",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationGeneratorInputs-ebac258161454a21a495dc5e7349ec47\\legacy-v1-pack\\evaluation.json",
+      "bytes": 8214,
+      "sha256": "a99c2025e7602d944dbf77b953d564e43af2fed5faa8431d04c37c0f29426bc8"
+    },
+    {
+      "role": "fixture-receipt",
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationGeneratorInputs-ebac258161454a21a495dc5e7349ec47\\verification.json",
+      "bytes": 10164,
+      "sha256": "6664e62cc2c4dd5669decdd2e3f1b3ea25551c738f04b568b9fbec4c9131d281"
+    }
+  ]
+}

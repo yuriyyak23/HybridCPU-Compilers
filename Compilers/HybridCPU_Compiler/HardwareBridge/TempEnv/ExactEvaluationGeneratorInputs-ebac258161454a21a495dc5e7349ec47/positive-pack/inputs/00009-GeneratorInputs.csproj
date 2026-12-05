@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>GeneratorInputs</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/Program.cs" />
+    <ProjectReference Include="Child/Child.csproj" />
+    <Analyzer Include="inputs/FixtureAnalyzer.dll" />
+    <AdditionalFiles Include="inputs/rules.txt" />
+    <AnalyzerConfigFiles Include="inputs/.editorconfig" />
+    <EditorConfigFiles Include="inputs/global.editorconfig" />
+    <EmbeddedFiles Include="inputs/embedded.xml" />
+  </ItemGroup>
+</Project>

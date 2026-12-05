@@ -51,6 +51,14 @@ if (args.Length > 0 && args[0] == "capture-v2")
     return;
 }
 
+// Candidate-only target-free evaluation contract. This is deliberately separate
+// from the existing graph v2 and Csc capture formats.
+if (args.Length > 0 && args[0] == "capture-exact-evaluation-v1")
+{
+    Environment.ExitCode = ExactEvaluationV1.Run(args.Skip(1).ToArray());
+    return;
+}
+
 // Evaluate only. No MSBuild target, restore or build is executed in the input tree.
 if (args.Length < 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]))
     throw new ArgumentException("Expected absolute project, SDK directory, new output path, optional prior source inventory and --global-property=NAME=VALUE options.");

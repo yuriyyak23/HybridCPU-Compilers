@@ -1,0 +1,101 @@
+{
+    "schema":  "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1",
+    "contractVersion":  "1.0.0-rc.1",
+    "owner":  "HardwareBridge",
+    "approvalStatus":  "pending-owner-review",
+    "contractPath":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\Docs\\roadmap\\capture\\HB_Exact_CSharp_HLS_Capture_V1.md",
+    "contractSha256":  "78a4e1431c454a91ee4d14280d7591e62de6b8d5227722f4dc42b92e87663229",
+    "rootProject":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\GeneratorInputs.csproj",
+    "sdkDirectory":  "C:\\Program Files\\dotnet\\sdk\\11.0.100",
+    "globalProperties":  {
+                             "Configuration":  "Release",
+                             "TargetFramework":  "net11.0"
+                         },
+    "pins":  [
+                 {
+                     "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\Docs\\roadmap\\capture\\HB_Exact_CSharp_HLS_Capture_V1.md",
+                     "byteLength":  7139,
+                     "sha256":  "78a4e1431c454a91ee4d14280d7591e62de6b8d5227722f4dc42b92e87663229"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\GeneratorInputs.csproj",
+                     "byteLength":  674,
+                     "sha256":  "40809497e114b873e90b02b1cd9c1898ab0dc4fe41f8884ac321161556d751c3"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\Child\\Child.csproj",
+                     "byteLength":  264,
+                     "sha256":  "514a70e851a6a2064c5a3874ab3e8ca18d2b607551b6c26ce6851ec8b65dc7d3"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\src\\Program.cs",
+                     "byteLength":  64,
+                     "sha256":  "da191b8ec34abbbc72645a2c627e7b34bda7b09356e2c17f743603143ecd14ff"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\Child\\Child.cs",
+                     "byteLength":  61,
+                     "sha256":  "f6ee8d9b3854ccb3427a9f7d3bb2dadcd1bf49617917ede27498770f1d812549"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\FixtureAnalyzer.dll",
+                     "byteLength":  52,
+                     "sha256":  "63c018f0514798adb20010dc887e47bb01c88d59a9c11d8e6778b10a8586c763"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\empty.rules",
+                     "byteLength":  0,
+                     "sha256":  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\rules.txt",
+                     "byteLength":  13,
+                     "sha256":  "8f5548eeaa829bf119b2301bb0051f29ccb2b8308d740e533d1375283580954b"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\.editorconfig",
+                     "byteLength":  11,
+                     "sha256":  "7cb60f3d0e7d3004da6fde78cda8d7bda8bd3c7d87cfded2bbf8c0d374ac892a"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\global.editorconfig",
+                     "byteLength":  16,
+                     "sha256":  "d518e904e60ab616da856bdf1cce6f2655cbe2501b5f388a53981cf4c1731f54"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-b76fb3822d1a4ef1a32035cc8838dab2\\inputs\\embedded.xml",
+                     "byteLength":  11,
+                     "sha256":  "a0761b3a2eba4f39b7cf6dffdd47695a0531d484f2ccab84a42962b5bae2583c"
+                 },
+                 {
+                     "path":  "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.dll",
+                     "byteLength":  6485840,
+                     "sha256":  "3718f3e1e9d7ab120ffd5c83ad805391f76fed60833fc75cfa2d41f110dd9438"
+                 },
+                 {
+                     "path":  "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.Framework.dll",
+                     "byteLength":  2504528,
+                     "sha256":  "253054c72bd28f72b2ee2a8d004f559126759d1866c1a8f394c5c9d81b6f8d38"
+                 },
+                 {
+                     "path":  "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.Utilities.Core.dll",
+                     "byteLength":  505640,
+                     "sha256":  "546c5c45b0916489737d4100fe4d7bbc13bc273edae209a170d88522d2be588b"
+                 },
+                 {
+                     "path":  "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.NET.StringTools.dll",
+                     "byteLength":  67368,
+                     "sha256":  "26a3e17805cff49938778d07675e8c3e32dd69573dd9a071781d967f3daf25c1"
+                 },
+                 {
+                     "path":  "C:\\Program Files\\dotnet\\sdk\\11.0.100\\NuGet.Frameworks.dll",
+                     "byteLength":  313128,
+                     "sha256":  "0ca597514a28264411cadebd7b279e4a1e549e03231f0e3eef3a186182c16e06"
+                 },
+                 {
+                     "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\Microsoft.Build.dll",
+                     "byteLength":  6485840,
+                     "sha256":  "3718f3e1e9d7ab120ffd5c83ad805391f76fed60833fc75cfa2d41f110dd9438"
+                 }
+             ]
+}

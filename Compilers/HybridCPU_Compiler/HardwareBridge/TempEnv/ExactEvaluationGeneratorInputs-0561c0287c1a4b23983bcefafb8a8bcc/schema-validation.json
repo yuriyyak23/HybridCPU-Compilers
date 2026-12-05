@@ -1,0 +1,25 @@
+{
+  "schema": "hardwarebridge.exact-evaluation-v2-schema-validation/v1",
+  "status": "Pass",
+  "validator": "python-jsonschema 4.19.2; Draft 2020-12",
+  "command": "python3 validate-v2-schema.py (executed in WSL Ubuntu)",
+  "schemaPath": "/mnt/c/Users/Yuriy/Desktop/HybridCPU Compilers/Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/exact-evaluation-v2.schema.json",
+  "schemaBytes": 10294,
+  "schemaSha256": "17f4a0d4b6572b98b879a1c375e92caf3591a4fba62211ba46b79dd6e9980447",
+  "positiveSidecarPath": "/mnt/c/Users/Yuriy/Desktop/HybridCPU Compilers/Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/ExactEvaluationGeneratorInputs-0561c0287c1a4b23983bcefafb8a8bcc/positive-pack/evaluation.json",
+  "positiveSidecarBytes": 18958,
+  "positiveSidecarSha256": "b93b50cec5dc664c4313ed39cf2dec4560d9aeb9660be91811a3f749df4d172d",
+  "positiveEmptyAdditionalFile": {
+    "itemType": "AdditionalFiles",
+    "byteLength": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "refusals": {
+    "zeroByteAnalyzerErrors": 1,
+    "zeroByteCompileSourceErrors": 1
+  },
+  "environment": {
+    "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.43",
+    "python": "3.14.4"
+  }
+}

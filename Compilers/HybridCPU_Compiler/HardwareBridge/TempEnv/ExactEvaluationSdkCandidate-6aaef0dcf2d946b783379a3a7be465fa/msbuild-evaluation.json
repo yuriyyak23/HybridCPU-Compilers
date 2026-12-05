@@ -1,0 +1,71 @@
+{
+  "Properties": {
+    "MSBuildAllProjects": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkCandidate-6aaef0dcf2d946b783379a3a7be465fa\\project\\SdkRoot.csproj",
+    "ProjectAssetsFile": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkCandidate-6aaef0dcf2d946b783379a3a7be465fa\\project\\project.assets.json",
+    "TargetFramework": "net11.0",
+    "Configuration": "Release",
+    "DefineConstants": "TRACE;RELEASE"
+  },
+  "Items": {
+    "Compile": [
+      {
+        "Identity": "Source.cs",
+        "FullPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkCandidate-6aaef0dcf2d946b783379a3a7be465fa\\project\\Source.cs",
+        "RootDir": "C:\\",
+        "Filename": "Source",
+        "Extension": ".cs",
+        "RelativeDir": "",
+        "Directory": "Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkCandidate-6aaef0dcf2d946b783379a3a7be465fa\\project\\",
+        "RecursiveDir": "",
+        "ModifiedTime": "",
+        "CreatedTime": "",
+        "AccessedTime": "",
+        "DefiningProjectFullPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkCandidate-6aaef0dcf2d946b783379a3a7be465fa\\project\\SdkRoot.csproj",
+        "DefiningProjectDirectory": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkCandidate-6aaef0dcf2d946b783379a3a7be465fa\\project\\",
+        "DefiningProjectName": "SdkRoot",
+        "DefiningProjectExtension": ".csproj"
+      }
+    ],
+    "Reference": [],
+    "Analyzer": [
+      {
+        "Identity": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\..\\analyzers\\Microsoft.CodeAnalysis.CSharp.NetAnalyzers.dll",
+        "IsImplicitlyDefined": "true",
+        "FullPath": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\analyzers\\Microsoft.CodeAnalysis.CSharp.NetAnalyzers.dll",
+        "RootDir": "C:\\",
+        "Filename": "Microsoft.CodeAnalysis.CSharp.NetAnalyzers",
+        "Extension": ".dll",
+        "RelativeDir": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\..\\analyzers\\",
+        "Directory": "Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\analyzers\\",
+        "RecursiveDir": "",
+        "ModifiedTime": "2026-10-30 05:07:10.0000000",
+        "CreatedTime": "2026-10-30 05:07:10.0000000",
+        "AccessedTime": "2026-12-05 07:42:10.4440199",
+        "DefiningProjectFullPath": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\Microsoft.NET.Sdk.Analyzers.targets",
+        "DefiningProjectDirectory": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\",
+        "DefiningProjectName": "Microsoft.NET.Sdk.Analyzers",
+        "DefiningProjectExtension": ".targets"
+      },
+      {
+        "Identity": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\..\\analyzers\\Microsoft.CodeAnalysis.NetAnalyzers.dll",
+        "IsImplicitlyDefined": "true",
+        "FullPath": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\analyzers\\Microsoft.CodeAnalysis.NetAnalyzers.dll",
+        "RootDir": "C:\\",
+        "Filename": "Microsoft.CodeAnalysis.NetAnalyzers",
+        "Extension": ".dll",
+        "RelativeDir": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\..\\analyzers\\",
+        "Directory": "Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\analyzers\\",
+        "RecursiveDir": "",
+        "ModifiedTime": "2026-10-30 05:08:08.0000000",
+        "CreatedTime": "2026-10-30 05:08:08.0000000",
+        "AccessedTime": "2026-12-05 07:42:10.5074406",
+        "DefiningProjectFullPath": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\Microsoft.NET.Sdk.Analyzers.targets",
+        "DefiningProjectDirectory": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\targets\\",
+        "DefiningProjectName": "Microsoft.NET.Sdk.Analyzers",
+        "DefiningProjectExtension": ".targets"
+      }
+    ],
+    "PackageReference": [],
+    "ProjectReference": []
+  }
+}

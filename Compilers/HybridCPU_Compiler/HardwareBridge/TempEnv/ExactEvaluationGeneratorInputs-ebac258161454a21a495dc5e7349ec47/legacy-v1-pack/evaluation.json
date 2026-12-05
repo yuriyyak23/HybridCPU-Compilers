@@ -1,0 +1,182 @@
+{
+  "schemaVersion": "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v1",
+  "contract": {
+    "version": "1.0.0-rc.1",
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\Docs\\roadmap\\capture\\HB_Exact_CSharp_HLS_Capture_V1.md",
+    "sha256": "78a4e1431c454a91ee4d14280d7591e62de6b8d5227722f4dc42b92e87663229",
+    "owner": "HardwareBridge",
+    "approvalStatus": "pending-owner-review",
+    "manifestPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationGeneratorInputs-ebac258161454a21a495dc5e7349ec47\\legacy-v1-manifest.json",
+    "manifestSha256": "609cb5bd4e10da9bf9e81e89f3d76697b573d41b476e68fd01f9d1a416d3cf62"
+  },
+  "evaluator": {
+    "sdkDirectory": "C:\\Program Files\\dotnet\\sdk\\11.0.100",
+    "sdkVersion": "11.0.100",
+    "sdkFiles": [
+      {
+        "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.dll",
+        "sha256": "3718f3e1e9d7ab120ffd5c83ad805391f76fed60833fc75cfa2d41f110dd9438",
+        "byteLength": 6485840
+      },
+      {
+        "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.Framework.dll",
+        "sha256": "253054c72bd28f72b2ee2a8d004f559126759d1866c1a8f394c5c9d81b6f8d38",
+        "byteLength": 2504528
+      },
+      {
+        "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.Utilities.Core.dll",
+        "sha256": "546c5c45b0916489737d4100fe4d7bbc13bc273edae209a170d88522d2be588b",
+        "byteLength": 505640
+      },
+      {
+        "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.NET.StringTools.dll",
+        "sha256": "26a3e17805cff49938778d07675e8c3e32dd69573dd9a071781d967f3daf25c1",
+        "byteLength": 67368
+      },
+      {
+        "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\NuGet.Frameworks.dll",
+        "sha256": "0ca597514a28264411cadebd7b279e4a1e549e03231f0e3eef3a186182c16e06",
+        "byteLength": 313128
+      }
+    ],
+    "loadedMicrosoftBuild": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\Microsoft.Build.dll",
+      "sha256": "3718f3e1e9d7ab120ffd5c83ad805391f76fed60833fc75cfa2d41f110dd9438",
+      "matchesPinnedSdkBytes": true
+    },
+    "globalProperties": {
+      "Configuration": "Release",
+      "TargetFramework": "net11.0"
+    }
+  },
+  "inputs": [
+    {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\Docs\\roadmap\\capture\\HB_Exact_CSharp_HLS_Capture_V1.md",
+      "logicalPath": "HB_Exact_CSharp_HLS_Capture_V1.md",
+      "kind": "normative-contract",
+      "order": 0,
+      "byteLength": 7139,
+      "sha256": "78a4e1431c454a91ee4d14280d7591e62de6b8d5227722f4dc42b92e87663229",
+      "artifactPath": "inputs/00000-HB_Exact_CSharp_HLS_Capture_V1.md"
+    },
+    {
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.dll",
+      "logicalPath": "Microsoft.Build.dll",
+      "kind": "evaluator-sdk",
+      "order": 1,
+      "byteLength": 6485840,
+      "sha256": "3718f3e1e9d7ab120ffd5c83ad805391f76fed60833fc75cfa2d41f110dd9438",
+      "artifactPath": "inputs/00001-Microsoft.Build.dll"
+    },
+    {
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.Framework.dll",
+      "logicalPath": "Microsoft.Build.Framework.dll",
+      "kind": "evaluator-sdk",
+      "order": 2,
+      "byteLength": 2504528,
+      "sha256": "253054c72bd28f72b2ee2a8d004f559126759d1866c1a8f394c5c9d81b6f8d38",
+      "artifactPath": "inputs/00002-Microsoft.Build.Framework.dll"
+    },
+    {
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.Build.Utilities.Core.dll",
+      "logicalPath": "Microsoft.Build.Utilities.Core.dll",
+      "kind": "evaluator-sdk",
+      "order": 3,
+      "byteLength": 505640,
+      "sha256": "546c5c45b0916489737d4100fe4d7bbc13bc273edae209a170d88522d2be588b",
+      "artifactPath": "inputs/00003-Microsoft.Build.Utilities.Core.dll"
+    },
+    {
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\Microsoft.NET.StringTools.dll",
+      "logicalPath": "Microsoft.NET.StringTools.dll",
+      "kind": "evaluator-sdk",
+      "order": 4,
+      "byteLength": 67368,
+      "sha256": "26a3e17805cff49938778d07675e8c3e32dd69573dd9a071781d967f3daf25c1",
+      "artifactPath": "inputs/00004-Microsoft.NET.StringTools.dll"
+    },
+    {
+      "path": "C:\\Program Files\\dotnet\\sdk\\11.0.100\\NuGet.Frameworks.dll",
+      "logicalPath": "NuGet.Frameworks.dll",
+      "kind": "evaluator-sdk",
+      "order": 5,
+      "byteLength": 313128,
+      "sha256": "0ca597514a28264411cadebd7b279e4a1e549e03231f0e3eef3a186182c16e06",
+      "artifactPath": "inputs/00005-NuGet.Frameworks.dll"
+    },
+    {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\Microsoft.Build.dll",
+      "logicalPath": "Microsoft.Build.dll",
+      "kind": "evaluator-loaded-msbuild",
+      "order": 6,
+      "byteLength": 6485840,
+      "sha256": "3718f3e1e9d7ab120ffd5c83ad805391f76fed60833fc75cfa2d41f110dd9438",
+      "artifactPath": "inputs/00006-Microsoft.Build.dll"
+    },
+    {
+      "path": "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-c67d482782684f779a44793fb8c7e583\\LegacyV1.csproj",
+      "logicalPath": "LegacyV1.csproj",
+      "kind": "project",
+      "order": 7,
+      "byteLength": 273,
+      "sha256": "ad9b88812877f2f18533ee8980fedc0288ce51617338ff5ab5a4a90e1bceb418",
+      "artifactPath": "inputs/00007-LegacyV1.csproj"
+    },
+    {
+      "path": "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-c67d482782684f779a44793fb8c7e583\\src\\Program.cs",
+      "logicalPath": "Program.cs",
+      "kind": "compile-source",
+      "order": 8,
+      "byteLength": 64,
+      "sha256": "da191b8ec34abbbc72645a2c627e7b34bda7b09356e2c17f743603143ecd14ff",
+      "artifactPath": "inputs/00008-Program.cs"
+    }
+  ],
+  "graph": {
+    "rootNodeId": "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-c67d482782684f779a44793fb8c7e583\\LegacyV1.csproj|Configuration=Release;IsGraphBuild=true;TargetFramework=net11.0",
+    "nodes": [
+      {
+        "id": "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-c67d482782684f779a44793fb8c7e583\\LegacyV1.csproj|Configuration=Release;IsGraphBuild=true;TargetFramework=net11.0",
+        "projectInputId": "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-c67d482782684f779a44793fb8c7e583\\LegacyV1.csproj",
+        "globalProperties": {
+          "Configuration": "Release",
+          "TargetFramework": "net11.0",
+          "IsGraphBuild": "true"
+        },
+        "targetFramework": "net11.0",
+        "configuration": "Release",
+        "defineConstants": "",
+        "compileItemsMode": "evaluated-explicit-items",
+        "compileItems": [
+          {
+            "path": "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationGeneratorInputs-c67d482782684f779a44793fb8c7e583\\src\\Program.cs",
+            "sha256": "da191b8ec34abbbc72645a2c627e7b34bda7b09356e2c17f743603143ecd14ff",
+            "byteLength": 64,
+            "order": 0
+          }
+        ],
+        "references": [],
+        "generatorLineage": [],
+        "packageIdentities": [],
+        "assetsInputId": null,
+        "projectReferences": [],
+        "orderedImports": [],
+        "updateProvenance": []
+      }
+    ],
+    "edges": []
+  },
+  "disposition": "CandidateOnly",
+  "unknownDependencies": [],
+  "limits": {
+    "arbitraryTargetsExecuted": false,
+    "arbitraryTasksExecuted": false,
+    "evaluationOnly": true,
+    "sdkClosureComplete": false,
+    "packageAssetsEvidence": "EvidenceUnavailable",
+    "updateEvidence": "EvidenceUnavailable",
+    "projectGraphMode": "unconditional-literal-projectreferences",
+    "packageAssetsSupported": false,
+    "updateProbeSupported": false
+  }
+}

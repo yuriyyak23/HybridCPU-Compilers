@@ -1,0 +1,207 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:hardwarebridge:schema:csharp-hls-exact-evaluation-v2",
+  "title": "HardwareBridge C# HLS exact evaluation candidate v2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "contract", "evaluator", "inputs", "graph", "disposition", "unknownDependencies", "limits"],
+  "properties": {
+    "schemaVersion": {"const": "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v2"},
+    "contract": {"$ref": "#/$defs/contract"},
+    "evaluator": {"$ref": "#/$defs/evaluator"},
+    "inputs": {"type": "array", "maxItems": 20000, "items": {"$ref": "#/$defs/input"}},
+    "graph": {"$ref": "#/$defs/graph"},
+    "disposition": {"const": "CandidateOnly"},
+    "unknownDependencies": {"type": "array", "items": {"type": "string"}},
+    "limits": {"$ref": "#/$defs/limits"}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "path": {"type": "string", "minLength": 1},
+    "stringMap": {"type": "object", "additionalProperties": {"type": "string"}},
+    "contract": {
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "path", "sha256", "owner", "approvalStatus", "manifestPath", "manifestSha256"],
+      "properties": {
+        "version": {"const": "1.0.0-rc.1"},
+        "path": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "owner": {"const": "HardwareBridge"},
+        "approvalStatus": {"const": "pending-owner-review"},
+        "manifestPath": {"$ref": "#/$defs/path"},
+        "manifestSha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "evaluator": {
+      "type": "object", "additionalProperties": false,
+      "required": ["sdkDirectory", "sdkVersion", "sdkFiles", "loadedMicrosoftBuild", "globalProperties"],
+      "properties": {
+        "sdkDirectory": {"$ref": "#/$defs/path"},
+        "sdkVersion": {"type": "string", "minLength": 1},
+        "sdkFiles": {"type": "array", "items": {"$ref": "#/$defs/sdkFile"}},
+        "loadedMicrosoftBuild": {"$ref": "#/$defs/loadedAssembly"},
+        "globalProperties": {"$ref": "#/$defs/stringMap"}
+      }
+    },
+    "sdkFile": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "sha256", "byteLength"],
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "byteLength": {"type": "integer", "minimum": 1}
+      }
+    },
+    "loadedAssembly": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "sha256", "matchesPinnedSdkBytes"],
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "matchesPinnedSdkBytes": {"const": true}
+      }
+    },
+    "input": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "logicalPath", "kind", "order", "byteLength", "sha256", "artifactPath"],
+      "properties": {
+        "path": {"$ref": "#/$defs/path"},
+        "logicalPath": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["normative-contract", "evaluator-sdk", "evaluator-loaded-msbuild", "project", "msbuild-import", "compile-source", "metadata-reference", "analyzer", "project-assets", "generator-input"]},
+        "order": {"type": "integer", "minimum": 0},
+        "byteLength": {"type": "integer", "minimum": 0},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "artifactPath": {"type": "string", "pattern": "^(?!/)(?![A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$)).+"}
+      },
+      "allOf": [{
+        "if": {"properties": {"kind": {"const": "generator-input"}}, "required": ["kind"]},
+        "then": {"properties": {"byteLength": {"minimum": 0}}},
+        "else": {"properties": {"byteLength": {"minimum": 1}}}
+      }]
+    },
+    "graph": {
+      "type": "object", "additionalProperties": false,
+      "required": ["rootNodeId", "nodes", "edges"],
+      "properties": {
+        "rootNodeId": {"type": "string", "minLength": 1},
+        "nodes": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"$ref": "#/$defs/node"}},
+        "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
+      }
+    },
+    "generatorLineage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema", "inputStatus", "inputs", "generatedOutputs", "zeroOutputObservation"],
+      "properties": {
+        "schema": {"const": "hardwarebridge.csharp-hls-generator-lineage/v1"},
+        "inputStatus": {"enum": ["NoInputsObserved", "Pinned"]},
+        "inputs": {"type": "array", "items": {"$ref": "#/$defs/generatorInput"}},
+        "generatedOutputs": {"$ref": "#/$defs/generatorOutputEvidence"},
+        "zeroOutputObservation": {"$ref": "#/$defs/generatorOutputEvidence"}
+      }
+    },
+    "generatorInput": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "itemType", "include", "path", "inputId", "sha256", "byteLength", "order", "evaluatedMetadata"],
+      "properties": {
+        "kind": {"enum": ["analyzer", "additional-file", "analyzer-config", "embedded-file"]},
+        "itemType": {"enum": ["Analyzer", "AdditionalFiles", "AnalyzerConfigFiles", "EditorConfigFiles", "EmbeddedFiles"]},
+        "include": {"type": "string", "minLength": 1},
+        "path": {"$ref": "#/$defs/path"},
+        "inputId": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/sha256"},
+        "byteLength": {"type": "integer", "minimum": 0},
+        "order": {"type": "integer", "minimum": 0},
+        "evaluatedMetadata": {"$ref": "#/$defs/stringMap"}
+      },
+      "allOf": [{
+        "if": {"properties": {"itemType": {"const": "Analyzer"}}, "required": ["itemType"]},
+        "then": {"properties": {"byteLength": {"minimum": 1}}},
+        "else": {"properties": {"byteLength": {"minimum": 0}}}
+      }]
+    },
+    "generatorOutputEvidence": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": {"enum": ["EvidenceUnavailable", "NotApplicable"]},
+        "reason": {"type": "string", "minLength": 1}
+      }
+    },    "node": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "projectInputId", "globalProperties", "targetFramework", "configuration", "defineConstants", "compileItemsMode", "compileItems", "references", "generatorLineage", "packageIdentities", "assetsInputId", "projectReferences", "orderedImports", "updateProvenance"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "projectInputId": {"$ref": "#/$defs/path"},
+        "globalProperties": {"$ref": "#/$defs/stringMap"},
+        "targetFramework": {"type": "string"},
+        "configuration": {"type": "string"},
+        "defineConstants": {"type": "string"},
+        "compileItemsMode": {"const": "evaluated-explicit-items"},
+        "compileItems": {"type": "array", "items": {"$ref": "#/$defs/compileItem"}},
+        "references": {"type": "array", "items": {"$ref": "#/$defs/reference"}},
+        "generatorLineage": {"$ref": "#/$defs/generatorLineage"},
+        "packageIdentities": {"type": "array", "items": {"type": "object"}},
+        "assetsInputId": {"oneOf": [{"$ref": "#/$defs/path"}, {"type": "null"}]},
+        "projectReferences": {"type": "array", "items": {"$ref": "#/$defs/projectReference"}},
+        "orderedImports": {"type": "array", "items": {"$ref": "#/$defs/import"}},
+        "updateProvenance": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "compileItem": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "sha256", "byteLength", "order"],
+      "properties": {
+        "path": {"$ref": "#/$defs/path"}, "sha256": {"$ref": "#/$defs/sha256"},
+        "byteLength": {"type": "integer", "minimum": 1}, "order": {"type": "integer", "minimum": 0}
+      }
+    },
+    "reference": {
+      "type": "object", "additionalProperties": false,
+      "required": ["identity", "path", "inputId", "sha256", "byteLength"],
+      "properties": {
+        "identity": {"type": "string"}, "path": {"$ref": "#/$defs/path"}, "inputId": {"$ref": "#/$defs/path"},
+        "sha256": {"$ref": "#/$defs/sha256"}, "byteLength": {"type": "integer", "minimum": 1}
+      }
+    },
+    "projectReference": {
+      "type": "object", "additionalProperties": false,
+      "required": ["include", "path", "order", "evaluatedMetadata"],
+      "properties": {
+        "include": {"type": "string"}, "path": {"$ref": "#/$defs/path"},
+        "order": {"type": "integer", "minimum": 0}, "evaluatedMetadata": {"$ref": "#/$defs/stringMap"}
+      }
+    },
+    "import": {
+      "type": "object", "additionalProperties": false,
+      "required": ["order", "path", "owner", "condition"],
+      "properties": {
+        "order": {"type": "integer", "minimum": 0}, "path": {"$ref": "#/$defs/path"},
+        "owner": {"$ref": "#/$defs/path"}, "condition": {"type": "string"}
+      }
+    },
+    "edge": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "fromNodeId", "toNodeId", "include", "order", "evaluatedMetadata"],
+      "properties": {
+        "kind": {"const": "ProjectReference"}, "fromNodeId": {"type": "string"}, "toNodeId": {"type": "string"},
+        "include": {"type": "string"}, "order": {"type": "integer", "minimum": 0},
+        "evaluatedMetadata": {"$ref": "#/$defs/stringMap"}
+      }
+    },
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "required": ["arbitraryTargetsExecuted", "arbitraryTasksExecuted", "evaluationOnly", "sdkClosureComplete", "packageAssetsEvidence", "updateEvidence", "projectGraphMode", "packageAssetsSupported", "updateProbeSupported"],
+      "properties": {
+        "arbitraryTargetsExecuted": {"const": false},
+        "arbitraryTasksExecuted": {"const": false},
+        "evaluationOnly": {"const": true},
+        "sdkClosureComplete": {"const": false},
+        "packageAssetsEvidence": {"const": "EvidenceUnavailable"},
+        "updateEvidence": {"const": "EvidenceUnavailable"},
+        "projectGraphMode": {"const": "unconditional-literal-projectreferences"},
+        "packageAssetsSupported": {"const": false},
+        "updateProbeSupported": {"const": false}
+      }
+    }
+  }
+}

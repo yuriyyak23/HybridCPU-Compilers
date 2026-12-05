@@ -1,0 +1,800 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.Build.Construction;
+using Microsoft.Build.Evaluation;
+using Microsoft.Build.Execution;
+using Microsoft.Build.Graph;
+
+internal static class ExactEvaluationV1
+{
+    private const string ContractSchema = "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1";
+    private const string OutputSchema = "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v1";
+    private const string OutputSchemaWithGeneratorInputs = "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v2";
+    private const string GeneratorLineageSchema = "hardwarebridge.csharp-hls-generator-lineage/v1";
+    private const long MaximumManifestBytes = 2 * 1024 * 1024;
+    private const long MaximumInputBytes = 128L * 1024 * 1024;
+    private const int MaximumInputs = 20_000;
+    private const string RefusalPrefix = "CWHB_EXACT_EVALUATION_";
+    private const string ApprovedSdkRoslynHostTargets = "SdkRoslynHost.targets";
+    private const string ApprovedSdkRoslynHostTargetsSha256 = "dfcb7a2a9d2411eb5c8091133c1e2fd555a1e6c880ea0650332afef500b2e8b2";
+    private const string ApprovedSdkRoslynHostTargetName = "BindCompanionSdkRoslynHost";
+    private const string ApprovedSdkRoslynHostTargetCondition = "'$(UseSdkRoslynForCompanion)' == 'true'";
+
+    private sealed record Pin(string Path, long ByteLength, string Sha256);
+    private sealed record Input(string Path, string LogicalPath, string Kind, int Order,
+        long ByteLength, string Sha256, string ArtifactPath);
+    private sealed record GeneratorInputIdentity(string Kind, string ItemType, string Include, string Path,
+        int Order, IReadOnlyDictionary<string, string> EvaluatedMetadata);
+
+    public static int Run(string[] args)
+    {
+        string? stagingRoot = null;
+        try
+        {
+            if (args.Length != 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[2]))
+                throw Refuse("USAGE", "Expected absolute manifest.json, expected manifest SHA-256 and new evidence-pack directory.");
+
+            string manifestPath = Path.GetFullPath(args[0]);
+            string expectedManifestSha256 = args[1];
+            if (expectedManifestSha256.Length != 64 || expectedManifestSha256.Any(character => !char.IsAsciiHexDigit(character)) || expectedManifestSha256.Any(char.IsUpper))
+                throw Refuse("MANIFEST_SHA_FORMAT", "Expected lowercase SHA-256 for the exact manifest bytes.");
+            string outputRoot = Path.GetFullPath(args[2]);
+            if (Directory.Exists(outputRoot) || File.Exists(outputRoot))
+                throw Refuse("OUTPUT_EXISTS", "Evidence-pack destination must be new.");
+            string outputParent = Path.GetDirectoryName(outputRoot)!;
+            if (!Directory.Exists(outputParent)) throw Refuse("OUTPUT_PARENT_MISSING", "Evidence-pack parent directory must already exist.");
+            for (var directory = new DirectoryInfo(outputParent); directory is not null; directory = directory.Parent)
+                if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw Refuse("OUTPUT_LINKED_ANCESTOR", "Evidence-pack output has a linked ancestor.");
+
+            byte[] manifestBytes = ReadBounded(manifestPath, MaximumManifestBytes);
+            string manifestSha256 = Hash(manifestBytes);
+            if (!manifestSha256.Equals(expectedManifestSha256, StringComparison.Ordinal))
+                throw Refuse("MANIFEST_SHA_MISMATCH", "Manifest bytes do not match the caller-supplied independent SHA-256.");
+            using JsonDocument manifestDocument = JsonDocument.Parse(manifestBytes,
+                new JsonDocumentOptions { MaxDepth = 32, CommentHandling = JsonCommentHandling.Disallow });
+            JsonElement manifest = manifestDocument.RootElement;
+            RejectDuplicateProperties(manifest);
+            RequireExactProperties(manifest, "schema", "contractVersion", "owner", "approvalStatus", "contractPath",
+                "contractSha256", "rootProject", "sdkDirectory", "globalProperties", "pins");
+            RequireString(manifest, "schema", ContractSchema);
+            RequireString(manifest, "contractVersion", "1.0.0-rc.1");
+            RequireString(manifest, "owner", "HardwareBridge");
+            RequireString(manifest, "approvalStatus", "pending-owner-review");
+
+            string normativeContractPath = FullPath(RequiredString(manifest, "contractPath"));
+            string normativeContractSha256 = RequiredSha(manifest, "contractSha256");
+            byte[] normativeContractBytes = ReadBounded(normativeContractPath, MaximumManifestBytes);
+            if (!Hash(normativeContractBytes).Equals(normativeContractSha256, StringComparison.Ordinal))
+                throw Refuse("CONTRACT_SHA_MISMATCH", "Normative contract bytes do not match contractSha256.");
+
+            string rootProject = FullPath(RequiredString(manifest, "rootProject"));
+            string sdkDirectory = FullPath(RequiredString(manifest, "sdkDirectory"));
+            if (IsUnder(outputRoot, Path.GetDirectoryName(rootProject)!) || IsUnder(outputRoot, sdkDirectory))
+                throw Refuse("OUTPUT_INPUT_TREE", "Evidence-pack output cannot be inside the project or SDK input tree.");
+            string msbuildPath = Path.Combine(sdkDirectory, "Microsoft.Build.dll");
+            if (!File.Exists(msbuildPath)) throw Refuse("SDK_MISSING", "Pinned SDK is missing Microsoft.Build.dll.");
+            string sdkVersion = Path.GetFileName(sdkDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+
+            var globalProperties = ReadStringMap(manifest.GetProperty("globalProperties"));
+            if (globalProperties.Keys.Any(key => key is not ("Configuration" or "TargetFramework" or "DefineConstants" or "LangVersion" or "Nullable" or "UseSdkRoslynForCompanion")))
+                throw Refuse("GLOBAL_PROPERTY_UNSUPPORTED", "Candidate fixture profile has an unknown global property.");
+            if (globalProperties.TryGetValue("UseSdkRoslynForCompanion", out string? useSdkRoslynGlobal) &&
+                !useSdkRoslynGlobal.Equals("false", StringComparison.OrdinalIgnoreCase))
+                throw Refuse("SDK_ROSLYN_IMPORT_ACTIVE", "The pinned SdkRoslynHost.targets import requires UseSdkRoslynForCompanion=false.");
+            if (!globalProperties.ContainsKey("Configuration"))
+                throw Refuse("CONFIGURATION_MISSING", "Configuration must be explicit in globalProperties.");
+            if (globalProperties.Keys.Any(IsForbiddenGlobalProperty))
+                throw Refuse("GLOBAL_PROPERTY_FORBIDDEN", "Manifest attempts to override an MSBuild bootstrap property.");
+
+            List<Pin> pins = ReadPins(manifest.GetProperty("pins"));
+            if (!pins.Any(pin => SamePath(pin.Path, normativeContractPath)))
+                throw Refuse("CONTRACT_PIN_MISSING", "Normative contract must appear in the exact pin set.");
+
+            string sdkRoot = Path.GetFullPath(sdkDirectory);
+            string pinnedMsbuildPath = Path.Combine(sdkRoot, "Microsoft.Build.dll");
+            string loadedMsbuildPath = FullPath(typeof(Project).Assembly.Location);
+            var sdkFiles = new[]
+            {
+                "Microsoft.Build.dll", "Microsoft.Build.Framework.dll", "Microsoft.Build.Utilities.Core.dll",
+                "Microsoft.NET.StringTools.dll", "NuGet.Frameworks.dll"
+            }.Select(name => Path.Combine(sdkRoot, name)).ToArray();
+            if (sdkFiles.Any(path => !File.Exists(path)))
+                throw Refuse("SDK_CLOSURE_MISSING", "A required evaluator SDK assembly is missing.");
+            byte[] loadedMsbuildBytes = ReadBounded(loadedMsbuildPath, MaximumInputBytes);
+            byte[] pinnedMsbuildBytes = ReadBounded(pinnedMsbuildPath, MaximumInputBytes);
+            if (!Hash(loadedMsbuildBytes).Equals(Hash(pinnedMsbuildBytes), StringComparison.Ordinal))
+                throw Refuse("MSBUILD_BINARY_MISMATCH", "Loaded Microsoft.Build.dll bytes differ from the selected SDK binary.");
+
+            var expectedPins = pins.ToDictionary(pin => pin.Path, StringComparer.OrdinalIgnoreCase);
+            if (expectedPins.Count != pins.Count) throw Refuse("PIN_DUPLICATE", "Input pins contain duplicate paths.");
+            foreach (Pin pin in pins)
+            {
+                byte[] pinnedBytes = ReadBounded(pin.Path, MaximumInputBytes, allowEmpty: pin.ByteLength == 0);
+                if (pin.ByteLength != pinnedBytes.LongLength || !pin.Sha256.Equals(Hash(pinnedBytes), StringComparison.Ordinal))
+                    throw Refuse("PREFLIGHT_PIN_MISMATCH", "A manifest pin differs before evaluation: " + pin.Path);
+            }
+            if (!expectedPins.ContainsKey(rootProject))
+                throw Refuse("PREFLIGHT_CLOSURE_MISSING", "Root project must be pinned before project evaluation: " + rootProject);
+            string? missingSdkFile = sdkFiles.FirstOrDefault(path => !expectedPins.ContainsKey(path));
+            if (missingSdkFile is not null)
+                throw Refuse("PREFLIGHT_CLOSURE_MISSING", "Evaluator SDK assembly must be pinned before project evaluation: " + missingSdkFile);
+            if (!SamePath(loadedMsbuildPath, pinnedMsbuildPath) && !expectedPins.ContainsKey(loadedMsbuildPath))
+                throw Refuse("PREFLIGHT_CLOSURE_MISSING", "Loaded Microsoft.Build.dll must be pinned before project evaluation: " + loadedMsbuildPath);
+
+            using var preflightCollection = new ProjectCollection();
+            var preflightedProjects = new Dictionary<string, ProjectRootElement>(StringComparer.OrdinalIgnoreCase);
+            var preflightImports = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+            string? PreflightApprovedImport(ProjectRootElement projectRoot, string projectPath)
+            {
+                if (projectRoot.Imports.Count == 0) return null;
+                if (projectRoot.Imports.Count != 1)
+                    throw Refuse("UNREVIEWED_IMPORT", "Only the exact pinned SdkRoslynHost.targets import is supported.");
+                ProjectImportElement import = projectRoot.Imports.Single();
+                if (import.Project != ApprovedSdkRoslynHostTargets || !string.IsNullOrEmpty(import.Condition) ||
+                    !string.IsNullOrEmpty(import.Sdk) || !string.IsNullOrEmpty(import.Version))
+                    throw Refuse("UNREVIEWED_IMPORT", "Only an unconditional literal SdkRoslynHost.targets import is supported.");
+                if (!globalProperties.TryGetValue("UseSdkRoslynForCompanion", out string? useSdkRoslyn) ||
+                    !useSdkRoslyn.Equals("false", StringComparison.OrdinalIgnoreCase))
+                    throw Refuse("SDK_ROSLYN_IMPORT_ACTIVE", "The pinned SdkRoslynHost.targets import requires UseSdkRoslynForCompanion=false.");
+
+                string importPath = FullPath(Path.Combine(Path.GetDirectoryName(projectPath)!, import.Project));
+                if (!SamePath(Path.GetDirectoryName(importPath)!, Path.GetDirectoryName(projectPath)!) ||
+                    !string.Equals(Path.GetFileName(importPath), ApprovedSdkRoslynHostTargets, StringComparison.Ordinal))
+                    throw Refuse("UNREVIEWED_IMPORT", "SdkRoslynHost.targets must be the exact project-local literal import.");
+                if (!expectedPins.ContainsKey(importPath))
+                    throw Refuse("IMPORT_UNPINNED", "The exact SdkRoslynHost.targets file is absent from preflight pins: " + importPath);
+
+                byte[] importedBytes = ReadBounded(importPath, MaximumInputBytes);
+                if (!Hash(importedBytes).Equals(ApprovedSdkRoslynHostTargetsSha256, StringComparison.Ordinal))
+                    throw Refuse("IMPORT_CONTENT_UNAPPROVED", "SdkRoslynHost.targets differs from the existing capture-contract content pin.");
+                ProjectRootElement importedRoot = ProjectRootElement.Open(importPath, preflightCollection);
+                if (!SamePath(FullPath(importedRoot.FullPath), importPath) || !string.IsNullOrEmpty(importedRoot.Sdk) ||
+                    importedRoot.Imports.Count != 0 || importedRoot.ChooseElements.Any() || importedRoot.Targets.Count != 1)
+                    throw Refuse("IMPORT_SHAPE_UNSUPPORTED", "Pinned SdkRoslynHost.targets has an unsupported import graph or target count.");
+                ProjectTargetElement target = importedRoot.Targets.Single();
+                if (target.Name != ApprovedSdkRoslynHostTargetName || target.BeforeTargets != "ResolveAssemblyReferences" ||
+                    target.Condition != ApprovedSdkRoslynHostTargetCondition)
+                    throw Refuse("IMPORT_SHAPE_UNSUPPORTED", "Pinned SdkRoslynHost.targets target identity differs from the capture contract.");
+                return importPath;
+            }
+
+            void PreflightProject(string path, int depth)
+            {
+                path = FullPath(path);
+                if (depth > 32) throw Refuse("PROJECT_REFERENCE_DEPTH", "Project reference closure exceeds the supported depth.");
+                if (preflightedProjects.ContainsKey(path)) return;
+                if (!expectedPins.ContainsKey(path)) throw Refuse("PROJECT_UNPINNED", "A reachable ProjectReference is absent from the preflight pin set: " + path);
+                var root = ProjectRootElement.Open(path, preflightCollection);
+                if (!string.IsNullOrEmpty(root.Sdk) || root.ChooseElements.Any())
+                    throw Refuse("UNREVIEWED_IMPORT", "Candidate fixture projects cannot declare SDK attributes or Choose blocks: " + path);
+                string? importPath = PreflightApprovedImport(root, path);
+                ValidateProjectShape(root, path);
+                for (DirectoryInfo? ancestor = new FileInfo(path).Directory; ancestor is not null; ancestor = ancestor.Parent)
+                    if (File.Exists(Path.Combine(ancestor.FullName, "Directory.Build.props")) ||
+                        File.Exists(Path.Combine(ancestor.FullName, "Directory.Build.targets")))
+                        throw Refuse("ANCESTOR_IMPORT_PROBE", "An ancestor Directory.Build.props/targets exists in the candidate fixture path.");
+                preflightedProjects.Add(path, root);
+                preflightImports.Add(path, importPath);
+
+                foreach (ProjectItemElement item in root.Items)
+                {
+                    if (item.ItemType is "ProjectReference" or "PackageReference")
+                    {
+                        if (!string.IsNullOrEmpty(item.Update))
+                            throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "Update rows require the bounded MSBuild probe implementation.");
+                        if (item.ItemType == "PackageReference")
+                            throw Refuse("PACKAGE_ASSETS_UNSUPPORTED", "PackageReference asset resolution is outside this isolated fixture profile.");
+                        if (!string.IsNullOrEmpty(item.Condition) || item.Include.Contains('$') || item.Include.Contains('*') ||
+                            item.Include.Contains('?') || item.Include.Contains(';'))
+                            throw Refuse("PROJECT_REFERENCE_EXPRESSION", "Candidate ProjectReference must be an unconditional literal path.");
+                        string child = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, item.Include));
+                        PreflightProject(child, depth + 1);
+                    }
+                    if (item.ItemType == "Compile")
+                    {
+                        string source = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, item.Include));
+                        if (!expectedPins.ContainsKey(source)) throw Refuse("SOURCE_UNPINNED", "A Compile source is absent from preflight pins: " + source);
+                    }
+                    if (item.ItemType == "Reference")
+                    {
+                        string hintPath = item.Metadata.SingleOrDefault(metadata => metadata.Name == "HintPath")?.Value ??
+                            throw Refuse("REFERENCE_UNRESOLVED", "Candidate Reference requires one literal HintPath.");
+                        string referencePath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(path)!, hintPath));
+                        if (!expectedPins.ContainsKey(referencePath))
+                            throw Refuse("REFERENCE_UNPINNED", "Reference HintPath is absent from preflight pins: " + referencePath);
+                    }
+                }
+                ProjectPropertyElement? assetsProperty = root.Properties.SingleOrDefault(property => property.Name == "ProjectAssetsFile");
+                if (assetsProperty is not null)
+                {
+                    if (assetsProperty.Value != "$(MSBuildThisFileDirectory)project.assets.json")
+                        throw Refuse("ASSETS_PATH_EXPRESSION", "Candidate assets path must use the exact project-local fixture form.");
+                    string assetsPath = Path.Combine(Path.GetDirectoryName(path)!, "project.assets.json");
+                    if (!expectedPins.ContainsKey(assetsPath))
+                        throw Refuse("ASSETS_UNPINNED", "Project assets file is absent from preflight pins: " + assetsPath);
+                }
+            }
+            PreflightProject(rootProject, 0);
+
+            Environment.SetEnvironmentVariable("MSBuildSDKsPath", Path.Combine(sdkRoot, "Sdks"));
+            Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdkRoot, "MSBuild.dll"));
+            using var collection = new ProjectCollection(globalProperties);
+            var graph = new ProjectGraph(new ProjectGraphEntryPoint(rootProject, globalProperties), collection);
+            if (graph.ProjectNodes.Count is < 1 or > 100)
+                throw Refuse("GRAPH_LIMIT", "Project graph node count is outside supported limits.");
+
+            var discovered = new Dictionary<string, (string Kind, int Order, string LogicalPath)>(StringComparer.OrdinalIgnoreCase);
+            var importRows = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
+            var generatorInputsByNode = new Dictionary<string, List<GeneratorInputIdentity>>(StringComparer.OrdinalIgnoreCase);
+            var updateRows = new List<object>();
+            var graphNodes = graph.ProjectNodes.OrderBy(node => ProjectIdentity(node.ProjectInstance.FullPath,
+                node.ProjectInstance.GlobalProperties), StringComparer.OrdinalIgnoreCase).ToArray();
+
+            void AddInput(string path, string kind, string logicalPath, int order)
+            {
+                string full = FullPath(path);
+                if (!discovered.TryAdd(full, (kind, order, logicalPath)))
+                {
+                    var previous = discovered[full];
+                    if (previous.Kind != kind && !(previous.Kind == "project" && kind == "import"))
+                        throw Refuse("INPUT_KIND_CONFLICT", "One exact input path has incompatible roles: " + full);
+                    return;
+                }
+                if (discovered.Count > MaximumInputs) throw Refuse("INPUT_LIMIT", "Exact input count exceeds the limit.");
+            }
+
+            AddInput(normativeContractPath, "normative-contract", Path.GetFileName(normativeContractPath), discovered.Count);
+            foreach (string sdkFile in sdkFiles) AddInput(sdkFile, "evaluator-sdk", Path.GetFileName(sdkFile), discovered.Count);
+            if (!SamePath(loadedMsbuildPath, pinnedMsbuildPath))
+                AddInput(loadedMsbuildPath, "evaluator-loaded-msbuild", Path.GetFileName(loadedMsbuildPath), discovered.Count);
+            foreach (ProjectGraphNode node in graphNodes)
+            {
+                string identity = ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties);
+                using var nodeCollection = new ProjectCollection(
+                    new Dictionary<string, string>(node.ProjectInstance.GlobalProperties, StringComparer.OrdinalIgnoreCase));
+                Project project = nodeCollection.LoadProject(node.ProjectInstance.FullPath);
+                if (!SameEvaluatedItems(project.GetItems("Compile"), node.ProjectInstance.GetItems("Compile")) ||
+                    project.GetPropertyValue("TargetFramework") != node.ProjectInstance.GetPropertyValue("TargetFramework") ||
+                    project.GetPropertyValue("Configuration") != node.ProjectInstance.GetPropertyValue("Configuration") ||
+                    project.GetPropertyValue("DefineConstants") != node.ProjectInstance.GetPropertyValue("DefineConstants"))
+                    throw Refuse("PROJECT_EVALUATION_PARITY", "Repeated evaluation differs from the ProjectGraph node: " + identity);
+
+                AddInput(project.FullPath, "project", Path.GetFileName(project.FullPath), discovered.Count);
+                var imports = project.Imports.Select((item, index) => new
+                {
+                    order = index,
+                    path = FullPath(item.ImportedProject.FullPath),
+                    owner = FullPath(item.ImportingElement.ContainingProject.FullPath),
+                    condition = item.ImportingElement.Condition
+                }).ToArray();
+                string? expectedImport = preflightImports[project.FullPath];
+                if ((expectedImport is null && imports.Length != 0) ||
+                    (expectedImport is not null && (imports.Length != 1 || !SamePath(imports[0].path, expectedImport) ||
+                        !SamePath(imports[0].owner, project.FullPath) || imports[0].condition.Length != 0)))
+                    throw Refuse("IMPORT_EVALUATION_PARITY", "Evaluated imports differ from the preflighted literal import closure: " + project.FullPath);
+                importRows[identity] = imports.Cast<object>().ToArray();
+                foreach (var import in imports)
+                    AddInput(import.path, "msbuild-import", Path.GetFileName(import.path), discovered.Count);
+
+                ProjectRootElement[] roots = project.Imports.Select(item => item.ImportedProject)
+                    .Append(project.Xml).Distinct().ToArray();
+                foreach (ProjectItemElement item in roots.SelectMany(root => root.Items))
+                {
+                    if (item.ItemType is not ("ProjectReference" or "PackageReference") || string.IsNullOrEmpty(item.Update))
+                        continue;
+                    updateRows.Add(new
+                    {
+                        status = "EvidenceUnavailable",
+                        reason = "MSBuild evaluation API does not expose a reviewed ordered Update match/checkpoint trace in this route.",
+                        project = project.FullPath,
+                        itemType = item.ItemType,
+                        update = item.Update,
+                        condition = item.Condition,
+                        source = item.ContainingProject.FullPath,
+                        line = item.Location.Line
+                    });
+                }
+
+                foreach (var item in node.ProjectInstance.GetItems("Compile"))
+                    AddInput(RequiredItemPath(item), "compile-source", Path.GetFileName(RequiredItemPath(item)), discovered.Count);
+                foreach (var item in node.ProjectInstance.GetItems("Reference"))
+                {
+                    string referencePath = item.GetMetadataValue("FullPath");
+                    if (string.IsNullOrWhiteSpace(referencePath) || !File.Exists(referencePath))
+                        throw Refuse("REFERENCE_UNRESOLVED", "Evaluated Reference item has no exact file path: " + item.EvaluatedInclude);
+                    AddInput(referencePath, "metadata-reference", Path.GetFileName(referencePath), discovered.Count);
+                }
+                List<GeneratorInputIdentity> generatorInputs = [];
+                var generatorItemTypes = new (string ItemType, string Kind)[]
+                {
+                    ("Analyzer", "analyzer"), ("AdditionalFiles", "additional-file"),
+                    ("AnalyzerConfigFiles", "analyzer-config"), ("EditorConfigFiles", "analyzer-config"),
+                    ("EmbeddedFiles", "embedded-file")
+                };
+                foreach ((string itemType, string kind) in generatorItemTypes)
+                {
+                    int itemOrder = 0;
+                    foreach (var item in node.ProjectInstance.GetItems(itemType))
+                    {
+                        string itemPath = item.GetMetadataValue("FullPath");
+                        if (string.IsNullOrWhiteSpace(itemPath))
+                            itemPath = Path.IsPathFullyQualified(item.EvaluatedInclude) ? item.EvaluatedInclude :
+                                Path.Combine(Path.GetDirectoryName(node.ProjectInstance.FullPath)!, item.EvaluatedInclude);
+                        itemPath = FullPath(itemPath);
+                        if (!File.Exists(itemPath))
+                            throw Refuse("GENERATOR_INPUT_UNRESOLVED", "Evaluated generator input has no exact file: " + item.EvaluatedInclude);
+                        AddInput(itemPath, "generator-input", itemType + "/" + item.EvaluatedInclude, discovered.Count);
+                        generatorInputs.Add(new GeneratorInputIdentity(kind, itemType, item.EvaluatedInclude, itemPath,
+                            itemOrder++, item.Metadata.ToDictionary(metadata => metadata.Name, metadata => metadata.EvaluatedValue,
+                                StringComparer.Ordinal)));
+                    }
+                }
+                generatorInputsByNode.Add(identity, generatorInputs);
+
+                string assetsPath = node.ProjectInstance.GetPropertyValue("ProjectAssetsFile");
+                if (!string.IsNullOrWhiteSpace(assetsPath))
+                {
+                    if (!Path.IsPathFullyQualified(assetsPath) || !File.Exists(assetsPath))
+                        throw Refuse("ASSETS_UNAVAILABLE", "ProjectAssetsFile is unresolved or missing for " + project.FullPath);
+                    AddInput(assetsPath, "project-assets", Path.GetFileName(assetsPath), discovered.Count);
+                }
+
+                if (node.ProjectInstance.GetItems("PackageReference").Any())
+                    throw Refuse("PACKAGE_ASSETS_UNSUPPORTED", "PackageReference requires independently resolved package asset identities in this candidate route.");
+            }
+
+            if (updateRows.Count != 0)
+                throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "ProjectReference or PackageReference Update was evaluated without an exact probe trace.");
+
+            bool CanBeEmptyGeneratorInput(string path)
+            {
+                GeneratorInputIdentity[] identities = generatorInputsByNode.Values.SelectMany(items => items)
+                    .Where(item => SamePath(item.Path, path)).ToArray();
+                return identities.Length != 0 && identities.All(item => item.ItemType != "Analyzer");
+            }
+
+            var actualPins = new List<Pin>();
+            foreach ((string path, var identity) in discovered.OrderBy(pair => pair.Value.Order))
+            {
+                if (!File.Exists(path)) throw Refuse("INPUT_MISSING", "A discovered exact input is missing: " + path);
+                bool allowEmpty = CanBeEmptyGeneratorInput(path);
+                byte[] bytes = ReadBounded(path, MaximumInputBytes, allowEmpty);
+                if (bytes.Length == 0 && !allowEmpty)
+                    throw Refuse("INPUT_EMPTY", "Only a non-analyzer generator input may be empty: " + path);
+                var actual = new Pin(path, bytes.LongLength, Hash(bytes));
+                if (!expectedPins.TryGetValue(path, out Pin? expected) || expected.ByteLength != actual.ByteLength ||
+                    !expected.Sha256.Equals(actual.Sha256, StringComparison.Ordinal))
+                    throw Refuse("INPUT_PIN_MISMATCH", "A discovered dependency is absent from or differs from the independent pin set: " + path);
+                actualPins.Add(actual);
+            }
+            if (actualPins.Count != expectedPins.Count)
+                throw Refuse("UNUSED_PIN", "The exact pin set contains bytes not observed by this evaluation.");
+
+            stagingRoot = Path.Combine(outputParent, "." + Path.GetFileName(outputRoot) + ".staging-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stagingRoot);
+            string inputDirectory = Path.Combine(stagingRoot, "inputs");
+            Directory.CreateDirectory(inputDirectory);
+            var outputInputs = new List<Input>();
+            for (int index = 0; index < actualPins.Count; index++)
+            {
+                Pin pin = actualPins[index];
+                byte[] bytes = ReadBounded(pin.Path, MaximumInputBytes, CanBeEmptyGeneratorInput(pin.Path));
+                if (bytes.LongLength != pin.ByteLength || !Hash(bytes).Equals(pin.Sha256, StringComparison.Ordinal))
+                    throw Refuse("INPUT_CHANGED", "Input changed after evaluation: " + pin.Path);
+                string relative = "inputs/" + index.ToString("D5", System.Globalization.CultureInfo.InvariantCulture) + "-" +
+                    Sanitize(Path.GetFileName(pin.Path));
+                string destination = Path.Combine(stagingRoot, relative.Replace('/', Path.DirectorySeparatorChar));
+                using (var stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    stream.Write(bytes);
+                byte[] copied = ReadBounded(destination, MaximumInputBytes, CanBeEmptyGeneratorInput(pin.Path));
+                if (copied.LongLength != pin.ByteLength || !Hash(copied).Equals(pin.Sha256, StringComparison.Ordinal))
+                    throw Refuse("COPY_VERIFY_FAILED", "Evidence-pack copy differs from pinned input: " + pin.Path);
+                var detail = discovered[pin.Path];
+                outputInputs.Add(new Input(pin.Path, detail.LogicalPath, detail.Kind, detail.Order,
+                    pin.ByteLength, pin.Sha256, relative));
+            }
+
+            foreach (Pin pin in actualPins)
+            {
+                byte[] sourceAfterCopy = ReadBounded(pin.Path, MaximumInputBytes, CanBeEmptyGeneratorInput(pin.Path));
+                if (sourceAfterCopy.LongLength != pin.ByteLength || !Hash(sourceAfterCopy).Equals(pin.Sha256, StringComparison.Ordinal))
+                    throw Refuse("INPUT_CHANGED_AFTER_COPY", "Input changed after its evidence-pack copy: " + pin.Path);
+            }
+
+            bool generatorLineageObserved = generatorInputsByNode.Values.Any(inputs => inputs.Count != 0);
+            var nodeRows = graphNodes.Select(node =>
+            {
+                ProjectInstance instance = node.ProjectInstance;
+                string identity = ProjectIdentity(instance.FullPath, instance.GlobalProperties);
+                var compileItems = instance.GetItems("Compile").Select((item, order) =>
+                {
+                    string path = RequiredItemPath(item);
+                    Pin input = actualPins.Single(pin => SamePath(pin.Path, path));
+                    return new { path, sha256 = input.Sha256, byteLength = input.ByteLength, order };
+                }).ToArray();
+                var references = instance.GetItems("Reference").Select(item =>
+                {
+                    string path = FullPath(item.GetMetadataValue("FullPath"));
+                    Pin input = actualPins.Single(pin => SamePath(pin.Path, path));
+                    return (object)new { identity = item.EvaluatedInclude, path, inputId = input.Path,
+                        sha256 = input.Sha256, byteLength = input.ByteLength };
+                }).ToArray();
+                var projectReferences = instance.GetItems("ProjectReference").Select((item, order) => new
+                {
+                    include = item.EvaluatedInclude,
+                    path = FullPath(item.GetMetadataValue("FullPath")),
+                    order,
+                    evaluatedMetadata = item.Metadata.ToDictionary(metadata => metadata.Name, metadata => metadata.EvaluatedValue,
+                        StringComparer.Ordinal)
+                }).ToArray();
+                GeneratorInputIdentity[] generatorInputs = generatorInputsByNode[identity].ToArray();
+                var generatorInputRows = generatorInputs.Select(generatorInput =>
+                {
+                    Pin input = actualPins.Single(pin => SamePath(pin.Path, generatorInput.Path));
+                    return new
+                    {
+                        kind = generatorInput.Kind,
+                        itemType = generatorInput.ItemType,
+                        include = generatorInput.Include,
+                        path = generatorInput.Path,
+                        inputId = input.Path,
+                        sha256 = input.Sha256,
+                        byteLength = input.ByteLength,
+                        order = generatorInput.Order,
+                        evaluatedMetadata = generatorInput.EvaluatedMetadata
+                    };
+                }).ToArray();
+                bool hasAnalyzer = generatorInputs.Any(input => input.Kind == "analyzer");
+                string outputEvidenceStatus = hasAnalyzer ? "EvidenceUnavailable" : "NotApplicable";
+                object generatorLineage = generatorLineageObserved
+                    ? new
+                    {
+                        schema = GeneratorLineageSchema,
+                        inputStatus = generatorInputRows.Length == 0 ? "NoInputsObserved" : "Pinned",
+                        inputs = generatorInputRows,
+                        generatedOutputs = new
+                        {
+                            status = outputEvidenceStatus,
+                            reason = hasAnalyzer
+                                ? "Exact evaluation records input identities only; generators are not executed and output bytes require a separate accepted observation."
+                                : "No analyzer was evaluated for this node."
+                        },
+                        zeroOutputObservation = new
+                        {
+                            status = outputEvidenceStatus,
+                            reason = hasAnalyzer
+                                ? "Exact evaluation does not execute generators and cannot establish a zero-output result."
+                                : "No analyzer was evaluated for this node."
+                        }
+                    }
+                    : Array.Empty<object>();
+                string assetsPath = instance.GetPropertyValue("ProjectAssetsFile");
+                string? assetsId = string.IsNullOrWhiteSpace(assetsPath) ? null : FullPath(assetsPath);
+                return new
+                {
+                    id = identity,
+                    projectInputId = FullPath(instance.FullPath),
+                    globalProperties = instance.GlobalProperties.ToDictionary(pair => pair.Key, pair => pair.Value,
+                        StringComparer.OrdinalIgnoreCase),
+                    targetFramework = instance.GetPropertyValue("TargetFramework"),
+                    configuration = instance.GetPropertyValue("Configuration"),
+                    defineConstants = instance.GetPropertyValue("DefineConstants"),
+                    compileItemsMode = "evaluated-explicit-items",
+                    compileItems,
+                    references,
+                    generatorLineage,
+                    packageIdentities = Array.Empty<object>(),
+                    assetsInputId = assetsId,
+                    projectReferences,
+                    orderedImports = importRows[identity],
+                    updateProvenance = Array.Empty<object>()
+                };
+            }).ToArray();
+
+            var nodeIds = nodeRows.Select(row => row.id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var edgeRows = graphNodes.SelectMany(node => node.ProjectReferences.Select((reference, order) =>
+            {
+                string path = FullPath(reference.ProjectInstance.FullPath);
+                ProjectItemInstance item = node.ProjectInstance.GetItems("ProjectReference").Single(candidate =>
+                    SamePath(candidate.GetMetadataValue("FullPath"), path));
+                var metadata = item.Metadata.ToDictionary(value => value.Name, value => value.EvaluatedValue, StringComparer.Ordinal);
+                return new
+                {
+                    kind = "ProjectReference",
+                    fromNodeId = ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties),
+                    toNodeId = ProjectIdentity(reference.ProjectInstance.FullPath, reference.ProjectInstance.GlobalProperties),
+                    include = item.EvaluatedInclude,
+                    order,
+                    evaluatedMetadata = metadata
+                };
+            })).ToArray();
+            if (edgeRows.Any(edge => !nodeIds.Contains(edge.toNodeId)))
+                throw Refuse("GRAPH_EDGE_UNRESOLVED", "An evaluated ProjectReference edge has no captured graph node.");
+
+            ProjectGraphNode rootNode = graphNodes.Single(node => SamePath(node.ProjectInstance.FullPath, rootProject) &&
+                globalProperties.All(pair => node.ProjectInstance.GlobalProperties.TryGetValue(pair.Key, out string? value) && value == pair.Value))
+                ;
+            string rootNodeId = ProjectIdentity(rootNode.ProjectInstance.FullPath, rootNode.ProjectInstance.GlobalProperties);
+
+            var output = new
+            {
+                schemaVersion = generatorLineageObserved ? OutputSchemaWithGeneratorInputs : OutputSchema,
+                contract = new
+                {
+                    version = RequiredString(manifest, "contractVersion"),
+                    path = normativeContractPath,
+                    sha256 = normativeContractSha256,
+                    owner = RequiredString(manifest, "owner"),
+                    approvalStatus = RequiredString(manifest, "approvalStatus"),
+                    manifestPath,
+                    manifestSha256
+                },
+                evaluator = new
+                {
+                    sdkDirectory,
+                    sdkVersion,
+                    sdkFiles = sdkFiles.Select(path => new
+                    {
+                        path,
+                        sha256 = actualPins.Single(pin => SamePath(pin.Path, path)).Sha256,
+                        byteLength = actualPins.Single(pin => SamePath(pin.Path, path)).ByteLength
+                    }).ToArray(),
+                    loadedMicrosoftBuild = new
+                    {
+                        path = loadedMsbuildPath,
+                        sha256 = Hash(loadedMsbuildBytes),
+                        matchesPinnedSdkBytes = true
+                    },
+                    globalProperties
+                },
+                inputs = outputInputs,
+                graph = new { rootNodeId, nodes = nodeRows, edges = edgeRows },
+                disposition = "CandidateOnly",
+                unknownDependencies = Array.Empty<string>(),
+                limits = new { arbitraryTargetsExecuted = false, arbitraryTasksExecuted = false,
+                    evaluationOnly = true,
+                    sdkClosureComplete = false,
+                    packageAssetsEvidence = "EvidenceUnavailable",
+                    updateEvidence = "EvidenceUnavailable",
+                    projectGraphMode = "unconditional-literal-projectreferences",
+                    packageAssetsSupported = false,
+                    updateProbeSupported = false }
+            };
+
+            string sidecarPath = Path.Combine(stagingRoot, "evaluation.json");
+            using (var stream = new FileStream(sidecarPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                JsonSerializer.Serialize(stream, output, new JsonSerializerOptions
+                {
+                    WriteIndented = true,
+                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+                });
+            foreach (Input input in outputInputs)
+            {
+                string copiedPath = Path.Combine(stagingRoot, input.ArtifactPath.Replace('/', Path.DirectorySeparatorChar));
+                byte[] copied = ReadBounded(copiedPath, MaximumInputBytes,
+                    allowEmpty: input.Kind == "generator-input" && input.ByteLength == 0);
+                if (copied.LongLength != input.ByteLength || !Hash(copied).Equals(input.Sha256, StringComparison.Ordinal))
+                    throw Refuse("INPUT_CHANGED_BEFORE_PUBLISH", "Evidence-pack input changed before atomic publish: " + input.ArtifactPath);
+            }
+            if (Directory.Exists(outputRoot) || File.Exists(outputRoot))
+                throw Refuse("OUTPUT_RACE", "Evidence-pack destination was created during capture.");
+            Directory.Move(stagingRoot, outputRoot);
+            stagingRoot = null;
+            Console.WriteLine("Candidate exact evaluation sidecar written. No target, restore, build or task was executed.");
+            return 0;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or
+            ArgumentException or JsonException or FormatException or OverflowException or InvalidOperationException)
+        {
+            Console.Error.WriteLine("REFUSED: " + exception.Message +
+                (stagingRoot is null ? string.Empty : " Partial staging retained at " + stagingRoot));
+            return 2;
+        }
+    }
+
+    private static InvalidDataException Refuse(string code, string message) => new(RefusalPrefix + code + ": " + message);
+
+    private static byte[] ReadBounded(string path, long limit, bool allowEmpty = false)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists || info.Length < (allowEmpty ? 0 : 1) || info.Length > limit || (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw Refuse("FILE_BOUNDS", "File is missing, linked, empty or oversized: " + path);
+        for (DirectoryInfo? directory = info.Directory; directory is not null; directory = directory.Parent)
+            if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw Refuse("LINKED_ANCESTOR", "File has a linked ancestor: " + path);
+        byte[] bytes = File.ReadAllBytes(path);
+        if (bytes.LongLength != info.Length) throw Refuse("FILE_CHANGED", "File length changed during read: " + path);
+        return bytes;
+    }
+
+    private static List<Pin> ReadPins(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() is < 1 or > MaximumInputs)
+            throw Refuse("PIN_SHAPE", "pins must be a non-empty bounded array.");
+        return element.EnumerateArray().Select(pin =>
+        {
+            RequireExactProperties(pin, "path", "byteLength", "sha256");
+            long byteLength = pin.GetProperty("byteLength").GetInt64();
+            if (byteLength is < 0 or > MaximumInputBytes) throw Refuse("PIN_LENGTH", "Input pin byteLength is outside limits.");
+            return new Pin(FullPath(RequiredString(pin, "path")), byteLength, RequiredSha(pin, "sha256"));
+        }).ToList();
+    }
+
+    private static void ValidateProjectShape(ProjectRootElement root, string projectPath)
+    {
+        foreach (ProjectElement child in root.Children)
+        {
+            if (child is ProjectPropertyGroupElement propertyGroup)
+            {
+                if (!string.IsNullOrEmpty(propertyGroup.Condition) ||
+                    propertyGroup.Properties.Any(property => property.Condition.Length != 0))
+                    throw Refuse("PROPERTY_CONDITION_UNSUPPORTED", "Candidate fixture profile refuses conditioned properties/groups.");
+                foreach (ProjectPropertyElement property in propertyGroup.Properties)
+                {
+                    if (property.Name is not ("Configuration" or "TargetFramework" or "DefineConstants" or "LangVersion" or
+                        "Nullable" or "AssemblyName" or "OutputType" or "EnableDefaultCompileItems" or "ProjectAssetsFile"))
+                        throw Refuse("PROPERTY_UNSUPPORTED", "Candidate fixture has an unsupported project property: " + property.Name);
+                    bool assetsPath = property.Name == "ProjectAssetsFile" &&
+                        property.Value == "$(MSBuildThisFileDirectory)project.assets.json";
+                    if (!assetsPath && ContainsExpression(property.Value))
+                        throw Refuse("PROPERTY_EXPRESSION_UNSUPPORTED", "Candidate fixture property must be a static literal: " + property.Name);
+                }
+                continue;
+            }
+
+            if (child is ProjectItemGroupElement itemGroup)
+            {
+                if (!string.IsNullOrEmpty(itemGroup.Condition))
+                    throw Refuse("ITEM_GROUP_CONDITION_UNSUPPORTED", "Candidate fixture profile refuses conditioned item groups.");
+                foreach (ProjectItemElement item in itemGroup.Items)
+                {
+                    if (item.ItemType is not ("Compile" or "ProjectReference" or "Reference" or "PackageReference" or
+                        "Analyzer" or "AdditionalFiles" or "AnalyzerConfigFiles" or "EditorConfigFiles" or "EmbeddedFiles"))
+                        throw Refuse("ITEM_TYPE_UNSUPPORTED", "Candidate fixture has an unsupported item type: " + item.ItemType);
+                    if (!string.IsNullOrEmpty(item.Update) && item.ItemType is "ProjectReference" or "PackageReference")
+                        throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "Candidate fixture Update requires ordered match and metadata checkpoints.");
+                    if (!string.IsNullOrEmpty(item.Condition) || !string.IsNullOrEmpty(item.Update) || !string.IsNullOrEmpty(item.Remove))
+                        throw Refuse("ITEM_CONDITION_OR_UPDATE_UNSUPPORTED", "Candidate fixture item conditions, Update and Remove forms require a separate exact probe path.");
+                    if (ContainsExpression(item.Include) || item.Include.Contains('*') || item.Include.Contains('?') || item.Include.Contains(';'))
+                        throw Refuse("ITEM_INCLUDE_EXPRESSION_UNSUPPORTED", "Candidate fixture item Include must be a literal path or identity.");
+                    foreach (ProjectMetadataElement metadata in item.Metadata)
+                    {
+                        if (metadata.Condition.Length != 0 || ContainsExpression(metadata.Value))
+                            throw Refuse("ITEM_METADATA_EXPRESSION_UNSUPPORTED", "Candidate fixture metadata must be unconditional and literal.");
+                        if (item.ItemType == "Reference" && metadata.Name == "HintPath") continue;
+                        throw Refuse("ITEM_METADATA_UNSUPPORTED", "Candidate fixture has unsupported item metadata: " + item.ItemType + "." + metadata.Name);
+                    }
+                }
+                continue;
+            }
+
+            if (child is ProjectImportElement import)
+            {
+                if (import.Project != ApprovedSdkRoslynHostTargets || !string.IsNullOrEmpty(import.Condition) ||
+                    !string.IsNullOrEmpty(import.Sdk) || !string.IsNullOrEmpty(import.Version))
+                    throw Refuse("UNREVIEWED_IMPORT", "Only the exact literal SdkRoslynHost.targets import is supported.");
+                continue;
+            }
+
+            if (child is ProjectTargetElement target)
+                throw Refuse("TARGET_DECLARATION_UNSUPPORTED", "Candidate fixture cannot declare or execute targets: " + target.Name);
+
+            throw Refuse("PROJECT_ELEMENT_UNSUPPORTED", "Candidate fixture contains an unsupported top-level project element: " + child.ElementName);
+        }
+        if (root.UsingTasks.Any())
+            throw Refuse("USING_TASK_UNSUPPORTED", "Candidate fixture cannot declare task implementations.");
+    }
+
+    private static bool ContainsExpression(string value) => value.Contains("$(", StringComparison.Ordinal) ||
+        value.Contains("@(", StringComparison.Ordinal) || value.Contains("%(", StringComparison.Ordinal) ||
+        value.Contains("%(", StringComparison.Ordinal);
+
+    private static Dictionary<string, string> ReadStringMap(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.Object) throw Refuse("GLOBAL_PROPERTIES_SHAPE", "globalProperties must be an object.");
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (JsonProperty property in element.EnumerateObject())
+            if (property.Value.ValueKind != JsonValueKind.String || !result.TryAdd(property.Name, property.Value.GetString()!))
+                throw Refuse("GLOBAL_PROPERTIES_SHAPE", "Global properties must have unique string values.");
+        return result;
+    }
+
+    private static void RequireExactProperties(JsonElement element, params string[] expected)
+    {
+        if (element.ValueKind != JsonValueKind.Object) throw Refuse("OBJECT_SHAPE", "Expected a JSON object.");
+        var names = element.EnumerateObject().Select(property => property.Name).ToArray();
+        if (names.Length != expected.Length || names.Except(expected, StringComparer.Ordinal).Any() ||
+            expected.Except(names, StringComparer.Ordinal).Any())
+            throw Refuse("UNKNOWN_OR_MISSING_FIELD", "JSON object has unknown or missing fields.");
+    }
+
+    private static void RejectDuplicateProperties(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            string[] names = element.EnumerateObject().Select(property => property.Name).ToArray();
+            if (names.Distinct(StringComparer.Ordinal).Count() != names.Length)
+                throw Refuse("DUPLICATE_JSON_MEMBER", "Duplicate JSON object members are refused.");
+            foreach (JsonProperty property in element.EnumerateObject()) RejectDuplicateProperties(property.Value);
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement value in element.EnumerateArray()) RejectDuplicateProperties(value);
+        }
+    }
+
+    private static string RequiredString(JsonElement element, string property) =>
+        element.TryGetProperty(property, out JsonElement value) && value.ValueKind == JsonValueKind.String &&
+        !string.IsNullOrWhiteSpace(value.GetString()) ? value.GetString()! : throw Refuse("MANIFEST_FIELD", "Required string field is absent: " + property);
+
+    private static void RequireString(JsonElement element, string property, string expected)
+    {
+        if (!RequiredString(element, property).Equals(expected, StringComparison.Ordinal))
+            throw Refuse("MANIFEST_VALUE", "Unexpected " + property + ".");
+    }
+
+    private static string RequiredSha(JsonElement element, string property)
+    {
+        string value = RequiredString(element, property);
+        if (value.Length != 64 || value.Any(character => !char.IsAsciiHexDigit(character)) || value.Any(char.IsUpper))
+            throw Refuse("SHA_FORMAT", "Expected lowercase SHA-256 field: " + property);
+        return value;
+    }
+
+    private static string FullPath(string value)
+    {
+        if (!Path.IsPathFullyQualified(value)) throw Refuse("PATH_NOT_ABSOLUTE", "Path must be absolute: " + value);
+        string full = Path.GetFullPath(value);
+        if (!string.Equals(full, value, StringComparison.OrdinalIgnoreCase))
+            throw Refuse("PATH_NOT_CANONICAL", "Path must be canonical: " + value);
+        return full;
+    }
+
+    private static string RequiredItemPath(ProjectItemInstance item)
+    {
+        string path = item.GetMetadataValue("FullPath");
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || !File.Exists(path))
+            throw Refuse("COMPILE_ITEM_UNRESOLVED", "Evaluated Compile item has no exact file path: " + item.EvaluatedInclude);
+        return FullPath(path);
+    }
+
+    private static bool IsForbiddenGlobalProperty(string key) => key.Equals("MSBuildSDKsPath", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("MSBUILD_EXE_PATH", StringComparison.OrdinalIgnoreCase) || key.Equals("MSBuildExtensionsPath", StringComparison.OrdinalIgnoreCase);
+
+    private static string ProjectIdentity(string project, IEnumerable<KeyValuePair<string, string>> properties) =>
+        FullPath(project) + "|" + string.Join(";", properties.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => pair.Key + "=" + pair.Value));
+
+    private static bool SameEvaluatedItems(IEnumerable<ProjectItem> evaluated, IEnumerable<ProjectItemInstance> instance)
+    {
+        ProjectItem[] left = evaluated.ToArray();
+        ProjectItemInstance[] right = instance.ToArray();
+        if (left.Length != right.Length) return false;
+        for (int index = 0; index < left.Length; index++)
+            if (!left[index].EvaluatedInclude.Equals(right[index].EvaluatedInclude, StringComparison.Ordinal) ||
+                !left[index].GetMetadataValue("FullPath").Equals(right[index].GetMetadataValue("FullPath"), StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
+    private static bool SamePath(string left, string right) =>
+        string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsUnder(string path, string root)
+    {
+        string fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+        return fullPath.Equals(fullRoot, StringComparison.OrdinalIgnoreCase) ||
+            fullPath.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static string Sanitize(string fileName)
+    {
+        string safe = new(fileName.Select(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '-' or '_' ? character : '_').ToArray());
+        return string.IsNullOrWhiteSpace(safe) ? "input.bin" : safe;
+    }
+}

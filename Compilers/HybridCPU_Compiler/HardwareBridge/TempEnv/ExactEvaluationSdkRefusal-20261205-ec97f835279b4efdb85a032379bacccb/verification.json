@@ -1,0 +1,40 @@
+{
+    "schema":  "hybridcpu.hardwarebridge.sdk-root-refusal-fixture/v1",
+    "status":  "CandidateOnly / NotEstablished",
+    "contractVersion":  "1.0.0-rc.1",
+    "ownerApproval":  "EvidenceUnavailable",
+    "sdkVersion":  "11.0.100",
+    "sdkDirectory":  "C:\\Program Files\\dotnet\\sdk\\11.0.100",
+    "rootProject":  {
+                        "path":  "C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationSdkRefusal-da0d4c38a3c048c790de82ef987776c9\\project\\SdkRoot.csproj",
+                        "byteLength":  193,
+                        "sha256":  "faf799af23ff4cb58b2fa7735d228ae3d6d9df9514ea931a48a73bb9d2b97063"
+                    },
+    "pinnedInputCount":  8,
+    "manifest":  {
+                     "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkRefusal-20261205-ec97f835279b4efdb85a032379bacccb\\candidate-manifest.json",
+                     "byteLength":  3443,
+                     "sha256":  "19f965e3b2a5a2a094e4cdca3d0fb689e50c497221cbe7a61770f0955923f870"
+                 },
+    "evaluator":  {
+                      "path":  "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\EvaluatedProjectGraph.dll",
+                      "byteLength":  164864,
+                      "sha256":  "1a67b956aa5450abc1cea31f715dc6398951ee37c5a991542a95abcc56accd8b"
+                  },
+    "command":  "dotnet \"C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\EvaluatedProjectGraph.dll\" capture-exact-evaluation-v1 \"C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkRefusal-20261205-ec97f835279b4efdb85a032379bacccb\\candidate-manifest.json\" 19f965e3b2a5a2a094e4cdca3d0fb689e50c497221cbe7a61770f0955923f870 \"C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\ExactEvaluationSdkRefusal-20261205-ec97f835279b4efdb85a032379bacccb\\evaluation-output\"",
+    "exitCode":  2,
+    "refusalCode":  "CWHB_EXACT_EVALUATION_UNREVIEWED_IMPORT",
+    "refusalMessage":  "REFUSED: CWHB_EXACT_EVALUATION_UNREVIEWED_IMPORT: Candidate fixture projects cannot declare SDK attributes or Choose blocks: C:\\Users\\Yuriy\\AppData\\Local\\Temp\\ExactEvaluationSdkRefusal-da0d4c38a3c048c790de82ef987776c9\\project\\SdkRoot.csproj",
+    "outputAbsent":  true,
+    "sdkRootEvaluation":  "NotRun: exact evaluator refuses the SDK attribute during preflight before MSBuild project evaluation.",
+    "limits":  {
+                   "sdkClosureComplete":  false,
+                   "productionAdmission":  "NotEstablished",
+                   "fresh8080Evaluation":  "NotRun"
+               },
+    "environment":  {
+                        "os":  "Microsoft Windows NT 10.0.26300.0",
+                        "dotnetSdk":  "11.0.100",
+                        "evaluatorRuntime":  ".NET Framework 4.8.10009.0"
+                    }
+}
