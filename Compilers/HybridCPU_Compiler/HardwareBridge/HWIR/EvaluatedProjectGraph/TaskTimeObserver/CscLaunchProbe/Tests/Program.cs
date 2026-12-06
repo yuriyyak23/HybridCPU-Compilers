@@ -61,6 +61,27 @@ try
     Equal(false, ReadLog(missingRsp.LogPath!)[^1].GetProperty("childStarted").GetBoolean(),
         "missing response log says no child");
 
+    var invalidResponseCases = new (string Name, string[] Arguments)[]
+    {
+        ("zero", Array.Empty<string>()),
+        ("multiple", ["@first.rsp", "@second.rsp"]),
+        ("bare", ["@"])
+    };
+    foreach ((string name, string[] arguments) in invalidResponseCases)
+    {
+        string invalidCapture = Path.Combine(root, $"invalid-{name}.json");
+        var invalid = RunProbe(probe, fixture, cwd, logDirectory, invalidCapture, arguments, 0,
+            responseDirectory: rspCopyDirectory);
+        Equal(125, invalid.ExitCode, $"{name} response argument count fails closed");
+        True(!File.Exists(invalidCapture), $"{name} response arguments never launch child");
+        True(invalid.LogPath is not null, $"{name} response arguments create a JSONL log");
+        var invalidLog = ReadLog(invalid.LogPath!);
+        Equal("ProbeFailure", invalidLog[^1].GetProperty("status").GetString(),
+            $"{name} response arguments have ProbeFailure result");
+        Equal(false, invalidLog[^1].GetProperty("childStarted").GetBoolean(),
+            $"{name} response argument failure says no child");
+    }
+
     var nonzeroCapture = Path.Combine(root, "nonzero.json");
     var nonzero = RunProbe(probe, fixture, cwd, logDirectory, nonzeroCapture, new[] { "nonzero" }, 37);
     Equal(37, nonzero.ExitCode, "exact child nonzero exit");
@@ -85,7 +106,7 @@ try
     Equal(125, logFailure.ExitCode, "log failure code");
     True(!File.Exists(logFailureCapture), "log failure did not launch target");
 
-    Console.WriteLine("PASS: cwd/argv/stdout/stderr, nonzero exit, path/hash pin rejection, log failure no-launch");
+    Console.WriteLine("PASS: cwd/argv/stdout/stderr, nonzero exit, path/hash pin rejection, log failure no-launch, invalid response-count journaling");
     return 0;
 }
 finally

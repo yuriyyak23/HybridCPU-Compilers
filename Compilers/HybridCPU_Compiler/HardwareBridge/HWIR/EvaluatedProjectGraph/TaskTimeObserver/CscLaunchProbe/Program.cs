@@ -22,6 +22,7 @@ internal static class Program
         string? responsePath = null;
         string? responseCopyPath = null;
         string? responseSha256 = null;
+        string? responseCaptureFailure = null;
         long? responseLength = null;
         Dictionary<string, object?>? startRecord = null;
 
@@ -42,9 +43,22 @@ internal static class Program
             {
                 var responseTokens = commandArguments.Where(argument => argument.StartsWith('@')).ToArray();
                 if (responseTokens.Length != 1 || responseTokens[0].Length < 2)
-                    throw new InvalidOperationException("Response capture requires exactly one nonempty @response argument.");
-                responsePath = Path.GetFullPath(responseTokens[0][1..], cwd);
-                responseCopyPath = Path.Combine(Path.GetFullPath(responseDirectoryRaw), $"csc-launch-{ownPid}.rsp");
+                {
+                    responseCaptureFailure = "Response capture requires exactly one nonempty @response argument.";
+                }
+                else
+                {
+                    try
+                    {
+                        responsePath = Path.GetFullPath(responseTokens[0][1..], cwd);
+                        responseCopyPath = Path.Combine(Path.GetFullPath(responseDirectoryRaw), $"csc-launch-{ownPid}.rsp");
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or
+                                               NotSupportedException)
+                    {
+                        responseCaptureFailure = ex.GetType().Name + ": " + ex.Message;
+                    }
+                }
             }
             var pathMatches = string.Equals(targetPath, expectedPath, StringComparison.OrdinalIgnoreCase);
             string? observedSha = null;
@@ -97,6 +111,9 @@ internal static class Program
                 ["readBuffersClaimed"] = false
             };
             AppendRecord(log, startRecord);
+
+            if (responseCaptureFailure is not null)
+                throw new InvalidOperationException(responseCaptureFailure);
 
             if (responsePath is not null)
             {

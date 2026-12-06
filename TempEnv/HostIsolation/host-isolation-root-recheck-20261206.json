@@ -1,0 +1,64 @@
+{
+  "schema": "hybridcpu.hardwarebridge.host-isolation-experiment/v1",
+  "runId": "3b8d43a2-e808-47bd-be8b-45fa2bf261d8",
+  "startedUtc": "2026-12-06T11:51:18.590637+00:00",
+  "classification": "ExperimentalUnqualified",
+  "productionAdmission": "NotEstablished",
+  "cleanupQuarantine": "NotRun",
+  "networkProbeTarget": "198.51.100.1:9 (documentation-only address; no real service expected)",
+  "bwrap": {
+    "path": "/usr/bin/bwrap",
+    "sha256": "523da3e7399044be5163aee6f57a77a6bef7454376e28f0a0627920bae1b76b6",
+    "version": "bubblewrap 0.11.1"
+  },
+  "checks": [
+    {
+      "id": "workspace-write",
+      "passed": true
+    },
+    {
+      "id": "synthetic-secret-denied",
+      "passed": true
+    },
+    {
+      "id": "out-of-root-write-denied",
+      "passed": true
+    },
+    {
+      "id": "network-namespace-distinct",
+      "passed": true,
+      "observed": "net:[4026532285]"
+    },
+    {
+      "id": "network-connect-denied",
+      "passed": true,
+      "connectResult": 101
+    },
+    {
+      "id": "descendant-timeout-cleanup",
+      "passed": true,
+      "childPid": 107040,
+      "finalProcState": "gone",
+      "timeoutSeconds": 0.25,
+      "termination": "host process-group kill after simulated timeout",
+      "forceCleanupUsed": false
+    }
+  ],
+  "preflight": {
+    "status": "Passed",
+    "exitCode": 0
+  },
+  "sandboxConfig": {
+    "networkNamespace": true,
+    "isolatedUserNamespace": true,
+    "readOnlySystemRoots": [
+      "/usr",
+      "/lib",
+      "/lib64"
+    ],
+    "writableBind": "/workspace only",
+    "externalPath": "/var/tmp/cw-hb-isolation-o9j96hoa/outside-write-probe"
+  },
+  "finishedUtc": "2026-12-06T11:51:18.950068+00:00",
+  "result": "Passed"
+}

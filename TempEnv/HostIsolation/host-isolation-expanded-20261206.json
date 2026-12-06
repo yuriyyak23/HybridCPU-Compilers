@@ -1,0 +1,108 @@
+{
+  "schema": "hybridcpu.hardwarebridge.host-isolation-experiment/v1",
+  "runId": "dee50a63-6593-4f35-912a-558321116fa9",
+  "startedUtc": "2026-12-06T15:54:12.259395+00:00",
+  "classification": "ExperimentalUnqualified",
+  "productionAdmission": "NotEstablished",
+  "cleanupQuarantine": "NotRun",
+  "syntheticCleanupNegativeTests": "Exercised",
+  "fixture": {
+    "path": "/mnt/c/Users/Yuriy/Desktop/HybridCPU Compilers/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/HostIsolation/run_fixture.py",
+    "sha256": "35b00e0fe9d00a830091e8e4f813af93f698c3ffb47ac04086e3dd6e47f83b89"
+  },
+  "python": {
+    "path": "/usr/bin/python3.14",
+    "version": "3.14.4"
+  },
+  "networkProbeTarget": "198.51.100.1:9 (documentation-only address; no real service expected)",
+  "bwrap": {
+    "path": "/usr/bin/bwrap",
+    "sha256": "523da3e7399044be5163aee6f57a77a6bef7454376e28f0a0627920bae1b76b6",
+    "version": "bubblewrap 0.11.1"
+  },
+  "checks": [
+    {
+      "id": "workspace-write",
+      "passed": true
+    },
+    {
+      "id": "synthetic-secret-denied",
+      "passed": true
+    },
+    {
+      "id": "out-of-root-write-denied",
+      "passed": true
+    },
+    {
+      "id": "network-namespace-distinct",
+      "passed": true,
+      "observed": "net:[4026532285]"
+    },
+    {
+      "id": "network-connect-denied",
+      "passed": true,
+      "connectResult": 101
+    },
+    {
+      "id": "descendant-timeout-cleanup",
+      "passed": true,
+      "childPid": 107860,
+      "finalProcState": "gone",
+      "timeoutSeconds": 0.25,
+      "termination": "host process-group kill after simulated timeout",
+      "forceCleanupUsed": false
+    },
+    {
+      "id": "cleanup-failure-quarantines",
+      "passed": true,
+      "disposition": "Quarantined",
+      "injected": "remove-denied",
+      "syntheticOnly": true
+    },
+    {
+      "id": "cleanup-and-quarantine-failure-refuses",
+      "passed": true,
+      "disposition": "NotRun",
+      "injected": [
+        "remove-denied",
+        "quarantine-denied"
+      ],
+      "retainedEvidence": true,
+      "syntheticOnly": true
+    },
+    {
+      "id": "cancel-descendant-tree-termination",
+      "passed": true,
+      "pids": {
+        "parent": 107861,
+        "child": 107863,
+        "grandchild": 107864
+      },
+      "finalProcStates": {
+        "parent": "gone",
+        "child": "gone",
+        "grandchild": "gone"
+      },
+      "cancellation": "SIGTERM to host process group",
+      "forcedEscalation": false,
+      "syntheticOnly": true
+    }
+  ],
+  "preflight": {
+    "status": "Passed",
+    "exitCode": 0
+  },
+  "sandboxConfig": {
+    "networkNamespace": true,
+    "isolatedUserNamespace": true,
+    "readOnlySystemRoots": [
+      "/usr",
+      "/lib",
+      "/lib64"
+    ],
+    "writableBind": "/workspace only",
+    "externalPath": "/var/tmp/cw-hb-isolation-sznmz8m_/outside-write-probe"
+  },
+  "finishedUtc": "2026-12-06T15:54:12.743743+00:00",
+  "result": "Passed"
+}

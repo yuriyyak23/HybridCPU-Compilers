@@ -1,0 +1,128 @@
+{
+  "schema": "hybridcpu.csc-launch-probe-test-receipt/v2",
+  "createdUtc": "2026-12-06",
+  "scope": "Synthetic CscLaunchProbe fixtures only; no real Csc or 8080 build was run by this verification.",
+  "environment": {
+    "os": "Windows 10.0.26300.0",
+    "dotnetSdk": "11.0.100",
+    "configuration": "Release"
+  },
+  "commands": {
+    "build": "dotnet build <project.csproj> -c Release --nologo -p:ArtifactsPath=C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206",
+    "fixture": "Set CW_CSC_PROBE_EXE and CW_CSC_FIXTURE_EXE to the binary pins in TempEnv/csc-probe-receipt-current-20261206; invoke TempEnv/csc-probe-receipt-current-20261206/bin/CscLaunchProbe.Tests/CscLaunchProbe.Tests.exe; capture its output to fixture-tests.log."
+  },
+  "builds": [
+    {
+      "project": "CscLaunchProbe.csproj",
+      "exitCode": 0,
+      "warnings": 0,
+      "errors": 0,
+      "log": {
+        "path": "TempEnv/csc-probe-receipt-current-20261206/CscLaunchProbe.build.log",
+        "bytes": 591,
+        "sha256": "ab6cdb6a98b46ce8738b992a6766c8f3b19e29393dd5094b354fc3a056f1c372"
+      },
+      "command": "dotnet build \"Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/CscLaunchProbe.csproj\" -c Release --nologo \"-p:ArtifactsPath=C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206\""
+    },
+    {
+      "project": "FixtureCsc/FixtureCsc.csproj",
+      "exitCode": 0,
+      "warnings": 0,
+      "errors": 0,
+      "log": {
+        "path": "TempEnv/csc-probe-receipt-current-20261206/FixtureCsc.build.log",
+        "bytes": 588,
+        "sha256": "7b15ab826ff0a9da32d94a180847ecf1197436e88f30b9c3e26d616e2c92c746"
+      },
+      "command": "dotnet build \"Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/FixtureCsc/FixtureCsc.csproj\" -c Release --nologo \"-p:ArtifactsPath=C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206\""
+    },
+    {
+      "project": "Tests/CscLaunchProbe.Tests.csproj",
+      "exitCode": 0,
+      "warnings": 0,
+      "errors": 0,
+      "log": {
+        "path": "TempEnv/csc-probe-receipt-current-20261206/CscLaunchProbe.Tests.build.log",
+        "bytes": 621,
+        "sha256": "14648b2a43c962e718426fc107b05b51d76416499501b5df0a00962aae7ced00"
+      },
+      "command": "dotnet build \"Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/Tests/CscLaunchProbe.Tests.csproj\" -c Release --nologo \"-p:ArtifactsPath=C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206\""
+    }
+  ],
+  "fixtureRun": {
+    "exitCode": 0,
+    "summary": "PASS: cwd/argv/stdout/stderr, nonzero exit, path/hash pin rejection, log failure no-launch, invalid response-count journaling",
+    "coveredInvalidResponseArgumentCases": [
+      {
+        "case": "zero @response arguments",
+        "probeExitCode": 125,
+        "resultStatus": "ProbeFailure",
+        "childStarted": false,
+        "fixtureOutputCreated": false,
+        "jsonlCreated": true
+      },
+      {
+        "case": "multiple @response arguments",
+        "probeExitCode": 125,
+        "resultStatus": "ProbeFailure",
+        "childStarted": false,
+        "fixtureOutputCreated": false,
+        "jsonlCreated": true
+      },
+      {
+        "case": "bare @ argument",
+        "probeExitCode": 125,
+        "resultStatus": "ProbeFailure",
+        "childStarted": false,
+        "fixtureOutputCreated": false,
+        "jsonlCreated": true
+      }
+    ],
+    "log": {
+      "path": "TempEnv/csc-probe-receipt-current-20261206/fixture-tests.log",
+      "bytes": 127,
+      "sha256": "a7c31fb692b1b0957b300c9b64ab8fb5d0f1e8a246877a2e76bd3003bd29bd97"
+    }
+  },
+  "sourcePins": [
+    {
+      "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/Program.cs",
+      "bytes": 12199,
+      "sha256": "f97e88dd8950931198fb09085ded68acbc896f5ce6a71b5f6f6761ba11f70df8"
+    },
+    {
+      "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/Tests/Program.cs",
+      "bytes": 10127,
+      "sha256": "a0a8b9b232edc3da9c28f15e0a03b9275bbae5e7f849e803e0a96e9dc60a42c3"
+    },
+    {
+      "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/FixtureCsc/Program.cs",
+      "bytes": 862,
+      "sha256": "f6f610cf9d8a0b936a6bfbe2b819289d52c51dc36ed295691a3f38bbb36ea0c8"
+    }
+  ],
+  "binaryPins": [
+    {
+      "path": "TempEnv/csc-probe-receipt-current-20261206/bin/CscLaunchProbe/CscLaunchProbe.exe",
+      "bytes": 73728,
+      "sha256": "35766d3fa77b335f008fcd5e28a95a7bf9cc99dbfe29bb9147eaad5b41922cbd"
+    },
+    {
+      "path": "TempEnv/csc-probe-receipt-current-20261206/bin/FixtureCsc/FixtureCsc.exe",
+      "bytes": 73728,
+      "sha256": "8b6e9e7d83ee2229364339f3eb6f8d9fd0ee8d0b7e791583beef911dd1fbe936"
+    },
+    {
+      "path": "TempEnv/csc-probe-receipt-current-20261206/bin/CscLaunchProbe.Tests/CscLaunchProbe.Tests.dll",
+      "bytes": 15872,
+      "sha256": "428f7b924cd9774606fa07142e8f12998e2c8a625a978e14a1ba4d021d4b6de6"
+    }
+  ],
+  "pinnedRc2Runner": {
+    "status": "Unavailable",
+    "command": "eng/run-csc-launch-probe-tests.ps1",
+    "exitCode": 1,
+    "reason": "Configured SDK path C:\\Users\\Yuriy\\AppData\\Local\\Temp\\cw-integration-sdk-rc2\\dotnet.exe does not exist; direct verification used installed .NET SDK 11.0.100."
+  },
+  "cscProcessObservation": "NotRun"
+}

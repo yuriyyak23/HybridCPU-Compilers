@@ -1,0 +1,17 @@
+[
+  {
+    "project": "CscLaunchProbe",
+    "exitCode": 0,
+    "log": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206\\CscLaunchProbe.build.log"
+  },
+  {
+    "project": "FixtureCsc",
+    "exitCode": 0,
+    "log": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206\\FixtureCsc.build.log"
+  },
+  {
+    "project": "CscLaunchProbe.Tests",
+    "exitCode": 0,
+    "log": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\TempEnv\\csc-probe-receipt-current-20261206\\CscLaunchProbe.Tests.build.log"
+  }
+]

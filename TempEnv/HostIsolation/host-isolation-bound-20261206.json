@@ -1,0 +1,72 @@
+{
+  "schema": "hybridcpu.hardwarebridge.host-isolation-experiment/v1",
+  "runId": "6d9c4fcc-e3ca-4703-97fd-071d2f7376d6",
+  "startedUtc": "2026-12-06T11:53:04.280270+00:00",
+  "classification": "ExperimentalUnqualified",
+  "productionAdmission": "NotEstablished",
+  "cleanupQuarantine": "NotRun",
+  "fixture": {
+    "path": "/mnt/c/Users/Yuriy/Desktop/HybridCPU Compilers/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/HostIsolation/run_fixture.py",
+    "sha256": "5fc670b9a889273b1c6c8fc6d3126ed37376e899844e4d0fc7ba6634f4d40006"
+  },
+  "python": {
+    "path": "/usr/bin/python3.14",
+    "version": "3.14.4"
+  },
+  "networkProbeTarget": "198.51.100.1:9 (documentation-only address; no real service expected)",
+  "bwrap": {
+    "path": "/usr/bin/bwrap",
+    "sha256": "523da3e7399044be5163aee6f57a77a6bef7454376e28f0a0627920bae1b76b6",
+    "version": "bubblewrap 0.11.1"
+  },
+  "checks": [
+    {
+      "id": "workspace-write",
+      "passed": true
+    },
+    {
+      "id": "synthetic-secret-denied",
+      "passed": true
+    },
+    {
+      "id": "out-of-root-write-denied",
+      "passed": true
+    },
+    {
+      "id": "network-namespace-distinct",
+      "passed": true,
+      "observed": "net:[4026532285]"
+    },
+    {
+      "id": "network-connect-denied",
+      "passed": true,
+      "connectResult": 101
+    },
+    {
+      "id": "descendant-timeout-cleanup",
+      "passed": true,
+      "childPid": 107068,
+      "finalProcState": "Z",
+      "timeoutSeconds": 0.25,
+      "termination": "host process-group kill after simulated timeout",
+      "forceCleanupUsed": false
+    }
+  ],
+  "preflight": {
+    "status": "Passed",
+    "exitCode": 0
+  },
+  "sandboxConfig": {
+    "networkNamespace": true,
+    "isolatedUserNamespace": true,
+    "readOnlySystemRoots": [
+      "/usr",
+      "/lib",
+      "/lib64"
+    ],
+    "writableBind": "/workspace only",
+    "externalPath": "/var/tmp/cw-hb-isolation-xbw7w_jv/outside-write-probe"
+  },
+  "finishedUtc": "2026-12-06T11:53:04.643986+00:00",
+  "result": "Passed"
+}
