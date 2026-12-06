@@ -59,7 +59,11 @@ internal static class CompileSourceObservationReaderV1
         foreach (JsonElement graphNode in graphNodes.EnumerateArray())
         {
             string id = String(graphNode, "id");
-            if (!graphById.TryAdd(id, graphNode)) throw new InvalidDataException("Duplicate graph node id.");
+            string project = String(graphNode, "project");
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(project) ||
+                !graphNode.TryGetProperty("compileFiles", out JsonElement files) || files.ValueKind != JsonValueKind.Array ||
+                !graphById.TryAdd(id, graphNode))
+                throw new InvalidDataException("Invalid or duplicate graph node identity.");
         }
         var seenNodeIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (JsonElement node in root.GetProperty("nodes").EnumerateArray())

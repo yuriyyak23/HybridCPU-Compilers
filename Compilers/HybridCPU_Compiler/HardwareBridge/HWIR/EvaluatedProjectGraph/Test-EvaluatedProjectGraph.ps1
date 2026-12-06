@@ -84,6 +84,19 @@ $mutatedGraphForReader = Join-Path $case 'graph-reader-mutant.json'
 [IO.File]::WriteAllBytes($mutatedGraphForReader, [IO.File]::ReadAllBytes($observedGraphPath) + [byte[]](0x20))
 & dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $sidecar $mutatedGraphForReader
 if ($LASTEXITCODE -ne 2) { throw 'Strict compile-source observation reader did not reject graph byte mutation.' }
+$duplicateIdGraph = Join-Path $case 'graph-reader-duplicate-id.json'
+$duplicateGraphObject = Get-Content -LiteralPath $observedGraphPath -Raw | ConvertFrom-Json
+$duplicateGraphObject.nodes += $duplicateGraphObject.nodes[0]
+$duplicateGraphObject | ConvertTo-Json -Depth 64 | Set-Content -LiteralPath $duplicateIdGraph
+$duplicateGraphHash = (Get-FileHash -LiteralPath $duplicateIdGraph -Algorithm SHA256).Hash.ToLowerInvariant()
+$duplicateSidecarObject = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+$duplicateSidecarObject.graphPath = $duplicateIdGraph
+$duplicateSidecarObject.graphByteLength = (Get-Item -LiteralPath $duplicateIdGraph).Length
+$duplicateSidecarObject.graphSha256 = $duplicateGraphHash
+$duplicateGraphSidecar = Join-Path $case 'duplicate-id-graph-sidecar.json'
+$duplicateSidecarObject | ConvertTo-Json -Depth 64 | Set-Content -LiteralPath $duplicateGraphSidecar
+& dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $duplicateGraphSidecar $duplicateIdGraph
+if ($LASTEXITCODE -ne 2) { throw 'Strict reader accepted graph nodes with a duplicate identity.' }
 Write-Output 'Strict sidecar reader exact-byte binding, graph Compile coverage, source mutation and unknown-version refusal PASS.'
 
 $oldHash = $node[0].projectAssets.sha256
