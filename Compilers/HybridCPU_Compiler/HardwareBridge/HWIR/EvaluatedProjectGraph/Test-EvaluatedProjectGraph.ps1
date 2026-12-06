@@ -20,7 +20,7 @@ $childAssets = Join-Path $child 'obj/project.assets.json'
 New-Item -ItemType Directory -Force (Split-Path $rootAssets),(Split-Path $childAssets) | Out-Null
 [IO.File]::WriteAllText($rootAssets, '{"fixture":"root-assets"}')
 [IO.File]::WriteAllText($childAssets, '{"fixture":"child-assets"}')
-$before = (Get-FileHash -LiteralPath $rootProject,$childProject,$rootAssets,$childAssets -Algorithm SHA256).Hash -join ','
+$before = (Get-FileHash -LiteralPath $rootProject,$childProject,$rootSource,$childSource,$rootAssets,$childAssets -Algorithm SHA256).Hash -join ','
 & dotnet run --project $PSScriptRoot -- $rootProject $SdkDirectory $out
 if ($LASTEXITCODE -ne 0) { throw 'Graph fixture failed.' }
 $graph = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
@@ -30,7 +30,7 @@ if ($graph.schema -ne 'hardwarebridge.evaluated-project-graph/v2' -or $node.Coun
     $node[0].globalProperties.PSObject.Properties.Name -contains 'EnableInternalTestHooks' -or
     $node[0].compileFiles -contains (Join-Path $child 'Hook.cs') -or
     $node[0].PSObject.Properties.Name -contains 'compileFileObservations' -or
-    ((Get-FileHash -LiteralPath $rootProject,$childProject,$rootAssets,$childAssets -Algorithm SHA256).Hash -join ',') -ne $before -or
+    ((Get-FileHash -LiteralPath $rootProject,$childProject,$rootSource,$childSource,$rootAssets,$childAssets -Algorithm SHA256).Hash -join ',') -ne $before -or
     $node[0].projectAssets.length -ne (Get-Item -LiteralPath $childAssets).Length -or
     $node[0].projectAssets.sha256 -ne (Get-FileHash -LiteralPath $childAssets -Algorithm SHA256).Hash.ToLowerInvariant() -or
     (Test-Path -LiteralPath (Join-Path $child 'obj/Debug'))) { throw 'Evaluation, propagation, assets identity or read-only check failed.' }
@@ -58,6 +58,23 @@ Write-Output 'Versioned opt-in source observation sidecar and v2 compatibility P
 
 & dotnet run --project $PSScriptRoot -- validate-compile-source-observations-v1 $sidecar $observedGraphPath
 if ($LASTEXITCODE -ne 0) { throw 'Strict compile-source observation reader rejected valid exact-byte sidecar.' }
+$sidecarObject = Get-Content -LiteralPath $sidecar -Raw | ConvertFrom-Json
+$childSidecarNode = @($sidecarObject.nodes | Where-Object project -eq $childProject)[0]
+$originalCompileObservations = @($childSidecarNode.compileFiles)
+$childSidecarNode.compileFiles = @()
+$omittedCompileSidecar = Join-Path $case 'omitted-compile-source-observations.json'
+$sidecarObject | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $omittedCompileSidecar
+& dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $omittedCompileSidecar $observedGraphPath
+if ($LASTEXITCODE -ne 2) { throw 'Strict reader accepted a sidecar that omitted graph Compile inputs.' }
+$childSidecarNode.compileFiles = $originalCompileObservations
+$sidecarObject | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $sidecar
+$originalSourceBytes = [IO.File]::ReadAllBytes($childSource)
+[IO.File]::WriteAllBytes($childSource, $originalSourceBytes + [byte[]](0x20))
+& dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $sidecar $observedGraphPath
+if ($LASTEXITCODE -ne 2) { throw 'Strict reader accepted source bytes that changed after observation.' }
+[IO.File]::WriteAllBytes($childSource, $originalSourceBytes)
+& dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $sidecar $observedGraphPath
+if ($LASTEXITCODE -ne 0) { throw 'Strict reader rejected restored exact source bytes.' }
 $unknownVersionSidecar = Join-Path $case 'unknown-observations-version.json'
 $unknownSidecarText = [IO.File]::ReadAllText($sidecar).Replace('hardwarebridge.compile-source-observations/v1', 'hardwarebridge.compile-source-observations/v99')
 [IO.File]::WriteAllText($unknownVersionSidecar, $unknownSidecarText)
@@ -67,7 +84,7 @@ $mutatedGraphForReader = Join-Path $case 'graph-reader-mutant.json'
 [IO.File]::WriteAllBytes($mutatedGraphForReader, [IO.File]::ReadAllBytes($observedGraphPath) + [byte[]](0x20))
 & dotnet run --project $PSScriptRoot --no-build -- validate-compile-source-observations-v1 $sidecar $mutatedGraphForReader
 if ($LASTEXITCODE -ne 2) { throw 'Strict compile-source observation reader did not reject graph byte mutation.' }
-Write-Output 'Strict sidecar reader exact-byte binding and unknown-version refusal PASS.'
+Write-Output 'Strict sidecar reader exact-byte binding, graph Compile coverage, source mutation and unknown-version refusal PASS.'
 
 $oldHash = $node[0].projectAssets.sha256
 [IO.File]::WriteAllText($childAssets, '{"fixture":"child-mutant"}')

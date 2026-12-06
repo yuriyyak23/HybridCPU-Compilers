@@ -35,6 +35,12 @@ internal static class CompileSourceObservationReaderV1
             throw new InvalidDataException("Sidecar or graph is missing or outside size limits.");
         byte[] graph = File.ReadAllBytes(graphPath);
         byte[] bytes = File.ReadAllBytes(sidecarPath);
+        using var graphDoc = JsonDocument.Parse(graph, new JsonDocumentOptions { MaxDepth = 64, CommentHandling = JsonCommentHandling.Disallow });
+        JsonElement graphRoot = graphDoc.RootElement;
+        if (graphRoot.ValueKind != JsonValueKind.Object || !graphRoot.TryGetProperty("schema", out JsonElement graphSchema) ||
+            graphSchema.ValueKind != JsonValueKind.String || graphSchema.GetString() != "hardwarebridge.evaluated-project-graph/v2" ||
+            !graphRoot.TryGetProperty("nodes", out JsonElement graphNodes) || graphNodes.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Supplied graph is not a valid evaluated-project-graph/v2 document.");
         using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32, CommentHandling = JsonCommentHandling.Disallow });
         JsonElement root = doc.RootElement;
         Exact(root, "schema", "disposition", "graphPath", "graphByteLength", "graphSha256", "nodes", "scope");
@@ -46,20 +52,36 @@ internal static class CompileSourceObservationReaderV1
             Int64(root, "graphByteLength") != graph.LongLength ||
             !String(root, "graphSha256").Equals(Convert.ToHexString(SHA256.HashData(graph)).ToLowerInvariant(), StringComparison.Ordinal))
             throw new InvalidDataException("Sidecar does not bind the exact supplied graph path and bytes.");
-        if (root.GetProperty("nodes").ValueKind != JsonValueKind.Array || root.GetProperty("nodes").GetArrayLength() > 100)
+        if (root.GetProperty("nodes").ValueKind != JsonValueKind.Array || root.GetProperty("nodes").GetArrayLength() > 100 ||
+            graphNodes.GetArrayLength() != root.GetProperty("nodes").GetArrayLength())
             throw new InvalidDataException("Invalid sidecar nodes array.");
+        var graphById = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (JsonElement graphNode in graphNodes.EnumerateArray())
+        {
+            string id = String(graphNode, "id");
+            if (!graphById.TryAdd(id, graphNode)) throw new InvalidDataException("Duplicate graph node id.");
+        }
+        var seenNodeIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (JsonElement node in root.GetProperty("nodes").EnumerateArray())
         {
             Exact(node, "id", "project", "compileFiles");
-            _ = String(node, "id"); _ = String(node, "project");
+            string id = String(node, "id"), project = String(node, "project");
+            if (!seenNodeIds.Add(id) || !graphById.TryGetValue(id, out JsonElement graphNode) || String(graphNode, "project") != project)
+                throw new InvalidDataException("Sidecar node identity does not match the supplied graph.");
             JsonElement files = node.GetProperty("compileFiles");
-            if (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() > 20_000)
+            if (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() > 20_000 ||
+                !graphNode.TryGetProperty("compileFiles", out JsonElement graphFiles) || graphFiles.ValueKind != JsonValueKind.Array ||
+                graphFiles.GetArrayLength() != files.GetArrayLength())
                 throw new InvalidDataException("Invalid compileFiles array.");
+            int index = 0;
             foreach (JsonElement file in files.EnumerateArray())
             {
                 Exact(file, "path", "order", "status", "reason", "byteLength", "sha256");
-                _ = String(file, "path");
-                if (Int64(file, "order") < 0) throw new InvalidDataException("Invalid source order.");
+                string path = String(file, "path");
+                if (!Path.IsPathFullyQualified(path) || Int64(file, "order") != index ||
+                    graphFiles[index].ValueKind != JsonValueKind.String ||
+                    !Path.GetFullPath(path).Equals(Path.GetFullPath(graphFiles[index].GetString()!), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Sidecar Compile path or order does not match the supplied graph.");
                 string status = String(file, "status");
                 JsonElement length = file.GetProperty("byteLength"), hash = file.GetProperty("sha256"), reason = file.GetProperty("reason");
                 if (status == "Observed")
@@ -67,6 +89,12 @@ internal static class CompileSourceObservationReaderV1
                     if (length.ValueKind != JsonValueKind.Number || !length.TryGetInt64(out long n) || n < 0 || n > MaxGraphBytes ||
                         hash.ValueKind != JsonValueKind.String || !IsSha256(hash.GetString()!) || reason.ValueKind != JsonValueKind.Null)
                         throw new InvalidDataException("Invalid observed source byte identity.");
+                    byte[] sourceBytes;
+                    try { sourceBytes = File.ReadAllBytes(path); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { throw new InvalidDataException("Observed source bytes are no longer readable.", ex); }
+                    if (sourceBytes.LongLength != n || !Convert.ToHexString(SHA256.HashData(sourceBytes)).Equals(hash.GetString(), StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("Observed source bytes do not match the sidecar identity.");
                 }
                 else if (status == "EvidenceUnavailable")
                 {
@@ -75,6 +103,7 @@ internal static class CompileSourceObservationReaderV1
                         throw new InvalidDataException("Invalid unavailable-source record.");
                 }
                 else throw new InvalidDataException("Unsupported source observation status.");
+                index++;
             }
         }
     }
