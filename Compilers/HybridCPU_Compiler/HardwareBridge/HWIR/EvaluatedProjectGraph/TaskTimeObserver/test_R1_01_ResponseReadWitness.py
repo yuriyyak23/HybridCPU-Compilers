@@ -22,7 +22,9 @@ class ResponseReadTests(unittest.TestCase):
             f"1760000000.010000 openat(AT_FDCWD, {json.dumps(self.file)}, O_RDONLY|O_CLOEXEC) = 4",
             f"1760000000.020000 read(4, {json.dumps(self.data.decode())}, 4096) = {len(self.data)}",
             '1760000000.030000 read(4, "", 4096) = 0',
-            "1760000000.040000 close(4) = 0"
+            "1760000000.040000 close(4)             = 0",
+            '1760000000.045000 read(4, "ELF", 3) = 3',
+            "1760000000.046000 close(4)             = 0"
         ]
         self.write()
 
@@ -42,6 +44,113 @@ class ResponseReadTests(unittest.TestCase):
         self.assertEqual(proof["responseBytes"], len(self.data))
         self.assertEqual(proof["readCalls"], 2)
         self.assertEqual(proof["schema"], rsp.SCHEMA)
+
+    def test_pinned_path_with_non_readonly_open_flags_refuses(self):
+        self.rows[0] = self.rows[0].replace("O_RDONLY|O_CLOEXEC", "O_RDWR|O_CLOEXEC")
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "UNSAFE_OR_DUPLICATE_OPEN"):
+            self.check()
+
+    def test_positive_sequential_pread64_reconstruction(self):
+        split = 11
+        self.rows = [
+            self.rows[0],
+            f"1760000000.020000 pread64(4, {json.dumps(self.data[:split].decode())}, 4096, 0) = {split}",
+            f"1760000000.025000 pread64(4, {json.dumps(self.data[split:].decode())}, 4096, {split}) = {len(self.data) - split}",
+            f"1760000000.030000 pread64(4, \"\", 4096, {len(self.data)}) = 0",
+            "1760000000.040000 close(4)             = 0",
+            '1760000000.045000 read(4, "ELF", 3) = 3',
+            "1760000000.046000 close(4)             = 0"
+        ]
+        self.write()
+        proof = self.check()
+        self.assertEqual(proof["responseBytes"], len(self.data))
+        self.assertEqual(proof["readCalls"], 3)
+
+    def test_bounded_repeated_zero_pread64_at_eof_is_accepted(self):
+        self.rows = [
+            self.rows[0],
+            f"1760000000.020000 pread64(4, {json.dumps(self.data.decode())}, 4096, 0) = {len(self.data)}",
+            f"1760000000.030000 pread64(4, \"\", 322, {len(self.data)}) = 0",
+            f"1760000000.031000 pread64(4, \"\", 4096, {len(self.data)}) = 0",
+            "1760000000.040000 close(4)             = 0",
+            '1760000000.045000 read(4, "ELF", 3) = 3',
+            "1760000000.046000 close(4)             = 0",
+        ]
+        self.write()
+        proof = self.check()
+        self.assertEqual(proof["responseBytes"], len(self.data))
+        self.assertEqual(proof["readCalls"], 3)
+
+    def test_repeated_pread64_eof_probes_are_bounded_and_cannot_add_bytes(self):
+        rows = [
+            self.rows[0],
+            f"1760000000.020000 pread64(4, {json.dumps(self.data.decode())}, 4096, 0) = {len(self.data)}",
+            f"1760000000.030000 pread64(4, \"\", 4096, {len(self.data)}) = 0",
+        ]
+        rows.extend(
+            f"1760000000.{31000 + index:06d} pread64(4, \"\", 4096, {len(self.data)}) = 0"
+            for index in range(rsp.MAX_REPEATED_PREAD_EOF_PROBES + 1)
+        )
+        rows.append("1760000000.040000 close(4) = 0")
+        self.rows = rows
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "READ_AFTER_EOF_OR_BUDGET"):
+            self.check()
+
+        rows = [
+            rows[0], rows[1], rows[2],
+            f"1760000000.031000 pread64(4, \"X\", 1, {len(self.data)}) = 1",
+            "1760000000.040000 close(4) = 0",
+        ]
+        self.rows = rows
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "READ_AFTER_EOF_OR_BUDGET"):
+            self.check()
+
+        rows[3] = f"1760000000.031000 pread64(4, \"\", 1, {len(self.data) + 1}) = 0"
+        self.rows = rows
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "PREAD64_OFFSET_OR_LENGTH"):
+            self.check()
+
+    def test_pread64_offset_gaps_overlap_and_bad_eof_refuse(self):
+        first = len(self.data) // 2
+        self.rows = [
+            self.rows[0],
+            f"1760000000.020000 pread64(4, {json.dumps(self.data[:first].decode())}, 4096, 0) = {first}",
+            f"1760000000.025000 pread64(4, {json.dumps(self.data[first:].decode())}, 4096, {first + 1}) = {len(self.data) - first}",
+            f"1760000000.030000 pread64(4, \"\", 4096, {len(self.data)}) = 0",
+            "1760000000.040000 close(4) = 0"
+        ]
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "PREAD64_OFFSET"):
+            self.check()
+        self.rows[2] = self.rows[2].replace(str(first + 1), str(first))
+        self.rows[3] = self.rows[3].replace(str(len(self.data)), str(len(self.data) - 1))
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "PREAD64_OFFSET"):
+            self.check()
+
+    def test_pread64_bad_length_missing_eof_and_mixed_read_refuse(self):
+        self.rows = [
+            self.rows[0],
+            f"1760000000.020000 pread64(4, {json.dumps(self.data.decode())}, 4, 0) = {len(self.data)}",
+            f"1760000000.030000 pread64(4, \"\", 4096, {len(self.data)}) = 0",
+            "1760000000.040000 close(4) = 0"
+        ]
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "PREAD64_OFFSET_OR_LENGTH"):
+            self.check()
+        self.rows[1] = f"1760000000.020000 pread64(4, {json.dumps(self.data.decode())}, 4096, 0) = {len(self.data)}"
+        self.rows.pop(2)
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "CLOSE_BEFORE_EOF"):
+            self.check()
+        self.rows.insert(2, f"1760000000.025000 read(4, \"\", 4096) = 0")
+        self.write()
+        with self.assertRaisesRegex(rsp.Blocked, "MIXED_READ_MODES"):
+            self.check()
 
     def test_missing_or_late_open_is_blocked(self):
         self.rows = self.rows[1:]
@@ -80,7 +189,12 @@ class ResponseReadTests(unittest.TestCase):
         with self.assertRaisesRegex(rsp.Blocked, "READ_AFTER_EOF"):
             self.check()
         (self.trace / "trace.200").unlink()
-        (self.trace / "trace.200").symlink_to(self.root / "missing")
+        try:
+            (self.trace / "trace.200").symlink_to(self.root / "missing")
+        except OSError as ex:
+            if getattr(ex, "winerror", None) == 1314:
+                self.skipTest("trace symlink refusal requires the Windows symlink privilege")
+            raise
         with self.assertRaisesRegex(rsp.Blocked, "MISSING_OR_OVERSIZE_TRACE"):
             self.check()
 

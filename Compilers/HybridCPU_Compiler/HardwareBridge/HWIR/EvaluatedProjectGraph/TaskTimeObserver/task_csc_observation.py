@@ -29,6 +29,14 @@ def reject(message):
     raise ValueError(message)
 
 
+def requires_generator_output(argv, artifacts):
+    """Require output only when analyzer inputs are actually enabled for this Csc."""
+    has_analyzer = any(kind == "analyzer" for kind, _ in artifacts)
+    analyzers_skipped = any(isinstance(arg, str) and arg.lower() == "/skipanalyzers+"
+                            for arg in argv)
+    return has_analyzer and not analyzers_skipped
+
+
 def under(path, root):
     return path != root and path.is_relative_to(root)
 
@@ -217,7 +225,7 @@ def observe(events_path, baseline_dir, isolated_dir, consumer_project,
                                   "sha256": pinned(path)})
             if len(generated) > 5000:
                 reject("generator output count exceeded")
-        if any(kind == "analyzer" for kind, _ in artifacts) and not generated:
+        if requires_generator_output(argv, artifacts) and not generated:
             reject("missing actual source-generator outputs; generator proof Blocked")
         node_id = str(original_project) + "|Configuration=Debug"
         graph_nodes.append({"id": node_id, "project": str(original_project),

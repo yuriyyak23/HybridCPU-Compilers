@@ -7,10 +7,12 @@ import re
 import shutil
 import subprocess
 import sys
+import stat
 import tempfile
 import traceback
 import time
 import copy
+from datetime import datetime, timezone
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -18,6 +20,7 @@ sys.path.insert(0, str(HERE.parent))
 import task_csc_observation as observer
 import R1_01_LinuxExecutionWitness as r1
 import R1_01_ResponseReadWitness as rsp_read
+import R1_01_CompileReadWitness as source_read
 import segmented_csc_capture_v2 as v2
 
 SDK = "11.0.100"
@@ -45,6 +48,20 @@ def inventory(root):
             raise RuntimeError("linked fixture input forbidden: " + str(p))
         if p.is_file():
             rows[p.relative_to(root).as_posix()] = sha(p)
+    return rows
+
+
+def pre_run_compile_source_pins(root):
+    """Pin every project C# source before the isolated build starts."""
+    rows = {}
+    for path in sorted(root.rglob("*.cs")):
+        v2.safe_path(str(path))
+        relative = path.relative_to(root).as_posix()
+        data = path.read_bytes()
+        rows[str(path)] = {"relativePath": relative, "byteLength": len(data),
+                           "sha256": hashlib.sha256(data).hexdigest()}
+    if not rows:
+        r1.refuse("pre-run Csc source inventory is empty")
     return rows
 
 
@@ -116,6 +133,18 @@ def run():
             r1.refuse("tracked stale generator test input missing")
         shutil.rmtree(stale_generated)
         print("discarded tracked generated toy files from isolated copy=" + str(len(committed_generated)))
+        # Pin the complete source tree before launching MSBuild. The fixture
+        # disables SDK-generated Compile files below so every Csc source must
+        # resolve to one of these pre-run bytes.
+        pre_run_sources = pre_run_compile_source_pins(isolated)
+        pre_run_source_pin_utc = datetime.now(timezone.utc).isoformat()
+        pre_run_source_pin_path = receipts / "R1_01_pre_run_csc_sources.json"
+        pre_run_source_pin_path.write_bytes(v2.canonical({
+            "schema": "hybridcpu.hardwarebridge.r1-01-toy-pre-run-csc-source-pins/v1",
+            "disposition": "unqualified-software-observation",
+            "capturedAtUtc": pre_run_source_pin_utc,
+            "boundary": "after disposable source-copy creation and before isolated MSBuild invocation",
+            "sources": [{"path": path, **pin} for path, pin in sorted(pre_run_sources.items())]}))
         env = os.environ.copy()
         env["DOTNET_CLI_HOME"] = str(temp / "dotnet-home")
         env["NUGET_PACKAGES"] = str(temp / "nuget")
@@ -172,9 +201,12 @@ def run():
         build_argv = [
             dotnet, "build", str(project), "-c", "Debug", "-m:1", "-nr:false",
             "--artifacts-path", str(temp / "fixture-artifacts"),
+            "-p:GenerateAssemblyInfo=false", "-p:GenerateTargetFrameworkAttribute=false",
+            "-p:GenerateGlobalUsings=false",
             "-p:UseSharedCompilation=false", "-p:EmitCompilerGeneratedFiles=true",
             "-l:HardwareBridge.CscObservation.CscTaskLogger," + str(logger_dll)
         ]
+        build_invocation_started_utc = datetime.now(timezone.utc).isoformat()
         command("build-two-project-fixture", build_argv, temp, env, receipts,
                 trace_prefix=trace_prefix, strace_executable=strace)
         if sha(strace) != strace_sha or sha(compiler) != compiler_sha_before or sha(managed) != managed_sha_before:
@@ -185,6 +217,14 @@ def run():
         events = observer.read_events(str(task_events))
         if len(events) != 2:
             raise RuntimeError("fixture requires exactly two actual Csc task events")
+        # Keep the post-build generator output check explicit in console receipts;
+        # this records the observed paths/bytes before strict capture admission.
+        consumer_generated = isolated / "Consumer" / "generated"
+        generated_inventory = [
+            {"path": str(path), "bytes": path.stat().st_size, "sha256": sha(path)}
+            for path in sorted(consumer_generated.rglob("*.cs")) if path.is_file()
+        ]
+        print("post-build Consumer generator outputs=" + json.dumps(generated_inventory, sort_keys=True), flush=True)
         # This is an approved, newly created toy fixture with no confidential inputs.
         # Show exact live task-command prefixes for investigating unsupported
         # MSBuild task conventions; full raw bytes remain in the uploaded receipt.
@@ -240,6 +280,7 @@ def run():
             # Independent read-time RSP receipt; existing v1 OS/Bridge wires stay
             # byte-for-byte schema-compatible. Never re-open vanished .rsp.
             response_rows = []
+            source_rows = []
             for task_id, task_argv in sorted(task_vectors.items()):
                 actual = os_receipt["processes"][task_id]
                 witness = rsp_read.proof(
@@ -250,11 +291,69 @@ def run():
                 print("toy rsp PID=" + str(actual["pid"]) +
                       " readBytes=" + str(witness["responseBytes"]) +
                       " sha256=" + witness["responseSha256"], flush=True)
+                # The actual ordered /Compile source paths come from the
+                # task-bound argv whose response bytes were independently
+                # reconstructed above. Their expected pins were captured
+                # before the MSBuild invocation, not after it.
+                # task_argv includes the independently pinned executable at
+                # argv[0]; command_files accepts compiler arguments only.
+                csc_sources, _, generated_dir = v2.command_files(task_argv[1:], actual["cwd"])
+                event = next(row for row in events if row["Id"] == task_id)
+                project_root = Path(event["ProjectFile"]).parent
+                expected_project_sources = {
+                    path for path in pre_run_sources
+                    if Path(path).is_relative_to(project_root)
+                }
+                if set(csc_sources) != expected_project_sources or len(csc_sources) != len(expected_project_sources):
+                    r1.refuse("actual Csc Compile list differs from the pre-run project source inventory")
+                expected = []
+                for path in csc_sources:
+                    pin = pre_run_sources.get(path)
+                    if pin is None:
+                        r1.refuse("Csc source was not pinned before the build")
+                    expected.append({"path": path, **pin})
+                witness = source_read.proof(
+                    trace_dir, pid=actual["pid"], exec_time=actual["time"],
+                    exit_time=actual["exitTime"], source_root=isolated,
+                    working_directory=actual["cwd"], expected_sources=expected,
+                    compile_paths=csc_sources,
+                    os_execution_receipt_sha256=v2.sha(v2.canonical(os_receipt)),
+                    generated_output_roots=[generated_dir] if generated_dir else [])
+                source_rows.append({"taskId": task_id, **witness})
+                print("toy source PID=" + str(actual["pid"]) +
+                      " sourceCount=" + str(witness["sourceCount"]) +
+                      " sourceBytes=" + str(witness["totalSourceBytes"]), flush=True)
             (receipts / "R1_01_response_read_receipt.json").write_bytes(
                 v2.canonical({"schema": "hybridcpu.hardwarebridge.r1-01-task-response-set/v1",
                               "disposition": "unqualified-software-observation",
                               "source": "independently traced syscalls; toy only",
                               "responses": response_rows}))
+            (receipts / "R1_01_source_read_receipt.json").write_bytes(
+                v2.canonical({"schema": "hybridcpu.hardwarebridge.r1-01-task-source-set/v1",
+                              "disposition": "unqualified-software-observation",
+                              "source": "same-Csc-PID strace read buffers; toy only",
+                              "preRunPinReceiptSha256": sha(pre_run_source_pin_path),
+                              "preRunPinCapturedAtUtc": pre_run_source_pin_utc,
+                              "buildInvocationStartedAtUtc": build_invocation_started_utc,
+                              "tasks": source_rows}))
+            first_task = sorted(task_vectors)[0]
+            first_actual = os_receipt["processes"][first_task]
+            first_sources, _, _ = v2.command_files(task_vectors[first_task][1:], first_actual["cwd"])
+            first_expected = [pre_run_sources[path] for path in first_sources]
+            source_proof_args = dict(
+                pid=first_actual["pid"], exec_time=first_actual["time"],
+                exit_time=first_actual["exitTime"], source_root=isolated,
+                working_directory=first_actual["cwd"], expected_sources=first_expected,
+                compile_paths=first_sources,
+                os_execution_receipt_sha256=v2.sha(v2.canonical(os_receipt)))
+            assert_reject("source Compile allowlist omission", lambda: source_read.proof(
+                trace_dir, **{**source_proof_args, "compile_paths": first_sources[:-1]}))
+            changed_pin_sources = copy.deepcopy(first_expected)
+            changed_pin_sources[0]["sha256"] = "0" * 64
+            assert_reject("source byte pin mutation", lambda: source_read.proof(
+                trace_dir, **{**source_proof_args, "expected_sources": changed_pin_sources}))
+            assert_reject("misbound Csc PID", lambda: source_read.proof(
+                trace_dir, **{**source_proof_args, "pid": first_actual["pid"] + 100000}))
             mutated = copy.deepcopy(os_receipt)
             first = next(iter(mutated["processes"].values()))
             first["cwd"] = str(temp)
@@ -307,6 +406,11 @@ def run():
                     changed.unlink()
                 # Check an *on-disk* input mutation as distinct from JSON SHA.
                 input_path = Path(selected["path"])
+                # The mutation vector must exercise one actual regular Csc
+                # input file, never a package root or directory metadata pin.
+                if not stat.S_ISREG(input_path.lstat().st_mode):
+                    raise RuntimeError("selected Csc " + kind + " pin is not a regular file")
+                print("mutation target " + kind + " is regular Csc input file=" + str(input_path), flush=True)
                 input_original = input_path.read_bytes()
                 try:
                     input_path.write_bytes(b"R1-01 changed " + kind.encode("ascii"))

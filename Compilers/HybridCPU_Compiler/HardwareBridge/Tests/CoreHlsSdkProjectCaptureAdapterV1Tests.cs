@@ -13,6 +13,9 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         byte[] source = "namespace Captured { public static class Logic { public static uint Add(uint a, uint b) => unchecked(a + b); } }"u8.ToArray();
         byte[] helper = "namespace Captured { internal static class Helper { internal const int Id = 1; } }"u8.ToArray();
         byte[] reference = File.ReadAllBytes(typeof(object).Assembly.Location);
+
+        RunSyntheticGetLowFixture(helper, reference);
+
         bool isLiveCapture = Environment.GetEnvironmentVariable("HB_CORE_HLS_PROJECT_CAPTURE_IN") is { Length: > 0 };
         byte[] capture = Environment.GetEnvironmentVariable("HB_CORE_HLS_PROJECT_CAPTURE_IN") is { Length: > 0 } capturePath
             ? File.ReadAllBytes(capturePath)
@@ -689,7 +692,25 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         return false;
     }
 
-    private static CoreHlsRequestInputV2 ContextForCapture(byte[] captureBytes, bool assertObservationInput = false)
+    private sealed record FixtureSemanticRoot(string Declaration, string Member,
+        IReadOnlyList<string> ParameterTypes, string ReturnType, string ModuleName,
+        string SemanticId, int ResultWidth, string Signedness, string Overflow);
+
+    private static readonly FixtureSemanticRoot AddFixtureRoot = new(
+        "public static uint Add(uint a, uint b) => unchecked(a + b);", "Add",
+        ["System.UInt32", "System.UInt32"], "System.UInt32", "captured_add", "captured-add",
+        32, "unsigned", "wrap");
+
+    private static readonly FixtureSemanticRoot GetLowFixtureRoot = new(
+        "public static byte GetLow(ushort value) => (byte)(value & 0x00ff);", "GetLow",
+        ["System.UInt16"], "System.Byte", "synthetic_get_low", "synthetic-get-low-u16-u8",
+        8, "unsigned", "wrap");
+
+    private static CoreHlsRequestInputV2 ContextForCapture(byte[] captureBytes, bool assertObservationInput = false) =>
+        ContextForCapture(captureBytes, AddFixtureRoot, assertObservationInput);
+
+    private static CoreHlsRequestInputV2 ContextForCapture(byte[] captureBytes,
+        FixtureSemanticRoot semanticRoot, bool assertObservationInput = false)
     {
         using JsonDocument doc = JsonDocument.Parse(captureBytes);
         JsonElement root = doc.RootElement, snapshot = root.GetProperty("snapshot");
@@ -703,9 +724,8 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
                 ? "/usr/local/libexec/circuitweave-p00/firtool-1.160.0/bin/firtool" : null,
             CirctExecutableSha256: assertObservationInput
                 ? "bf8e606a0bae8d059a369f4dd3047e490143f0803deb0baf55af08368e6ee8b2" : null);
-        string declaration = "public static uint Add(uint a, uint b) => unchecked(a + b);";
         CoreHlsFileV1 selectedSource = sources.SingleOrDefault(file =>
-            Encoding.UTF8.GetString(file.Bytes.Span).Contains(declaration, StringComparison.Ordinal))
+            Encoding.UTF8.GetString(file.Bytes.Span).Contains(semanticRoot.Declaration, StringComparison.Ordinal))
             ?? throw new InvalidOperationException("Project capture adapter fixture root is missing.");
         string selectedSourceText = Encoding.UTF8.GetString(selectedSource.Bytes.Span);
         Match declaringType = Regex.Match(selectedSourceText,
@@ -715,7 +735,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             throw new InvalidOperationException("Project capture adapter fixture root namespace/type could not be identified.");
         string metadataType = declaringType.Groups["namespace"].Value + "." + declaringType.Groups["type"].Value;
         string rootSourcePath = selectedSource.Path;
-        int declarationStart = Encoding.UTF8.GetString(selectedSource.Bytes.Span).IndexOf(declaration, StringComparison.Ordinal);
+        int declarationStart = Encoding.UTF8.GetString(selectedSource.Bytes.Span).IndexOf(semanticRoot.Declaration, StringComparison.Ordinal);
         string projectSha = snapshot.GetProperty("projectSha256").GetString()!;
         string coverage = snapshot.GetProperty("coverage").GetString()!;
         string compileItemMode = snapshot.GetProperty("compileItemMode").GetString()!;
@@ -744,20 +764,77 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             schemaVersion = "circuitweave.csharp-hls-companions/v1", profileId = "hwp-scalar-v1", snapshotSha256 = snapshotDigest,
             roots = new[] { new
             {
-                rootId = "adapter-add", assemblyName = assembly, sourcePath = rootSourcePath,
-                sourceSha256 = Sha(selectedSource.Bytes.ToArray()), declarationStart, declarationLength = declaration.Length,
-                metadataType, member = "Add", memberKind = "method", genericArity = 0,
-                parameterTypes = new[] { "System.UInt32", "System.UInt32" }, returnType = "System.UInt32",
-                moduleName = "captured_add", semanticId = "captured-add", resultWidth = 32,
-                signedness = "unsigned", overflow = "wrap", latencyCycles = 0, initiationInterval = 1
+                rootId = "adapter-" + semanticRoot.SemanticId, assemblyName = assembly, sourcePath = rootSourcePath,
+                sourceSha256 = Sha(selectedSource.Bytes.ToArray()), declarationStart, declarationLength = semanticRoot.Declaration.Length,
+                metadataType, member = semanticRoot.Member, memberKind = "method", genericArity = 0,
+                parameterTypes = semanticRoot.ParameterTypes, returnType = semanticRoot.ReturnType,
+                moduleName = semanticRoot.ModuleName, semanticId = semanticRoot.SemanticId, resultWidth = semanticRoot.ResultWidth,
+                signedness = semanticRoot.Signedness, overflow = semanticRoot.Overflow, latencyCycles = 0, initiationInterval = 1
             } }
         });
         return new(assembly, snapshot.GetProperty("sourceRoot").GetString()!, primarySourcePath, sources, references, defines,
-            new(metadataType, "Add", ["System.UInt32", "System.UInt32"], "System.UInt32"),
-            new("captured_add", "captured-add", 32, "unsigned"), new("test", "generic"), toolchain,
+            new(metadataType, semanticRoot.Member, semanticRoot.ParameterTypes, semanticRoot.ReturnType),
+            new(semanticRoot.ModuleName, semanticRoot.SemanticId, semanticRoot.ResultWidth, semanticRoot.Signedness, semanticRoot.Overflow),
+            new("test", "generic"), toolchain,
             new("fixture/repo", "0123456789abcdef0123456789abcdef01234567"), companion,
             configuration, targetFramework, coverage, projectSha, compileItemMode,
             snapshot.TryGetProperty("projectReferences", out _) ? projectReferences : null);
+    }
+
+    private static void RunSyntheticGetLowFixture(byte[] helper, byte[] reference)
+    {
+        byte[] source = "namespace Captured { public static class Logic { public static byte GetLow(ushort value) => (byte)(value & 0x00ff); } }"u8.ToArray();
+        byte[] capture = MakeCapture(source, helper, reference, sourceShaOverride: null, targetFramework: "net11.0");
+        string captureSha = Sha(capture);
+        CoreHlsRequestInputV2 context = ContextForCapture(capture, GetLowFixtureRoot);
+        var adapted = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(capture, captureSha, context);
+        using (JsonDocument request = JsonDocument.Parse(adapted.RequestBytes))
+        {
+            JsonElement root = request.RootElement;
+            JsonElement selected = root.GetProperty("root");
+            JsonElement intent = root.GetProperty("intent");
+            JsonElement identity = root.GetProperty("sourceIdentity");
+            if (selected.GetProperty("metadataType").GetString() != "Captured.Logic" ||
+                selected.GetProperty("member").GetString() != "GetLow" ||
+                !selected.GetProperty("parameterTypes").EnumerateArray().Select(x => x.GetString())
+                    .SequenceEqual(new[] { "System.UInt16" }) ||
+                selected.GetProperty("returnType").GetString() != "System.Byte" ||
+                intent.GetProperty("moduleName").GetString() != "synthetic_get_low" ||
+                intent.GetProperty("semanticId").GetString() != "synthetic-get-low-u16-u8" ||
+                intent.GetProperty("resultWidth").GetInt32() != 8 ||
+                intent.GetProperty("signedness").GetString() != "unsigned" ||
+                intent.GetProperty("overflow").GetString() != "wrap" ||
+                adapted.Artifact.UpstreamCaptureSha256 != captureSha ||
+                root.GetProperty("captureSha256").GetString() != captureSha ||
+                identity.GetProperty("repository").GetString() != "fixture/repo" ||
+                identity.GetProperty("commit").GetString() != "0123456789abcdef0123456789abcdef01234567")
+                throw new InvalidOperationException("Synthetic GetLow capture did not preserve the exact selector, typed intent, capture hash, or fixture-only identity.");
+        }
+
+        AssertUnadmittedContext(CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(capture, captureSha,
+                context with { Root = new("Captured.Logic", "Add", ["System.UInt32", "System.UInt32"], "System.UInt32") }),
+            "Add", 8, "unsigned", "mismatched selector");
+        AssertUnadmittedContext(CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(capture, captureSha,
+                context with { Intent = context.Intent with { ResultWidth = 16 } }),
+            "GetLow", 16, "unsigned", "mismatched result width");
+        AssertUnadmittedContext(CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(capture, captureSha,
+                context with { Intent = context.Intent with { Signedness = "signed" } }),
+            "GetLow", 8, "signed", "mismatched signedness");
+        Console.WriteLine("HB synthetic GetLow(ushort)->byte context PASS; caller selector/intent are preserved as CandidateOnly/NotAdmitted, with no Core-admission, provenance, or Csc-consumption claim.");
+    }
+
+    private static void AssertUnadmittedContext(
+        (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) adapted,
+        string expectedMember, int expectedWidth, string expectedSignedness, string label)
+    {
+        using JsonDocument request = JsonDocument.Parse(adapted.RequestBytes);
+        if (adapted.Artifact.Status != "CandidateOnly" || adapted.Artifact.Admission != "NotAdmitted" ||
+            adapted.Artifact.Root.Member != expectedMember || adapted.Artifact.Intent.ResultWidth != expectedWidth ||
+            adapted.Artifact.Intent.Signedness != expectedSignedness ||
+            request.RootElement.GetProperty("root").GetProperty("member").GetString() != expectedMember ||
+            request.RootElement.GetProperty("intent").GetProperty("resultWidth").GetInt32() != expectedWidth ||
+            request.RootElement.GetProperty("intent").GetProperty("signedness").GetString() != expectedSignedness)
+            throw new InvalidOperationException($"HB adapter did not faithfully preserve the caller-owned {label} as CandidateOnly/NotAdmitted.");
     }
 
     private static CoreHlsRequestInputV2 ApplySemanticContext(CoreHlsRequestInputV2 context, byte[] requestBytes)

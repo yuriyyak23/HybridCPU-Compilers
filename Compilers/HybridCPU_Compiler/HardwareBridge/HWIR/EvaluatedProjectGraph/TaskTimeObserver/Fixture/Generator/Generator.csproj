@@ -3,6 +3,13 @@
     <TargetFramework>net11.0</TargetFramework>
     <LangVersion>preview</LangVersion>
     <Nullable>enable</Nullable>
+    <!-- The generator assembly has no generator inputs of its own. Keep the
+         SDK analyzers off this project so the fixture's strict per-Csc
+         generated-source requirement applies only to the Consumer task that
+         actually loads this project as an analyzer. -->
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <RunAnalyzers>false</RunAnalyzers>
+    <RunAnalyzersDuringBuild>false</RunAnalyzersDuringBuild>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>

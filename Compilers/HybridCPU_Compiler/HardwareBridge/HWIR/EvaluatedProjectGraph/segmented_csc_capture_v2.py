@@ -294,7 +294,7 @@ def command_files(argv, cwd):
                     "/nostdlib-", "/checked", "/checked+", "/checked-", "/unsafe",
                     "/unsafe+", "/unsafe-", "/optimize", "/optimize+", "/optimize-",
                     "/deterministic", "/deterministic+", "/deterministic-", "/parallel+",
-                    "/parallel-", "/publicsign+", "/publicsign-", "/warnaserror+",
+                    "/parallel-", "/publicsign+", "/publicsign-", "/skipanalyzers+", "/warnaserror+",
                     "/warnaserror-", "/debug", "/debug+", "/debug-", "/highentropyva+", "/highentropyva-"}
     sources = []
     artifacts = []

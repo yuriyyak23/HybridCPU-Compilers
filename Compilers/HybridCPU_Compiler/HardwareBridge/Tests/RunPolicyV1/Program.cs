@@ -43,6 +43,13 @@ static void ExactFields(JsonElement root, params string[] expected)
 
 static PolicySession ReadSession(ReadOnlyMemory<byte> bytes, string? expectedMode = null)
 {
+    try { return ReadSessionCore(bytes, expectedMode); }
+    catch (PolicyRefusal refusal) when (refusal.Code is Refusal.Size or Refusal.Json or Refusal.Shape or Refusal.Version)
+    { throw new PolicyRefusal(Refusal.InvalidSessionEnvelope); }
+}
+
+static PolicySession ReadSessionCore(ReadOnlyMemory<byte> bytes, string? expectedMode)
+{
     using JsonDocument document = Parse(bytes);
     JsonElement root = document.RootElement;
     ExactFields(root, "schemaVersion", "runId", "requestedMode", "snapshotSha256", "producerId", "semanticProfile");
@@ -53,8 +60,8 @@ static PolicySession ReadSession(ReadOnlyMemory<byte> bytes, string? expectedMod
     string producerId = String(root, "producerId");
     string profile = String(root, "semanticProfile");
     if (requestedMode is not ("Prototype" or "Engineering" or "Qualification"))
-        throw new PolicyRefusal(Refusal.Mode);
-    if (expectedMode is not null && requestedMode != expectedMode) throw new PolicyRefusal(Refusal.Mode);
+        throw new PolicyRefusal(Refusal.InvalidSessionEnvelope);
+    if (expectedMode is not null && requestedMode != expectedMode) throw new PolicyRefusal(Refusal.SessionModeMismatch);
     if (snapshotSha.Length != 64 || snapshotSha.Any(c => c is not (>= '0' and <= '9') and not (>= 'a' and <= 'f')))
         throw new PolicyRefusal(Refusal.Shape);
     return new PolicySession(runId, requestedMode, snapshotSha, producerId, profile);
@@ -90,6 +97,13 @@ static PolicyCheck[] ReadRows(JsonElement root, string propertyName, string[] fi
 
 static PolicyResult ReadResult(ReadOnlyMemory<byte> bytes, PolicySession expected)
 {
+    try { return ReadResultCore(bytes, expected); }
+    catch (PolicyRefusal refusal) when (refusal.Code is Refusal.Size or Refusal.Json or Refusal.Shape or Refusal.Version)
+    { throw new PolicyRefusal(Refusal.InvalidResultEnvelope); }
+}
+
+static PolicyResult ReadResultCore(ReadOnlyMemory<byte> bytes, PolicySession expected)
+{
     using JsonDocument document = Parse(bytes);
     JsonElement root = document.RootElement;
     ExactFields(root, "schemaVersion", "runId", "requestedMode", "effectiveMode", "snapshotSha256", "producerId", "semanticProfile", "disposition", "checks", "stageResults");
@@ -97,12 +111,12 @@ static PolicyResult ReadResult(ReadOnlyMemory<byte> bytes, PolicySession expecte
     if (String(root, "runId") != expected.RunId || String(root, "requestedMode") != expected.RequestedMode ||
         String(root, "snapshotSha256") != expected.SnapshotSha256 || String(root, "producerId") != expected.ProducerId ||
         String(root, "semanticProfile") != expected.SemanticProfile)
-        throw new PolicyRefusal(Refusal.SessionMismatch);
+        throw new PolicyRefusal(Refusal.ResultSessionMismatch);
     string requestedMode = String(root, "requestedMode");
     string effectiveMode = String(root, "effectiveMode");
-    if (effectiveMode != expected.RequestedMode) throw new PolicyRefusal(Refusal.Mode);
+    if (effectiveMode != expected.RequestedMode) throw new PolicyRefusal(Refusal.EffectiveModeMismatch);
     string disposition = String(root, "disposition");
-    if (disposition != "CandidateOnly") throw new PolicyRefusal(Refusal.StatusPromotion);
+    if (disposition != "CandidateOnly") throw new PolicyRefusal(Refusal.AdmissionPromotion);
     PolicyCheck[] checks = ReadRows(root, "checks", ["id", "reason", "outcome"], ["Passed", "Warning", "Refused", "NotRun"], "outcome", effectiveMode);
     ReadRows(root, "stageResults", ["id", "outcome"], ["NotRun", "Passed", "Refused", "Failed", "Cancelled", "Timeout"], "outcome", expected.RequestedMode);
     return new PolicyResult(expected, requestedMode, effectiveMode, disposition, checks);
@@ -137,15 +151,22 @@ var sharedRefusalVectors = new Dictionary<string, string>(StringComparer.Ordinal
     ["result-status-promotion.json"] = "71cbcc853aca9927cc15a3890d832d9ba5c57068e7c7cd3956c6b75b1c3aad17",
     ["result-unknown-field.json"] = "47696a2be1173664d83383de8b3f6a13be403f9545c1d029dac1ee9df6c5727a"
 };
+var sharedResultRefusalCategories = new Dictionary<string, Refusal>(StringComparer.Ordinal)
+{
+    ["result-snapshot-mismatch.json"] = Refusal.ResultSessionMismatch,
+    ["result-producer-mismatch.json"] = Refusal.ResultSessionMismatch,
+    ["result-effective-mode-mismatch.json"] = Refusal.EffectiveModeMismatch,
+    ["result-unknown-version.json"] = Refusal.InvalidResultEnvelope,
+    ["result-duplicate-member.json"] = Refusal.InvalidResultEnvelope,
+    ["result-status-promotion.json"] = Refusal.AdmissionPromotion,
+    ["result-unknown-field.json"] = Refusal.InvalidResultEnvelope
+};
 string refusalVectorRoot = Path.Combine(fixtureRoot, "compat-negative");
 foreach ((string fileName, string expectedSha) in sharedRefusalVectors)
 {
     byte[] vector = File.ReadAllBytes(Path.Combine(refusalVectorRoot, fileName));
     Check(Sha256(vector) == expectedSha, $"Shared refusal vector bytes changed: {fileName}");
-    bool refused = false;
-    try { _ = ReadResult(vector, session); }
-    catch (PolicyRefusal) { refused = true; }
-    Check(refused, $"Shared refusal vector was accepted: {fileName}");
+    Expect(sharedResultRefusalCategories[fileName], () => ReadResult(vector, session));
 }
 
 var sharedSessionRefusalVectors = new Dictionary<string, (int Length, string Sha256)>(StringComparer.Ordinal)
@@ -156,36 +177,41 @@ var sharedSessionRefusalVectors = new Dictionary<string, (int Length, string Sha
     ["session-mode-mismatch.json"] = (277, "6bd468be3cdb9c7436a26057cd6e73f0214657459b68b74f6e88ab8c4ee87509"),
     ["session-malformed-snapshot-digest.json"] = (275, "0293e517f95c2ac78c2079839145c4e8528a72e66e544868024794e0ac1f1394")
 };
+var sharedSessionRefusalCategories = new Dictionary<string, Refusal>(StringComparer.Ordinal)
+{
+    ["session-unknown-version.json"] = Refusal.InvalidSessionEnvelope,
+    ["session-duplicate-run-id.json"] = Refusal.InvalidSessionEnvelope,
+    ["session-unknown-field.json"] = Refusal.InvalidSessionEnvelope,
+    ["session-mode-mismatch.json"] = Refusal.SessionModeMismatch,
+    ["session-malformed-snapshot-digest.json"] = Refusal.InvalidSessionEnvelope
+};
 foreach ((string fileName, (int expectedLength, string expectedSha)) in sharedSessionRefusalVectors)
 {
     byte[] vector = File.ReadAllBytes(Path.Combine(refusalVectorRoot, fileName));
     Check(vector.Length == expectedLength && Sha256(vector) == expectedSha,
         $"Shared session refusal vector bytes changed: {fileName}");
-    bool refused = false;
-    try { _ = ReadSession(vector, "Prototype"); }
-    catch (PolicyRefusal) { refused = true; }
-    Check(refused, $"Shared session refusal vector was accepted: {fileName}");
+    Expect(sharedSessionRefusalCategories[fileName], () => ReadSession(vector, "Prototype"));
 }
 
-Expect(Refusal.Version, () => ReadSession(Replace(sessionBytes, "circuitweave.csharp-hls-run-policy/v1", "circuitweave.csharp-hls-run-policy/v2")));
-Expect(Refusal.Mode, () => ReadSession(sessionBytes, "Engineering"));
-Expect(Refusal.Mode, () => ReadResult(Replace(resultBytes, "\"effectiveMode\":\"Prototype\"", "\"effectiveMode\":\"Engineering\""), session));
-Expect(Refusal.SessionMismatch, () => ReadResult(Replace(resultBytes, "policy-smoke-run", "another-run"), session));
-Expect(Refusal.StatusPromotion, () => ReadResult(Replace(resultBytes, "CandidateOnly", "Verified"), session));
-Expect(Refusal.Shape, () => ReadSession(Replace(sessionBytes, "\"producerId\":\"policy-smoke-producer\"", "\"producerId\":\" \"")));
-Expect(Refusal.Shape, () => ReadSession(Replace(sessionBytes, "policy-smoke-producer", " policy-smoke-producer")));
-Expect(Refusal.Shape, () => ReadSession(Replace(sessionBytes, "policy-smoke-producer", new string('p', 257))));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(Replace(sessionBytes, "circuitweave.csharp-hls-run-policy/v1", "circuitweave.csharp-hls-run-policy/v2")));
+Expect(Refusal.SessionModeMismatch, () => ReadSession(sessionBytes, "Engineering"));
+Expect(Refusal.EffectiveModeMismatch, () => ReadResult(Replace(resultBytes, "\"effectiveMode\":\"Prototype\"", "\"effectiveMode\":\"Engineering\""), session));
+Expect(Refusal.ResultSessionMismatch, () => ReadResult(Replace(resultBytes, "policy-smoke-run", "another-run"), session));
+Expect(Refusal.AdmissionPromotion, () => ReadResult(Replace(resultBytes, "CandidateOnly", "Verified"), session));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(Replace(sessionBytes, "\"producerId\":\"policy-smoke-producer\"", "\"producerId\":\" \"")));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(Replace(sessionBytes, "policy-smoke-producer", " policy-smoke-producer")));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(Replace(sessionBytes, "policy-smoke-producer", new string('p', 257))));
 _ = ReadSession(Replace(sessionBytes, "policy-smoke-producer", new string('p', 256)));
-Expect(Refusal.Shape, () => ReadResult(Replace(resultBytes, "\"reason\":\"Provenance\"", "\"reason\":\"Semantic\""), session));
-Expect(Refusal.Shape, () => ReadResult(ExpandRows(resultBytes, "checks", MaxRows + 1), session));
-Expect(Refusal.Shape, () => ReadResult(ExpandRows(resultBytes, "stageResults", MaxRows + 1), session));
+Expect(Refusal.InvalidResultEnvelope, () => ReadResult(Replace(resultBytes, "\"reason\":\"Provenance\"", "\"reason\":\"Semantic\""), session));
+Expect(Refusal.InvalidResultEnvelope, () => ReadResult(ExpandRows(resultBytes, "checks", MaxRows + 1), session));
+Expect(Refusal.InvalidResultEnvelope, () => ReadResult(ExpandRows(resultBytes, "stageResults", MaxRows + 1), session));
 PolicySession qualificationSession = ReadSession(qualificationSessionBytes, "Qualification");
 PolicyResult qualificationResult = ReadResult(qualificationResultBytes, qualificationSession);
 Check(qualificationResult.RequestedMode == "Qualification" && qualificationResult.EffectiveMode == "Qualification" &&
       qualificationResult.Disposition == "CandidateOnly" && qualificationResult.Checks.Length == 1 &&
       qualificationResult.Checks[0] == new PolicyCheck("qualification-basis", "Qualification", "Refused"),
     "Qualification Refused check must preserve explicit modes and CandidateOnly disposition.");
-Expect(Refusal.Shape, () => ReadResult(Replace(qualificationResultBytes, "\"outcome\":\"Refused\"", "\"outcome\":\"Warning\""), qualificationSession));
+Expect(Refusal.InvalidResultEnvelope, () => ReadResult(Replace(qualificationResultBytes, "\"outcome\":\"Refused\"", "\"outcome\":\"Warning\""), qualificationSession));
 
 PolicySession engineeringSession = ReadSession(engineeringSessionBytes, "Engineering");
 PolicyResult engineeringResult = ReadResult(engineeringResultBytes, engineeringSession);
@@ -198,14 +224,14 @@ Check(engineeringResult.RequestedMode == "Engineering" && engineeringResult.Effe
 // session. Production CWHLS2010/CWHLS1017 routing remains owned by Core and is not
 // executed or changed by this standalone HardwareBridge reader probe.
 byte[] legacyStrictRequest = Encoding.UTF8.GetBytes("{\"schemaVersion\":\"circuitweave.csharp-hls-request/v17\"}");
-Expect(Refusal.Shape, () => ReadSession(legacyStrictRequest));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(legacyStrictRequest));
 _ = ReadResult(ExpandRows(resultBytes, "checks", MaxRows), session);
 _ = ReadResult(ExpandRows(resultBytes, "stageResults", MaxRows), session);
 byte[] exactLimit = new byte[MaxBytes];
 sessionBytes.CopyTo(exactLimit, 0);
 exactLimit.AsSpan(sessionBytes.Length).Fill((byte)' ');
 _ = ReadSession(exactLimit, "Prototype");
-Expect(Refusal.Size, () => ReadSession(new byte[MaxBytes + 1]));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(new byte[MaxBytes + 1]));
 byte[] exactResultLimit = new byte[MaxBytes];
 resultBytes.CopyTo(exactResultLimit, 0);
 exactResultLimit.AsSpan(resultBytes.Length).Fill((byte)' ');
@@ -213,8 +239,8 @@ _ = ReadResult(exactResultLimit, session);
 byte[] oversizedResult = new byte[MaxBytes + 1];
 resultBytes.CopyTo(oversizedResult, 0);
 oversizedResult.AsSpan(resultBytes.Length).Fill((byte)' ');
-Expect(Refusal.Size, () => ReadResult(oversizedResult, session));
-Expect(Refusal.Json, () => ReadSession(Encoding.UTF8.GetBytes("{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{}}}}}}}}}")));
+Expect(Refusal.InvalidResultEnvelope, () => ReadResult(oversizedResult, session));
+Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(Encoding.UTF8.GetBytes("{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{}}}}}}}}}")));
 
 string boundaryVectorRoot = Path.Combine(fixtureRoot, "compat-boundary");
 (string FileName, int ExpectedLength, string Sha256, bool ShouldAccept)[] sessionBoundaryVectors =
@@ -232,7 +258,7 @@ foreach ((string fileName, int expectedLength, string expectedSha, bool shouldAc
         Check(ReadSession(vector, "Prototype") == session,
             $"Shared session boundary vector must be accepted: {fileName}");
     else
-        Expect(Refusal.Size, () => ReadSession(vector, "Prototype"));
+        Expect(Refusal.InvalidSessionEnvelope, () => ReadSession(vector, "Prototype"));
 }
 (string FileName, int ExpectedLength, string Sha256, bool ShouldAccept)[] resultBoundaryVectors =
 [
@@ -249,10 +275,10 @@ foreach ((string fileName, int expectedLength, string expectedSha, bool shouldAc
         Check(ReadResult(vector, session).Disposition == "CandidateOnly",
             $"Shared result boundary vector must be accepted: {fileName}");
     else
-        Expect(Refusal.Size, () => ReadResult(vector, session));
+        Expect(Refusal.InvalidResultEnvelope, () => ReadResult(vector, session));
 }
 
-Console.WriteLine("HardwareBridge run-policy v1 shared fixtures PASS: Prototype/Engineering/Qualification requested/effective mode binding; seven result and five session byte-pinned shared refusal vectors; six shared size-boundary vectors; Engineering Provenance Warning and Qualification Refused preserve CandidateOnly; Qualification Warning and legacy strict-request reinterpretation refused. Reader-only; no mode resolution, admission, production legacy execution, or tool execution.");
+Console.WriteLine("HardwareBridge run-policy v1 shared fixtures PASS: Prototype/Engineering/Qualification requested/effective mode binding; seven result and five session byte-pinned refusal vectors match Core refusal categories; six shared size-boundary vectors; Engineering Provenance Warning and Qualification Refused preserve CandidateOnly; Qualification Warning and legacy strict-request reinterpretation refused. Reader-only; no mode resolution, admission, production legacy execution, or tool execution.");
 
 static byte[] Replace(byte[] bytes, string oldValue, string newValue) =>
     Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(bytes).Replace(oldValue, newValue, StringComparison.Ordinal));
@@ -278,7 +304,9 @@ static void Expect(Refusal expected, Action action)
     throw new InvalidOperationException("Expected typed refusal " + expected + ".");
 }
 
-enum Refusal { Size, Json, Shape, Version, Mode, SessionMismatch, StatusPromotion }
+enum Refusal { Size, Json, Shape, Version,
+    InvalidSessionEnvelope, SessionModeMismatch, InvalidResultEnvelope, ResultSessionMismatch,
+    EffectiveModeMismatch, AdmissionPromotion }
 sealed class PolicyRefusal(Refusal code) : Exception { public Refusal Code { get; } = code; }
 sealed record PolicySession(string RunId, string RequestedMode, string SnapshotSha256, string ProducerId, string SemanticProfile);
 sealed record PolicyCheck(string Id, string Reason, string Outcome);

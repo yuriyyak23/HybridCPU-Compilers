@@ -24,7 +24,10 @@ class TaskTimeObserverMutationTests(unittest.TestCase):
                 "Id": "1:2:3", "ProjectFile": str(self.tmp / "P.csproj"),
                 "StartUtc": "2026-11-20T00:00:00Z",
                 "FinishUtc": "2026-11-20T00:00:01Z",
-                "CommandLine": "dotnet exec " + str(self.tool) + " /noconfig /target:library",
+                # The converter intentionally accepts a restricted POSIX-shell
+                # subset. Use POSIX separators so this fixture also runs on
+                # Windows; it is not testing Windows task-command parsing.
+                "CommandLine": "dotnet exec " + self.tool.as_posix() + " /noconfig /target:library",
                 "Succeeded": True, "CommandEvents": 1
             }]
         }
@@ -35,6 +38,12 @@ class TaskTimeObserverMutationTests(unittest.TestCase):
 
     def save(self):
         self.log.write_bytes(c.canonical(self.events))
+
+    def test_generator_output_gate_respects_exact_skipanalyzers_switch(self):
+        analyzer = [("analyzer", str(self.tool))]
+        self.assertTrue(o.requires_generator_output(["/noconfig"], analyzer))
+        self.assertFalse(o.requires_generator_output(["/skipanalyzers+"], analyzer))
+        self.assertFalse(o.requires_generator_output(["/skipanalyzers+"], []))
 
     def test_task_context_bound(self):
         self.assertEqual(len(o.read_events(str(self.log))), 1)
@@ -84,26 +93,36 @@ class TaskTimeObserverMutationTests(unittest.TestCase):
 
     def test_response_file_is_blocked_without_task_time_bytes(self):
         with self.assertRaisesRegex(ValueError, "response"):
-            o.exact_argv("dotnet exec " + str(self.tool) + " @args.rsp", self.tool)
+            o.exact_argv("dotnet exec " + self.tool.as_posix() + " @args.rsp", self.tool)
 
     def test_wrong_tool_and_ambiguous_quotes(self):
         other = self.tmp / "other.dll"
         other.write_bytes(b"other")
+        wrong_dir = self.tmp / "wrong-tool"
+        wrong_dir.mkdir()
+        wrong_tool = wrong_dir / "csc.dll"
+        wrong_tool.write_bytes(b"wrong compiler")
         with self.assertRaisesRegex(ValueError, "unexpected compiler"):
-            o.exact_argv("dotnet exec " + str(self.tmp / "csc.dll") + " /noconfig", other)
+            o.exact_argv("dotnet exec " + wrong_tool.as_posix() + " /noconfig", other)
         with self.assertRaisesRegex(ValueError, "quoting"):
-            o.exact_argv('dotnet exec "' + str(self.tool) + " /noconfig", self.tool)
+            o.exact_argv('dotnet exec "' + self.tool.as_posix() + " /noconfig", self.tool)
 
-    def test_root_and_symlink_refusal(self):
+    def test_root_must_be_temp(self):
         with self.assertRaisesRegex(ValueError, "TEMP"):
             o.require_temp_dir(str(Path("/")))
+
+    def test_temp_symlink_refuses(self):
         target = self.tmp / "real"
         target.mkdir()
         link = self.tmp / "link"
         try:
             link.symlink_to(target, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            self.skipTest("symlink unavailable")
+        except NotImplementedError:
+            self.skipTest("symlink creation is unsupported by this filesystem")
+        except OSError as ex:
+            if getattr(ex, "winerror", None) == 1314:
+                self.skipTest("symlink refusal requires the Windows symlink privilege")
+            raise
         with self.assertRaisesRegex(ValueError, "symlink"):
             o.require_temp_dir(str(link))
 

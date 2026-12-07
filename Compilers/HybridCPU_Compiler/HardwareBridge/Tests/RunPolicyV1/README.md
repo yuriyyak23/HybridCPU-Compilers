@@ -15,6 +15,19 @@ Each fixture SHA-256 is pinned in `Program.cs` and must match its Core-owned byt
 
 The probe matches the Core and Studio reader bounds: 64 KiB inclusive, JSON depth 8, trimmed non-whitespace strings up to 256 characters, and at most 128 check or stage rows. It verifies explicit requested/effective mode equality in all three modes; accepts the Engineering `Provenance` warning while retaining `CandidateOnly`; accepts a Qualification `Refused` check without status promotion; and rejects a Qualification `Warning` mutation. It also refuses a legacy strict-request-shaped payload at the new policy-session reader boundary; this does not execute or qualify Core's production strict command path, which this reader-only probe does not modify. Parsing/refusal behavior here does not establish semantic completeness or publication acceptance.
 
+Core-owned `compat-negative` fixtures are byte-pinned and each HB refusal is checked against Core's typed `PolicyRefusal` category:
+
+| Fixture group | Expected Core category |
+| --- | --- |
+| Result snapshot/producer mismatch | `ResultSessionMismatch` |
+| Result effective-mode mismatch | `EffectiveModeMismatch` |
+| Result status promotion | `AdmissionPromotion` |
+| Other malformed/unknown result envelope | `InvalidResultEnvelope` |
+| Session requested-mode mismatch | `SessionModeMismatch` |
+| Other malformed/unknown session envelope | `InvalidSessionEnvelope` |
+
+This compares reader refusal categories for the shared vectors. It does not claim that HB resolves policy or shares Core's resolver implementation.
+
 Run with:
 
 ```powershell

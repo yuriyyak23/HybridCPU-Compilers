@@ -1,0 +1,49 @@
+{
+  "schema": "hybridcpu.hardwarebridge.r1-01-regression-run/v1",
+  "date": "2026-12-07",
+  "scope": "Post-fix synthetic/parser regression only; separate from R1-01 run-018 live fixture",
+  "windowsPython": "Python 3.15.2\n",
+  "wslPython": "Python 3.12.3\n",
+  "runs": [
+    {
+      "name": "windows-tasktime-unittest",
+      "command": "python -m unittest discover -v",
+      "exitCode": 0,
+      "log": "windows-tasktime-unittest.log",
+      "logBytes": 11744,
+      "logSha256": "a7fea497c4197dadcb48719f1270bd101068b672b574e486edbf979e10d78043",
+      "exitReceipt": "windows-tasktime-unittest.exit-code.txt",
+      "exitReceiptSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "name": "windows-segmented-capture",
+      "command": "python ..\\test_segmented_csc_capture_v2.py -v",
+      "exitCode": 0,
+      "log": "windows-segmented-capture.log",
+      "logBytes": 4063,
+      "logSha256": "2cd6464a0846fbce6b799c96ecd77869001ac703d89f5c006d5e9865085ce25f",
+      "exitReceipt": "windows-segmented-capture.exit-code.txt",
+      "exitReceiptSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "name": "wsl-tasktime-unittest",
+      "command": "python3 -m unittest discover -v",
+      "exitCode": 0,
+      "log": "wsl-tasktime-unittest.log",
+      "logBytes": 12387,
+      "logSha256": "e4d4b871f24ea968e23f4d054f54bb88eabe43cb97e6d8dfd1e3ffad955419c5",
+      "exitReceipt": "wsl-tasktime-unittest.exit-code.txt",
+      "exitReceiptSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    },
+    {
+      "name": "wsl-segmented-capture",
+      "command": "python3 ../test_segmented_csc_capture_v2.py -v",
+      "exitCode": 0,
+      "log": "wsl-segmented-capture.log",
+      "logBytes": 4035,
+      "logSha256": "e05c62cfaffab0a3f7a594e6fd05d9b89b5f5a6567d1f59f5ec2ad0fe96fa1be",
+      "exitReceipt": "wsl-segmented-capture.exit-code.txt",
+      "exitReceiptSha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+    }
+  ]
+}

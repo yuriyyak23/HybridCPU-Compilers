@@ -98,7 +98,7 @@ class ExecutionWitnessMutationTests(unittest.TestCase):
             self.get()
 
     def test_event_task_argv_mismatch(self):
-        with self.assertRaisesRegex(w.Blocked, 'argv / MSBuild'):
+        with self.assertRaisesRegex(w.Blocked, 'response-file/task OS argv mismatch'):
             self.get(event_argv={'task-1': [str(self.compiler), '/noconfig', '/changed']})
 
     def test_unparseable_utf8_or_quote_mutation(self):

@@ -51,15 +51,58 @@ python Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/Ta
 \`\`\`
 
 The script makes a new TEMP baseline copy and isolated build copy of two
-toy projects. The Generator project uses the SDK-installed
+toy projects. Before starting the isolated build it hashes every `.cs` file
+in the disposable project copy. SDK-generated assembly/global-using source
+files are disabled for this fixture so the Csc Compile list must match that
+pre-run source inventory. The Generator project uses the SDK-installed
 \`Microsoft.CodeAnalysis.dll\` rather than fetching an unpinned generator
 package; the Consumer project references it as a source generator and
 requests real emitted source files. It separately builds the logger to
 TEMP, invokes the genuine SDK-managed \`dotnet build\` for both toy projects
 with a live logger, pins the \`csc.dll\` SHA and \`/version\`, writes raw
 stdout/stderr and exit receipts, then attempts a strict existing v2 capture.
-It runs source/flags/generated/reference pin mutations and refuses anything
+The fixture independently reconstructs each Csc response-file read and each
+source file's exact bytes from \`read\`/\`readv\` buffers belonging to that same
+Csc PID. The source receipt binds the Csc PID to its OS execution receipt,
+the ordered task argv, the pre-run source pins, and the per-process trace.
+Missing, extra, mutated, or unobserved sources refuse. This remains an
+unqualified toy observation; it is not a production or Golden result. It
+also runs source/flags/generated/reference pin mutations and refuses anything
 not replayable. It checks fixture baseline file hashes before and after.
+
+## Latest local live fixture · 2026-12-07
+
+The full two-project toy fixture passed with exit code 0 in a network-isolated
+Bubblewrap run on WSL Ubuntu 24.04, using .NET SDK 11.0.100, Roslyn
+5.12.0-1.26529.118, and strace 6.8 (binary SHA-256
+28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001). The
+two response receipts reconstructed 21,000 and 20,734 bytes; source receipts
+reconstructed 136 and 810 bytes. The Consumer emitted one generator source
+of 98 bytes, SHA-256 e1789737e4b9124d66487cb2f264dd9cd165e58c8c9cb03b0c0b52ad94ac32c8.
+The verified v2 closure root in run-016 is
+09ee87bc16fb96bb231d08bd90275ad49410c166dfae4f13a604a59a87e8b94e; 12 emitted
+PE/PDB pins and source, response, generator, reference, analyzer, and PE/PDB
+negative mutations completed.
+
+The latest receipt bundle is in HardwareBridge/artifacts/r1-01-toy-20261207/run-016
+(99 files, 54,568,629 indexed bytes; receipt-index SHA-256
+`d400498cfa60c4c710a9cced65d9e02c8e43167eac484e4698fb795f25f46062`). Run-015
+is retained as the preceding passing evidence bundle.
+This remains an unqualified software observation for the toy fixture only.
+It does not establish a Golden build, fresh 8080 admission, production
+qualification, or any hardware result. CI workflow acceptance remains a
+separate gate.
+
+The source witness follows only explicit Linux CLONE_THREAD edges rooted at
+the Csc leader PID; it excludes process forks. Each source read must match its
+pre-run byte length and SHA. A successful close is accepted after observed EOF
+or after the complete pinned byte length and SHA, because Roslyn can close a
+source stream without a separate zero-byte read. The receipt binds verified
+thread IDs and per-thread trace files. Generator output collection permits
+only write-only .cs opens below exact /generatedfilesout roots from task argv;
+those roots cannot overlap Compile sources. Csc tasks passing analyzers with
+exact /skipanalyzers+ do not require generated-source output; analyzer inputs
+remain pinned and unknown switches still refuse.
 
 CI uses \`HB_CSC_RECEIPTS_DIR\` to persist raw receipts as artifacts.
 \`git status --porcelain --untracked-files=all\` is checked before and
@@ -77,6 +120,11 @@ The CI build/test and its raw event receipt must genuinely succeed before
 the **toy only** gate can be reported as Passed.
 
 ## Boundaries and explicit blockers
+
+For run-016, the local toy process argv/CWD, live response bytes, source reads,
+and source-generator output are witnessed as described above. These results
+supersede the older argv/CWD and response-file bullets below for the toy only;
+Golden and production execution remain Blocked/NotRun.
 
 - **Golden execution: Blocked/NotRun.** Requires R0-01 compiler build
   restoration, owner approval, pinned read-only Golden source and a fresh

@@ -275,6 +275,13 @@ class ClosureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported/unclassified Csc argument"):
             c.build_inputs(str(self.graph_path), str(self.observation_path), str(self.golden))
 
+    def test_skipanalyzers_flag_is_classified_as_a_scalar_switch(self):
+        argv = ["/skipanalyzers+", *self.observation["projects"][0]["argv"]]
+        sources, artifacts, generator_dir = c.command_files(argv, self.copy)
+        self.assertEqual(sources, [str(self.source)])
+        self.assertEqual(generator_dir, str(self.generator))
+        self.assertFalse(any(kind == "analyzer" for kind, _ in artifacts))
+
     def test_index_csc_argv_mutation(self):
         base, _ = self.run_capture()
         self.recompute(base, lambda i: i["commands"][0]["argv"].append("/checked+"))
