@@ -32,6 +32,10 @@ The v1 records are additive. Existing HardwareBridge Csc observation and closure
 
 The owner should review the exact contract bytes, evaluated-effect and capture-binding formats, evaluator sources and binaries, positive and refusal receipts, and a complete independently supplied production pin manifest. Review must explicitly resolve dynamic filesystem probes in the HardwareBridge imports, selectors and zero-match claims, child globals and package assets for the selected 8080 project, plus analyzer observation provenance. Partial fixture coverage is sufficient for reviewing the candidate implementation. Production approval requires the complete release profile and pin manifest. Once approved, Core can bind the decision and run fresh evaluation on the declared host, then preserve the exact capture and binding or a refusal receipt. A retained replay establishes replay behavior only.
 
+## Candidate fixture recheck · 2026-12-08
+
+At HardwareBridge HEAD `0bedd84b102cc4ac3bab02ec53c02de45ae40e2c`, the evaluator built on SDK 11.0.100 and passed the synthetic generator-input fixture, including tampered-input refusal and legacy v1 compatibility. The SDK-free fixture's evaluation is `CandidateOnly`; it records pinned input identities and explicitly leaves generator output and zero-output evidence unavailable. The SDK-root fixture is expected to refuse with `CWHB_EXACT_EVALUATION_UNREVIEWED_IMPORT` before evaluation. These checks support review of the candidate implementation only. Contract approval remains pending, `sdkClosureComplete` remains false, and no fresh 8080 exact capture is established. Run receipts and further boundaries are recorded in [HardwareBridge STATUS](../../current/STATUS.md#exact-capture-candidate-fixture-recheck--2026-12-08).
+
 ## Historical evidence
 
 - [HB-INT-02 segmented Csc closure](HB_INT_02_Segmented_Csc_Closure.md)

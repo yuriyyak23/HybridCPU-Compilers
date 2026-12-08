@@ -1,0 +1,40 @@
+{
+  "schema": "circuitweave.hardwarebridge.real-target-sdk-preflight-diagnostic/v1",
+  "status": "ExpectedRefusalObserved",
+  "hardwareBridgeHead": "0bedd84b102cc4ac3bab02ec53c02de45ae40e2c",
+  "targetProject": {
+    "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\TempEnv\\unified-20261208-fresh-8080\\emu8080.Core\\emu8080.Core.csproj",
+    "byteLength": 258,
+    "sha256": "88ca3e5ac5d4b53b55305e3d1a368e32b5a0f55a0aa42be834419351470b31e6"
+  },
+  "sdkDirectory": "C:/Program Files/dotnet/sdk/11.0.100",
+  "sdkVersion": "11.0.100",
+  "globals": {
+    "Configuration": "Release",
+    "TargetFramework": "net11.0"
+  },
+  "evaluator": {
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\.artifacts\\bin\\EvaluatedProjectGraph\\net11.0\\EvaluatedProjectGraph.dll",
+    "byteLength": 187904,
+    "sha256": "b14d38ca468275351ada117904076ddd28c4ec17e5e50f68ba6bf1d3f8f5817f"
+  },
+  "manifest": {
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\exact-evaluation-real-8080-sdk-root-20261208\\candidate-manifest.json",
+    "byteLength": 2723,
+    "sha256": "89eb70e4b35470176d0e89bdacbd42325a6539c93354b7a05e92c291a0e7ac6e",
+    "pinCount": 8,
+    "approvalStatus": "pending-owner-review"
+  },
+  "command": "dotnet EvaluatedProjectGraph.dll capture-exact-evaluation-v1 <manifest> <manifest-sha256> <new-output-directory>",
+  "childExitCode": 2,
+  "refusalCode": "CWHB_EXACT_EVALUATION_UNREVIEWED_IMPORT",
+  "refusalOutput": "REFUSED: CWHB_EXACT_EVALUATION_UNREVIEWED_IMPORT: Candidate fixture projects cannot declare SDK attributes or Choose blocks: C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\TempEnv\\unified-20261208-fresh-8080\\emu8080.Core\\emu8080.Core.csproj",
+  "outputDirectoryAbsent": true,
+  "sdkRootEvaluation": "NotRun: evaluator preflight refused SDK attribute before MSBuild project evaluation.",
+  "sdkClosureComplete": false,
+  "admission": "NotEstablished",
+  "limitations": [
+    "Pins identify the real target project bytes and evaluator dependencies for this diagnostic. The manifest is pending-owner-review and is not an approved production pin set.",
+    "No restore, build, target, compiler or generator execution was invoked."
+  ]
+}

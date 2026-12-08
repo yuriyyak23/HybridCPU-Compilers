@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <AssemblyName>LegacyV1</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="src/Program.cs" /></ItemGroup>
+</Project>

@@ -1,0 +1,1 @@
+REFUSED: CWHB_EXACT_EVALUATION_UNREVIEWED_IMPORT: Candidate fixture projects cannot declare SDK attributes or Choose blocks: C:\Users\Yuriy\Desktop\CircuitWeave-main\TempEnv\unified-20261208-fresh-8080\emu8080.Core\emu8080.Core.csproj
