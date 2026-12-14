@@ -95,6 +95,10 @@ New-Item -ItemType Directory -Force -Path $artifactRoot | Out-Null
 Write-Utf8 $config "is_global = true`n`ncw.capture_probe_nonce = $nonce`n"
 Write-Utf8 $source 'public static class Consumer { public static string Read() => ProbeOutput.ConfigValue.Value; }'
 Write-Utf8 $missingConfig "is_global = true`n"
+$restore = & dotnet restore $generatorProject "-p:ArtifactsPath=$artifacts" 2>&1
+$restoreExit = $LASTEXITCODE
+Write-Utf8 (Join-Path $artifactRoot 'generator-restore.log') ($restore -join [Environment]::NewLine)
+if ($restoreExit -ne 0) { throw "Generator restore failed with exit $restoreExit." }
 $build = & dotnet build $generatorProject -c Release --no-restore "-p:ArtifactsPath=$artifacts" 2>&1
 $buildExit = $LASTEXITCODE
 Write-Utf8 (Join-Path $artifactRoot 'generator-build.log') ($build -join [Environment]::NewLine)
@@ -134,7 +138,7 @@ $generatedDir = Join-Path $artifactRoot 'generated'
 New-Item -ItemType Directory -Force -Path $generatedDir | Out-Null
 $validLines = New-Response $validRsp $validOut $generatedDir $true $false
 Assert-ExactlyOneAnalyzerConfig $validLines
-$orderedInputPaths = @($csc, $generator, $config, $source) + $references
+$orderedInputPaths = @($dotnet, $csc, $generator, $config, $source) + $references
 $before = @($orderedInputPaths | ForEach-Object { Get-Pin $_ })
 $responsePinBefore = Get-Pin $validRsp
 $process = Invoke-Csc $validRsp (Join-Path $artifactRoot 'valid.stdout.txt') (Join-Path $artifactRoot 'valid.stderr.txt')
@@ -163,7 +167,7 @@ $inputReceipt = [pscustomobject]@{
     })
     responseBefore = $responsePinBefore
     responseAfter = $responsePinAfter
-    process = [pscustomobject]@{ fileName = $dotnet; arguments = @('exec', $csc, '@' + $validRsp); exitCode = $process.exitCode }
+    process = [pscustomobject]@{ fileName = $dotnet; arguments = @('exec', $csc, ('@' + $validRsp)); exitCode = $process.exitCode }
     verification = [pscustomobject]@{ expectedNonce = $nonce; exitCode = $verifyResult.exitCode; stdout = $verifyResult.stdout }
     generatedSource = $generatedPin
     outputAssembly = $outputPin
@@ -179,8 +183,25 @@ $missingLines = New-Response $missingRsp $missingOut $missingGenerated $true $fa
 $missingLines = @($missingLines | ForEach-Object { if ($_ -eq ('/analyzerconfig:"' + $config + '"')) { '/analyzerconfig:"' + $missingConfig + '"' } else { $_ } })
 Write-Utf8 $missingRsp ($missingLines -join [Environment]::NewLine)
 Assert-ExactlyOneAnalyzerConfig $missingLines
+$missingConfigBefore = Get-Pin $missingConfig
+$missingResponseBefore = Get-Pin $missingRsp
 $missingResult = Invoke-Csc $missingRsp (Join-Path $artifactRoot 'missing-key.stdout.txt') (Join-Path $artifactRoot 'missing-key.stderr.txt')
-if ($missingResult.exitCode -eq 0 -or $missingResult.stderr -notmatch 'R40AC001') { throw 'Missing analyzer-config key did not fail closed with R40AC001.' }
+if ($missingResult.exitCode -eq 0 -or (($missingResult.stdout + $missingResult.stderr) -notmatch 'R40AC001')) { throw 'Missing analyzer-config key did not fail closed with R40AC001.' }
+$missingConfigAfter = Get-Pin $missingConfig
+$missingResponseAfter = Get-Pin $missingRsp
+if (-not (Test-SamePin $missingConfigBefore $missingConfigAfter) -or
+    -not (Test-SamePin $missingResponseBefore $missingResponseAfter)) {
+    throw 'Missing-key config or response file changed during the Csc child run.'
+}
+$missingReceipt = [pscustomobject]@{
+    analyzerConfig = [pscustomobject]@{ before = $missingConfigBefore; after = $missingConfigAfter }
+    responseFile = [pscustomobject]@{ before = $missingResponseBefore; after = $missingResponseAfter }
+    process = [pscustomobject]@{ fileName = $dotnet; arguments = @('exec', $csc, ('@' + $missingRsp)); exitCode = $missingResult.exitCode }
+    diagnosticFound = (($missingResult.stdout + $missingResult.stderr) -match 'R40AC001')
+    stdout = $missingResult.stdout
+    stderr = $missingResult.stderr
+}
+Write-Utf8 (Join-Path $artifactRoot 'missing-key-input-receipt.json') ($missingReceipt | ConvertTo-Json -Depth 6)
 
 # Driver-side preflight must refuse a config whose bytes no longer match the captured SHA.
 $configPin = Get-Pin $config
@@ -189,6 +210,10 @@ $mutatedConfigPin = Get-Pin $config
 $wrongHashRefused = $mutatedConfigPin.sha256 -cne $configPin.sha256
 Write-Utf8 $config "is_global = true`n`ncw.capture_probe_nonce = $nonce`n"
 if (-not $wrongHashRefused) { throw 'Wrong analyzer-config bytes/hash were unexpectedly accepted.' }
+$restoredConfigPin = Get-Pin $config
+if (-not (Test-SamePin $configPin $restoredConfigPin)) { throw 'Original analyzer-config bytes were not restored exactly after hash mutation.' }
+$hashMutationReceipt = [pscustomobject]@{ captured = $configPin; mutation = $mutatedConfigPin; restored = $restoredConfigPin; refused = $wrongHashRefused }
+Write-Utf8 (Join-Path $artifactRoot 'wrong-hash-receipt.json') ($hashMutationReceipt | ConvertTo-Json -Depth 5)
 
 # A duplicate analyzer-config operand is refused by this probe's exact operand validator before child launch.
 $duplicateOut = Join-Path $artifactRoot 'duplicate.dll'
@@ -198,17 +223,41 @@ $duplicateLines = New-Response $duplicateRsp $duplicateOut $duplicateGenerated $
 $duplicateRefused = $false
 try { Assert-ExactlyOneAnalyzerConfig $duplicateLines } catch { $duplicateRefused = $_.Exception.Message -like '*count=2*' }
 if (-not $duplicateRefused) { throw 'Duplicate analyzer-config operand was not refused by preflight.' }
+$duplicateResponsePin = Get-Pin $duplicateRsp
+$duplicateReceipt = [pscustomobject]@{
+    responseFile = $duplicateResponsePin
+    analyzerConfigOperandCount = @($duplicateLines | Where-Object { $_ -match '^/analyzerconfig:' }).Count
+    refusedBeforeChildLaunch = $duplicateRefused
+}
+Write-Utf8 (Join-Path $artifactRoot 'duplicate-operand-receipt.json') ($duplicateReceipt | ConvertTo-Json -Depth 5)
 
 $summary = @(
     "sdk=11.0.101"
+    "generatorRestoreExit=$restoreExit"
     "validCscExit=$($process.exitCode)"
     "missingKeyCscExit=$($missingResult.exitCode)"
-    "wrongConfigHashRefused=$wrongHashRefused"
-    "duplicateAnalyzerConfigRefused=$duplicateRefused"
+    "wrongConfigHashMutationDetected=$wrongHashRefused"
+    "duplicateAnalyzerConfigRefusedByLocalPreflight=$duplicateRefused"
     "independentOutputValueVerified=$($verifyResult.exitCode -eq 0 -and $verifyResult.stdout -match [regex]::Escape($nonce))"
     "samePathPrePostPins=$($before.Count + 1)"
     'classification=DiagnosticOnly/NotAdmitted'
 )
 $summaryPath = Join-Path $artifactRoot 'summary.txt'
 Write-Utf8 $summaryPath ($summary -join [Environment]::NewLine)
+
+$manifestItems = @(Get-ChildItem -LiteralPath $probeRoot -Recurse -File |
+    Where-Object { $_.Name -ne 'evidence-manifest.json' -and $_.Name -ne 'README.md' } |
+    Sort-Object FullName | ForEach-Object {
+        [pscustomobject]@{
+            path = [System.IO.Path]::GetFullPath($_.FullName)
+            length = $_.Length
+            sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    })
+$manifest = [pscustomobject]@{
+    classification = 'DiagnosticOnly/NotAdmitted'
+    terminalExitCode = 0
+    files = $manifestItems
+}
+Write-Utf8 (Join-Path $artifactRoot 'evidence-manifest.json') ($manifest | ConvertTo-Json -Depth 6)
 $summary | ForEach-Object { Write-Output $_ }

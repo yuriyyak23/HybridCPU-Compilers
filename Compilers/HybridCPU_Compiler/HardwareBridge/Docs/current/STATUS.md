@@ -11,7 +11,7 @@ At dbf77b90ede7f6d749946865d7abf314cc2bc9aa with local fixture edits, the [r10 s
 ## Current integration disposition
 
 - **Actual 8080 capture and import:** `NotRun` for a newly controlled immutable capture. Existing GetValue evidence remains `CandidateOnly`; provenance and SDK closure are not established. The prior ADC probe was diagnostic and did not lower ordered effects.
-- **HardwareBridge reader and contract checks:** targeted synthetic reader and refusal suites passed as recorded in the historical archive. These checks do not prove same-run Csc consumption, full dependency closure, or qualification admission.
+- **HardwareBridge reader and contract checks:** targeted synthetic reader and refusal suites passed as recorded in the historical archive. A new disposable R15 Csc witness confirms one direct SDK-pinned compiler process consumed a unique analyzer-config nonce; it does not prove a production captured request, path stability, full dependency closure, or qualification admission.
 - **Runtime tools:** latest retained runtime audit is `BlockedOrEvidenceUnavailable`. Exact pinned missing archives and WSL runtime evidence remain unavailable.
 - **Strict transport:** strict `CWHLS1017` and legacy reader behavior remain in force. No automatic mode downgrade or CandidateOnly promotion is allowed.
 - **Qualification:** `M0-Q` remains blocked. `M6-Q` and `M8-Q` remain `NotRun`.
@@ -174,6 +174,16 @@ dotnet run --project HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEviden
 
 This remains a synthetic `DiagnosticOnly/NotAdmitted` check. It changes no production wire, schema, writer or host; it does not bind a real build request or prove Csc consumption. ADR-0028 remains Proposed/Pending the four owner roles and independent verifier. Production capture host and same-run Csc consumption remain `NotRun`/`NotEstablished`; `CWHLS1017` and `sdkClosureComplete=false` remain unchanged.
 
+## R15 · disposable direct-Csc analyzer-config consumption witness · 2026-12-14
+
+The isolated [`TempEnv/r40-csc-analyzerconfig-consumption-probe`](../../TempEnv/r40-csc-analyzerconfig-consumption-probe/README.md) builds a small Roslyn source generator and invokes the SDK-pinned `csc.dll` directly with one exact `/analyzerconfig` response operand. The generator reads global option `cw.capture_probe_nonce`, emits it as a source constant, and a separate verifier process loads the compiled assembly and checks both the constant and `Consumer.Read()` against the unique expected nonce. This is diagnostic evidence that this disposable compiler process consumed that config value; it changes no production host, writer, API, or schema.
+
+From the probe directory, `dotnet --version` reported `11.0.101` (the HB `global.json` pin, `rollForward=disable`) and `Run-Probe.ps1` exited `0`. Inside the script, generator restore/build and verifier build exited `0/0/0` with zero warnings/errors; direct Csc exited `0`; independent output verification exited `0`; a missing-key Csc run exited `1` with `R40AC001` on stdout; the script restored the config file after its direct wrong-SHA mutation and detected a duplicate `/analyzerconfig` with its local preflight before child launch. It compared path, length and SHA-256 before/after for 181 ordered compiler inputs plus the response file (`samePathPrePostPins=182`) and observed no differences. The valid compiler command arguments preserve `@<response-file>` as one argument.
+
+The valid receipt pins the Csc, generator, config, source and all reference-pack inputs and records Csc exit, generated source, output assembly and independent verifier result. The evidence manifest covers 70 probe files, including response files, negative outputs, and build artifacts. Current key pins: `Run-Probe.ps1` 15,486 B / `1BD268B58B66D6247E9837A19F680D0270B8B6660DE96F50B1B60892C92D4BD2`; generator source 1,214 B / `E0E3008454B371DD9640801BDBE88602EF261D5EF5137BE7A6E44915FD282D41`; README 4,742 B / `BEF09B529580CCD0BD4CB20033BF6389EFE562C1163DF6C2371AB1459512EA62`; valid-input receipt 73,759 B / `52FAC1F6062CB0FB88C5FE9801B18564CEE2AD76006F565B6453E0D572F62877`; evidence manifest 23,436 B / `433963AE98C361B91C2FAEE62D6F76BB39711ACAA4626096C366223EB5EB298B`; output assembly 3,584 B / `50B597B071D191B08F9A52984943D1369460FD4C38CEA63A33C8B1457E68E736`.
+
+The missing-key case is an actual compiler/generator diagnostic; wrong-SHA detection is only a direct probe-local comparison/restoration check, and duplicate-operand refusal is only probe-local preflight. Pre/post byte pins do not prove path resolution remained stable during execution or exclude mutate-and-revert; the R37 probe demonstrates that limitation. This is not a production captured project/request or production Csc launch and does not establish analyzer/runtime/SDK closure or qualification. ADR-0028 remains Proposed/Pending the Core Project/Evidence, Core Contracts/Trust, Universal HB Capture, Windows Host and independent-verifier decisions. Production capture writer/host and Csc launch remain `NotRun`; production same-run Csc consumption remains `NotEstablished`, strict `CWHLS1017` and `sdkClosureComplete=false` unchanged.
+
 ## R37 · ADR-0028 disposable child-lifetime path-stability probe · 2026-12-14
 
 The isolated Windows probe in [`TempEnv/r37-adr28-stability-probe/README.md`](../../TempEnv/r37-adr28-stability-probe/README.md) demonstrates why a held file handle and matching pre/post path hashes do not by themselves prove that repeated opens resolve to stable bytes. This changes no HardwareBridge production code and is strictly `DiagnosticOnly/NotAdmitted`.
@@ -206,3 +216,27 @@ dotnet restore HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/T
 dotnet build HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-restore
 dotnet run --project HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-build --no-restore
 ~~~
+
+## R16 · current universal-capture graph recheck · 2026-12-14
+
+At HardwareBridge HEAD `46c816984de3161f35cf8a5cfd95f104c7706d25`, SDK `11.0.101`, `powershell -NoProfile -ExecutionPolicy Bypass -File Tools\VerifyUniversalCaptureGraph.ps1 -OutputDirectory TempEnv\r41-current-universal-capture-graph` exited `0`; assertion passed for four evaluated MSBuild entrypoint graphs. The report is 10,887 B / SHA-256 `11e65d8e4fbcd58e6507fe8a599f61cbfcb53b50b405434d06fdcb0327f2503b`.
+
+`independentUniversalCaptureHost=Absent` is scoped to those four graphs only. This recheck does not establish production file capture, fresh-run binding, or Csc consumption. ADR-0028 owner review remains pending; production writer/host is `NotRun`, real Csc consumption is `NotEstablished`, M0-Q remains `Blocked`, and qualification remains `NotEstablished`.
+
+## R17 · independent disposable evidence-manifest verifier · 2026-12-14
+
+Added `TempEnv/r40-csc-analyzerconfig-consumption-probe/Verify-Probe.ps1` to independently verify the retained R40 disposable package. It rejects a package root that is itself a reparse point, enforces package-root containment, rejects descendant reparse points and duplicate normalized paths, verifies each of the 70 listed files by length and SHA-256, rejects missing/unmanifested files, and checks the manifest's declared `DiagnosticOnly/NotAdmitted` classification and `terminalExitCode=0`. From the probe folder, `powershell -NoProfile -ExecutionPolicy Bypass -File .\Verify-Probe.ps1` exited `0`: `files=70; mismatches=0`.
+
+The disposable-copy self-test command `powershell -NoProfile -ExecutionPolicy Bypass -File TempEnv/r40-evidence-manifest-verifier-selftest/Test-VerifyProbe.ps1` exited `0`. The baseline copy exited `0`; SHA mutation, duplicate path, path traversal, missing-file, unmanifested-file and root-junction cases each exited `1`. Junction creation was available and the root reparse refusal was exercised. The self-test reports `negativeCases=6; retainedPackageMutated=false`; mutations occurred only in disposable copies.
+
+Pins: verifier 5,390 B / SHA-256 `99ffc4695f57fadbc205a12d0b57013d2c3057456ec113350e0d9988416ce88b`; self-test 6,306 B / SHA-256 `95490ba3ab22ea87a295e763f0583a7ec4d7c3ed00c0fef05ad7e7c8cf52989e`; verified evidence manifest 23,436 B / SHA-256 `433963ae98c361b91c2faee62d6f76bb39711acaa4626096c366223eb5eb298b`.
+
+This verifies retained-package integrity only. Duplicate JSON property names and concurrent replacement during verification are not checked; no Csc input capture, production request binding, path/byte stability through child exit, toolchain closure, or qualification evidence is added. ADR-0028 and all production states above remain unchanged.
+
+## R18 · fresh current-head reader and capture-graph replay · 2026-12-14
+
+At HardwareBridge HEAD `46c816984de3161f35cf8a5cfd95f104c7706d25`, SDK `11.0.101` (`global.json` disables roll-forward), the locked NodeBuildEvidenceV2 reader gate passed in an isolated short artifact root. Restore/build/full runner exited `0/0/0`, build had zero warnings/errors; the fixture reported 41 reader refusal mutations and 12 synthetic snapshot/request identity refusal cases. It includes a duplicate `/analyzerconfig` response/argv operand while retaining one corresponding input row and refuses on count mismatch. Captured receipts are under `TempEnv/agent-nodebuild-r45-gate-20261214/`: restore 540 B / SHA-256 `5B745B5A883BC86F93EDF27449D78877279CC7D3CBE49889E32E2C5D07F1EBBE`, build 438 B / `818E6D37A48810D5EFC42FDD8E34DDCD24CCB33083F7FFC7BD7DB00B2C434070`, runner 828 B / `31956B1D142D2599B051F718FC064BC2B45C272B9293971961B513DAA086917C`. Reader result remains `DiagnosticOnly/NotAdmitted`.
+
+A fresh scoped replay of `Tools\VerifyUniversalCaptureGraph.ps1 -OutputDirectory TempEnv\r46-universal-capture-graph` exited `0` for four evaluated MSBuild entrypoint graphs. The report is 10,887 B / SHA-256 `55d58f225a2d5afd0c27f0536c0c7d60f1e6008d227cbb4b5c5c4edb74acf8fd` and records `independentUniversalCaptureHost=Absent`.
+
+These are reader and graph-contract checks only. They do not establish a production writer/host, snapshot reuse in a real build, fresh-run binding, path/byte stability through Csc exit or actual Csc consumption. ADR-0028 owner decisions and the independent verifier's acceptance remain prerequisites. Production writer/host is `NotRun`, real Csc consumption `NotEstablished`, M0-Q `Blocked`, qualification `NotEstablished`; strict `CWHLS1017` and `sdkClosureComplete=false` remain unchanged.
