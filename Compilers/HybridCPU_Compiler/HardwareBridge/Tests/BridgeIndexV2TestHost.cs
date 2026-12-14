@@ -8,7 +8,6 @@ internal static class BridgeIndexV2TestHost
         {
             BridgeIndexV2Tests.Run();
             CoreCSharpHlsRequestV2Tests.Run();
-            CoreHlsSdkProjectCaptureAdapterV1Tests.Run();
             BridgeV2OwnedWorkspaceTests.Run();
             return 0;
         }

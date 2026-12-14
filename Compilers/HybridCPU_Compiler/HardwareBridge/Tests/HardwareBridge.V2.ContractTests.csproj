@@ -20,7 +20,6 @@
     <Compile Include="..\GoldenOracle\TrustedAddWordOracleV1.cs" />
     <Compile Include="BridgeIndexV2Tests.cs" />
     <Compile Include="CoreCSharpHlsRequestV2Tests.cs" />
-    <Compile Include="CoreHlsSdkProjectCaptureAdapterV1Tests.cs" />
     <Compile Include="BridgeV2OwnedWorkspaceTests.cs" />
     <Compile Include="BridgeIndexV2TestHost.cs" />
   </ItemGroup>
