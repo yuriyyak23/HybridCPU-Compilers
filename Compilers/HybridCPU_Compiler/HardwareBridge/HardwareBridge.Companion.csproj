@@ -7,13 +7,15 @@
     <DefineConstants>$(DefineConstants);HARDWAREBRIDGE_COMPANION</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="SourceSnapshot\*.cs" />
+    <Compile Include="SourceSnapshot\*.cs"
+             Exclude="SourceSnapshot\BridgeSourceSnapshotV1.cs;SourceSnapshot\CoreCSharpHlsRequestV2.cs;SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs;SourceSnapshot\CoreHlsCompilationSnapshotV1.cs" />
     <Compile Include="CompilerFacts\*.cs" />
     <Compile Include="GoldenOracle\*.cs" />
     <!-- These are direct dependencies of the Companion projection sources. -->
     <ProjectReference Include="..\Roslyn\HybridCPU.Compiler.Roslyn.csproj" />
     <ProjectReference Include="..\Cil\HybridCPU.Compiler.Cil.csproj" />
     <ProjectReference Include="..\Core\HybridCPU.Compiler.Core.csproj" />
+    <ProjectReference Include="CSharpCapture\HardwareBridge.CSharpCapture.csproj" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
   </ItemGroup>
 </Project>

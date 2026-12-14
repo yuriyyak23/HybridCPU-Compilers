@@ -29,7 +29,7 @@ namespace HybridCPU.Compiler.Core.IR
             ArgumentNullException.ThrowIfNull(loweredBundles);
             ArgumentNullException.ThrowIfNull(programImage);
 
-            int expectedImageLength = loweredBundles.Count * HybridCpuBundleSerializer.BundleSizeBytes;
+            int expectedImageLength = checked(loweredBundles.Count * HybridCpuBundleSerializer.BundleSizeBytes);
             if (programImage.Length != expectedImageLength)
             {
                 throw new ArgumentException($"Serialized image length must match the lowered bundle count ({expectedImageLength} bytes).", nameof(programImage));
@@ -124,6 +124,15 @@ namespace HybridCPU.Compiler.Core.IR
         public void ValidateRuntimeContractCompatibility(string consumerSurface)
         {
             HybridCpuCompilerContract.ThrowIfVersionMismatch(ContractVersion, consumerSurface);
+        }
+
+        /// <summary>Project the current compiler products and check their transport consistency.
+        /// Compatibility and quarantine outcomes remain explicit in the returned report.</summary>
+        public Bridge.BridgeAcceptanceReport PrepareRuntimeIngress(
+            Artifacts.CompilerArtifactProjectionOptions options, out Artifacts.CompilerEmissionPackage package)
+        {
+            package = Artifacts.HybridCpuCompiledProgramEnvelopeAdapter.Instance.Project(this, options);
+            return Bridge.CompilerRuntimeBridge.Instance.AcceptEmissionPackage(package);
         }
 
         internal HybridCpuCompiledProgram WithEmissionBaseAddress(ulong emissionBaseAddress)

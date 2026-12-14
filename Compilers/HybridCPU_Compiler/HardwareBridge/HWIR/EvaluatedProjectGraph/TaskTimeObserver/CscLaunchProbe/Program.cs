@@ -6,11 +6,32 @@ namespace HardwareBridge.CscLaunchProbe;
 
 internal static class Program
 {
+    public static int Main(string[] args)
+    {
+        using var cancellation = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
+        {
+            eventArgs.Cancel = true;
+            cancellation.Cancel();
+        };
+        Console.CancelKeyPress += cancelHandler;
+        try { return CscCaptureHost.Run(args, cancellation.Token); }
+        finally { Console.CancelKeyPress -= cancelHandler; }
+    }
+}
+
+/// <summary>Executes one observed compiler invocation using the configured capture environment.
+/// The executable and response file remain pinned through child exit. Capture is not proof of consumption.</summary>
+public static class CscCaptureHost
+{
     private const int ProbeFailureExitCode = 125;
     private const int PinMismatchExitCode = 126;
 
-    public static int Main(string[] args)
+    public static int Run(IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(arguments);
+        if (cancellationToken.IsCancellationRequested) return 130;
+        string[] commandArguments = arguments.ToArray();
         FileStream? pinnedExecutable = null;
         FileStream? pinnedResponse = null;
         FileStream? log = null;
@@ -42,7 +63,6 @@ internal static class Program
             var logDirectory = Path.GetFullPath(RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"));
             var targetPath = Path.GetFullPath(targetPathRaw);
             var expectedPath = Path.GetFullPath(expectedPathRaw);
-            var commandArguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
             var ownPid = Environment.ProcessId;
             var timestamp = DateTimeOffset.UtcNow;
             var responseDirectoryRaw = Environment.GetEnvironmentVariable("CW_CSC_PROBE_RSP_DIRECTORY");
@@ -67,7 +87,8 @@ internal static class Program
                     }
                 }
             }
-            var pathMatches = string.Equals(targetPath, expectedPath, StringComparison.OrdinalIgnoreCase);
+            var pathMatches = string.Equals(targetPath, expectedPath,
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
             string? observedSha = null;
             string? hashFailure = null;
 
@@ -219,13 +240,45 @@ internal static class Program
             }
 
             using var child = new Process { StartInfo = startInfo };
+            cancellationToken.ThrowIfCancellationRequested();
             if (!child.Start())
                 throw new InvalidOperationException("Process.Start returned false.");
 
             childStarted = true;
             var childPid = child.Id;
             var childStartedUtc = DateTimeOffset.UtcNow;
-            child.WaitForExit();
+            try
+            {
+                child.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                bool terminationRequested = !child.HasExited;
+                try
+                {
+                    if (terminationRequested) child.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException) when (child.HasExited)
+                {
+                    // Child exited between the state check and the termination request.
+                }
+                child.WaitForExit();
+                childExitCode = child.ExitCode;
+                AppendRecord(log, new Dictionary<string, object?>
+                {
+                    ["schema"] = "hybridcpu.csc-launch-probe/v1",
+                    ["record"] = "result",
+                    ["timestampUtc"] = DateTimeOffset.UtcNow,
+                    ["status"] = "Cancelled",
+                    ["childStarted"] = true,
+                    ["childPid"] = child.Id,
+                    ["childExitCode"] = childExitCode,
+                    ["childProcessTreeTerminationRequested"] = terminationRequested
+                });
+                log.Flush(flushToDisk: true);
+                logFinalized = true;
+                return 130;
+            }
             childExitCode = child.ExitCode;
             if (targetInputCapture is not null)
             {
@@ -291,6 +344,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            bool cancelled = ex is OperationCanceledException && cancellationToken.IsCancellationRequested;
             failure = ex.GetType().Name + ": " + ex.Message;
             if (log is not null && !logFinalized)
             {
@@ -301,7 +355,7 @@ internal static class Program
                         ["schema"] = "hybridcpu.csc-launch-probe/v1",
                         ["record"] = "result",
                         ["timestampUtc"] = DateTimeOffset.UtcNow,
-                        ["status"] = "ProbeFailure",
+                        ["status"] = cancelled ? "Cancelled" : "ProbeFailure",
                         ["childStarted"] = childStarted,
                         ["childExitCode"] = childExitCode,
                         ["failure"] = failure
@@ -317,7 +371,7 @@ internal static class Program
             }
 
             Console.Error.WriteLine($"CscLaunchProbe failure (childStarted={childStarted}, log={logPath ?? "unavailable"}): {failure}");
-            return ProbeFailureExitCode;
+            return cancelled ? 130 : ProbeFailureExitCode;
         }
         finally
         {

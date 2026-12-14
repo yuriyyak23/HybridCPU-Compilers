@@ -44,7 +44,7 @@ namespace HybridCPU.Compiler.Core.IR
                 return Array.Empty<byte>();
             }
 
-            int imageLength = bundles.Count * BundleSizeBytes;
+            int imageLength = checked(bundles.Count * BundleSizeBytes);
             cancellationToken.ThrowIfCancellationRequested();
             byte[] programImage = new byte[imageLength];
             for (int bundleIndex = 0; bundleIndex < bundles.Count; bundleIndex++)

@@ -36,6 +36,20 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         MaxDepth = 16
     };
 
+    /// <summary>
+    /// Adapts one pinned project capture into Core's versioned semantic request and exposes
+    /// the immutable compiler-input snapshot for additional component requests.
+    /// </summary>
+    public static CoreHlsSnapshotBindingV1 AdaptAndPin(
+        ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256,
+        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default)
+    {
+        var adapted = AdaptAndWrite(captureBytes, expectedCaptureSha256, semanticContext, cancellationToken);
+        CoreHlsCompilationSnapshotV1 snapshot = CoreHlsCompilationSnapshotV1.Pin(
+            adapted.RequestBytes, adapted.Sha256, adapted.Artifact);
+        return new(adapted.RequestBytes, adapted.Sha256, adapted.Artifact, snapshot);
+    }
+
     private sealed record CaptureFile(string Path, string Sha256, string Base64);
     private sealed record CaptureProjectNode(string ProjectId, string SourceRoot, string AssemblyName,
         string ProjectSha256, string TargetFramework, string Configuration, string CompileItemMode,
@@ -92,7 +106,10 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         ArgumentNullException.ThrowIfNull(semanticContext);
         cancellationToken.ThrowIfCancellationRequested();
         if (captureBytes.IsEmpty || captureBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
-            !IsSha(expectedCaptureSha256) || !CryptographicOperations.FixedTimeEquals(
+            !IsSha(expectedCaptureSha256))
+            throw new InvalidDataException("Invalid capture size or SHA-256 pin.");
+        captureBytes = captureBytes.ToArray();
+        if (!CryptographicOperations.FixedTimeEquals(
                 SHA256.HashData(captureBytes.Span), Convert.FromHexString(expectedCaptureSha256)))
             throw new InvalidDataException("Core SDK project capture is empty, oversized or differs from its external SHA-256 pin.");
 

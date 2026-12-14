@@ -272,23 +272,29 @@ public static class CoreCSharpHlsRequestV2
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
         object snapshot = BuildSnapshot(input, sources, references, projectRows, schema);
+        var artifact = new CoreHlsRequestArtifactV2(schema, Profile, input.Configuration,
+            snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
+            "", "CandidateOnly", "NotAdmitted");
+        return WriteEnvelope(artifact, hasCaptureIdentity ? input.CaptureSha256!.ToLowerInvariant() : null);
+    }
+
+    internal static (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact)
+        WriteEnvelope(CoreHlsRequestArtifactV2 artifact, string? captureSha256)
+    {
         Dictionary<string, object?> request = new()
         {
-            ["schemaVersion"] = schema, ["profileId"] = Profile,
-            ["configuration"] = input.Configuration, ["snapshot"] = snapshot,
-            ["root"] = input.Root, ["intent"] = input.Intent, ["target"] = input.Target,
-            ["toolchain"] = toolchain, ["sourceIdentity"] = input.SourceIdentity,
-            ["companion"] = companionPayload
+            ["schemaVersion"] = artifact.Schema, ["profileId"] = artifact.ProfileId,
+            ["configuration"] = artifact.Configuration, ["snapshot"] = artifact.Snapshot,
+            ["root"] = artifact.Root, ["intent"] = artifact.Intent, ["target"] = artifact.Target,
+            ["toolchain"] = artifact.Toolchain, ["sourceIdentity"] = artifact.SourceIdentity,
+            ["companion"] = artifact.Companion
         };
-        if (hasCaptureIdentity) request["captureSha256"] = input.CaptureSha256!.ToLowerInvariant();
+        if (captureSha256 is not null) request["captureSha256"] = captureSha256;
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(request, CoreWireJson);
         if (bytes.Length is < 1 or > MaxRequestBytes)
             throw new InvalidDataException("Serialized Core HLS request exceeds the 384 MiB wire limit.");
-        string sha = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        var artifact = new CoreHlsRequestArtifactV2(schema, Profile, input.Configuration,
-            snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
-            sha, "CandidateOnly", "NotAdmitted");
-        return (bytes, sha, artifact);
+        string sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        return (bytes, sha, artifact with { RequestSha256 = sha });
     }
 
     private static List<object> Files(IReadOnlyList<CoreHlsFileV1> files, int maxCount,
@@ -741,6 +747,18 @@ public static class CoreCSharpHlsRequestV2
             root.ParameterTypes is null || root.ParameterTypes.Count > 16 || root.ParameterTypes.Any(t => string.IsNullOrWhiteSpace(t) || t.Length > 256) ||
             string.IsNullOrWhiteSpace(root.ReturnType) || root.ReturnType.Length > 256)
             throw new InvalidDataException("Root selector is outside the bounded non-generic Core contract.");
+    }
+
+    internal static void ValidateReboundSemanticFields(CoreHlsRootV1? root, CoreHlsIntentV1? intent,
+        CoreHlsTargetV1? target, CoreHlsToolchainV1? toolchain, ReadOnlyMemory<byte> companion)
+    {
+        ValidateRoot(root);
+        ValidateIntentTarget(intent, target);
+        if (toolchain is null || toolchain.BackendId != target!.Backend ||
+            string.IsNullOrWhiteSpace(toolchain.SdkVersion) || toolchain.LanguageVersion != "15.0" ||
+            string.IsNullOrWhiteSpace(toolchain.RoslynVersion) || toolchain.BackendId != "circt" ||
+            companion.IsEmpty || companion.Length > MaxCompanionBytes)
+            throw new InvalidDataException("Rebound semantic fields do not match the pinned compiler profile or request bounds.");
     }
     private static bool Identifier(string? value) => value is { Length: > 0 and <= 512 } &&
         value.Split('.').All(p => p.Length > 0 && (char.IsLetter(p[0]) || p[0] == '_') && p.All(c => char.IsLetterOrDigit(c) || c == '_'));

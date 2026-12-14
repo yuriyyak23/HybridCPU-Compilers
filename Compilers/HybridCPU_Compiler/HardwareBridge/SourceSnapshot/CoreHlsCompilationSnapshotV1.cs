@@ -1,0 +1,222 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
+
+/// <summary>
+/// Immutable, reusable view of the compiler inputs in a canonical Core HLS request.
+/// A request made from this snapshot changes only its root, hardware intent, target,
+/// and Companion payload. The pinned project graph and compiler-input bytes remain exact.
+/// This object is a data-reuse boundary and does not establish semantic admission.
+/// </summary>
+public sealed class CoreHlsCompilationSnapshotV1
+{
+    private const string IdentityDomain = "hardwarebridge/core-hls-compilation-snapshot/v1";
+    private static readonly JsonSerializerOptions WireJson = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
+    private readonly string _companionSnapshot;
+    private readonly string _configuration;
+    private readonly string _captureSha256;
+    private readonly string _projectSha256;
+    private readonly CoreHlsRequestArtifactV2 _originalArtifact;
+    private readonly CoreHlsToolchainV1 _toolchain;
+
+    private CoreHlsCompilationSnapshotV1(string companionSnapshot,
+        string configuration, string captureSha256, string projectSha256,
+        CoreHlsRequestArtifactV2 artifact, CoreHlsToolchainV1 toolchain, string sha256)
+    {
+        _companionSnapshot = companionSnapshot;
+        _configuration = configuration;
+        _captureSha256 = captureSha256;
+        _projectSha256 = projectSha256;
+        _originalArtifact = artifact;
+        _toolchain = toolchain;
+        SnapshotSha256 = sha256;
+    }
+
+    /// <summary>A domain-separated identity for the pinned compiler inputs and build configuration.</summary>
+    public string SnapshotSha256 { get; }
+    public string CaptureSha256 => _captureSha256;
+    public string ProjectSha256 => _projectSha256;
+    public string Configuration => _configuration;
+
+    /// <summary>
+    /// Pins an already serialized, hash-checked project-capture request for reuse.
+    /// This does not read the filesystem or repeat MSBuild evaluation.
+    /// </summary>
+    internal static CoreHlsCompilationSnapshotV1 Pin(
+        ReadOnlyMemory<byte> requestBytes, string expectedRequestSha256,
+        CoreHlsRequestArtifactV2 artifact)
+    {
+        ArgumentNullException.ThrowIfNull(artifact);
+        if (requestBytes.IsEmpty || requestBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
+            !IsSha(expectedRequestSha256))
+            throw new InvalidDataException("Core request bytes do not match the supplied request SHA-256 pin.");
+        byte[] frozenRequest = requestBytes.ToArray();
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(frozenRequest),
+                Convert.FromHexString(expectedRequestSha256)) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(expectedRequestSha256, artifact.RequestSha256))
+            throw new InvalidDataException("Core request bytes do not match the supplied request SHA-256 pin.");
+
+        using JsonDocument document = JsonDocument.Parse(frozenRequest, new JsonDocumentOptions { MaxDepth = 32 });
+        JsonElement root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || HasDuplicateProperties(root) ||
+            !root.TryGetProperty("snapshot", out JsonElement snapshot) || snapshot.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("configuration", out JsonElement configuration) ||
+            configuration.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("captureSha256", out JsonElement capture) || capture.ValueKind != JsonValueKind.String ||
+            !snapshot.TryGetProperty("projectSha256", out JsonElement capturedProject) ||
+            capturedProject.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("schemaVersion", out JsonElement schema) || schema.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("profileId", out JsonElement profile) || profile.ValueKind != JsonValueKind.String ||
+            !root.TryGetProperty("root", out JsonElement rootSelector) ||
+            !root.TryGetProperty("intent", out JsonElement intentElement) ||
+            !root.TryGetProperty("target", out JsonElement targetElement) ||
+            !root.TryGetProperty("toolchain", out JsonElement toolchainElement) ||
+            !root.TryGetProperty("sourceIdentity", out JsonElement sourceIdentityElement) ||
+            !root.TryGetProperty("companion", out JsonElement companionElement))
+            throw new InvalidDataException("Reusable snapshots require a capture-pinned project-evaluated Core request.");
+
+        string captureSha256 = capture.GetString()!;
+        string configurationValue = configuration.GetString()!;
+        string schemaValue = schema.GetString()!;
+        string profileValue = profile.GetString()!;
+        if (!IsSha(captureSha256) || artifact.UpstreamCaptureSha256 is null ||
+            !StringComparer.OrdinalIgnoreCase.Equals(captureSha256, artifact.UpstreamCaptureSha256) ||
+            !StringComparer.Ordinal.Equals(schemaValue, artifact.Schema) ||
+            !StringComparer.Ordinal.Equals(profileValue, artifact.ProfileId) ||
+            !StringComparer.Ordinal.Equals(configurationValue, artifact.Configuration) ||
+            profileValue != CoreCSharpHlsRequestV2.Profile ||
+            artifact.Status != "CandidateOnly" || artifact.Admission != "NotAdmitted")
+            throw new InvalidDataException("Core request capture identity or artifact metadata is inconsistent.");
+
+        string? projectSha256Value = artifact.CapturedProjectSha256;
+        if (!IsSha(projectSha256Value) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(capturedProject.GetString(), projectSha256Value))
+            throw new InvalidDataException("Reusable snapshots require a pinned evaluated project identity.");
+        string projectSha256 = projectSha256Value!;
+        CoreHlsRootV1 initialRoot = Deserialize<CoreHlsRootV1>(rootSelector);
+        CoreHlsIntentV1 initialIntent = Deserialize<CoreHlsIntentV1>(intentElement);
+        CoreHlsTargetV1 initialTarget = Deserialize<CoreHlsTargetV1>(targetElement);
+        CoreHlsToolchainV1 toolchain = Deserialize<CoreHlsToolchainV1>(toolchainElement);
+        CoreHlsSourceIdentityV1 sourceIdentity = Deserialize<CoreHlsSourceIdentityV1>(sourceIdentityElement);
+        CoreHlsCompanionPayloadV1 companion = Deserialize<CoreHlsCompanionPayloadV1>(companionElement);
+        byte[] companionBytes;
+        try { companionBytes = Convert.FromBase64String(companion.Base64); }
+        catch (FormatException error) { throw new InvalidDataException("Pinned Companion payload is invalid.", error); }
+        if (companionBytes.Length is < 1 or > 1024 * 1024 || !IsSha(companion.Sha256) ||
+            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(companionBytes), Convert.FromHexString(companion.Sha256)))
+            throw new InvalidDataException("Pinned Companion payload does not match its SHA-256.");
+        CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(initialRoot, initialIntent, initialTarget,
+            toolchain, companionBytes);
+        JsonElement frozenSnapshot = snapshot.Clone();
+        CoreHlsRequestArtifactV2 frozenArtifact = new(schemaValue, profileValue, configurationValue,
+            frozenSnapshot, initialRoot, initialIntent, initialTarget, toolchain, sourceIdentity, companion,
+            expectedRequestSha256.ToLowerInvariant(), "CandidateOnly", "NotAdmitted",
+            captureSha256.ToLowerInvariant(), projectSha256.ToLowerInvariant());
+        byte[] identityBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            domain = IdentityDomain,
+            schema = schemaValue,
+            profile = profileValue,
+            configuration = configurationValue,
+            captureSha256 = captureSha256.ToLowerInvariant(),
+            projectSha256 = projectSha256.ToLowerInvariant(),
+            snapshot = frozenSnapshot,
+            toolchain,
+            sourceIdentity
+        });
+        string snapshotSha256 = Convert.ToHexString(SHA256.HashData(identityBytes)).ToLowerInvariant();
+        string companionSnapshot = CheckCompanion(companionBytes, initialRoot, initialIntent);
+        return new(companionSnapshot, configurationValue, captureSha256.ToLowerInvariant(),
+            projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256);
+    }
+
+    /// <summary>Creates a new versioned request while reusing the captured project graph byte-for-byte.</summary>
+    public (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) CreateRequest(
+        CoreHlsRootV1 root, CoreHlsIntentV1 intent, CoreHlsTargetV1 target,
+        ReadOnlyMemory<byte> canonicalCompanionJson)
+    {
+        root = Freeze(root);
+        ArgumentNullException.ThrowIfNull(intent);
+        ArgumentNullException.ThrowIfNull(target);
+        CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(root, intent, target, _toolchain, canonicalCompanionJson);
+
+        byte[] companion = canonicalCompanionJson.ToArray();
+        if (CheckCompanion(companion, root, intent) != _companionSnapshot)
+            throw new InvalidDataException("Companion must bind the original Core input snapshot.");
+        return CoreCSharpHlsRequestV2.WriteEnvelope(_originalArtifact with
+        {
+            Root = root, Intent = intent, Target = target,
+            Companion = new(Convert.ToHexStringLower(SHA256.HashData(companion)), Convert.ToBase64String(companion))
+        }, CaptureSha256);
+    }
+
+    // Check continuity with the initial selection. Core remains responsible for recomputing
+    // the compiler-input digest, canonical Companion validation and symbol resolution.
+    private static string CheckCompanion(byte[] bytes, CoreHlsRootV1 root, CoreHlsIntentV1 intent)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 16 });
+            var set = document.RootElement;
+            if (HasDuplicateProperties(set) ||
+                set.GetProperty("schemaVersion").GetString() != "circuitweave.csharp-hls-companions/v1" ||
+                set.GetProperty("profileId").GetString() != CoreCSharpHlsRequestV2.Profile ||
+                set.GetProperty("snapshotSha256").GetString() is not { } digest || !IsSha(digest) ||
+                set.GetProperty("roots").EnumerateArray().Count(r =>
+                    r.GetProperty("metadataType").GetString() == root.MetadataType &&
+                    r.GetProperty("member").GetString() == root.Member &&
+                    r.GetProperty("genericArity").GetInt32() == root.GenericArity &&
+                    r.GetProperty("returnType").GetString() == root.ReturnType &&
+                    r.GetProperty("parameterTypes").EnumerateArray().Select(p => p.GetString()).SequenceEqual(root.ParameterTypes) &&
+                    r.GetProperty("moduleName").GetString() == intent.ModuleName &&
+                    r.GetProperty("semanticId").GetString() == intent.SemanticId &&
+                    r.GetProperty("resultWidth").GetInt32() == intent.ResultWidth &&
+                    r.GetProperty("signedness").GetString() == intent.Signedness &&
+                    r.GetProperty("overflow").GetString() == intent.Overflow &&
+                    r.GetProperty("latencyCycles").GetInt32() == intent.LatencyCycles &&
+                    r.GetProperty("initiationInterval").GetInt32() == intent.InitiationInterval) != 1)
+                throw new InvalidDataException("Expected one matching scalar Companion root.");
+            return digest;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            throw new InvalidDataException("Malformed Core Companion selection.", ex);
+        }
+    }
+
+    private static T Deserialize<T>(JsonElement element) =>
+        JsonSerializer.Deserialize<T>(element, WireJson) ?? throw new InvalidDataException("Core request semantic identity is missing.");
+
+    private static CoreHlsRootV1 Freeze(CoreHlsRootV1 root)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        if (root.ParameterTypes is null || root.ParameterTypes.Count > 16)
+            throw new InvalidDataException("Missing or excessive root parameter types.");
+        return root with { ParameterTypes = Array.AsReadOnly(root.ParameterTypes.ToArray()) };
+    }
+
+    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+
+    private static bool HasDuplicateProperties(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            HashSet<string> names = new(StringComparer.Ordinal);
+            foreach (JsonProperty property in element.EnumerateObject())
+                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value)) return true;
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+            foreach (JsonElement item in element.EnumerateArray())
+                if (HasDuplicateProperties(item)) return true;
+        return false;
+    }
+}
+
+/// <summary>Initial request and reusable immutable compiler snapshot from one capture adaptation.</summary>
+public sealed record CoreHlsSnapshotBindingV1(
+    byte[] RequestBytes, string RequestSha256, CoreHlsRequestArtifactV2 Artifact,
+    CoreHlsCompilationSnapshotV1 Snapshot);

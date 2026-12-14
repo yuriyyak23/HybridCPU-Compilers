@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\SourceSnapshot\BridgeSourceSnapshotV1.cs" />
+    <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
+    <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />
+    <Compile Include="..\SourceSnapshot\CoreHlsCompilationSnapshotV1.cs" />
+  </ItemGroup>
+</Project>

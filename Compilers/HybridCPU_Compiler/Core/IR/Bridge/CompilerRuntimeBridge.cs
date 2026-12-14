@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using HybridCPU.Compiler.Core.IR.Artifacts;
 using HybridCPU.Compiler.Core.IR.Authority;
 
@@ -73,7 +74,8 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
     public BridgeAcceptanceReport DeclareCompilerContractVersion(CompilerContractView contract)
     {
         ArgumentNullException.ThrowIfNull(contract);
-        if (contract.ProducerCompilerContractVersion != contract.RuntimeContractVersionObserved)
+        if (contract.ProducerCompilerContractVersion != HybridCpuCompilerContract.Version ||
+            contract.ProducerCompilerContractVersion != contract.RuntimeContractVersionObserved)
         {
             return Rejected(
                 BridgeIngressStatus.VersionRejected,
@@ -86,12 +88,11 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
     public BridgeAcceptanceReport AcceptSideband(CompilerSidebandEnvelope sideband)
     {
         ArgumentNullException.ThrowIfNull(sideband);
-        if (sideband.Requirement == SidebandRequirement.Forbidden &&
-            sideband.BundleAnnotations.Count != 0)
+        if (!SidebandEnvelopeValidator.Instance.Validate(sideband).IsAuthorityScopedValidation)
         {
             return Rejected(
                 BridgeIngressStatus.SidebandRejected,
-                "Sideband is present while sideband requirement is forbidden.");
+                "Sideband is incompatible with its declared transport policy.");
         }
 
         return Accepted("Sideband ingress accepted as transport evidence only.");
@@ -100,7 +101,8 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
     public BridgeAcceptanceReport AcceptDescriptor(DescriptorEnvelope descriptor)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
-        if (descriptor.Status == DescriptorAbiStatus.RejectedDescriptor)
+        if (descriptor.Status is not (DescriptorAbiStatus.None or DescriptorAbiStatus.ValidTransportDescriptor) ||
+            !DescriptorEnvelopeValidator.Instance.Validate(descriptor).IsAuthorityScopedValidation)
         {
             return Rejected(
                 BridgeIngressStatus.DescriptorRejected,
@@ -113,6 +115,12 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
     public BridgeAcceptanceReport AcceptTypedSlotFacts(TypedSlotFactsEnvelope facts)
     {
         ArgumentNullException.ThrowIfNull(facts);
+        if (!TypedSlotFactsEnvelopeValidator.Instance.Validate(facts).IsAuthorityScopedValidation ||
+            facts.RuntimePolicyModeObserved == IrTypedSlotPolicyMode.RequiredForAdmission ||
+            facts.RuntimePolicyModeObserved == IrTypedSlotPolicyMode.StrictVerification &&
+            facts.Staging is TypedSlotFactStaging.MissingCompatibility or TypedSlotFactStaging.PresentUnvalidated)
+            return Rejected(BridgeIngressStatus.TypedSlotFactsRejected,
+                "Typed-slot evidence is inconsistent or incompatible with the observed runtime policy.");
 
         return facts.Staging switch
         {
@@ -158,13 +166,16 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
     public BridgeAcceptanceReport AcceptEmissionPackage(CompilerEmissionPackage package)
     {
         ArgumentNullException.ThrowIfNull(package);
+        if (package.Identity is null || package.SeparationProof is null || package.Evidence is null ||
+            !EmissionPackageSeparationValidator.Instance.Validate(package).IsAuthorityScopedValidation)
+            return Rejected(BridgeIngressStatus.BridgeIngressRejected, "Package identity or artifact separation is incomplete.");
         BridgeAcceptanceReport contractReport = DeclareCompilerContractVersion(
             new CompilerContractView(
                 package.Identity.CompilerContractVersion,
                 package.RuntimeBridgeInput?.RuntimeContractVersionObservedAtBuild ?? HybridCpuCompilerContract.Version,
                 package.RuntimeBridgeInput?.RuntimePolicyModeObserved ?? IrTypedSlotPolicyMode.CompatibilityValidation,
-                SupportedBundleWidth: package.Carrier?.Image.BundleWidth ?? 0,
-                SupportedBundleSizeBytes: package.Carrier?.Image.BundleSizeBytes ?? 0,
+                SupportedBundleWidth: package.Carrier?.Image?.BundleWidth ?? 0,
+                SupportedBundleSizeBytes: package.Carrier?.Image?.BundleSizeBytes ?? 0,
                 SupportedSidebandEnvelopeVersion: 1,
                 SupportedDescriptorAbiVersions: ["compat-v1"],
                 KnownFutureGatedContours: Array.Empty<string>()));
@@ -173,6 +184,50 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
         {
             return contractReport;
         }
+
+        if (package.RuntimeBridgeInput is { } bridge &&
+            (!bridge.BridgeIngressPrepared || !bridge.RuntimeLegalityAStillRequired ||
+             !bridge.RuntimeLegalityBStillRequired || !bridge.RuntimeCommitStillRequired ||
+             !bridge.RuntimeRetireStillRequired || !bridge.RuntimePublicationStillRequired ||
+             bridge.ProducerCompilerContractVersion != package.Identity.CompilerContractVersion ||
+             bridge.Carrier != package.Carrier || bridge.Sideband != package.Sideband ||
+             bridge.Descriptor != package.Descriptor || bridge.TypedSlotFacts != package.TypedSlotFacts ||
+             bridge.StructuralAgreement != package.StructuralAgreement || bridge.Evidence != package.Evidence ||
+             !Enum.IsDefined(bridge.RuntimePolicyModeObserved) ||
+             bridge.RuntimePolicyModeObserved == IrTypedSlotPolicyMode.RequiredForAdmission))
+            return Rejected(BridgeIngressStatus.BridgeIngressRejected,
+                "Prepared bridge input differs from the package or bypasses runtime authority.");
+
+        if (package.Carrier is { } carrier &&
+            !CarrierImageValidator.Instance.Validate(carrier).IsAuthorityScopedValidation)
+            return Rejected(BridgeIngressStatus.BridgeIngressRejected, "Carrier bytes or bundle geometry are invalid.");
+        int? count = package.Carrier?.Image.Bundles.Count;
+        if (package.Sideband is { } sideband)
+        {
+            var report = AcceptSideband(sideband);
+            if (report.Status != BridgeIngressStatus.BridgeIngressAccepted) return report;
+            if (count.HasValue && sideband.BundleAnnotations.Count != 0 && sideband.BundleAnnotations.Count != count)
+                return Rejected(BridgeIngressStatus.SidebandRejected, "Sideband must align with carrier bundles.");
+        }
+        if (package.Descriptor is { } descriptor)
+        {
+            var report = AcceptDescriptor(descriptor);
+            if (report.Status != BridgeIngressStatus.BridgeIngressAccepted) return report;
+            if (descriptor.ContourKind != package.Identity.ContourKind ||
+                descriptor.SidebandRequirement is not (SidebandRequirement.OptionalCompatibility or SidebandRequirement.Forbidden) &&
+                package.Sideband is not { IsEmptyCompatibilitySideband: false })
+                return Rejected(BridgeIngressStatus.DescriptorRejected, "Descriptor contour or required sideband is missing.");
+        }
+        if (package.Sideband is { } transport &&
+            !HybridCpuCompiledProgramEnvelopeAdapter.CollectDescriptors(transport)
+                .SequenceEqual(package.Descriptor?.Descriptors ?? Array.Empty<object>()))
+            return Rejected(BridgeIngressStatus.DescriptorRejected,
+                "Descriptor order or payload differs from the compiler sideband.");
+        if (package.StructuralAgreement is { } structural &&
+            (!structural.RuntimeLegalityStillRequired || structural.Agreement?.BundleResults is null ||
+             structural.Agreement.BundleResults.Any(row => row is null) ||
+             count.HasValue && structural.Agreement.TotalBundleCount != count))
+            return Rejected(BridgeIngressStatus.AgreementFailure, "Structural agreement is inconsistent with carrier ownership.");
 
         if (package.TypedSlotFacts is { } facts)
         {
@@ -183,9 +238,21 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
             {
                 return factsReport;
             }
+            if (count.HasValue && facts.BundleCount != count ||
+                package.RuntimeBridgeInput is { } input && input.RuntimePolicyModeObserved != facts.RuntimePolicyModeObserved ||
+                package.StructuralAgreement is { Agreement: { } agreement } &&
+                (facts.BundleCount != agreement.TotalBundleCount ||
+                 facts.TypedSlotFactBundleCount != agreement.TypedSlotEmittedBundleCount ||
+                 facts.Facts.Count != 0 && !facts.Facts.SequenceEqual(agreement.BundleResults.Select(row => row.TypedSlotFacts)) ||
+                 facts.Staging == TypedSlotFactStaging.PresentValidated && !agreement.AllTypedSlotFactsValid))
+                return Rejected(BridgeIngressStatus.AgreementFailure, "Typed-slot evidence differs from the structural agreement.");
+            return factsReport;
         }
-
-        return Accepted("Emission package ingress accepted for runtime consideration; execution remains runtime-owned.");
+        if (package.RuntimeBridgeInput?.RuntimePolicyModeObserved == IrTypedSlotPolicyMode.StrictVerification ||
+            package.StructuralAgreement?.Agreement.TypedSlotEmittedBundleCount > 0)
+            return Rejected(BridgeIngressStatus.TypedSlotFactsRejected, "Required typed-slot evidence is absent.");
+        return new(BridgeIngressStatus.CompatibilityAcceptedMissingFacts, true, true, true, true, true,
+            "The package has no typed-slot envelope and remains compatibility-only.");
     }
 
     private static BridgeAcceptanceReport Accepted(string reason) =>

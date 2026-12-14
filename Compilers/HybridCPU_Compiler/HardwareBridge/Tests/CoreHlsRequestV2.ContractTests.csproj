@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
     <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />
+    <Compile Include="..\SourceSnapshot\CoreHlsCompilationSnapshotV1.cs" />
     <Compile Include="CoreCSharpHlsRequestV2Tests.cs" />
     <Compile Include="CoreHlsRequestTestHost.cs" />
   </ItemGroup>
