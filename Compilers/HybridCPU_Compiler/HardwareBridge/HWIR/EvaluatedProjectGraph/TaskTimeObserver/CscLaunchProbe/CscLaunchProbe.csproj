@@ -7,5 +7,8 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
-  <ItemGroup><Compile Include="Program.cs" /><Compile Include="GeneratedOutputCapture.cs" /><Compile Include="TargetInputCapture.cs" /></ItemGroup>
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+    <ProjectReference Include="..\..\..\..\CSharpCapture\HardwareBridge.CSharpCapture.csproj" />
+  </ItemGroup>
 </Project>

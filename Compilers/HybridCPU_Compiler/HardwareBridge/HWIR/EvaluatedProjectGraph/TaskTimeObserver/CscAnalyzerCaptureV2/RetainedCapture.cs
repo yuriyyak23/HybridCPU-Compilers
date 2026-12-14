@@ -207,6 +207,10 @@ internal static class RetainedCapture
         for (int i = 0; i < rows.Length; i++)
             if (rows[i].GetProperty("schema").GetString() != "hybridcpu.csc-launch-probe/v1" || rows[i].GetProperty("record").GetString() != kinds[i])
                 throw new InvalidDataException("Unsupported retained launch observation record schema/order.");
+        string runId = rows[0].GetProperty("runId").GetString() ?? string.Empty;
+        if (runId.Length != 32 || runId.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
+            rows.Skip(1).Any(row => !StringComparer.Ordinal.Equals(row.GetProperty("runId").GetString(), runId)))
+            throw new InvalidDataException("Retained launch observation run identity is malformed or inconsistent.");
         var snapshot = rows[1]; var result = rows[2]; string responseHash = Hash(response);
         if (snapshot.GetProperty("responseBytes").GetInt64() != response.LongLength || result.GetProperty("responseBytes").GetInt64() != response.LongLength ||
             snapshot.GetProperty("responseSha256").GetString() != responseHash || result.GetProperty("responseSha256").GetString() != responseHash ||

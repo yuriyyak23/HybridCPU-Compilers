@@ -6,9 +6,14 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="CoreHlsCaptureRunIdentityV1.cs" />
+    <Compile Include="CoreHlsCaptureEngineV1.cs" />
+    <Compile Include="CscCaptureHost.cs" />
     <Compile Include="..\SourceSnapshot\BridgeSourceSnapshotV1.cs" />
     <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
     <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />
     <Compile Include="..\SourceSnapshot\CoreHlsCompilationSnapshotV1.cs" />
+    <Compile Include="..\HWIR\EvaluatedProjectGraph\TaskTimeObserver\CscLaunchProbe\GeneratedOutputCapture.cs" />
+    <Compile Include="..\HWIR\EvaluatedProjectGraph\TaskTimeObserver\CscLaunchProbe\TargetInputCapture.cs" />
   </ItemGroup>
 </Project>

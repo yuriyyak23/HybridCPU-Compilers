@@ -4,12 +4,19 @@ using System.Text.Json.Serialization;
 
 namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
+public sealed record CoreHlsStateResultV1(string RootId, string StateParameter, string OutputPort);
+public sealed record CoreHlsTransitionV1(string ModuleName, string SemanticId, string ClockPort,
+    string ResetPort, string ResetBits, string EnablePort, IReadOnlyList<CoreHlsStateResultV1> Results);
+public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
+    string RequestSha256, string ScalarRequestSha256);
+
 /// <summary>
 /// Maps only Core's bounded SDK project-capture v1-v11 envelope into the existing Core HLS
 /// request. It does not evaluate MSBuild or reinterpret raw HardwareBridge Csc captures.
 /// </summary>
 public static class CoreHlsSdkProjectCaptureAdapterV1
 {
+    public const string TransitionSchema = "circuitweave.csharp-hls-transition-request/v1";
     public const string Schema = "circuitweave.csharp-hls-sdk-project-capture/v1";
     public const string SchemaWithGeneratorAttestations = "circuitweave.csharp-hls-sdk-project-capture/v2";
     public const string SchemaWithCompilerProfile = "circuitweave.csharp-hls-sdk-project-capture/v3";
@@ -48,6 +55,80 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         CoreHlsCompilationSnapshotV1 snapshot = CoreHlsCompilationSnapshotV1.Pin(
             adapted.RequestBytes, adapted.Sha256, adapted.Artifact);
         return new(adapted.RequestBytes, adapted.Sha256, adapted.Artifact, snapshot);
+    }
+
+    /// <summary>Wraps a pinned request without reserializing the captured project or altering its scalar contract.</summary>
+    public static CoreHlsTransitionRequestV1 WithTransition(this CoreHlsCompilationRequestV1 request,
+        CoreHlsTransitionV1 transition)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(transition);
+        if (request.RequestBytes is not { Length: > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes } ||
+            request.Run is null || request.Artifact is null || request.Artifact.RequestSha256 != request.RequestSha256 ||
+            request.Artifact.UpstreamCaptureSha256 != request.Run.CaptureSha256 ||
+            transition.Results is not { Count: >= 1 and <= 16 })
+            throw new InvalidDataException("A bound capture request and 1–16 result equations are required.");
+        byte[] scalar = request.RequestBytes.ToArray();
+        if (Convert.ToHexStringLower(SHA256.HashData(scalar)) != request.RequestSha256)
+            throw new InvalidDataException("The original scalar request changed.");
+        transition = transition with { Results = Array.AsReadOnly(transition.Results.ToArray()) };
+        using var doc = JsonDocument.Parse(scalar, new JsonDocumentOptions { MaxDepth = 16 });
+        var root = doc.RootElement;
+        if (root.GetProperty("captureSha256").GetString() != request.Run.CaptureSha256 ||
+            root.GetProperty("profileId").GetString() != CoreCSharpHlsRequestV2.Profile)
+            throw new InvalidDataException("Missing capture pin or scalar profile.");
+        using var companion = JsonDocument.Parse(root.GetProperty("companion").GetProperty("base64").GetBytesFromBase64(),
+            new JsonDocumentOptions { MaxDepth = 16 });
+        var roots = companion.RootElement.GetProperty("roots").EnumerateArray()
+            .ToDictionary(r => r.GetProperty("rootId").GetString()!, StringComparer.Ordinal);
+        var selected = root.GetProperty("root");
+        var intent = root.GetProperty("intent");
+        static bool Name(string? value) => value is { Length: > 0 and <= 128 } &&
+            (char.IsAsciiLetter(value[0]) || value[0] == '_') &&
+            value.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        bool Reserve(string name) => Name(name) && names.Add(name);
+        if (!Name(transition.ModuleName) || transition.SemanticId is not { Length: > 0 and <= 128 } ||
+            transition.SemanticId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.')) ||
+            !Reserve(transition.ClockPort) || !Reserve(transition.ResetPort) || !Reserve(transition.EnablePort) ||
+            transition.ResetBits is not { Length: > 0 and <= 64 } || transition.ResetBits.Any(c => c is not ('0' or '1')))
+            throw new InvalidDataException("Invalid transition identity, controls or reset vector.");
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        string? assembly = null;
+        foreach (var row in transition.Results)
+        {
+            if (row is null || !Reserve(row.StateParameter) || !Reserve(row.OutputPort) ||
+                string.IsNullOrWhiteSpace(row.RootId) || !ids.Add(row.RootId) || !roots.TryGetValue(row.RootId, out var r) ||
+                r.GetProperty("resultWidth").GetInt32() != transition.ResetBits.Length ||
+                r.GetProperty("latencyCycles").GetInt32() != 0 || r.GetProperty("initiationInterval").GetInt32() != 1 ||
+                r.GetProperty("overflow").GetString() != "wrap" ||
+                !JsonElement.DeepEquals(r.GetProperty("parameterTypes"), selected.GetProperty("parameterTypes")))
+                throw new InvalidDataException("Missing, repeated or incompatible transition equation.");
+            assembly ??= r.GetProperty("assemblyName").GetString();
+            if (assembly != r.GetProperty("assemblyName").GetString() || ids.Count == 1 &&
+                (new[] { "metadataType", "member", "genericArity", "returnType" }.Any(k =>
+                    !JsonElement.DeepEquals(r.GetProperty(k), selected.GetProperty(k))) ||
+                 new[] { "moduleName", "semanticId", "resultWidth", "signedness" }.Any(k =>
+                    !JsonElement.DeepEquals(r.GetProperty(k), intent.GetProperty(k)))))
+                throw new InvalidDataException("Transition must start at the selected root and stay in one assembly.");
+        }
+        byte[] contract = JsonSerializer.SerializeToUtf8Bytes(transition, StrictJson);
+        if (contract.Length > 16384 || scalar.Length + contract.Length + 256 > CoreCSharpHlsRequestV2.MaxRequestBytes)
+            throw new InvalidDataException("Transition request exceeds its byte budget.");
+        using var stream = new MemoryStream(scalar.Length + contract.Length + 256);
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("schemaVersion", TransitionSchema);
+            writer.WritePropertyName("transition");
+            writer.WriteRawValue(contract, skipInputValidation: true);
+            writer.WriteString("requestSha256", request.RequestSha256);
+            writer.WritePropertyName("request");
+            writer.WriteRawValue(scalar, skipInputValidation: true);
+            writer.WriteEndObject();
+        }
+        byte[] bytes = stream.ToArray();
+        return new(request.Run, bytes, Convert.ToHexStringLower(SHA256.HashData(bytes)), request.RequestSha256);
     }
 
     private sealed record CaptureFile(string Path, string Sha256, string Base64);

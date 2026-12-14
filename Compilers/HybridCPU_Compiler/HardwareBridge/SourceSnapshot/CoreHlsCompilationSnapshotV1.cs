@@ -22,10 +22,12 @@ public sealed class CoreHlsCompilationSnapshotV1
     private readonly string _projectSha256;
     private readonly CoreHlsRequestArtifactV2 _originalArtifact;
     private readonly CoreHlsToolchainV1 _toolchain;
+    private readonly CoreHlsCaptureRunEvidenceV1? _captureRunEvidence;
 
     private CoreHlsCompilationSnapshotV1(string companionSnapshot,
         string configuration, string captureSha256, string projectSha256,
-        CoreHlsRequestArtifactV2 artifact, CoreHlsToolchainV1 toolchain, string sha256)
+        CoreHlsRequestArtifactV2 artifact, CoreHlsToolchainV1 toolchain, string sha256,
+        CoreHlsCaptureRunEvidenceV1? captureRunEvidence = null)
     {
         _companionSnapshot = companionSnapshot;
         _configuration = configuration;
@@ -33,6 +35,7 @@ public sealed class CoreHlsCompilationSnapshotV1
         _projectSha256 = projectSha256;
         _originalArtifact = artifact;
         _toolchain = toolchain;
+        _captureRunEvidence = captureRunEvidence;
         SnapshotSha256 = sha256;
     }
 
@@ -41,6 +44,31 @@ public sealed class CoreHlsCompilationSnapshotV1
     public string CaptureSha256 => _captureSha256;
     public string ProjectSha256 => _projectSha256;
     public string Configuration => _configuration;
+    public CoreHlsCaptureRunEvidenceV1? CaptureRunEvidence => _captureRunEvidence;
+
+    internal CoreHlsCompilationSnapshotV1 BindCaptureRunEvidence(CoreHlsCaptureRunEvidenceV1 evidence)
+    {
+        ArgumentNullException.ThrowIfNull(evidence);
+        if (!IsSha(evidence.CscLogSha256) || !IsSha(evidence.CompilerSha256) ||
+            !IsSha(evidence.ResponseSha256) || !IsSha(evidence.TargetInputReceiptSha256))
+            throw new InvalidDataException("Csc capture run evidence is incomplete or malformed.");
+        byte[] identityBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            domain = IdentityDomain,
+            schema = _originalArtifact.Schema,
+            profile = _originalArtifact.ProfileId,
+            configuration = _configuration,
+            captureSha256 = _captureSha256,
+            projectSha256 = _projectSha256,
+            snapshot = _originalArtifact.Snapshot,
+            toolchain = _toolchain,
+            sourceIdentity = _originalArtifact.SourceIdentity,
+            captureRun = evidence
+        });
+        string identity = Convert.ToHexString(SHA256.HashData(identityBytes)).ToLowerInvariant();
+        return new(_companionSnapshot, _configuration, _captureSha256, _projectSha256,
+            _originalArtifact, _toolchain, identity, evidence);
+    }
 
     /// <summary>
     /// Pins an already serialized, hash-checked project-capture request for reuse.
@@ -222,7 +250,29 @@ public sealed record CoreHlsSnapshotBindingV1(
     CoreHlsCompilationSnapshotV1 Snapshot);
 
 /// <summary>Host-supplied run identity and the two independently computed pins. No capture attestation.</summary>
-public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, string SnapshotSha256, Guid LeaseId);
+public sealed record CoreHlsCaptureRunEvidenceV1
+{
+    internal CoreHlsCaptureRunEvidenceV1(string runId, string cscLogSha256,
+        string compilerSha256, string responseSha256, string targetInputReceiptSha256)
+    {
+        RunId = runId;
+        CscLogSha256 = cscLogSha256;
+        CompilerSha256 = compilerSha256;
+        ResponseSha256 = responseSha256;
+        TargetInputReceiptSha256 = targetInputReceiptSha256;
+    }
+
+    public string RunId { get; }
+    public string CscLogSha256 { get; }
+    public string CompilerSha256 { get; }
+    public string ResponseSha256 { get; }
+    public string TargetInputReceiptSha256 { get; }
+}
+
+public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, string SnapshotSha256, Guid LeaseId)
+{
+    public CoreHlsCaptureRunEvidenceV1? Evidence { get; init; }
+}
 
 /// <summary>Request bytes belong to the caller. Their digest is independent of the run identifier.</summary>
 public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
@@ -236,34 +286,78 @@ public sealed class CoreHlsSnapshotStoreV1 : IDisposable
 {
     private readonly object _gate = new();
     private readonly int _capacity;
-    private readonly Dictionary<string, (CoreHlsCaptureRunV1 Run, CoreHlsCompilationSnapshotV1 Snapshot)> _runs =
+    private readonly Dictionary<string, (CoreHlsCaptureRunV1 Run, CoreHlsCompilationSnapshotV1 Snapshot, long Bytes)> _runs =
         new(StringComparer.Ordinal);
+    private readonly long _maxRetainedBytes;
+    private long _retainedBytes;
+    private long _reservedBytes;
     private bool _disposed;
 
-    public CoreHlsSnapshotStoreV1(int capacity)
+    public CoreHlsSnapshotStoreV1(int capacity, long maxRetainedBytes = 512L * 1024 * 1024)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRetainedBytes);
         _capacity = capacity;
+        _maxRetainedBytes = maxRetainedBytes;
     }
 
     public CoreHlsCompilationRequestV1 Import(string runId, ReadOnlyMemory<byte> captureBytes,
         string expectedCaptureSha256, CoreHlsRequestInputV2 context, CancellationToken cancellationToken = default)
+        => ImportCore(runId, captureBytes, expectedCaptureSha256, context, null, cancellationToken);
+
+    internal CoreHlsCompilationRequestV1 ImportBound(CoreHlsCaptureRunEvidenceV1 evidence,
+        ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256, CoreHlsRequestInputV2 context,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl))
+        ArgumentNullException.ThrowIfNull(evidence);
+        if (string.IsNullOrWhiteSpace(evidence.RunId) || !IsSha(evidence.CscLogSha256) ||
+            !IsSha(evidence.CompilerSha256) || !IsSha(evidence.ResponseSha256) ||
+            !IsSha(evidence.TargetInputReceiptSha256))
+            throw new InvalidDataException("Pinned Csc run evidence is incomplete.");
+        return ImportCore(evidence.RunId, captureBytes, expectedCaptureSha256, context, evidence, cancellationToken);
+    }
+
+    private CoreHlsCompilationRequestV1 ImportCore(string runId, ReadOnlyMemory<byte> captureBytes,
+        string expectedCaptureSha256, CoreHlsRequestInputV2 context,
+        CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl) ||
+            evidence is not null && !StringComparer.Ordinal.Equals(runId, evidence.RunId))
             throw new ArgumentException("Expected a bounded capture run identifier.", nameof(runId));
-        lock (_gate) EnsureAvailable(runId);
-        var binding = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndPin(captureBytes, expectedCaptureSha256,
-            context, cancellationToken);
-        var snapshot = binding.Snapshot;
-        // A stale release must not evict a later import of identical content under the same run ID.
-        var run = new CoreHlsCaptureRunV1(runId, snapshot.CaptureSha256, snapshot.SnapshotSha256, Guid.NewGuid());
+        long reservation = captureBytes.Length;
         lock (_gate)
         {
-            cancellationToken.ThrowIfCancellationRequested();
             EnsureAvailable(runId);
-            _runs.Add(runId, (run, snapshot));
+            ReserveBytes(reservation);
         }
-        return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
+        bool reserved = true;
+        try
+        {
+            var binding = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndPin(captureBytes, expectedCaptureSha256,
+                context, cancellationToken);
+            var snapshot = evidence is null ? binding.Snapshot : binding.Snapshot.BindCaptureRunEvidence(evidence);
+            // The request envelope is a conservative retained-size bound for its cloned JSON graph.
+            long retained = Math.Max(reservation, binding.RequestBytes.LongLength);
+            var run = new CoreHlsCaptureRunV1(runId, snapshot.CaptureSha256, snapshot.SnapshotSha256, Guid.NewGuid())
+            { Evidence = evidence };
+            lock (_gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                _reservedBytes -= reservation;
+                reserved = false;
+                EnsureAvailable(runId);
+                ReserveBytes(retained);
+                _reservedBytes -= retained;
+                _retainedBytes += retained;
+                _runs.Add(runId, (run, snapshot, retained));
+            }
+            return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
+        }
+        finally
+        {
+            if (reserved)
+                lock (_gate) _reservedBytes -= reservation;
+        }
     }
 
     public CoreHlsCompilationRequestV1 CreateRequest(CoreHlsCaptureRunV1 run, CoreHlsRootV1 root,
@@ -283,6 +377,7 @@ public sealed class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate)
         {
             Resolve(run);
+            _retainedBytes -= _runs[run.RunId].Bytes;
             _runs.Remove(run.RunId);
         }
     }
@@ -303,12 +398,22 @@ public sealed class CoreHlsSnapshotStoreV1 : IDisposable
             throw new InvalidOperationException("Snapshot store full or capture run already bound.");
     }
 
+    private void ReserveBytes(long bytes)
+    {
+        if (bytes < 0 || bytes > _maxRetainedBytes - _retainedBytes - _reservedBytes)
+            throw new InvalidOperationException("Snapshot byte budget is exhausted.");
+        _reservedBytes += bytes;
+    }
+
+    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+
     public void Dispose()
     {
         lock (_gate)
         {
             _disposed = true;
             _runs.Clear();
+            _retainedBytes = 0;
         }
     }
 }

@@ -335,6 +335,12 @@ public static class CscObservationV2Assembler
         using JsonDocument d = JsonDocument.Parse("[" + string.Join(',', File.ReadAllLines(path)) + "]");
         var rows = d.RootElement.EnumerateArray().ToArray();
         if (rows.Length != 3 || rows.Any(x => S(x, "schema") != ProbeSchema)) throw new InvalidDataException("Probe must contain exact launch/snapshot/result records.");
+        string runId = S(rows[0], "runId");
+        if (S(rows[0], "record") != "launch" || S(rows[1], "record") != "response-snapshot" ||
+            S(rows[2], "record") != "result" || runId.Length != 32 ||
+            runId.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
+            rows.Skip(1).Any(row => !StringComparer.Ordinal.Equals(S(row, "runId"), runId)))
+            throw new InvalidDataException("Probe capture run identity or record order is malformed.");
         using JsonDocument combined = JsonDocument.Parse(JsonSerializer.Serialize(new { launch = rows[0], snapshot = rows[1], result = rows[2] }));
         return combined.RootElement.Clone();
     }

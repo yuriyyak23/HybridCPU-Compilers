@@ -394,6 +394,10 @@ public static class CscExecutionCrosswalkProducer
         if (rows.Any(x => S(x, "schema") != ProbeSchema) || S(rows[0], "record") != "launch" ||
             S(rows[1], "record") != "response-snapshot" || S(rows[2], "record") != "result")
             throw new InvalidDataException("Probe record schema/order is unsupported.");
+        string runId = S(rows[0], "runId");
+        if (runId.Length != 32 || runId.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
+            rows.Skip(1).Any(row => !StringComparer.Ordinal.Equals(S(row, "runId"), runId)))
+            throw new InvalidDataException("Probe capture run identity is malformed or inconsistent.");
         int pid = I(rows[0], "probePid");
         if (I(rows[0], "argumentCount") != 2 || I(rows[2], "childExitCode") != 0 || !B(rows[2], "childStarted"))
             throw new InvalidDataException("Probe launch/child did not complete successfully.");

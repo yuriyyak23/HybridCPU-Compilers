@@ -200,6 +200,10 @@ internal static class Program
             String(rows[0], "record") != "launch" || String(rows[1], "record") != "response-snapshot" ||
             String(rows[2], "record") != "result")
             throw new CaptureRefusalException("Csc launch receipt schema or row order is unsupported.");
+        string captureRunId = String(rows[0], "runId");
+        if (captureRunId.Length != 32 || captureRunId.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
+            rows.Skip(1).Any(row => !StringComparer.Ordinal.Equals(String(row, "runId"), captureRunId)))
+            throw new CaptureRefusalException("Csc launch receipt run identity is malformed or inconsistent.");
 
         JsonElement launch = rows[0], snapshot = rows[1], result = rows[2];
         if (!Boolean(launch, "targetPathPinMatched") || !Boolean(launch, "targetHashPinMatched") ||
