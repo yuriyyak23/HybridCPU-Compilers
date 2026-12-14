@@ -1,0 +1,1 @@
+public static class Consumer { public static string Read() => ProbeOutput.ConfigValue.Value; }

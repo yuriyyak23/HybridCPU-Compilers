@@ -59,6 +59,91 @@ ExpectRefusal("analyzerconfig-row-order-mismatch", multiAnalyzerConfig, item =>
     rows[0] = rows[1]!.DeepClone();
     rows[1] = first;
 });
+V2Case duplicateAnalyzerConfigOperand = Clone(source);
+const string responsePath = "retained/probe.rsp";
+const string expandedArgvPath = "retained/expanded-argv.json";
+const string analyzerConfigArgument = "/analyzerconfig:\"C:\\fixture\\configs\\.globalconfig\"";
+string responseText = System.Text.Encoding.UTF8.GetString(duplicateAnalyzerConfigOperand.RetainedBytes[responsePath].ToArray());
+string duplicateResponseText = responseText.Replace(analyzerConfigArgument,
+    analyzerConfigArgument + " " + analyzerConfigArgument, StringComparison.Ordinal);
+Require(!string.Equals(responseText, duplicateResponseText, StringComparison.Ordinal),
+    "duplicate analyzerconfig response operand mutation did not apply");
+SetRetainedArtifact(duplicateAnalyzerConfigOperand, responsePath,
+    System.Text.Encoding.UTF8.GetBytes(duplicateResponseText));
+JsonArray duplicateExpandedArgv = JsonNode.Parse(
+    duplicateAnalyzerConfigOperand.RetainedBytes[expandedArgvPath].ToArray())!.AsArray();
+int analyzerConfigArgumentIndex = -1;
+for (int index = 0; index < duplicateExpandedArgv.Count; index++)
+{
+    if (duplicateExpandedArgv[index]?.GetValue<string>() !=
+        "/analyzerconfig:C:\\fixture\\configs\\.globalconfig") continue;
+    analyzerConfigArgumentIndex = index;
+    break;
+}
+Require(analyzerConfigArgumentIndex >= 0, "expanded argv has no analyzerconfig operand to duplicate");
+duplicateExpandedArgv.Insert(analyzerConfigArgumentIndex + 1,
+    duplicateExpandedArgv[analyzerConfigArgumentIndex]!.DeepClone());
+byte[] duplicateExpandedArgvBytes = JsonSerializer.SerializeToUtf8Bytes(duplicateExpandedArgv);
+SetRetainedArtifact(duplicateAnalyzerConfigOperand, expandedArgvPath, duplicateExpandedArgvBytes);
+JsonArray duplicateConfigRows = duplicateAnalyzerConfigOperand.Observation["finalCompilerInputs"]!["analyzerConfigs"]!.AsArray();
+JsonObject duplicateConfigRow = duplicateConfigRows[0]!.AsObject().DeepClone().AsObject();
+string duplicateConfigStagedPath = "retained/configs/duplicate.globalconfig";
+duplicateConfigRow["stagedPath"] = duplicateConfigStagedPath;
+byte[] duplicateConfigBytes = duplicateAnalyzerConfigOperand.RetainedBytes[
+    (string)duplicateConfigRows[0]!["stagedPath"]!].ToArray();
+duplicateAnalyzerConfigOperand.RetainedBytes.Add(duplicateConfigStagedPath, duplicateConfigBytes);
+duplicateAnalyzerConfigOperand.Observation["retainedArtifacts"]!.AsArray().Add(new JsonObject
+{
+    ["sha256"] = Sha(duplicateConfigBytes),
+    ["stagedPath"] = duplicateConfigStagedPath,
+    ["byteLength"] = duplicateConfigBytes.Length
+});
+duplicateConfigRows.Add(duplicateConfigRow);
+ReplaceCapture(duplicateAnalyzerConfigOperand,
+    "92511674500df89a1b4e4c591162a1c7dec7d1ea272ac7ea8c4f8dbb9ce16464",
+    Sha(duplicateExpandedArgvBytes));
+duplicateAnalyzerConfigOperand.ObservationBytesRefresh();
+Require(!TryRead(duplicateAnalyzerConfigOperand, out _, out string duplicateAnalyzerConfigError) &&
+    duplicateAnalyzerConfigError.Contains("Duplicate compiler or staged path", StringComparison.Ordinal),
+    "duplicate /analyzerconfig operand row was not specifically refused: " + duplicateAnalyzerConfigError);
+Require(executedRefusalCases.Add("duplicate-analyzerconfig-operand"),
+    "duplicate analyzerconfig operand refusal was already recorded");
+
+V2Case duplicateOperandWithoutRow = Clone(source);
+string singleRowResponse = System.Text.Encoding.UTF8.GetString(
+    duplicateOperandWithoutRow.RetainedBytes[responsePath].ToArray());
+string duplicatedResponse = singleRowResponse.Replace(analyzerConfigArgument,
+    analyzerConfigArgument + " " + analyzerConfigArgument, StringComparison.Ordinal);
+Require(!string.Equals(singleRowResponse, duplicatedResponse, StringComparison.Ordinal),
+    "single-row duplicate analyzerconfig response mutation did not apply");
+SetRetainedArtifact(duplicateOperandWithoutRow, responsePath,
+    System.Text.Encoding.UTF8.GetBytes(duplicatedResponse));
+JsonArray singleRowExpandedArgv = JsonNode.Parse(
+    duplicateOperandWithoutRow.RetainedBytes[expandedArgvPath].ToArray())!.AsArray();
+int singleRowOperandIndex = -1;
+for (int index = 0; index < singleRowExpandedArgv.Count; index++)
+{
+    if (singleRowExpandedArgv[index]?.GetValue<string>() !=
+        "/analyzerconfig:C:\\fixture\\configs\\.globalconfig") continue;
+    singleRowOperandIndex = index;
+    break;
+}
+Require(singleRowOperandIndex >= 0, "single-row expanded argv has no analyzerconfig operand to duplicate");
+singleRowExpandedArgv.Insert(singleRowOperandIndex + 1,
+    singleRowExpandedArgv[singleRowOperandIndex]!.DeepClone());
+byte[] singleRowExpandedBytes = JsonSerializer.SerializeToUtf8Bytes(singleRowExpandedArgv);
+SetRetainedArtifact(duplicateOperandWithoutRow, expandedArgvPath, singleRowExpandedBytes);
+ReplaceCapture(duplicateOperandWithoutRow,
+    "92511674500df89a1b4e4c591162a1c7dec7d1ea272ac7ea8c4f8dbb9ce16464",
+    Sha(singleRowExpandedBytes));
+Require(duplicateOperandWithoutRow.Observation["finalCompilerInputs"]!["analyzerConfigs"]!.AsArray().Count == 1,
+    "single-row duplicate operand mutation unexpectedly changed the final input rows");
+duplicateOperandWithoutRow.ObservationBytesRefresh();
+Require(!TryRead(duplicateOperandWithoutRow, out _, out string duplicateWithoutRowError) &&
+    duplicateWithoutRowError.Contains("counts differ for analyzerConfigs", StringComparison.Ordinal),
+    "duplicate analyzerconfig response/argv operands with one consistent row were not refused by operand-to-row count: " + duplicateWithoutRowError);
+Require(executedRefusalCases.Add("duplicate-analyzerconfig-operand-with-single-row"),
+    "single-row duplicate analyzerconfig operand refusal was already recorded");
 
 string relativeFixtureRoot = Path.Combine(fixtureRoot, "relative-analyzerconfig.synthetic-not-8080");
 RequireArtifactPin(Path.Combine(relativeFixtureRoot, "positive.synthetic-not-8080.json"), 6763,
@@ -203,8 +288,9 @@ duplicateProperty.ObservationBytes = System.Text.Encoding.UTF8.GetBytes(duplicat
 Require(!TryRead(duplicateProperty, out _, out _), "duplicate JSON property accepted");
 executedRefusalCases.Add("duplicate-json-property");
 VerifySharedRefusalMatrix(fixtureRoot, executedRefusalCases);
+SnapshotRequestIdentityChecks.Run();
 
-Console.WriteLine($"NodeBuildEvidence v2 shared synthetic fixtures passed: single-, two-, and relative-AnalyzerConfig positive fixtures and {executedRefusalCases.Count} refusal mutations; AnalyzerConfig response paths, row order and retained bytes are pinned, missing/extra/misordered/unresolved rows and artifacts refuse; result remains DiagnosticOnly/NotAdmitted; Csc consumption and analyzer dependency closure are NotEstablished.");
+Console.WriteLine($"NodeBuildEvidence v2 shared synthetic fixtures passed: single-, two-, and relative-AnalyzerConfig positive fixtures and {executedRefusalCases.Count} refusal mutations; duplicate analyzerconfig operand row and duplicate operand with one row refused; AnalyzerConfig response paths, row order and retained bytes are pinned, missing/extra/misordered/unresolved rows and artifacts refuse; result remains DiagnosticOnly/NotAdmitted; Csc consumption and analyzer dependency closure are NotEstablished.");
 
 static void VerifySharedRefusalMatrix(string fixtureRoot, HashSet<string> executedRefusalCases)
 {
@@ -219,7 +305,7 @@ static void VerifySharedRefusalMatrix(string fixtureRoot, HashSet<string> execut
     }).ToArray();
     string[] local = executedRefusalCases.Except(ids, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     Require(ids.Distinct(StringComparer.Ordinal).Count() == ids.Length && ids.Order(StringComparer.Ordinal).SequenceEqual(executedRefusalCases.Intersect(ids, StringComparer.Ordinal).Order(StringComparer.Ordinal), StringComparer.Ordinal), "HB did not execute every shared Core refusal category");
-    Require(local.SequenceEqual(["exact-observation-bytes-mismatch"], StringComparer.Ordinal), "Unexpected local refusal coverage outside the shared Core matrix: " + string.Join(",", local));
+    Require(local.SequenceEqual(["duplicate-analyzerconfig-operand", "duplicate-analyzerconfig-operand-with-single-row", "exact-observation-bytes-mismatch"], StringComparer.Ordinal), "Unexpected local refusal coverage outside the shared Core matrix: " + string.Join(",", local));
 }
 
 static V2Case LoadCase(string fixtureRoot)

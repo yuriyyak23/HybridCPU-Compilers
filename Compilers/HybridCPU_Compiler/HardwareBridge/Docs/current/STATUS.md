@@ -33,6 +33,14 @@ HB dbf77b90ede7f6d749946865d7abf314cc2bc9aa was clean before the local fixture a
 
 The focused generated-output v2 reader fixture was restored and executed with outputs isolated under `TempEnv/agent-capture-audit-20261214`:
 
+## Universal capture graph assertion · 2026-12-14
+
+The diagnostic-only [graph assertion](../../Tools/VerifyUniversalCaptureGraph.ps1) evaluated the Companions, CscLaunchProbe, CscAnalyzerCaptureV2 and CoreHlsRequestV2.ContractTests MSBuild entrypoint graphs under SDK `11.0.101`; all four evaluations and assertions passed. Command: `powershell -NoProfile -ExecutionPolicy Bypass -File Tools\VerifyUniversalCaptureGraph.ps1 -OutputDirectory TempEnv\universal-capture-graph-r1-20261214-final` (exit 0). Script: 8,339 B / SHA-256 `1e97f3cdb0e6b0a7c7a38ec03d50d3af71cd84cb618a859dc25e71b0664b7341`; report: 10,887 B / `eafec5be49e390b9c22a8e1f23261a5629404ad37a7292c69d40dde984e58b7f`.
+
+These four graphs show no independent universal capture host among the evaluated entrypoints (`Absent` scoped to those graphs). This graph inventory does not prove file capture or Csc consumption. Production writer/host remains `NotRun`; real Csc consumption remains `NotEstablished`; result is `DiagnosticOnly/NotAdmitted`. It does not advance fresh-run binding or pending ADR-0028 owner approval, so M0-Q remains `Blocked` and qualification remains `NotEstablished`.
+
+**Fresh graph recheck:** on SDK `11.0.101`, `powershell -NoProfile -ExecutionPolicy Bypass -File Tools\VerifyUniversalCaptureGraph.ps1 -OutputDirectory TempEnv\r36-universal-capture-graph-recheck` exited `0`; assertion passed for the same four entrypoint graphs. The report is 10,887 B / SHA-256 `e89aae24d4deb4e842dcacc9c0b93a2822675f0e2dc48caf13afeae47593a601`. This remains scoped graph inventory only: no independent production capture host was found among those four graphs, and no file capture, fresh-run binding, or Csc consumption is established. ADR-0028 remains pending; production writer/host `NotRun`, real Csc consumption `NotEstablished`, M0-Q `Blocked`, qualification `NotEstablished`.
+
 ```powershell
 dotnet restore <CscGeneratedOutputCaptureV2.Tests.csproj> --locked-mode -p:ArtifactsPath=<HB TempEnv\agent-capture-audit-20261214\artifacts> -v minimal
 # exit 0
@@ -83,3 +91,118 @@ R12 fixture pins: `Tests/CoreHlsSdkProjectCaptureAdapterV1Tests.cs` SHA-256 `88b
 Follow-up worktree audit found concurrent project-file edits in `Tests/CoreHlsRequestV2.ContractTests.csproj` and `Tests/HardwareBridge.V2.ContractTests.csproj` (both remove capture-adapter fixture compile items). These were not made by this slice and are preserved. The R12 DLL run above emitted the concurrent fixture PASS markers, proving those checks executed in that run; the current dirty project graph needs a fresh review before reusing this test route.
 
 Late worktree snapshot after R12 execution: HB still has HEAD `ba528927d97096fc4146be41cdca0dab5d6954dd`, but the live dirty tree now also deletes `Tests/CoreHlsSdkProjectCaptureAdapterV1Tests.cs` and `Tests/UniversalCaptureDiagnostic/CaptureRunBindingV1.cs`, edits both test hosts and both contract project files, and edits `HybridCPU Compilers.slnx`. These concurrent edits were not made by this slice and have been preserved. The R12 diagnostic runner passed before these deletions; current sources/projects are not covered by that receipt and were not rebuilt. Recheck the target project after the in-progress HB changes settle.
+
+## Current snapshot after diagnostic fixture removal · 2026-12-14
+
+HardwareBridge HEAD is `ceae5e6b586197fd67961b5463e8a6cdbf75ef45` (`5646`); at the time of this reader-recheck checkpoint, `Docs/current/STATUS.md` and `HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/Program.cs` were modified. Commit `6845240` removed `CaptureRunBindingV1`, `CoreHlsSdkProjectCaptureAdapterV1Tests.cs` and their project/host/solution wiring; commit `ceae5e6` adds only the prior status correction. The R12 concurrent fresh-run fixture and its passing executable are historical evidence from before that removal. The former binding fixture remains absent; the current duplicate-operand case below is a separate reader-only check, not a production capture host. ADR-0028 remains Proposed/Pending owner review. Four owner roles (Core Project/Evidence, Core Contracts/Trust, Universal HB Capture, Windows Host) and independent verifier approval are still required for V2 reuse, fixtures and path/byte stability through exact Csc child exit. Production writer, same-run Csc consumption and admission remain `NotRun`/`NotEstablished`; strict `CWHLS1017` remains in force.
+
+## Duplicate AnalyzerConfig response operand reader fixture · 2026-12-14
+
+Added one reader-only refusal case to `HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/Program.cs`. It duplicates an `/analyzerconfig:` operand consistently across the response file, expanded argv, captured argv hash and final input rows, while giving the duplicate row a separately pinned retained artifact. The reader refuses the repeated compiler path even with consistent counts and byte pins. Shared positive and refusal-matrix fixtures/pins were not changed. This does not bind a production run or prove Csc consumption.
+
+On SDK `11.0.101`, the scoped locked restore, Release build and runner exited `0/0/0`; the clean build reported zero warnings and zero errors. The runner reports 40 refusal mutations and confirms the duplicate operand row refusal.
+
+~~~powershell
+dotnet restore HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj --locked-mode --artifacts-path C:\t\hba -v:q
+dotnet build HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-restore --artifacts-path C:\t\hba -v:q -clp:ErrorsOnly
+dotnet run --project HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-build --no-restore --artifacts-path C:\t\hba
+~~~
+
+Test source SHA-256 `51C2B34B39DAF79D88B3E89429FD7ADD2D607E0283C05582EC5918089A2C68D3`; runner DLL SHA-256 `D9C8E8D58C1F14E5F4B5D92A8EB24E2528B561846F4AA1E09EFEC7AF0FA1FF76`. Shared positive fixture SHA-256 remains `AB6F7BD6607D97864D1D9E0AD6C48F49686528AE915A83724647A98E2734CAE5`; shared refusal-matrix SHA-256 remains `1760718A4F8D5CB1D69A0F611DD2BB93B680DE2582A38F9F749CFB75422E7167`. Production capture, same-run Csc consumption and admission remain `NotRun`/`NotEstablished` pending ADR-0028 decisions.
+
+**Independent isolated recheck · SDK `11.0.101`:** locked restore, Release build and runner again exited `0/0/0`; build reported zero warnings and zero errors. The runner again confirmed 40 refusal mutations and refusal of the duplicate AnalyzerConfig operand. Source SHA-256 remains `51C2B34B39DAF79D88B3E89429FD7ADD2D607E0283C05582EC5918089A2C68D3`; isolated runner DLL SHA-256 is `97AB481D9949283FB3CB20602B34DDD2A3978FD251BB153E88B9AFECA9A94C29`.
+
+~~~powershell
+dotnet restore HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj --locked-mode --artifacts-path C:\Users\Yuriy\Desktop\CircuitWeave-main\TempEnv\hb-reader-r20\artifacts -v:q
+dotnet build HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-restore --artifacts-path C:\Users\Yuriy\Desktop\CircuitWeave-main\TempEnv\hb-reader-r20\artifacts -v:q -clp:ErrorsOnly
+dotnet run --project HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-build --no-restore --artifacts-path C:\Users\Yuriy\Desktop\CircuitWeave-main\TempEnv\hb-reader-r20\artifacts
+~~~
+
+This remains a reader-only fixture result. It does not establish a production capture host, fresh-run binding or Csc consumption; those remain `NotRun`/`NotEstablished` pending ADR-0028 decisions.
+
+## Duplicate AnalyzerConfig operand without duplicate row · 2026-12-14
+
+An additional reader-only mutation duplicates the `/analyzerconfig:` operand in both the retained response file and expanded argv, refreshes the artifact/argv/Csc-capture pins, and retains only one consistent analyzer-config input row. The reader refuses because operand count and compiler-input rows differ. This is separate from the preceding duplicate-row/path case and does not change request wire, writer, or admission.
+
+On SDK `11.0.101`, the scoped locked restore, Release build and runner exited `0/0/0`; build reported zero warnings/errors and the runner now reports 41 refusal mutations. The changed reader test source SHA-256 is `086B9C9F76B697E30428D28E122B42C0172318679AFA87A79A27767D3F4E265C`. Production capture, fresh-run binding and same-run Csc consumption remain `NotRun`/`NotEstablished` pending ADR-0028 owner decisions.
+
+## Evaluated request-contract graph · 2026-12-14
+
+On HB HEAD `ceae5e6b586197fd67961b5463e8a6cdbf75ef45`, a read-only MSBuild evaluation of `Tests/CoreHlsRequestV2.ContractTests.csproj` with `EnableBridgeHwirLegacyFixtures=false` reports `TargetFramework=net11.0`, `EnableDefaultCompileItems=false`, four explicit Compile inputs (`CoreCSharpHlsRequestV2.cs`, `CoreHlsSdkProjectCaptureAdapterV1.cs`, the contract tests, and `CoreHlsRequestTestHost.cs`), and zero `ProjectReference` or `PackageReference` items:
+
+```powershell
+dotnet msbuild Tests/CoreHlsRequestV2.ContractTests.csproj -nologo -getItem:ProjectReference,PackageReference,Compile -getProperty:TargetFramework,EnableDefaultCompileItems,EnableBridgeHwirLegacyFixtures -p:EnableBridgeHwirLegacyFixtures=false
+```
+
+This establishes an isolated request/adapter contract harness graph only; it is not an independent production capture host and does not establish Csc input consumption, production immutable-snapshot reuse, or production fresh-run binding. No build or source change was made for this inventory. At the time of this inventory, the HB worktree was dirty only in this status document and the NodeBuildEvidence v2 reader test `Program.cs`. ADR-0028 owner decisions remain pending, so a fresh-run binding writer/schema or production-host change is not authorized by this graph evaluation. Retry the production route after the Core Project/Evidence, Core Contracts/Trust, Universal HB Capture, Windows Host and independent-verifier decisions, then bind and verify exact inputs through the Csc child exit.
+
+## Current universal capture entrypoint graph inventory · 2026-12-14
+
+A read-only MSBuild evaluation on HB HEAD `ceae5e6b586197fd67961b5468e3a6cdbf75ef45` inspected the current Companion, evaluator/writer, Csc observer, retained-capture reader, and request-contract graphs. Results: `HardwareBridge.Companion.csproj` is `net11.0`/Library with default Compile items disabled, 18 Compile items, 3 ProjectReferences (Roslyn, Cil and Core outside HB), and 1 `Microsoft.CodeAnalysis.CSharp` 5.12.0 PackageReference. `HWIR/EvaluatedProjectGraph/EvaluatedProjectGraph.csproj` is `net11.0`/Exe with default Compile items enabled, 4 Compile items, 3 observer ProjectReferences and 1 `Microsoft.CodeAnalysis.Common` 5.12.0 PackageReference. `CscLaunchProbe.csproj` is an Exe with 3 explicit Compile items and no ProjectReferences or PackageReferences; `CscAnalyzerCaptureV2.csproj` is an Exe with 2 explicit Compile items and no references/packages. `Tests/CoreHlsRequestV2.ContractTests.csproj` is an Exe with 4 explicit Compile items and no references/packages.
+
+The SDK capture adapter is included in Companion, but its source states that it does not evaluate MSBuild. `SegmentedCscCaptureV2` consumes previously captured graph and observation facts; it does not launch MSBuild or Csc. CscLaunchProbe forwards instrumented Csc launches and snapshots response/outputs diagnostically; this graph does not prove that Csc consumed the captured bytes or establish admission. CscAnalyzerCaptureV2 reads retained capture data, and CoreHlsRequestV2.ContractTests is a contract test harness. The evaluated components therefore do not form an independent production universal capture host that assembles fresh-run evidence and binds it through Csc exit. ADR-0028 remains Proposed/Pending the four owner roles and independent verifier; production writer/fresh-run binding and same-run Csc consumption remain `NotRun`/`NotEstablished`, `sdkClosureComplete=false`, and strict `CWHLS1017` remains in force.
+
+Commands below were read-only `dotnet msbuild` evaluations from the HardwareBridge root; no restore, build or test was run for this inventory:
+
+~~~powershell
+dotnet msbuild HardwareBridge.Companion.csproj -nologo -getProperty:TargetFramework,OutputType,EnableDefaultCompileItems -getItem:Compile,ProjectReference,PackageReference
+dotnet msbuild HWIR/EvaluatedProjectGraph/EvaluatedProjectGraph.csproj -nologo -getProperty:TargetFramework,OutputType,EnableDefaultCompileItems -getItem:Compile,ProjectReference,PackageReference
+dotnet msbuild HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscLaunchProbe/CscLaunchProbe.csproj -nologo -getProperty:TargetFramework,OutputType,EnableDefaultCompileItems -getItem:Compile,ProjectReference,PackageReference
+dotnet msbuild HWIR/EvaluatedProjectGraph/TaskTimeObserver/CscAnalyzerCaptureV2/CscAnalyzerCaptureV2.csproj -nologo -getProperty:TargetFramework,OutputType,EnableDefaultCompileItems -getItem:Compile,ProjectReference,PackageReference
+dotnet msbuild Tests/CoreHlsRequestV2.ContractTests.csproj -nologo -getProperty:TargetFramework,OutputType,EnableDefaultCompileItems -getItem:Compile,ProjectReference,PackageReference
+~~~
+
+## R13 · diagnostic immutable-snapshot/request identity binding · 2026-12-14
+
+Added `Tests/SnapshotRequestIdentityChecks.cs` to the NodeBuildEvidenceV2 reader fixture and invoked it from the test runner. It copies snapshot bytes into immutable storage and binds the same exact synthetic snapshot to two distinct hardcoded diagnostic request IDs. Request IDs must be canonical ASCII tokens (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`), at most 128 characters; a domain-separated SHA-256 binds each token to the snapshot SHA and byte length. Mutation of the caller's original array does not alter the frozen bytes. Eight refusals cover duplicate IDs for same/different snapshots, stale expected snapshot SHA, stale request digest, substituted request identity, changed byte length, malformed UTF-16/noncanonical request identity, and a 129-character token. Marker: `sameImmutableSnapshot=true; distinctRequestIds=2; requestShaPinned=true; snapshotShaAndLengthPinned=true; maxRequestIdLength=128; refusalCases=8; admission=NotAdmitted; realCscChildExitConsumption=NotEstablished`.
+
+This remains a fixture-only identity digest over synthetic bytes and hardcoded request IDs. It does not establish a production request format, capture writer/host, binding of a real build request to a fresh capture, exact path stability through Csc exit, actual Csc byte consumption, analyzer dependency closure, or qualification/admission. ADR-0028 remains Proposed/Pending the Core Project/Evidence, Core Contracts/Trust, Universal HB Capture, Windows Host and independent-verifier decisions; `CWHLS1017` and `sdkClosureComplete=false` remain unchanged. Production capture and same-run Csc consumption remain `NotRun`/`NotEstablished`.
+
+The latest isolated locked restore, Release build and complete runner passed exit `0/0/0` on SDK `11.0.101`; build reported zero warnings/errors. Logs are retained under `TempEnv/request-id-bound-20261214-main/`: locked restore 163 B / SHA-256 `661ADE438B6FA49617BBFC7234920E24E01CC439051C292BC4C4F27E1E32D4D2` (exit 0); Release build 530 B / SHA-256 `3AEFB6A8C72CC900F9162187F1078E1F0A0820D7E7946EACFF566BCBE0FA44D3` (exit 0); runner 739 B / SHA-256 `76D89A00B4E416CB703AA31514217D9E1EDB68495791B901A65D1FA677609839` (exit 0). Source pins are `Tests/SnapshotRequestIdentityChecks.cs` 9,068 B / SHA-256 `0F6293CA0EF7E87C6ADC80085437B2B61868EDBE1F0C29FF57B76E3556295F58` and test `Program.cs` 31,182 B / SHA-256 `7E4767DE50BFB76EBFB328E46B1A8C022677A70164DB94DF13DE55B1734526C5`.
+
+## R14 · synthetic capture-run/request identity binding · 2026-12-14
+
+The test-only `SnapshotRequestIdentityChecks` binds the same immutable synthetic snapshot under two distinct synthetic `captureRunId` and `requestId` pairs. Its domain-separated digest covers both IDs, snapshot SHA-256, and byte length. The current fixture additionally serializes/deserializes a binding and verifies the round-trip preserves both IDs, digest, snapshot SHA/length and exact bytes; duplicate capture RunId refuses independently of request identity. It checks stale run/request digests, cross-run relabeling, snapshot mutation and malformed IDs. Current runner marker: `distinctCaptureRuns=2; distinctRequestIds=2; serializationRoundTrip=true; duplicateRunIdRefused=true; refusalCases=12`.
+
+On SDK `11.0.101` (locked by `global.json`, `rollForward=disable`), the NodeBuildEvidenceV2 test project locked restore, Release build and complete runner passed exit `0/0/0`; the build had zero warnings/errors. The runner also passed the shared positive fixtures and all 41 reader refusal mutations. The current helper source is 12,002 B / SHA-256 `255C97AB39820699EC7C931FD970AA87E7E3403A8CA38B185BA4F599C4A01EF0`; runner DLL is 57,344 B / `529EA44D5C63175D769DAF41BA86B6F84B3DCF0457B487055ABE59BAB1735E25`. Commands:
+
+~~~powershell
+dotnet restore HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj --locked-mode
+dotnet build HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-restore
+dotnet run --project HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-build --no-restore
+~~~
+
+This remains a synthetic `DiagnosticOnly/NotAdmitted` check. It changes no production wire, schema, writer or host; it does not bind a real build request or prove Csc consumption. ADR-0028 remains Proposed/Pending the four owner roles and independent verifier. Production capture host and same-run Csc consumption remain `NotRun`/`NotEstablished`; `CWHLS1017` and `sdkClosureComplete=false` remain unchanged.
+
+## R37 · ADR-0028 disposable child-lifetime path-stability probe · 2026-12-14
+
+The isolated Windows probe in [`TempEnv/r37-adr28-stability-probe/README.md`](../../TempEnv/r37-adr28-stability-probe/README.md) demonstrates why a held file handle and matching pre/post path hashes do not by themselves prove that repeated opens resolve to stable bytes. This changes no HardwareBridge production code and is strictly `DiagnosticOnly/NotAdmitted`.
+
+On Windows `10.0.26300.0` with SDK `11.0.101`, isolated restore, Release build and the normal run exited `0/0/0`; the build had zero warnings/errors and the normal runner reported four PASS checks. The simulated junction-retarget-failure scenario exited `0`; its path-retarget assertion was SKIP by design and it verified cancellation with `childCancelExitCode=2`. The child cleanup path sends cancellation, closes stdin, waits up to 20 seconds, and kills/waits on timeout; the normal junction scenario observes the child exit code `0`.
+
+The child stayed alive while its parent retargeted a directory junction. It held a handle to target A with SHA-256 `83ecc8800e2c50bc9bacd3a5651f635eaa6ce78c503763dafd1306e04d509fd8`; after retarget, the child reopened the same normalized path and read target B with SHA-256 `cac3f780b114fecd6b439f493b7cd21f3589a239d55100ba860beab0b31c9e43`. Thus the probe observed path resolution A→B while the child remained alive and its original handle stayed on A. In the separate permissive-writer case, the path's before/after SHA was the same (`8776badb98b30f63a2db4e10050e67068bc4886d649b54676adb2b4f64f79246`) although the child observed intermediate bytes (`a759dc7e94d8baee6337b7264f997404b0b33ab5047aa1852bcb12e5e7e1b10b`). A strict `FileShare.Read` open refused both a pre-existing writer and a later writer with `IOException`.
+
+Exact reproduction commands (run from the probe directory):
+
+```powershell
+$probe = (Get-Location).Path
+$artifacts = Join-Path $probe 'artifacts'
+dotnet restore "$probe\r37-adr28-stability-probe.csproj" "-p:ArtifactsPath=$artifacts"
+dotnet build "$probe\r37-adr28-stability-probe.csproj" -c Release --no-restore "-p:ArtifactsPath=$artifacts"
+dotnet run --project "$probe\r37-adr28-stability-probe.csproj" -c Release --no-build --no-restore "-p:ArtifactsPath=$artifacts"
+dotnet run --project "$probe\r37-adr28-stability-probe.csproj" -c Release --no-build --no-restore "-p:ArtifactsPath=$artifacts" -- --simulate-junction-retarget-failure
+```
+
+Final post-hardening pins, matching the linked README: README 4,724 B / SHA-256 `BC902966CDE9D6AF5E90AEDD6021024B91A58EDDB83A6662F5BE63AABD7992E1`; `Program.cs` 17,890 B / `D497CAE1E7303D4569BF80825C09BD6ED8317F023B989642C5C591097366BE98`; restore 163 B / `661ADE438B6FA49617BBFC7234920E24E01CC439051C292BC4F27E1E32D4D2`; build 375 B / `330AD9ECACBCE486DF63A1FC3F1B02AA175E7E705AD8D64F7D44979006105985`; normal run 2,702 B / `5036C6241551075AEDCF793A22BF2289899C5D0FBCABC79635ADB88F5DF671FE`; simulated-skip run 1,918 B / `2B26496E03D0318264AC810E219B927F7BC5F7F562E1BA23B99A12FB1DECF69D`; Release DLL 38,912 B / `DB6CC427BD11859F5D16D23220FD2F5DEA53E1063D41AAACD9E8E1229155D4FF`.
+
+This diagnostic does not establish a sufficient path/byte stability mechanism for an actual compiler. The child uses permissive `FileShare.ReadWrite`; no Csc was launched, no analyzer-config operands were captured, and actual Csc byte consumption remains `NotEstablished`. Production capture writer/host and actual Csc launch remain `NotRun`. ADR-0028 owner approval is pending from Core Project/Evidence, Core Contracts/Trust, Universal HardwareBridge Capture, Windows Host and the independent verifier. The required proof that exact operand resolution and bytes remain stable through a real Csc child exit, plus independent reader and consumption evidence, remains outstanding. `CWHLS1017` and `sdkClosureComplete=false` remain unchanged.
+
+Final locked-mode receipts under `TempEnv/fresh-run-binding-r2-locked-20261214/`: restore 540 B / SHA-256 `5FD3357FF9DB1DC6F3D74F32B6497F656AC2E11C1003F8E8706B39FB75016EB8`; build 530 B / `1F2AE76DDAF0E8AE623F65F713A0114D454DB66D8DDAE15B69EC4FEE09CF2E60`; runner 771 B / `9827BC93355BF2DC823AB47B88D9D0441EAB0CDE25C4B77A6C19179A170FB851`. Test source `SnapshotRequestIdentityChecks.cs` is 10,566 B / SHA-256 `AA4B61714CAD62203806B2DFF562EE545402A9EB277AC13C39F521FBF07E0747`; `Program.cs` is 31,182 B / `7E4767DE50BFB76EBFB328E46B1A8C022677A70164DB94DF13DE55B1734526C5`.
+
+This remains a synthetic, in-process fixture (`DiagnosticOnly/NotAdmitted`). The run IDs and request IDs are test strings; the fixture does not capture an actual build, bind real project/node/Csc invocation inputs, prove path or byte stability through child exit, or observe Csc consumption. ADR-0028 owner review remains pending; production host/writer and same-run Csc consumption remain `NotRun`/`NotEstablished`, and strict `CWHLS1017` is unchanged.
+
+~~~powershell
+dotnet restore HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj --locked-mode
+dotnet build HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-restore
+dotnet run --project HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/NodeBuildEvidenceV2.Tests.csproj -c Release --no-build --no-restore
+~~~
