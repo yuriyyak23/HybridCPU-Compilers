@@ -1,0 +1,1 @@
+Preserved diagnostic: initial relative path was resolved from Core CWD and failed MSB1009; corrected absolute path r1 succeeded.

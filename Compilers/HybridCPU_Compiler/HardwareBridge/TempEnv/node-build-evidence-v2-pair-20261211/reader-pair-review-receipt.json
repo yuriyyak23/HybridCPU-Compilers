@@ -1,0 +1,76 @@
+{
+  "schema": "circuitweave.diagnostic-reader-pair-review/v1",
+  "date": "2026-12-11",
+  "sdk": "11.0.101",
+  "scope": "HardwareBridge NodeBuildEvidenceV2 reader vs exact shared Core v2 schema and synthetic fixtures",
+  "qualification": "DiagnosticOnly",
+  "admission": "NotAdmitted",
+  "restore": "NotRun; existing project.assets.json used with --no-restore",
+  "commands": [
+    "dotnet run --project <HB NodeBuildEvidenceV2.Tests.csproj> -c Release --no-restore",
+    "dotnet run --project <Core CircuitWeave.NodeBuildEvidenceV2.Tests.csproj> -c Release --no-restore"
+  ],
+  "exitCodes": {
+    "core": 0,
+    "hardwareBridge": 0
+  },
+  "observed": {
+    "hardwareBridge": "positive shared fixture + shared refusal matrix + 19 refusal checks passed",
+    "limitations": [
+      "CscConsumptionNotEstablished",
+      "AnalyzerRuntimeDependencyClosureNotEvaluated",
+      "ProjectAnalyzerCoverageIncomplete",
+      "DependencyClosureNotEstablished",
+      "GeneratedOutputCallbacksAndAcceptedZeroOutputNotEstablished",
+      "Not 8080 evidence"
+    ],
+    "core": "positive shared fixture + 17 refusal mutations passed"
+  },
+  "pins": {
+    "positive": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\schemas\\fixtures\\csharp-hls-node-build-evidence-v2\\positive.synthetic-not-8080.json",
+      "byteLength": 6330,
+      "sha256": "ab6f7bd6607d97864d1d9e0ad6c48f49686528ae915a83724647a98e2734cae5"
+    },
+    "hardwareBridgeTestsLock": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\TaskTimeObserver\\NodeBuildEvidenceV2\\Tests\\packages.lock.json",
+      "byteLength": 1169,
+      "sha256": "6edeef6c7516add2e1c25bcea4c1809b4eddd1721b0a8118349209297c7cd227"
+    },
+    "externalPins": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\schemas\\fixtures\\csharp-hls-node-build-evidence-v2\\external-pins.synthetic-not-8080.json",
+      "byteLength": 1056,
+      "sha256": "d04eacec1a7a6185330a435b2b10d18e01efaae0c299276ed8c74cf9d0eff104"
+    },
+    "coreRunLog": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\node-build-evidence-v2-pair-20261211\\core-run.log",
+      "byteLength": 278,
+      "sha256": "3ae77146ce87e759f9f25e490e9d74665d07b3df0bba84554cf90292638cd25d"
+    },
+    "hardwareBridgeReader": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\TaskTimeObserver\\NodeBuildEvidenceV2\\NodeBuildEvidenceV2Reader.cs",
+      "byteLength": 35769,
+      "sha256": "3b41c0b3a9e690fb4a90dc97cd07ff52b1c4b51fcecc51e852b94528d7aa2819"
+    },
+    "refusalMatrix": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\schemas\\fixtures\\csharp-hls-node-build-evidence-v2\\refusal-matrix.synthetic-not-8080.json",
+      "byteLength": 1560,
+      "sha256": "7792dc654210e79b1b46e65c287415bd66eda8a69112d5b846e5b4eee2ca3f8f"
+    },
+    "schema": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\schemas\\csharp-hls-node-build-evidence.v2.schema.json",
+      "byteLength": 5901,
+      "sha256": "2834703ebf1203af7be201b619efead5fd6b3418a7541501b30e5300263229df"
+    },
+    "hardwareBridgeRunLog": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\node-build-evidence-v2-pair-20261211\\hardwarebridge-run.log",
+      "byteLength": 319,
+      "sha256": "92e6cc066e758afe4f1be82714702b8cb627032687457b8db17897ddcf1a8fc7"
+    },
+    "hardwareBridgeLock": {
+      "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\TaskTimeObserver\\NodeBuildEvidenceV2\\packages.lock.json",
+      "byteLength": 1036,
+      "sha256": "c0ab31dd6c6fe7fd63bd58506cf8a2b6c73d494c3407774b6f9de3948acbb26c"
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "command": "dotnet .artifacts/bin/CscAnalyzerCaptureV2/net11.0/CscAnalyzerCaptureV2.dll capture-retained-v2 input-manifest.json 3b4676683475ee789725aa0235bb1d22e5e410e7e7a4cd3bb58bf2e13d253dec TempEnv/capture-retained-v2-20261209T163336031Z-a4311cf255964b2daf7ecf5508ccbc13-r2/bundle",
+  "exitCode": 0,
+  "inputSha256": "3b4676683475ee789725aa0235bb1d22e5e410e7e7a4cd3bb58bf2e13d253dec",
+  "runManifestSha256": "425c07fd84c138fdbe3655f9ae77c14f63f7af70c9cbfec3f4f0b167cb5da2cb",
+  "outputExists": true
+}

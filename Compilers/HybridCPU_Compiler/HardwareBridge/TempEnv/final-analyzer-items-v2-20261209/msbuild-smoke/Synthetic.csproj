@@ -1,0 +1,14 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework><Configuration>Release</Configuration>
+    <ProjectAssetsFile>C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\final-analyzer-items-v2-20261209\msbuild-smoke\project.assets.json</ProjectAssetsFile><NETCoreSdkVersion>11.0.100</NETCoreSdkVersion>
+    <CwCscTargetInputManifestPath>C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\final-analyzer-items-v2-20261209\msbuild-smoke\journal-v2.tsv</CwCscTargetInputManifestPath>
+    <CwCscRunId>v2-smoke</CwCscRunId><CwCscNodeKey>synthetic/net11.0/Release</CwCscNodeKey>
+    <CwCscTargetInputCaptureVersion>2</CwCscTargetInputCaptureVersion>
+  </PropertyGroup>
+  <ItemGroup><Analyzer Include="C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\.artifacts\bin\CscLaunchProbe\net11.0\CscLaunchProbe.dll" NuGetPackageId="synthetic.analyzer" NuGetPackageVersion="1.2.3"/><AnalyzerDependency Include="C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\.artifacts\bin\CscLaunchProbe\net11.0\CscLaunchProbe.dll" NuGetPackageId="synthetic.support" NuGetPackageVersion="4.5.6"/></ItemGroup>
+  <Import Project="C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\HWIR\EvaluatedProjectGraph\TaskTimeObserver\CscLaunchProbe\CscTargetInputCapture.targets" />
+  <Target Name="ResolveTargetingPackAssets" />
+  <Target Name="ResolveLockFileAnalyzers" />
+  <Target Name="CoreCompile" />
+</Project>

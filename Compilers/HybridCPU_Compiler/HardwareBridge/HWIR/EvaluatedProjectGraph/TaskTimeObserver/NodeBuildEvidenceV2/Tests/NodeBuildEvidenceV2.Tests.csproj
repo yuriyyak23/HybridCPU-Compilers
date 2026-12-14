@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <CircuitWeaveRepoRoot Condition="'$(CircuitWeaveRepoRoot)' == ''">C:\Users\Yuriy\Desktop\CircuitWeave-main</CircuitWeaveRepoRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NodeBuildEvidenceV2.csproj" />
+    <Content Include="$(CircuitWeaveRepoRoot)\schemas\csharp-hls-node-build-evidence.v2.schema.json"
+             Link="Schemas/csharp-hls-node-build-evidence.v2.schema.json"
+             CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(CircuitWeaveRepoRoot)\schemas\fixtures\csharp-hls-node-build-evidence-v2\**\*"
+             Link="Fixtures/csharp-hls-node-build-evidence-v2/%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

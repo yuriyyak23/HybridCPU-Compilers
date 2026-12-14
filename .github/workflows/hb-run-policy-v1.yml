@@ -4,6 +4,14 @@ on:
   pull_request:
     paths:
       - 'Compilers/HybridCPU_Compiler/HardwareBridge/Tests/RunPolicyV1/**'
+      - 'Compilers/HybridCPU_Compiler/HardwareBridge/global.json'
+      - '.github/workflows/hb-run-policy-v1.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'Compilers/HybridCPU_Compiler/HardwareBridge/Tests/RunPolicyV1/**'
+      - 'Compilers/HybridCPU_Compiler/HardwareBridge/global.json'
       - '.github/workflows/hb-run-policy-v1.yml'
   workflow_dispatch:
 
@@ -20,6 +28,19 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '11.0.x'
+          global-json-file: Compilers/HybridCPU_Compiler/HardwareBridge/global.json
+      - name: Record run identity and fixture hashes
+        run: |
+          git rev-parse HEAD
+          dotnet --info
+          find Tests/RunPolicyV1/Fixtures -type f -name '*.json' -print0 | sort -z | xargs -0 sha256sum
+        working-directory: Compilers/HybridCPU_Compiler/HardwareBridge
+      - name: Restore bounded Release reader smoke
+        run: dotnet restore Tests/RunPolicyV1/HardwareBridge.RunPolicyV1.ContractTests.csproj --packages TempEnv/run-policy-v1-ci/nuget --artifacts-path TempEnv/run-policy-v1-ci/artifacts
+        working-directory: Compilers/HybridCPU_Compiler/HardwareBridge
+      - name: Build bounded Release reader smoke
+        run: dotnet build Tests/RunPolicyV1/HardwareBridge.RunPolicyV1.ContractTests.csproj -c Release --no-restore --artifacts-path TempEnv/run-policy-v1-ci/artifacts
+        working-directory: Compilers/HybridCPU_Compiler/HardwareBridge
       - name: Run bounded Release reader smoke
-        run: dotnet run --project Compilers/HybridCPU_Compiler/HardwareBridge/Tests/RunPolicyV1/HardwareBridge.RunPolicyV1.ContractTests.csproj -c Release
+        run: dotnet TempEnv/run-policy-v1-ci/artifacts/bin/HardwareBridge.RunPolicyV1.ContractTests/HardwareBridge.RunPolicyV1.ContractTests.dll
+        working-directory: Compilers/HybridCPU_Compiler/HardwareBridge

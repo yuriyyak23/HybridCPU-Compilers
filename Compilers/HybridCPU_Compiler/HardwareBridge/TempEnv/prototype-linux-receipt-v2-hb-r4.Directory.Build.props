@@ -1,0 +1,9 @@
+<Project>
+  <Import Project="C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\Directory.Build.props" />
+  <PropertyGroup>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)prototype-linux-receipt-v2-hb-r4\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <MSBuildProjectExtensionsPath>$(MSBuildThisFileDirectory)prototype-linux-receipt-v2-hb-r4\obj\$(MSBuildProjectName)\</MSBuildProjectExtensionsPath>
+    <OutputPath>$(MSBuildThisFileDirectory)prototype-linux-receipt-v2-hb-r4\bin\$(MSBuildProjectName)\</OutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**\obj\**;**\bin\**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>

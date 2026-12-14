@@ -1,0 +1,62 @@
+{
+  "schema": "hardwarebridge.csc-final-analyzer-runtime-crosswalk-pins/v2",
+  "runId": "20261210T235016015Z-741b85c47a574195bf773a40a6e57e14",
+  "nodeKey": "emu8080.Core/net11.0/Release",
+  "expectedCscChildPid": 36148,
+  "expectedCscAnalyzerRootCount": 10,
+  "expectedRuntimeImageCount": 49,
+  "expectedCscToolSha256": "66a4b08bb735117af8009749b55c9f00ece75529249d8ce1e63247c276c72433",
+  "inputs": {
+    "runManifest": {
+      "path": "run-manifest.json",
+      "bytes": 6379,
+      "sha256": "2217d32707eefd79595dd9fa8a0e89069a7c94e6551877c574dcb60ead56ac46"
+    },
+    "cscInputs": {
+      "path": "csc-inputs/csc-input-capture.json",
+      "bytes": 38883,
+      "sha256": "65df07d8de1e4b443df3dcee09294a666c7af6bc90005e395852772b425b96ac"
+    },
+    "cscTargetInputCapture": {
+      "path": "csc-target-input-capture.json",
+      "bytes": 16929,
+      "sha256": "df3988c13336167817ab5dbd76c05afc45901d5efa1deaeb594a892737e74135"
+    },
+    "cscArgv": {
+      "path": "csc-argv.json",
+      "bytes": 41487,
+      "sha256": "05a44250fd2799fc2b9e7d1060b4a1a6c83e410fa7434fb6646d18ae0459a09a",
+      "argumentCount": 223
+    },
+    "cscCommand": {
+      "path": "csc-command-line.txt",
+      "bytes": 38396,
+      "sha256": "f99163bcc5d045f27e29a461bc264fe1f896c506c209303a0817cff2318936d9"
+    },
+    "cscLaunchResponse": {
+      "path": "csc-launch-response.rsp",
+      "bytes": 38370,
+      "sha256": "0edab9391bdb3235b6ac4c9bde2ef9c8c4442755a5a12b63201daa82c7e67d4e"
+    },
+    "cscLaunchObservation": {
+      "path": "csc-launch-observation.json",
+      "bytes": 991,
+      "sha256": "cffcfdedc1dc8ab2fdf5eaef6c5f6c22ee65880744eea2190de78ca2d8599bcf"
+    },
+    "runtimeObservation": {
+      "path": "csc-managed-assembly-load-observation.json",
+      "bytes": 465358,
+      "sha256": "b7dd16512449817c43ff52c4a7c7d7803f209df8bf9972a4470bca8662d175ca"
+    },
+    "runtimeJoin": {
+      "path": "csc-runtime-load-join.json",
+      "bytes": 3046,
+      "sha256": "3b4051cc5f04348b2c1a054370ac0f36f262a2c281f931dbba7eba797b017ab3"
+    },
+    "runtimeBundleManifest": {
+      "path": "csc-runtime-image-bundle/manifest.json",
+      "bytes": 22307,
+      "sha256": "5bec66a66dd76541ead76e4891a841e11c01dd5ba896a351cbc3977991c27112"
+    }
+  }
+}

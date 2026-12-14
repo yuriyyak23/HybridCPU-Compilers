@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../SourceSnapshot/PrototypeLinuxRtlCandidateReceiptV2Reader.cs" Link="PrototypeLinuxRtlCandidateReceiptV2Reader.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(CircuitWeaveRepoRoot)' != ''">
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/positive.json" Link="Fixtures/positive.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/expected-pins.json" Link="Fixtures/expected-pins.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/mutations.json" Link="Fixtures/mutations.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/fixture-manifest.json" Link="Fixtures/fixture-manifest.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/input.mlir" Link="Fixtures/input.mlir" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/candidate.sv" Link="Fixtures/candidate.sv" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="$(CircuitWeaveRepoRoot)/schemas/linux-rtl-candidate-receipt.v2.schema.json" Link="Fixtures/linux-rtl-candidate-receipt.v2.schema.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="RequireSharedCircuitWeaveFixtures" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(CircuitWeaveRepoRoot)' == ''" Text="CircuitWeaveRepoRoot must be supplied explicitly to consume shared Core fixtures." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/positive.json')" Text="Shared Linux emitter receipt positive fixture is missing." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/fixture-manifest.json')" Text="Shared Linux emitter receipt fixture manifest is missing." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/expected-pins.json')" Text="Shared Linux emitter receipt expected pins are missing." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/mutations.json')" Text="Shared Linux emitter receipt mutation corpus is missing." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/input.mlir')" Text="Shared Linux emitter receipt MLIR fixture is missing." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/fixtures/csharp-hls-prototype-linux-emitter-receipt-v2/candidate.sv')" Text="Shared Linux emitter receipt RTL fixture is missing." />
+    <Error Condition="!Exists('$(CircuitWeaveRepoRoot)/schemas/linux-rtl-candidate-receipt.v2.schema.json')" Text="Shared Linux emitter receipt schema is missing." />
+  </Target>
+</Project>

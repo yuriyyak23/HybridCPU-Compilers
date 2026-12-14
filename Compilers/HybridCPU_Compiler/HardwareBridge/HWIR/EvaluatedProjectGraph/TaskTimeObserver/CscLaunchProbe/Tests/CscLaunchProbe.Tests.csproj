@@ -5,4 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../GeneratedOutputCapture.cs" Link="GeneratedOutputCapture.cs" />
+    <Compile Include="../TargetInputCapture.cs" Link="TargetInputCapture.cs" />
+  </ItemGroup>
 </Project>

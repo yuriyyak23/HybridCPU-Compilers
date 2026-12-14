@@ -1,0 +1,50 @@
+{
+  "schemaVersion": "circuitweave.csharp-hls-process-isolation-receipt/v1",
+  "disposition": "CandidateOnly",
+  "runId": "csharp-hls-produce-v1-1111111111111111111111111111111111111111111111111111111111111111",
+  "requestedMode": "Prototype",
+  "effectiveMode": "Prototype",
+  "requestSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "snapshotSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "sessionSha256": "7777777777777777777777777777777777777777777777777777777777777777",
+  "producerId": "csharp-hls-produce-v1:3333333333333333333333333333333333333333333333333333333333333333:4444444444444444444444444444444444444444444444444444444444444444",
+  "producerImageSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+  "producerSourceSnapshotSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "hostImageSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+  "hostSourceSnapshotSha256": "6666666666666666666666666666666666666666666666666666666666666666",
+  "process": {
+    "processId": 4243,
+    "creationTimeFileTimeUtc": 134095968000000000
+  },
+  "isolation": {
+    "model": "WindowsAppContainerCapabilityFree",
+    "capabilityCount": 0,
+    "readGrantSetSha256": "8888888888888888888888888888888888888888888888888888888888888888",
+    "writeGrantSetSha256": "9999999999999999999999999999999999999999999999999999999999999999",
+    "activeProcessLimit": 8,
+    "jobMemoryLimitBytes": 536870912,
+    "timeoutMilliseconds": 180000,
+    "appContainerProfileDeleted": true,
+    "jobClosed": true,
+    "aclsRestored": true,
+    "externalWorkingDirectoryAliasRemoved": true
+  },
+  "execution": {
+    "exitCode": 0,
+    "timedOut": false,
+    "cancelled": false
+  },
+  "publication": {
+    "manifestSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "boundedReceiptSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "artifactSetSha256": "3a84151845d357dcbab13aa779e4d963f6f65931190551aec6c7ff85a553f181",
+    "artifacts": [
+      {
+        "id": "hwir",
+        "kind": "hardwareIr",
+        "byteLength": 3,
+        "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+      }
+    ]
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "hardwarebridge.fresh-csc-analyzer-static-closure-candidate/v1",
+  "runId": "20261208T061056601Z-6d74f8236e9d4d7391e71832b62d3f14",
+  "runManifestSha256": "2ddf80251080473364d852de0504ec3f795271bb4b69a9d33fa5555071f4210b",
+  "cscInputCaptureSha256": "088e5de1e0d6b13a6c8e0eb08ce1575c2e32054d2c5b486a35520a6a95a4b626",
+  "cscInputCapturePath": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T061056601Z-6d74f8236e9d4d7391e71832b62d3f14\\csc-inputs\\csc-input-capture.json",
+  "analyzerCount": 10,
+  "allCscAnalyzerRowsMatchPinnedBytes": true,
+  "closureInputPath": "TempEnv\\generator-closure-v1-8080-20261208-fresh-061056\\input.json",
+  "closureInputBytes": 52261,
+  "closureInputSha256": "fe4682c634256ca0790b03a92980181c53a4cfd7e3bec7f45ff77eebbeef41f5",
+  "rootIds": [
+    "analyzer-0002",
+    "analyzer-0003",
+    "analyzer-0004",
+    "analyzer-0005",
+    "analyzer-0006",
+    "analyzer-0007",
+    "analyzer-0008",
+    "analyzer-0009"
+  ],
+  "qualification": "DiagnosticOnly",
+  "admission": "NotAdmitted",
+  "runtimeResolution": "NotEstablished",
+  "analyzerExecution": "NotEstablished",
+  "sdkClosureComplete": false
+}

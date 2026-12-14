@@ -1,0 +1,56 @@
+{
+  "schema": "hybridcpu.csc-generated-output-capture/v1",
+  "qualification": "DiagnosticOnly",
+  "admission": "NotAdmitted",
+  "probePid": 31200,
+  "childPid": 44680,
+  "childExitCode": 0,
+  "executablePath": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\TempEnv\\csc-capture-feasibility-20261209T\\sdk\\sdk\\11.0.100\\Roslyn\\bincore\\csc.exe",
+  "executableSha256": "54933132213103c0ae1ce877cc4f4f162402880d66a9a6ca92ba41045bbf55fe",
+  "arguments": [
+    "/noconfig",
+    "@C:\\Users\\Yuriy\\AppData\\Local\\Temp\\MSBuildTempiuxpm0bm.5kq\\tmp4dfa7a77bd934a5dbc5f0e4f8331d496.rsp"
+  ],
+  "argvSha256": "3bdb81dde11f695198e8ddf07bf593f8945c21159190a9c2f6ef08b49698cd9e",
+  "responseSha256": "be2101d3dc714a2ae3f15357007f172d9b8597b1b81aed89aac497061f20260a",
+  "generatedFilesOutRoot": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\generatedfilesout",
+  "captureDirectory": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f",
+  "files": [
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.FixturePayload.g.cs",
+      "bytes": 8897,
+      "sha256": "c32dc14cce58e0589578b1533d49d8ecbcebd9e0c8b7e2013f16171083b881d6",
+      "capturedPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.FixturePayload.g.cs"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.GetJsonTypeInfo.g.cs",
+      "bytes": 1437,
+      "sha256": "ad33ef9a962a9deed0db9764c054f283a73c48e87c8a8f972b64cc87cedc3b13",
+      "capturedPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.GetJsonTypeInfo.g.cs"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.Int32.g.cs",
+      "bytes": 1632,
+      "sha256": "85a3b5bf18c4b41719446ef301fa02e995289bd1557af24f25c7eaba8c7ae6eb",
+      "capturedPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.Int32.g.cs"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.PropertyNames.g.cs",
+      "bytes": 631,
+      "sha256": "cf5c9ced3673bf3ae30a3c39024cc5e18e5413162ac98343c7d909d204249702",
+      "capturedPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.PropertyNames.g.cs"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.String.g.cs",
+      "bytes": 1661,
+      "sha256": "af798d7a35fe92bcb2ebd7260e164cb7e2230ed6d38523c05bb71d0d057bb824",
+      "capturedPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.String.g.cs"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.g.cs",
+      "bytes": 4445,
+      "sha256": "5f38d53375df0be9a272219bc0a38cffa1312341834b00a12bbdb3a8149a328d",
+      "capturedPath": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-b45c9ae1da894d93b6d4b5224f5413d7\\captured\\generated-output-31200-44680-0cfd461048da45f18566d65c131b2e5f\\System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.g.cs"
+    }
+  ]
+}

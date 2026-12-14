@@ -1,0 +1,24 @@
+{
+  "keyId": "fixture-only-key-v1",
+  "trustedPublicKeySha256": "697d873ded50ff03e312507c4db4043636be5f18dbb0ebd56ce877e56daeaa4a",
+  "pins": {
+    "runId": "fixture-run-001",
+    "projectNodeId": "capture-root:fixture",
+    "projectCaptureSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "cscInputCaptureSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "analyzerCrosswalkSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "dependencyClosureSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "cscImageSha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "launchProbeImageSha256": "6666666666666666666666666666666666666666666666666666666666666666",
+    "cscArgvSha256": "7777777777777777777777777777777777777777777777777777777777777777",
+    "cscResponseSha256": "8888888888888888888888888888888888888888888888888888888888888888",
+    "launchObservationSha256": "9999999999999999999999999999999999999999999999999999999999999999",
+    "generatedOutputReceiptSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "emptyGeneratedOutputSetSha256": "e6827f4aaf2eebf95ed661fbe6eeee1bee5b4ccb474aef4253c35dc6c3bdf1cb",
+    "isolationReceiptSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "declaredReadGrantSetSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "declaredWriteGrantSetSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "appliedActiveProcessLimit": 4,
+    "appliedJobMemoryLimitBytes": 1610612736
+  }
+}

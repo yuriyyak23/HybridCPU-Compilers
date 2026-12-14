@@ -1,0 +1,20 @@
+{
+  "runId": "fixture-run-001",
+  "runManifestSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "projectNodeId": "fixture-project-node",
+  "projectCaptureSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "cscInputsSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "responseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "childImagePath": "C:\\fixture\\dotnet.exe",
+  "childImageSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "parentProcessId": 4100,
+  "parentCreationFileTimeUtc": 134000000000000001,
+  "parentProcessKey": 2748,
+  "childProcessId": 4101,
+  "childCreationFileTimeUtc": 134000000000000002,
+  "childProcessKey": 3567,
+  "inputs": [
+    { "kind": "responseFile", "relativePath": "obj/csc.rsp", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "byteLength": 128 },
+    { "kind": "source", "relativePath": "src/Probe.cs", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "byteLength": 256 }
+  ]
+}

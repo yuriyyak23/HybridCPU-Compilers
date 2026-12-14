@@ -1,0 +1,82 @@
+{
+  "schema": "circuitweave.csharp-hls-csc-fileio-etw-observation/v2",
+  "qualification": "DiagnosticOnly",
+  "admission": "NotAdmitted",
+  "status": "CandidateOnly",
+  "cscConsumption": "NotEstablished",
+  "bytesReturnedIdentity": "NotEstablishedByETW",
+  "collectorAuthentication": "NotEstablished",
+  "hostOutcomeTrust": "SelfAsserted",
+  "scopeClaim": "OSReadObservationOnly;BytesReturnedIdentityNotEstablishedByETW;SemanticConsumptionNotEstablished;CollectorAuthenticationNotEstablished",
+  "inputIntegrityStatus": "InputsHashedAndSizedBeforeAndAfter",
+  "run": {
+    "runId": "fixture-run-001",
+    "manifestSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "projectNodeId": "fixture-project-node",
+    "projectCaptureSha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "cscInputsSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "responseSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "parent": { "pid": 4100, "creationFileTimeUtc": 134000000000000001, "processKey": 2748 },
+  "child": {
+    "pid": 4101,
+    "creationFileTimeUtc": 134000000000000002,
+    "processKey": 3567,
+    "parentPid": 4100,
+    "parentProcessKey": 2748,
+    "imagePath": "C:\\fixture\\dotnet.exe",
+    "imageSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "exitCode": 0
+  },
+  "host": {
+    "status": "CandidateOnly",
+    "isolation": "AppContainerCapabilityFree",
+    "processCreated": true,
+    "capabilityCountPassed": 0,
+    "processAssignedToJob": true,
+    "processResumed": true,
+    "activeProcessLimit": 1,
+    "appliedActiveProcessLimit": 1,
+    "memoryLimitBytes": 268435456,
+    "appliedMemoryLimitBytes": 268435456,
+    "timeoutMilliseconds": 60000,
+    "appliedTimeoutMilliseconds": 60000,
+    "cancelled": false,
+    "timedOut": false,
+    "profileDeleted": true,
+    "jobClosed": true,
+    "aclsRestored": true,
+    "aliasRemoved": true,
+    "readGrantSetSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "writeGrantSetSha256": "3333333333333333333333333333333333333333333333333333333333333333"
+  },
+  "trace": { "eventsLost": 0, "truncatedEvents": 0, "matchedFileEvents": 2, "ignoredOtherProcessEvents": 1 },
+  "inputs": [
+    {
+      "kind": "responseFile",
+      "relativePath": "obj/csc.rsp",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byteLength": 128,
+      "beforeSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "afterSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "beforeByteLength": 128,
+      "afterByteLength": 128,
+      "beforeLastWriteFileTimeUtc": 134000000000000010,
+      "afterLastWriteFileTimeUtc": 134000000000000010,
+      "readRanges": [{ "offset": 0, "byteLength": 128 }]
+    },
+    {
+      "kind": "source",
+      "relativePath": "src/Probe.cs",
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "byteLength": 256,
+      "beforeSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "afterSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "beforeByteLength": 256,
+      "afterByteLength": 256,
+      "beforeLastWriteFileTimeUtc": 134000000000000020,
+      "afterLastWriteFileTimeUtc": 134000000000000020,
+      "readRanges": [{ "offset": 0, "byteLength": 256 }]
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "schema": "hardwarebridge.csc-real-generator-capture-smoke/v1",
+  "qualification": "DiagnosticOnly",
+  "admission": "NotAdmitted",
+  "sdkVersion": "11.0.101",
+  "compiler": {
+    "path": "C:\\Program Files\\dotnet\\sdk\\11.0.101\\Roslyn\\bincore\\csc.exe",
+    "sha256": "66a4b08bb735117af8009749b55c9f00ece75529249d8ce1e63247c276c72433"
+  },
+  "sourceGenerator": {
+    "name": "System.Text.Json.SourceGeneration",
+    "path": "C:\\Program Files\\dotnet\\packs\\Microsoft.NETCore.App.Ref\\11.0.1\\analyzers\\dotnet\\cs\\System.Text.Json.SourceGeneration.dll",
+    "sha256": "93a3ffee00f84327e2a3ff2b0cd35be43b687f6a25ce2a69658bd0175069d2f9"
+  },
+  "cscResponse": {
+    "bytes": 24310,
+    "sha256": "5d23ce24d8499270caf3f0c1e3b710f89a3ab22e3f5e1b6857547a269dbd8efd",
+    "snapshot": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-ddc7144792f042909cd63eefd4fe1d03\\response-snapshots\\csc-launch-66552.rsp"
+  },
+  "probeJsonl": {
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-ddc7144792f042909cd63eefd4fe1d03\\probe-jsonl\\csc-launch-66552.jsonl",
+    "sha256": "d3a1f10aaaafe9e13aff4ee6f888ddfc3312014e9b607b549a25fdcc8dcb2099"
+  },
+  "generatedOutputReceipt": {
+    "path": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-real-generator-capture-ddc7144792f042909cd63eefd4fe1d03\\captured\\generated-output-66552-52700-2b527e96188e42fba3d77fd5f3297604.receipt.json",
+    "bytes": 5105,
+    "sha256": "b1f8689f1eb55679773a29d16c599c1f747825457171347793c691c83f65984f"
+  },
+  "generatedFiles": [
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.FixturePayload.g.cs",
+      "bytes": 8897,
+      "sha256": "c32dc14cce58e0589578b1533d49d8ecbcebd9e0c8b7e2013f16171083b881d6"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.GetJsonTypeInfo.g.cs",
+      "bytes": 1437,
+      "sha256": "ad33ef9a962a9deed0db9764c054f283a73c48e87c8a8f972b64cc87cedc3b13"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.Int32.g.cs",
+      "bytes": 1632,
+      "sha256": "85a3b5bf18c4b41719446ef301fa02e995289bd1557af24f25c7eaba8c7ae6eb"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.PropertyNames.g.cs",
+      "bytes": 631,
+      "sha256": "cf5c9ced3673bf3ae30a3c39024cc5e18e5413162ac98343c7d909d204249702"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.String.g.cs",
+      "bytes": 1661,
+      "sha256": "af798d7a35fe92bcb2ebd7260e164cb7e2230ed6d38523c05bb71d0d057bb824"
+    },
+    {
+      "path": "System.Text.Json.SourceGeneration\\System.Text.Json.SourceGeneration.JsonSourceGenerator\\FixtureJsonContext.g.cs",
+      "bytes": 4445,
+      "sha256": "880ae8458945e02a4036dba428c93b938eb72895e639c22b9021a22d9fee0a8c"
+    }
+  ],
+  "coreJoin": "NotRun",
+  "coreJoinOutput": null,
+  "limitations": [
+    "This synthetic project proves the pinned SDK Csc emitted the listed generator source and the probe staged its bytes.",
+    "The CscLaunchProbe receipt is unsigned and DiagnosticOnly/NotAdmitted.",
+    "This does not prove a generator inventory is complete, runtime dependency closure, callback completeness, 8080 source provenance, Core request admission, or signed zero-output."
+  ]
+}

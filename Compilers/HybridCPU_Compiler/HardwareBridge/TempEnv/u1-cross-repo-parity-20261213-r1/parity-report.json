@@ -1,0 +1,262 @@
+{
+  "schema": "circuitweave.run-policy-v1-current-core-hb-fixture-parity/v1",
+  "generatedUtc": "2026-12-12T21:45:49Z",
+  "result": "PASS",
+  "qualification": "DiagnosticOnly/NotAdmitted",
+  "scope": "Read-only local rehash of all fixture paths against current Core and HardwareBridge trees; not hosted CI and not mode resolution/admission.",
+  "core": {
+    "head": "69beef9e84fb66b7f0f4d3ea534215addc5bb8dc",
+    "treeState": "dirty",
+    "fixtureRoot": "tests/CircuitWeave.RunPolicy.Smoke/Fixtures"
+  },
+  "hardwareBridge": {
+    "head": "30a230584249baeb53481a320b131bedbc1901c3",
+    "treeState": "dirty",
+    "fixtureRoot": "Compilers/HybridCPU_Compiler/HardwareBridge/Tests/RunPolicyV1/Fixtures"
+  },
+  "previousReceipt": {
+    "path": "artifacts/csharp-hls/run-policy-v1-interoperability/20261213/hb-ci-local-audit-r1.json",
+    "bytes": 12161,
+    "sha256": "53bd3f2ca4dfbf9fb1ad7ef9d41fd1e160c581110dfea28e2a570a69df1d20b0"
+  },
+  "fixtureParity": {
+    "pairCount": 24,
+    "exactCount": 24,
+    "priorPinMatchCount": 24,
+    "mismatchCount": 0,
+    "pairs": [
+      {
+        "path": "compat-boundary/result-limit.json",
+        "coreBytes": 65536,
+        "coreSha256": "84a9b9b4f337abd28612e7f10016bfbda5c4ba169b13100e89762053b189af9f",
+        "hardwareBridgeBytes": 65536,
+        "hardwareBridgeSha256": "84a9b9b4f337abd28612e7f10016bfbda5c4ba169b13100e89762053b189af9f",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-boundary/result-minus-one.json",
+        "coreBytes": 65535,
+        "coreSha256": "1a95329fa47e1c942fb5c567db5cba6809e20f808c2a6a2ae0b79f0f3abaffe5",
+        "hardwareBridgeBytes": 65535,
+        "hardwareBridgeSha256": "1a95329fa47e1c942fb5c567db5cba6809e20f808c2a6a2ae0b79f0f3abaffe5",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-boundary/result-plus-one.json",
+        "coreBytes": 65537,
+        "coreSha256": "3f9a68d71c35b890c1eedc53be7f14a1dce9b941c20069f6ae7177800a32d2c6",
+        "hardwareBridgeBytes": 65537,
+        "hardwareBridgeSha256": "3f9a68d71c35b890c1eedc53be7f14a1dce9b941c20069f6ae7177800a32d2c6",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-boundary/session-limit.json",
+        "coreBytes": 65536,
+        "coreSha256": "98b3e95f55c5b0386bdf4e36c8b1679f829168f042ce9398cef363a239599836",
+        "hardwareBridgeBytes": 65536,
+        "hardwareBridgeSha256": "98b3e95f55c5b0386bdf4e36c8b1679f829168f042ce9398cef363a239599836",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-boundary/session-minus-one.json",
+        "coreBytes": 65535,
+        "coreSha256": "5b80ab3afb21c658bf2e887ad4e8a47982fcd414caa2c06c54899dec277943c5",
+        "hardwareBridgeBytes": 65535,
+        "hardwareBridgeSha256": "5b80ab3afb21c658bf2e887ad4e8a47982fcd414caa2c06c54899dec277943c5",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-boundary/session-plus-one.json",
+        "coreBytes": 65537,
+        "coreSha256": "e561a13ba174dc57edd2605b697f48ca5bc74b3852307a10d4fe8862e673eaa8",
+        "hardwareBridgeBytes": 65537,
+        "hardwareBridgeSha256": "e561a13ba174dc57edd2605b697f48ca5bc74b3852307a10d4fe8862e673eaa8",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-duplicate-member.json",
+        "coreBytes": 505,
+        "coreSha256": "6a15c358bdbb68c179e40818a4a79454161384f0abc4a65774827a258785c422",
+        "hardwareBridgeBytes": 505,
+        "hardwareBridgeSha256": "6a15c358bdbb68c179e40818a4a79454161384f0abc4a65774827a258785c422",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-effective-mode-mismatch.json",
+        "coreBytes": 479,
+        "coreSha256": "106f7eb637357a5e7d4ed82983b0de11c0b9fb84d56925f165095d51c1f720dd",
+        "hardwareBridgeBytes": 479,
+        "hardwareBridgeSha256": "106f7eb637357a5e7d4ed82983b0de11c0b9fb84d56925f165095d51c1f720dd",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-producer-mismatch.json",
+        "coreBytes": 470,
+        "coreSha256": "31133095b08f81796912b8273743c3b847839670defe477b6ef9dbc65207e1e7",
+        "hardwareBridgeBytes": 470,
+        "hardwareBridgeSha256": "31133095b08f81796912b8273743c3b847839670defe477b6ef9dbc65207e1e7",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-snapshot-mismatch.json",
+        "coreBytes": 477,
+        "coreSha256": "814df7033c354a75bab062d1bfaa2cdb324795762cd513686588ef872232463c",
+        "hardwareBridgeBytes": 477,
+        "hardwareBridgeSha256": "814df7033c354a75bab062d1bfaa2cdb324795762cd513686588ef872232463c",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-status-promotion.json",
+        "coreBytes": 472,
+        "coreSha256": "71cbcc853aca9927cc15a3890d832d9ba5c57068e7c7cd3956c6b75b1c3aad17",
+        "hardwareBridgeBytes": 472,
+        "hardwareBridgeSha256": "71cbcc853aca9927cc15a3890d832d9ba5c57068e7c7cd3956c6b75b1c3aad17",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-unknown-field.json",
+        "coreBytes": 499,
+        "coreSha256": "47696a2be1173664d83383de8b3f6a13be403f9545c1d029dac1ee9df6c5727a",
+        "hardwareBridgeBytes": 499,
+        "hardwareBridgeSha256": "47696a2be1173664d83383de8b3f6a13be403f9545c1d029dac1ee9df6c5727a",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/result-unknown-version.json",
+        "coreBytes": 477,
+        "coreSha256": "f80b50c95b46d22f921040c3cc81b3abcf17483810acbbba1353ff16c270c90c",
+        "hardwareBridgeBytes": 477,
+        "hardwareBridgeSha256": "f80b50c95b46d22f921040c3cc81b3abcf17483810acbbba1353ff16c270c90c",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/session-duplicate-run-id.json",
+        "coreBytes": 302,
+        "coreSha256": "2be3f3d600f69f7b1f1ff8458ab8c4e531d915a345a8ebb634f8e932c6d26e07",
+        "hardwareBridgeBytes": 302,
+        "hardwareBridgeSha256": "2be3f3d600f69f7b1f1ff8458ab8c4e531d915a345a8ebb634f8e932c6d26e07",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/session-malformed-snapshot-digest.json",
+        "coreBytes": 275,
+        "coreSha256": "0293e517f95c2ac78c2079839145c4e8528a72e66e544868024794e0ac1f1394",
+        "hardwareBridgeBytes": 275,
+        "hardwareBridgeSha256": "0293e517f95c2ac78c2079839145c4e8528a72e66e544868024794e0ac1f1394",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/session-mode-mismatch.json",
+        "coreBytes": 277,
+        "coreSha256": "6bd468be3cdb9c7436a26057cd6e73f0214657459b68b74f6e88ab8c4ee87509",
+        "hardwareBridgeBytes": 277,
+        "hardwareBridgeSha256": "6bd468be3cdb9c7436a26057cd6e73f0214657459b68b74f6e88ab8c4ee87509",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/session-unknown-field.json",
+        "coreBytes": 292,
+        "coreSha256": "9288c51f020bd4968581eb7cae87107c675a5ffe6cfd0e236cfc7530a243ab3b",
+        "hardwareBridgeBytes": 292,
+        "hardwareBridgeSha256": "9288c51f020bd4968581eb7cae87107c675a5ffe6cfd0e236cfc7530a243ab3b",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "compat-negative/session-unknown-version.json",
+        "coreBytes": 277,
+        "coreSha256": "858264875946a6894dfa308d847ae6ab81973dfb57e6bebd6f7410017343b477",
+        "hardwareBridgeBytes": 277,
+        "hardwareBridgeSha256": "858264875946a6894dfa308d847ae6ab81973dfb57e6bebd6f7410017343b477",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "csharp-hls-run-policy-v1-result-engineering.json",
+        "coreBytes": 501,
+        "coreSha256": "babbb5775403d4f1cd9b37ae3e0b4c0f9305d6cb243fc9b0e644e30f27c4015c",
+        "hardwareBridgeBytes": 501,
+        "hardwareBridgeSha256": "babbb5775403d4f1cd9b37ae3e0b4c0f9305d6cb243fc9b0e644e30f27c4015c",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "csharp-hls-run-policy-v1-result-prototype.json",
+        "coreBytes": 477,
+        "coreSha256": "8a5ae75e6b6561d8190b96cce980078e4154e76b2e6b98f45533816ac62f3932",
+        "hardwareBridgeBytes": 477,
+        "hardwareBridgeSha256": "8a5ae75e6b6561d8190b96cce980078e4154e76b2e6b98f45533816ac62f3932",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "csharp-hls-run-policy-v1-result-qualification.json",
+        "coreBytes": 510,
+        "coreSha256": "c7805a69ad3a3b2dd3511ed420628467ecb3e03198c83d3225e37e8dff063a0e",
+        "hardwareBridgeBytes": 510,
+        "hardwareBridgeSha256": "c7805a69ad3a3b2dd3511ed420628467ecb3e03198c83d3225e37e8dff063a0e",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "csharp-hls-run-policy-v1-session-engineering.json",
+        "coreBytes": 298,
+        "coreSha256": "ff10abccc6d3d21cacd507382fb77fc22d99a4331808a0bac49d92dc62942998",
+        "hardwareBridgeBytes": 298,
+        "hardwareBridgeSha256": "ff10abccc6d3d21cacd507382fb77fc22d99a4331808a0bac49d92dc62942998",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "csharp-hls-run-policy-v1-session-prototype.json",
+        "coreBytes": 276,
+        "coreSha256": "d18a92dffef149c9d9ded9d57abf98c4f1ad7719d387cb6f6a2e05556e30e840",
+        "hardwareBridgeBytes": 276,
+        "hardwareBridgeSha256": "d18a92dffef149c9d9ded9d57abf98c4f1ad7719d387cb6f6a2e05556e30e840",
+        "exact": true,
+        "matchesPrior": true
+      },
+      {
+        "path": "csharp-hls-run-policy-v1-session-qualification.json",
+        "coreBytes": 304,
+        "coreSha256": "9ee59db3305d6640c89e4e4ec75f48337bd3a5fb95fbe719e13bc0e32f7cc9ec",
+        "hardwareBridgeBytes": 304,
+        "hardwareBridgeSha256": "9ee59db3305d6640c89e4e4ec75f48337bd3a5fb95fbe719e13bc0e32f7cc9ec",
+        "exact": true,
+        "matchesPrior": true
+      }
+    ]
+  },
+  "ci": {
+    "workflowPath": ".github/workflows/hb-run-policy-v1.yml",
+    "workflowBytes": 2069,
+    "workflowSha256": "62b972706b660a204b7c4ee5d2edc5b1a2957e708bd4e53055859b49196a0523",
+    "workflowTracked": true,
+    "globalJsonPath": "Compilers/HybridCPU_Compiler/HardwareBridge/global.json",
+    "globalJsonBytes": 105,
+    "globalJsonSha256": "69d9658aa917dc1cdd909d0f192fdc3eb410c501c8ed1d28052db05e7ccd06e4",
+    "globalJsonTracked": false,
+    "fixturePathsTracked": 24,
+    "hostedActions": "NotRun",
+    "workflowBehavior": "HB-local smoke only; logs fixture hashes; no Core checkout or Core/HB comparison.",
+    "approval": "NotEstablished",
+    "individualOwner": "NotEstablished"
+  },
+  "command": "PowerShell read-only byte length/SHA-256 loop over 24 paths from prior receipt, plus git ls-files/status/head queries; no project build/test."
+}

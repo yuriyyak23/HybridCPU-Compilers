@@ -1,0 +1,1857 @@
+{
+  "schema": "hybridcpu.generator-dependency-closure-input/v1",
+  "assemblies": [
+    {
+      "id": "csc-analyzer-00",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\analyzer\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\analyzers\\Microsoft.CodeAnalysis.CSharp.NetAnalyzers.dll",
+      "byteLength": 337704,
+      "sha256": "02388669fda2fcbfc7bafb23a3fe0f4665fd2f7c19328adfc72b76eefd68f302"
+    },
+    {
+      "id": "csc-analyzer-01",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\analyzer\\sdk\\11.0.100\\Sdks\\Microsoft.NET.Sdk\\analyzers\\Microsoft.CodeAnalysis.NetAnalyzers.dll",
+      "byteLength": 5998376,
+      "sha256": "f0642e6ad195ad7202f1043a9071fdaac3654dc59d1e8a5c96bba9ead26ddde6"
+    },
+    {
+      "id": "csc-analyzer-02",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\Microsoft.Extensions.Logging.Generators.dll",
+      "byteLength": 108840,
+      "sha256": "ab6b9e584c6b26d8dd1f57ac641a98e311b652fcab717a31368c226aa48d4301"
+    },
+    {
+      "id": "csc-analyzer-03",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\Microsoft.Extensions.Options.SourceGeneration.dll",
+      "byteLength": 159528,
+      "sha256": "b20f4d7696450f2d200f0482b733ede4a8e1060691b4400c491a29382b293e2c"
+    },
+    {
+      "id": "csc-analyzer-04",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\Microsoft.Interop.ComInterfaceGenerator.dll",
+      "byteLength": 347432,
+      "sha256": "203cd1f00ef1f22a619892d2a4cee8e7eca8ac4992397ce0c6f94730b4bb5944"
+    },
+    {
+      "id": "csc-analyzer-05",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\Microsoft.Interop.JavaScript.JSImportGenerator.dll",
+      "byteLength": 137000,
+      "sha256": "fc125e353878f06639850e135a36bfc8108cfd9d812260ee92cc14f18ef0e770"
+    },
+    {
+      "id": "csc-analyzer-06",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\Microsoft.Interop.LibraryImportGenerator.dll",
+      "byteLength": 277328,
+      "sha256": "1bc09efc32a7667330581170dc15cf3071d5c93997197dde4fd5dd2a73727e32"
+    },
+    {
+      "id": "csc-analyzer-07",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\Microsoft.Interop.SourceGeneration.dll",
+      "byteLength": 492880,
+      "sha256": "4fd0ef95741502a1810cf73c55b5409f014608b9b0478a3023481ce3de71e4f4"
+    },
+    {
+      "id": "csc-analyzer-08",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\System.Text.Json.SourceGeneration.dll",
+      "byteLength": 280872,
+      "sha256": "aba99de9ca610ae21a0f5035405420cd0f7d5c201c172f9922a384165a756761"
+    },
+    {
+      "id": "csc-analyzer-09",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T135056703Z-3108c7684ad5480b90d37dff18d60730\\csc-inputs\\analyzer\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\analyzers\\dotnet\\cs\\System.Text.RegularExpressions.Generator.dll",
+      "byteLength": 393552,
+      "sha256": "369845bdec5693d9ccc04e162483184457b05fe78a53e09e0c00b50105b82609"
+    },
+    {
+      "id": "csc-reference-000",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.CSharp.dll",
+      "byteLength": 18256,
+      "sha256": "ea86d4b5e4f9386048757c9ae1200c099b870a43a38a00f1643e231d6f4fd5ae"
+    },
+    {
+      "id": "csc-reference-001",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Caching.Abstractions.dll",
+      "byteLength": 27432,
+      "sha256": "35533fcfdd3b0d2fe0986954b8b6ba2f8b5ee00b51f731493cc09d9e4360ed2f"
+    },
+    {
+      "id": "csc-reference-002",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Configuration.Abstractions.dll",
+      "byteLength": 18728,
+      "sha256": "27c373a91c0475da62a0cbb27e15f6c945cf015e22f784f1fe1c184fb18a8ffc"
+    },
+    {
+      "id": "csc-reference-003",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.DependencyInjection.Abstractions.dll",
+      "byteLength": 29992,
+      "sha256": "de89a97778cd386a967b80d8def1aadb7b9d1cc150b4d2cd5ba5dae2713d8b98"
+    },
+    {
+      "id": "csc-reference-004",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Diagnostics.Abstractions.dll",
+      "byteLength": 22352,
+      "sha256": "d2ff4b52ac56cec179cbd6736ae1772f9e40759fd9271e60fa82d1b4ff31164a"
+    },
+    {
+      "id": "csc-reference-005",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.FileProviders.Abstractions.dll",
+      "byteLength": 17192,
+      "sha256": "77648d85e382dcbd7999d891a5129326e9d83f14adb068255f5dd470a9cc3a30"
+    },
+    {
+      "id": "csc-reference-006",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Hosting.Abstractions.dll",
+      "byteLength": 21800,
+      "sha256": "d6949a81a161806d58478628488758f9ba34e318a313064cdaedc83731c9125b"
+    },
+    {
+      "id": "csc-reference-007",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Logging.Abstractions.dll",
+      "byteLength": 27944,
+      "sha256": "f4de0b1c1e54a1ba656a761a468fd6f2e7abe11e83be14ed8c7d4e5ee08966cf"
+    },
+    {
+      "id": "csc-reference-008",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Options.dll",
+      "byteLength": 35624,
+      "sha256": "b5970b45b33e50a16fa22ae29fe20a644405e54570222fbc832f6e5109194041"
+    },
+    {
+      "id": "csc-reference-009",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Extensions.Primitives.dll",
+      "byteLength": 23848,
+      "sha256": "86a43425ddab68a6237c9b95348246c35f499d101c3f63c0c40beba02528dd0a"
+    },
+    {
+      "id": "csc-reference-010",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.VisualBasic.Core.dll",
+      "byteLength": 59216,
+      "sha256": "31a6530edb6d605a12ca9f646f2ccc50ed9234093569a89b3ef3668f5fc97dbc"
+    },
+    {
+      "id": "csc-reference-011",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.VisualBasic.dll",
+      "byteLength": 17192,
+      "sha256": "aa43724287688e2fe66d7a5b9def70b88f683e90b6ab2aa9bbed90bdd990298a"
+    },
+    {
+      "id": "csc-reference-012",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Win32.Primitives.dll",
+      "byteLength": 16168,
+      "sha256": "a4e29a6b05b6237f7707247cfca219d0e3c904dabb591f8d4f82bc70ece44479"
+    },
+    {
+      "id": "csc-reference-013",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\Microsoft.Win32.Registry.dll",
+      "byteLength": 21288,
+      "sha256": "640ed913b41c8e51a3f575bf51f837b54913f6f81d88c96d8c7c947b9f8df61b"
+    },
+    {
+      "id": "csc-reference-014",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\mscorlib.dll",
+      "byteLength": 55592,
+      "sha256": "5f5be3f9f5ee6f6181fd3670175028ef09a5a20ac649d676b9fad90964178b09"
+    },
+    {
+      "id": "csc-reference-015",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\netstandard.dll",
+      "byteLength": 101160,
+      "sha256": "19f731ef9a7650c7da0022413749e9cf4189551c5944c4d517bd8b09686b0cad"
+    },
+    {
+      "id": "csc-reference-016",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.AppContext.dll",
+      "byteLength": 15184,
+      "sha256": "f65939ad2679b43d123503538a77c4fb19b45b6addb664b6ca1840a08ce53914"
+    },
+    {
+      "id": "csc-reference-017",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Buffers.dll",
+      "byteLength": 15144,
+      "sha256": "6c9ac4c10baea1be4d2bc4e81483a15086fc705fedeebeeb58dc76007350bbbe"
+    },
+    {
+      "id": "csc-reference-018",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Collections.Concurrent.dll",
+      "byteLength": 27432,
+      "sha256": "e6adc90ca255093ce66ec85ae19bc872a115b402b1a408a247d3bf7041ae237a"
+    },
+    {
+      "id": "csc-reference-019",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Collections.dll",
+      "byteLength": 55632,
+      "sha256": "49d4fd2bb66461e129e573ab4758537d3c72973ab48c6091e3f431c5281dfed2"
+    },
+    {
+      "id": "csc-reference-020",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Collections.Immutable.dll",
+      "byteLength": 75048,
+      "sha256": "680e6b85f06a7f18fdc911629b7bc476bbae5f7aea77d69b289bb9ad694fb250"
+    },
+    {
+      "id": "csc-reference-021",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Collections.NonGeneric.dll",
+      "byteLength": 22864,
+      "sha256": "0dc07ca4bbb6595b761afea342375cffb58c410c0ff03d83d709957f87fee50f"
+    },
+    {
+      "id": "csc-reference-022",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Collections.Specialized.dll",
+      "byteLength": 25896,
+      "sha256": "d403563ccbfdd55809ac5b58aef0282254fd7750a1a1765fe1a9a65bdba0e4dc"
+    },
+    {
+      "id": "csc-reference-023",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ComponentModel.Annotations.dll",
+      "byteLength": 33064,
+      "sha256": "cc3144d268a2099f7d40d4b680be1342fdf2f68b028c3e51c441c5a18a011957"
+    },
+    {
+      "id": "csc-reference-024",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ComponentModel.DataAnnotations.dll",
+      "byteLength": 16680,
+      "sha256": "ea91f0d53eebd584d37b90585ac2cf2b505add43fa6db35ca080f60292019a03"
+    },
+    {
+      "id": "csc-reference-025",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ComponentModel.dll",
+      "byteLength": 15656,
+      "sha256": "a7bddd9978eedb2329c6109884bfb3e9aec9dcd2510f1df0069cca9a270fc166"
+    },
+    {
+      "id": "csc-reference-026",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ComponentModel.EventBasedAsync.dll",
+      "byteLength": 19280,
+      "sha256": "249f2e5e1dec4dc63adc05702b9863ce655e733e057a22c544c9248abdccb354"
+    },
+    {
+      "id": "csc-reference-027",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ComponentModel.Primitives.dll",
+      "byteLength": 25896,
+      "sha256": "ca20fdf2acb7328fdaeb0c193b38b6e0a1be284d6a193d9b751f45a748561b0f"
+    },
+    {
+      "id": "csc-reference-028",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ComponentModel.TypeConverter.dll",
+      "byteLength": 104744,
+      "sha256": "800401c5f8c76c50a3deae5d562cf3bfb06d6992563b64ee86355c1af4bf644b"
+    },
+    {
+      "id": "csc-reference-029",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Configuration.dll",
+      "byteLength": 19280,
+      "sha256": "bf43dc34af31d825f65f1e1b8ca1d23562d633c4d588960213d63b4a0afc8dde"
+    },
+    {
+      "id": "csc-reference-030",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Console.dll",
+      "byteLength": 26408,
+      "sha256": "4a1b988ca5fd62baa384f0d9893ca64cfa66f5db63432375ab77ed2035439977"
+    },
+    {
+      "id": "csc-reference-031",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Core.dll",
+      "byteLength": 23336,
+      "sha256": "fdec7fda6d062c9ad5f36c2f553c6d7397cbc3cc3ac64429f79677ccf780ac3d"
+    },
+    {
+      "id": "csc-reference-032",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Data.Common.dll",
+      "byteLength": 154448,
+      "sha256": "9d07756ee563ef02fe71c3f7458313518fa0dce011b3e98672b8a7d1afffc19a"
+    },
+    {
+      "id": "csc-reference-033",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Data.DataSetExtensions.dll",
+      "byteLength": 15656,
+      "sha256": "135c49fcaaf7a08f25754b312c5c43869d6af1955e1c4386cb635e7acdf82ba5"
+    },
+    {
+      "id": "csc-reference-034",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Data.dll",
+      "byteLength": 23848,
+      "sha256": "4adb1febe271be2aeffd0ce1911cf4fd55c0efced64899a2014c304e1e910d9b"
+    },
+    {
+      "id": "csc-reference-035",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.Contracts.dll",
+      "byteLength": 19752,
+      "sha256": "936111b68b7092de914cc91ad578084f86864129765048412e630d0a5d9cf672"
+    },
+    {
+      "id": "csc-reference-036",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.Debug.dll",
+      "byteLength": 15656,
+      "sha256": "1860a7c4b5c876aed0e21d8a8635ffbc174b8e171bcaf400b466b8c44d0aeff1"
+    },
+    {
+      "id": "csc-reference-037",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.DiagnosticSource.dll",
+      "byteLength": 43304,
+      "sha256": "d1d7a26d1b27eb3dcbab3ddc9bd39479c11496d75e451f4214b54783ed205d98"
+    },
+    {
+      "id": "csc-reference-038",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.FileVersionInfo.dll",
+      "byteLength": 16680,
+      "sha256": "faa4683e8a4b120b6c64e803a4f6d0ac75107b361994a538395d4f41b9230842"
+    },
+    {
+      "id": "csc-reference-039",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.Process.dll",
+      "byteLength": 36648,
+      "sha256": "01136cff468173fc614d13fc3676b8a739e8bf091ba722457dea7d1201b4a463"
+    },
+    {
+      "id": "csc-reference-040",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.StackTrace.dll",
+      "byteLength": 23336,
+      "sha256": "09cd4a27e718e0874d7552a8d9f569c7d2c9f114ff235c1060e8b485aa746e37"
+    },
+    {
+      "id": "csc-reference-041",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.TextWriterTraceListener.dll",
+      "byteLength": 17704,
+      "sha256": "c9230f012e6ab68f582df4ae885a8e07293fb65f218bd19c3d7cbea77676a021"
+    },
+    {
+      "id": "csc-reference-042",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.Tools.dll",
+      "byteLength": 15184,
+      "sha256": "e61d6ccbe36948d74ee980267079c95a8bd0c652fd72f9463e2112a2db3671a5"
+    },
+    {
+      "id": "csc-reference-043",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.TraceSource.dll",
+      "byteLength": 27984,
+      "sha256": "c0c4db539b3a81413411fe64e589a075498f209e7f434f95490686160a0ec6b8"
+    },
+    {
+      "id": "csc-reference-044",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Diagnostics.Tracing.dll",
+      "byteLength": 28968,
+      "sha256": "7e9cf388524bacaeaf97eb1e27abdf64caa520593c529541e908327d5b0713da"
+    },
+    {
+      "id": "csc-reference-045",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.dll",
+      "byteLength": 49448,
+      "sha256": "984cc9fdf353df1223fa85276ef0f5ceb9ee63a64160a5755c1b85da6a00577b"
+    },
+    {
+      "id": "csc-reference-046",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Drawing.dll",
+      "byteLength": 20304,
+      "sha256": "9bec298c177b229455d24a61342fbafedc2c4880e16992ac62974f91effe976f"
+    },
+    {
+      "id": "csc-reference-047",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Drawing.Primitives.dll",
+      "byteLength": 36136,
+      "sha256": "0c481ac7acfbc0b6f89274db32b821f58813528b1d9a66e1f3154179782beccd"
+    },
+    {
+      "id": "csc-reference-048",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Dynamic.Runtime.dll",
+      "byteLength": 16168,
+      "sha256": "56a47a8980e6b4d1096430a859fe0784d8802af21eddbaaf315e2a872981f64a"
+    },
+    {
+      "id": "csc-reference-049",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Formats.Asn1.dll",
+      "byteLength": 28456,
+      "sha256": "3ed6083b3cf381e34ef249c3418b7c39f88db1a3078c43ae095f5d9e83010f0e"
+    },
+    {
+      "id": "csc-reference-050",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Formats.Tar.dll",
+      "byteLength": 21288,
+      "sha256": "2d8a4143583c4e1ef278cbe0b5c47651ba0265387d29f99727a5b4f323ecfefd"
+    },
+    {
+      "id": "csc-reference-051",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Globalization.Calendars.dll",
+      "byteLength": 15696,
+      "sha256": "8cb1409d038696e623e792942b1a8bdd709ef65b14f680bbee1e262a52d485b7"
+    },
+    {
+      "id": "csc-reference-052",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Globalization.dll",
+      "byteLength": 15656,
+      "sha256": "f8c930e23d6d7a07426c06b1e88e464913d30b4ba5b272d300af5f034890d46b"
+    },
+    {
+      "id": "csc-reference-053",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Globalization.Extensions.dll",
+      "byteLength": 15144,
+      "sha256": "88f7bdfe8751ba0c95fe90a1fd8f52e05db9843d7622dd0c6403f583b9343bb9"
+    },
+    {
+      "id": "csc-reference-054",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Compression.Brotli.dll",
+      "byteLength": 18216,
+      "sha256": "a903b89a8a193b341dfce882d5cfb287865b711f6ac1a584ff35d2cbf780a47a"
+    },
+    {
+      "id": "csc-reference-055",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Compression.dll",
+      "byteLength": 28968,
+      "sha256": "be7b6eee44da52c2d3e13c18895b4614b58501e8e52da1a63f6c2441a944cc5e"
+    },
+    {
+      "id": "csc-reference-056",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Compression.FileSystem.dll",
+      "byteLength": 15144,
+      "sha256": "bd9a1aca6130673a8ad3f206bbe0a8298a885c68ff4fe3c20cb782c293330309"
+    },
+    {
+      "id": "csc-reference-057",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Compression.ZipFile.dll",
+      "byteLength": 20776,
+      "sha256": "9f489c5028c77b3b0c565181acd8efffdb8c1d0032cd5e334209ca339e531ef0"
+    },
+    {
+      "id": "csc-reference-058",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.dll",
+      "byteLength": 15656,
+      "sha256": "ffa15dd261756997686e17fc091fe0934256d6021c96e8e46550ac71b2c247b2"
+    },
+    {
+      "id": "csc-reference-059",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.FileSystem.AccessControl.dll",
+      "byteLength": 20264,
+      "sha256": "67673969b917bd36d386e079da3d1c63b84cfc4b67a7179ad9fd105cf7c1fd64"
+    },
+    {
+      "id": "csc-reference-060",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.FileSystem.dll",
+      "byteLength": 15656,
+      "sha256": "b63b27d079825fe6f58fda763c915e65086e48650ec99be7e770406224831ea7"
+    },
+    {
+      "id": "csc-reference-061",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.FileSystem.DriveInfo.dll",
+      "byteLength": 17192,
+      "sha256": "beb101b7857ca2efe661e0740f0e007123a20b3c5e58c1f25b477702a682a713"
+    },
+    {
+      "id": "csc-reference-062",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.FileSystem.Primitives.dll",
+      "byteLength": 15144,
+      "sha256": "e186eefbf16884cfb040e001bd58468ece1c76f6c9d8246f690e3b59648f9c8b"
+    },
+    {
+      "id": "csc-reference-063",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.FileSystem.Watcher.dll",
+      "byteLength": 20776,
+      "sha256": "3018a23172fe0519acab609224e16a858eae32a9997284a56fb85e6ad8c86a73"
+    },
+    {
+      "id": "csc-reference-064",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.IsolatedStorage.dll",
+      "byteLength": 22312,
+      "sha256": "f758c13f0fdf0fee48e1be65153ee20a6a3e434046f7cda34c6d5a83b791232e"
+    },
+    {
+      "id": "csc-reference-065",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.MemoryMappedFiles.dll",
+      "byteLength": 18216,
+      "sha256": "86fbb85467f7279739ced4fd735827461653ef0ce62630c0715f06bdbf45ee04"
+    },
+    {
+      "id": "csc-reference-066",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Pipelines.dll",
+      "byteLength": 20264,
+      "sha256": "de25577b9c8b52430ad81c03ea0127bbe0edcce6e779dea4a2dd13fdb5b48ba3"
+    },
+    {
+      "id": "csc-reference-067",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Pipes.AccessControl.dll",
+      "byteLength": 18216,
+      "sha256": "72e6850250811a4cc5291fb92495060b0041d60616dd83aa8322f208e58f9199"
+    },
+    {
+      "id": "csc-reference-068",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.Pipes.dll",
+      "byteLength": 22864,
+      "sha256": "767b38c4cb11098a36d84664befca5664e902643c1d457983a57e5c7140ac27f"
+    },
+    {
+      "id": "csc-reference-069",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.IO.UnmanagedMemoryStream.dll",
+      "byteLength": 15696,
+      "sha256": "df78d51b2ebcfa39c4265ac590372815ead6535384c828d0ee88c745edeb3c5a"
+    },
+    {
+      "id": "csc-reference-070",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Linq.AsyncEnumerable.dll",
+      "byteLength": 38184,
+      "sha256": "64079b9ca92ae5f2793ccd970d0a03b559f68f90be1f5ba7ed3e45b7c9f11b79"
+    },
+    {
+      "id": "csc-reference-071",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Linq.dll",
+      "byteLength": 34600,
+      "sha256": "642827e0d42494d731e2b02a7f10a6047425324834a0f723755de7d6bbc55e9f"
+    },
+    {
+      "id": "csc-reference-072",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Linq.Expressions.dll",
+      "byteLength": 63824,
+      "sha256": "3791d9fe81b981f5cce2ee0433edebb03ec90629ba8d3a72c748fc9fe3457475"
+    },
+    {
+      "id": "csc-reference-073",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Linq.Parallel.dll",
+      "byteLength": 31016,
+      "sha256": "ebaaa71627561d75919e40b5f7c2a9d16e06102fef7282c5afb98b62b3ad8bff"
+    },
+    {
+      "id": "csc-reference-074",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Linq.Queryable.dll",
+      "byteLength": 33064,
+      "sha256": "cc807ccce69281154f5e49e3f8abbf62e8437db3fcd3cd132adc6a8651a0b08d"
+    },
+    {
+      "id": "csc-reference-075",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Memory.dll",
+      "byteLength": 59176,
+      "sha256": "b7f90df6edd22166c4d3f506646b4dfa087113c6045440c4d6c4241996841285"
+    },
+    {
+      "id": "csc-reference-076",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.dll",
+      "byteLength": 17192,
+      "sha256": "a488495275905172415bd37be294f5988ac849288fe0483024070f24fdcca656"
+    },
+    {
+      "id": "csc-reference-077",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Http.dll",
+      "byteLength": 62248,
+      "sha256": "3cbf7cdd03d13f8b313a61e2ce99c91df05e0789eba745b522a431d87b611e4b"
+    },
+    {
+      "id": "csc-reference-078",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Http.Json.dll",
+      "byteLength": 23336,
+      "sha256": "604a6cfd8ff7b605ee6d8ef4c06cc434acfca12be599eb9b48013b369fe30c1a"
+    },
+    {
+      "id": "csc-reference-079",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.HttpListener.dll",
+      "byteLength": 25424,
+      "sha256": "b36a6796e1f8857f7f1e2de316685cb592d1c540c30014693507fb976176d6ed"
+    },
+    {
+      "id": "csc-reference-080",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Mail.dll",
+      "byteLength": 32552,
+      "sha256": "952c8fe57d40b25e4a4eb95113f0084355e34a9167f583276e6da35839ed88c2"
+    },
+    {
+      "id": "csc-reference-081",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.NameResolution.dll",
+      "byteLength": 22352,
+      "sha256": "850de5ce236940494964f76a5220120e0aa71142a290f7f3bdc003e34499f8b2"
+    },
+    {
+      "id": "csc-reference-082",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.NetworkInformation.dll",
+      "byteLength": 33616,
+      "sha256": "e2088faf805929cb757c6100ab121787e60d5b8583c10915c8ed6556e213dcac"
+    },
+    {
+      "id": "csc-reference-083",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Ping.dll",
+      "byteLength": 20264,
+      "sha256": "6284ea38dd21435cf51223fa9a43969b9d89626d2dbdab3a0433b7b4a9937317"
+    },
+    {
+      "id": "csc-reference-084",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Primitives.dll",
+      "byteLength": 38184,
+      "sha256": "c1809c2342b35be1d18485552b1da6b9b04b98981ca8fb2c8df4d8f7cb150d0a"
+    },
+    {
+      "id": "csc-reference-085",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Quic.dll",
+      "byteLength": 23848,
+      "sha256": "086228804691f932832554e45dab712eb65700602d36e47db6924350d94c3039"
+    },
+    {
+      "id": "csc-reference-086",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Requests.dll",
+      "byteLength": 41296,
+      "sha256": "b34c2a61cb1a8ea3e159005922583c7ec43cc8daafd7168a01413734ccc9d6e6"
+    },
+    {
+      "id": "csc-reference-087",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Security.dll",
+      "byteLength": 56144,
+      "sha256": "c78824ee5fc5b252d1ef40d45ac72acf24fb37a56cf894c7301f8066292b8a91"
+    },
+    {
+      "id": "csc-reference-088",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.ServerSentEvents.dll",
+      "byteLength": 17192,
+      "sha256": "333a521ea0eb2264126c0a6f09437e050cebe1cecc46bff1a9fcd0884872e4d8"
+    },
+    {
+      "id": "csc-reference-089",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.ServicePoint.dll",
+      "byteLength": 15144,
+      "sha256": "64f1fb7910eb1adaa5729b520655c7c31caf6ea640485ae948e93cdc87c0f088"
+    },
+    {
+      "id": "csc-reference-090",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.Sockets.dll",
+      "byteLength": 47400,
+      "sha256": "970be9f72d53cd64fc090134e730668ed469f23f29a27fbedc4f02835bb06973"
+    },
+    {
+      "id": "csc-reference-091",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.WebClient.dll",
+      "byteLength": 27944,
+      "sha256": "75de71ed9dc9616067219f78c6019b95caf5499bfd0761bae06d3cb8d011da51"
+    },
+    {
+      "id": "csc-reference-092",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.WebHeaderCollection.dll",
+      "byteLength": 19240,
+      "sha256": "9e4c99e34a12186cef2287932727884955929b722de8b804d3329d5298067698"
+    },
+    {
+      "id": "csc-reference-093",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.WebProxy.dll",
+      "byteLength": 18216,
+      "sha256": "5527a41f97ab1d9ad6658bbb2f2a16cabadbea711a9b7ed31834670f8387171d"
+    },
+    {
+      "id": "csc-reference-094",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.WebSockets.Client.dll",
+      "byteLength": 19240,
+      "sha256": "f9c9661db2cf2f1f3aa7c98cfa303e7091e4813437b36e2f51befeeee9874023"
+    },
+    {
+      "id": "csc-reference-095",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Net.WebSockets.dll",
+      "byteLength": 23848,
+      "sha256": "51ec750e052649ccab5e33b55428608fe32578715224554620b78976d1530eb8"
+    },
+    {
+      "id": "csc-reference-096",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Numerics.dll",
+      "byteLength": 15144,
+      "sha256": "2ce173352e1d6d6914651b47805eb2277730e983bd993b4c0622a2b653b93870"
+    },
+    {
+      "id": "csc-reference-097",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Numerics.Vectors.dll",
+      "byteLength": 63784,
+      "sha256": "d8ee56ce535f22433a353c4123039e599f3c25fe9fe4fe71888e707c695d3ed1"
+    },
+    {
+      "id": "csc-reference-098",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ObjectModel.dll",
+      "byteLength": 23336,
+      "sha256": "c077c1a8d7eba11493af8f9d561ab6ccb47d6398c8777b897a0624b4f194ec8e"
+    },
+    {
+      "id": "csc-reference-099",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.DispatchProxy.dll",
+      "byteLength": 15656,
+      "sha256": "4f6b4c89735a73aad8822f872f0143c4afd3d07d9a4d0f02746f3d937155b5c4"
+    },
+    {
+      "id": "csc-reference-100",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.dll",
+      "byteLength": 16208,
+      "sha256": "0be7176091316419631f5cad813d822a4f4a001a419933796953c95d6836a47a"
+    },
+    {
+      "id": "csc-reference-101",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.Emit.dll",
+      "byteLength": 44328,
+      "sha256": "7703122632778666e836fc66815357a84cf015838bed93fbf1cac5ee599a74d9"
+    },
+    {
+      "id": "csc-reference-102",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.Emit.ILGeneration.dll",
+      "byteLength": 20776,
+      "sha256": "156539f2aab2662696b4f2b784b82e526def66f38d3ddc804da633c5d9ae5dfe"
+    },
+    {
+      "id": "csc-reference-103",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.Emit.Lightweight.dll",
+      "byteLength": 19280,
+      "sha256": "470f23600d2ec374ccb6f0eb5dbc7f6ea5cfcfd9d486e37c15a1413800c85a9a"
+    },
+    {
+      "id": "csc-reference-104",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.Extensions.dll",
+      "byteLength": 15144,
+      "sha256": "48f2c9de2627ecd959de7865997798023023387e75b1bd3582f2bc3c500ee36b"
+    },
+    {
+      "id": "csc-reference-105",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.Metadata.dll",
+      "byteLength": 122152,
+      "sha256": "0d8a4879e90bafa4857a316535a853e471bff154dedc31051bfca7dbecf1dc82"
+    },
+    {
+      "id": "csc-reference-106",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.Primitives.dll",
+      "byteLength": 21800,
+      "sha256": "ba63d4600b45ee2910cc743ee974a1de69640ed608e23b8b9529b0bacb2f47d9"
+    },
+    {
+      "id": "csc-reference-107",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Reflection.TypeExtensions.dll",
+      "byteLength": 19792,
+      "sha256": "eaf01deba7b0695dfc98ab44483ef2d658a38066dc19e260f3b7af60407fac7d"
+    },
+    {
+      "id": "csc-reference-108",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Resources.Reader.dll",
+      "byteLength": 15144,
+      "sha256": "51b8b0ba05d342881134fd171edc84227066951a6a2d869e318a4ff2e97b82c8"
+    },
+    {
+      "id": "csc-reference-109",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Resources.ResourceManager.dll",
+      "byteLength": 15656,
+      "sha256": "38ff823d624a1fc805c0953d193558544a4fe3b81d551c47e64acb10f9959f0a"
+    },
+    {
+      "id": "csc-reference-110",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Resources.Writer.dll",
+      "byteLength": 16168,
+      "sha256": "b5a3e1c7da76f3fc73baf2a2837179fccfd3abefef545b15b06656ab9ee2f9dc"
+    },
+    {
+      "id": "csc-reference-111",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.CompilerServices.Unsafe.dll",
+      "byteLength": 15144,
+      "sha256": "5e4fad5b6a6a8076ad7a3f8bbf9206dbd6251820b3025d25fda17913e7e4c27c"
+    },
+    {
+      "id": "csc-reference-112",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.CompilerServices.VisualC.dll",
+      "byteLength": 17192,
+      "sha256": "c07d5b87f2e8fe4e6f907e152c35ddd775c90ba5092a6b572e14774066b172b3"
+    },
+    {
+      "id": "csc-reference-113",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.dll",
+      "byteLength": 943912,
+      "sha256": "bf6f2f2426dc1d43078c1aa0310264459c9d3d115f55eb7ec15027381816f46e"
+    },
+    {
+      "id": "csc-reference-114",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Extensions.dll",
+      "byteLength": 17704,
+      "sha256": "0ab15fcd8b45ed4182590ec5ef20855126f2aaf555ea2b83388be12ad5b8005f"
+    },
+    {
+      "id": "csc-reference-115",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Handles.dll",
+      "byteLength": 15656,
+      "sha256": "80573a03543793559045a566636f7ed5b71e39807e4a6dd9d384bd7f8e9af7c7"
+    },
+    {
+      "id": "csc-reference-116",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.InteropServices.dll",
+      "byteLength": 102736,
+      "sha256": "7d5744b9b082bd7b75de2a5c86c8c9f5822b10995985b152c2a70e7c0243664a"
+    },
+    {
+      "id": "csc-reference-117",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.InteropServices.JavaScript.dll",
+      "byteLength": 25896,
+      "sha256": "4a07eb9dbe6589e7a15ddbbb069d6b76a8154dad2e580ac839615c4b3d298755"
+    },
+    {
+      "id": "csc-reference-118",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.InteropServices.RuntimeInformation.dll",
+      "byteLength": 15184,
+      "sha256": "06802c69f00bf1036e4ddb4b21da6ae2462215983d27958b923743058165fb72"
+    },
+    {
+      "id": "csc-reference-119",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Intrinsics.dll",
+      "byteLength": 518440,
+      "sha256": "cd9ee61a19e76b818ce6c09ff94d582771026e44957561a714e1e83ff20f77b3"
+    },
+    {
+      "id": "csc-reference-120",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Loader.dll",
+      "byteLength": 19792,
+      "sha256": "1c82de515ddd465abcc3edc38823c0011bd1e3e44cc61b7d999fafb07f16e8bf"
+    },
+    {
+      "id": "csc-reference-121",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Numerics.dll",
+      "byteLength": 46888,
+      "sha256": "fc1c1cf269fd5a40fe92842b55fa07c85310d23d3970b820811e8ae2592c4afb"
+    },
+    {
+      "id": "csc-reference-122",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Serialization.dll",
+      "byteLength": 16680,
+      "sha256": "ca7a84fbbbe9fdfe4b4985fbbe220812d0d0ec96b2883c9efed276a3e46b74e1"
+    },
+    {
+      "id": "csc-reference-123",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Serialization.Formatters.dll",
+      "byteLength": 23376,
+      "sha256": "540a008b77b84f6a5c0f39563b435d5e632f3e7f6ddb4f2d07b2c0e3d935f67d"
+    },
+    {
+      "id": "csc-reference-124",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Serialization.Json.dll",
+      "byteLength": 20776,
+      "sha256": "59e726e01fd62386ca91f78e99ce1132b654205af1b0c77428344820c7e2ed92"
+    },
+    {
+      "id": "csc-reference-125",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Serialization.Primitives.dll",
+      "byteLength": 19752,
+      "sha256": "7ec94daa1cc0d8ee2efd71245b31b1e4986145de74a20a484a1391c3a0f818d4"
+    },
+    {
+      "id": "csc-reference-126",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Runtime.Serialization.Xml.dll",
+      "byteLength": 39720,
+      "sha256": "7826413299755323ea95210836172372f096a9fb6a4246faec25ed8fe1407f5d"
+    },
+    {
+      "id": "csc-reference-127",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.AccessControl.dll",
+      "byteLength": 37160,
+      "sha256": "f40a6979f52db5f0ba05cd0dd4e2183f0fc7d7461d050f45cadb705a6d46b01b"
+    },
+    {
+      "id": "csc-reference-128",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Claims.dll",
+      "byteLength": 32552,
+      "sha256": "d6ac4d29ee65e25a7f241cda42d37a2a2d887a75d8ab197cb7d4463b6e967e41"
+    },
+    {
+      "id": "csc-reference-129",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.Algorithms.dll",
+      "byteLength": 17192,
+      "sha256": "5ec6e6025d07b3864888e58a867f7c1fe194d0e4c78e3999988ba30d4bc2799e"
+    },
+    {
+      "id": "csc-reference-130",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.Cng.dll",
+      "byteLength": 16168,
+      "sha256": "d9628b3d052ea6c9edce45ee113138bb4d5b5f650bf4385e09febdcbfdd2e42e"
+    },
+    {
+      "id": "csc-reference-131",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.Csp.dll",
+      "byteLength": 16168,
+      "sha256": "69f745009d2d198dc7a3560eeac0a56c4dc7f3bc2d826c2386206b971339b771"
+    },
+    {
+      "id": "csc-reference-132",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.dll",
+      "byteLength": 180008,
+      "sha256": "c06c8ab50077fd9c2a02f7f5091d16b1d7a7245b9e9904ed224076620330eb7d"
+    },
+    {
+      "id": "csc-reference-133",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.Encoding.dll",
+      "byteLength": 15656,
+      "sha256": "9a374e7ba73b59209e861d6a35bc3f3c70add40d0d5d8f3ab8ae345e4654605e"
+    },
+    {
+      "id": "csc-reference-134",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.OpenSsl.dll",
+      "byteLength": 15656,
+      "sha256": "5794b3283e6232e2098a8ea054833b9f75b4aa66d2a4db347c789847da5f2e8c"
+    },
+    {
+      "id": "csc-reference-135",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.Primitives.dll",
+      "byteLength": 15656,
+      "sha256": "b16544504b4b7bb5c5a4bbc98b52c8bc98bd28825c9f4e134be859d1a7fd37f3"
+    },
+    {
+      "id": "csc-reference-136",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Cryptography.X509Certificates.dll",
+      "byteLength": 16680,
+      "sha256": "71550c081f0c5d8a3973694071e0e2b372209ee486837ff5f1c0b350e4d9c2c5"
+    },
+    {
+      "id": "csc-reference-137",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.dll",
+      "byteLength": 18216,
+      "sha256": "400ff0bb85fc86b736348de9a7fb87cc57b8bcdebfbd2175d031bdb1258c16aa"
+    },
+    {
+      "id": "csc-reference-138",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Principal.dll",
+      "byteLength": 15144,
+      "sha256": "586bfeb3393bad206405cee6be047060f92b882faff6f797d69a3c58d385f0e0"
+    },
+    {
+      "id": "csc-reference-139",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.Principal.Windows.dll",
+      "byteLength": 27432,
+      "sha256": "6cd4264577c306291f2dcacf32d7da60590e4b2fd930ad3b5d5f22f8b7e3c2b5"
+    },
+    {
+      "id": "csc-reference-140",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Security.SecureString.dll",
+      "byteLength": 15656,
+      "sha256": "20b733f978e51337bbd24c8d3413930daa5423b0989d2716a39be7d6e1273ad8"
+    },
+    {
+      "id": "csc-reference-141",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ServiceModel.Web.dll",
+      "byteLength": 16680,
+      "sha256": "2b9bab8daf88b3be380e526753c144a8a3a727bf5c3f64c9ff42250a99f15797"
+    },
+    {
+      "id": "csc-reference-142",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ServiceProcess.dll",
+      "byteLength": 15656,
+      "sha256": "09a9c7678b54ea931a7cc1cec00a99dbdbccd8cd81c07d96ac42358357a8ad4e"
+    },
+    {
+      "id": "csc-reference-143",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Text.Encoding.CodePages.dll",
+      "byteLength": 15656,
+      "sha256": "cb9b3bf2923af8ec751a7f1e8e75c9ae06afb1e0a00ff5d217f70c88176fdd75"
+    },
+    {
+      "id": "csc-reference-144",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Text.Encoding.dll",
+      "byteLength": 15656,
+      "sha256": "b7f4b7e48f6740a37c493144d283ae8be1ef8170a025a0e987016ca211491d7c"
+    },
+    {
+      "id": "csc-reference-145",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Text.Encoding.Extensions.dll",
+      "byteLength": 20816,
+      "sha256": "9c5eb40bdf013354e3756f08a12fb286f81243c8a3d9274b5e6757058bcea165"
+    },
+    {
+      "id": "csc-reference-146",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Text.Encodings.Web.dll",
+      "byteLength": 26408,
+      "sha256": "9efac418f4b10005460ddb1888ca319a13577de145364b8fd7bcc677828bfd17"
+    },
+    {
+      "id": "csc-reference-147",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Text.Json.dll",
+      "byteLength": 87848,
+      "sha256": "0764bbb7c72da71b5f4176801b0ab6ca0d6dcdc3f8c73e445b7aeced38e02d2b"
+    },
+    {
+      "id": "csc-reference-148",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Text.RegularExpressions.dll",
+      "byteLength": 36648,
+      "sha256": "3536c2a354361bee3a32f44300cff2acb048d6315a648a6c5f5e15e14b0fc054"
+    },
+    {
+      "id": "csc-reference-149",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.AccessControl.dll",
+      "byteLength": 20816,
+      "sha256": "38291660b8de6a80a42819fc50481d6b57d8128822cc8f6f5052866f65ab38c9"
+    },
+    {
+      "id": "csc-reference-150",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Channels.dll",
+      "byteLength": 19240,
+      "sha256": "758e716c419e23c41c07d1d03b47e049520a9217f19c01f376ca8efdf16ff525"
+    },
+    {
+      "id": "csc-reference-151",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.dll",
+      "byteLength": 33616,
+      "sha256": "a5e9c9c7e620c3f7f1de1393cdb0d40f33ac930667dac374689e30ac26c8bc27"
+    },
+    {
+      "id": "csc-reference-152",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Overlapped.dll",
+      "byteLength": 18768,
+      "sha256": "bd0264c3eb9e8199ec1aaa816a2466e24c3e1e38527191d322cdc04be7845b55"
+    },
+    {
+      "id": "csc-reference-153",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Tasks.Dataflow.dll",
+      "byteLength": 32040,
+      "sha256": "0100f91a273236d6764c49fdebd36d9dd4804eb63ec178087c79f5057340296c"
+    },
+    {
+      "id": "csc-reference-154",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Tasks.dll",
+      "byteLength": 16680,
+      "sha256": "8683b1c24d8af982534e89775427e3d81431b28448f0cb58c96f318f8791933a"
+    },
+    {
+      "id": "csc-reference-155",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Tasks.Extensions.dll",
+      "byteLength": 15656,
+      "sha256": "4d3f69b10caa688feff576c10eb3c43e8f90eee85b9a76f4911c962b3916e3f6"
+    },
+    {
+      "id": "csc-reference-156",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Tasks.Parallel.dll",
+      "byteLength": 20304,
+      "sha256": "4a08458be9e010287f40ba21e78df31a74893fe179047e0009780de748204fab"
+    },
+    {
+      "id": "csc-reference-157",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Thread.dll",
+      "byteLength": 23888,
+      "sha256": "06bd16fdf1f21a259a668c87679987194663c5e0fe319a949b7dc615f9b7cb6b"
+    },
+    {
+      "id": "csc-reference-158",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.ThreadPool.dll",
+      "byteLength": 18216,
+      "sha256": "20705ef1a117fef89e736f4abb40a73f50ac24490cc8a51fbbce76825fe59e58"
+    },
+    {
+      "id": "csc-reference-159",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Threading.Timer.dll",
+      "byteLength": 15144,
+      "sha256": "18587cf7f71aa6f2b3b9694b62887b75c470525a036d444ca2cfd8ea6706e4e1"
+    },
+    {
+      "id": "csc-reference-160",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Transactions.dll",
+      "byteLength": 16680,
+      "sha256": "0fd1efc22a77f3946eb6d98aa29a4cdaf865d0d2f96dda323239c287e2132c71"
+    },
+    {
+      "id": "csc-reference-161",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Transactions.Local.dll",
+      "byteLength": 26408,
+      "sha256": "51636ea5dc6b81bc62c8f2dde9b99cab84eb6649ed7c98b11f70172e7d5898fe"
+    },
+    {
+      "id": "csc-reference-162",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.ValueTuple.dll",
+      "byteLength": 15656,
+      "sha256": "3b563108990708e6b49a777757c95849026580e4d96b8604d4f0672f9d1190bb"
+    },
+    {
+      "id": "csc-reference-163",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Web.dll",
+      "byteLength": 15144,
+      "sha256": "fd29832c69a727f3ffaf77b47909b23d827461f3258c8e12b2ac11b834315c3e"
+    },
+    {
+      "id": "csc-reference-164",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Web.HttpUtility.dll",
+      "byteLength": 17192,
+      "sha256": "600e8726d1249085a41bae4e3e2cf7b45197d7659443b2dafa252ed708ea0c09"
+    },
+    {
+      "id": "csc-reference-165",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Windows.dll",
+      "byteLength": 15696,
+      "sha256": "0914fced5556a243d8b6fce14615a6b98376d5dbe8592dc53f4423316124570e"
+    },
+    {
+      "id": "csc-reference-166",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.dll",
+      "byteLength": 23336,
+      "sha256": "88b8b41aafd4eb70c5c5400beeddb22ea8aafe9fd482bddcb8d440ba92060cb1"
+    },
+    {
+      "id": "csc-reference-167",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.Linq.dll",
+      "byteLength": 15656,
+      "sha256": "8d66e68178a52a7549782ccc4297d1a4b5f9d033f33f0dce837153d63be142bb"
+    },
+    {
+      "id": "csc-reference-168",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.ReaderWriter.dll",
+      "byteLength": 116008,
+      "sha256": "3d1ccf584ed4f1c8da52fc1fb3e5571a47576f238504b6527ad73887c07988fb"
+    },
+    {
+      "id": "csc-reference-169",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.Serialization.dll",
+      "byteLength": 16208,
+      "sha256": "7e603bcd62d56c8abe4c85a7d255afe0f6e48ff665b70da681d75e7365f95cc8"
+    },
+    {
+      "id": "csc-reference-170",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.XDocument.dll",
+      "byteLength": 34088,
+      "sha256": "5a1031aeac2a96a4b90e7242d998abac0934aaaaa03a0385bf615210c080f05f"
+    },
+    {
+      "id": "csc-reference-171",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.XmlDocument.dll",
+      "byteLength": 15656,
+      "sha256": "1f86c1964bf9ec47bea3b496bbed97b570a81ec3e8f1ce9e67afe041f61dcd92"
+    },
+    {
+      "id": "csc-reference-172",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.XmlSerializer.dll",
+      "byteLength": 50984,
+      "sha256": "fe3a8e74c7941adb26b248c5ae81d59247e8e3180e6f30f8d84dc731d86ca532"
+    },
+    {
+      "id": "csc-reference-173",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.XPath.dll",
+      "byteLength": 16720,
+      "sha256": "128694f1ac1990bb45c5a0ed4b3e6a8514248982a66fe88d117a0ee2d1e8d1d1"
+    },
+    {
+      "id": "csc-reference-174",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\System.Xml.XPath.XDocument.dll",
+      "byteLength": 16208,
+      "sha256": "aeaa8eb9962171f1d2dec3a60cad50f5b11c00fa7564a5f6dca3e697359cb8a1"
+    },
+    {
+      "id": "csc-reference-175",
+      "path": "C:\\Users\\Yuriy\\Desktop\\CircuitWeave-main\\artifacts\\csharp-hls\\runs\\20261208T122909737Z-9339d247524647f9bd0ea59a1e5bb5d7\\csc-inputs\\reference\\packs\\Microsoft.NETCore.App.Ref\\11.0.0\\ref\\net11.0\\WindowsBase.dll",
+      "byteLength": 16208,
+      "sha256": "324d05e38839bc9c3d35f1aa27101aa95373246c97be9f05368ac76fb60f643b"
+    },
+    {
+      "id": "nuget-netstandard-ref-000",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\Microsoft.Win32.Primitives.dll",
+      "byteLength": 21128,
+      "sha256": "548c3fddb30558ad6fd9f6d0b7490d9130b5b7a28ddb3f748c7521823175651a"
+    },
+    {
+      "id": "nuget-netstandard-ref-001",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\mscorlib.dll",
+      "byteLength": 54408,
+      "sha256": "76b21520c37d7181c6857198c09ee896dea574c7d907b2f4c65b2d705b1f5d71"
+    },
+    {
+      "id": "nuget-netstandard-ref-002",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\netstandard.dll",
+      "byteLength": 1319560,
+      "sha256": "1799854d01a89d141fecc4c4548b01e51fa57118c9b18eac66a752f3bbe98c02"
+    },
+    {
+      "id": "nuget-netstandard-ref-003",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.AppContext.dll",
+      "byteLength": 21128,
+      "sha256": "03be43f4faa2128f2c37a6f4142e4b2a78c7347ffc3fcc4b7f2878ff4ea3f3cf"
+    },
+    {
+      "id": "nuget-netstandard-ref-004",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Collections.Concurrent.dll",
+      "byteLength": 21128,
+      "sha256": "4521214cc351eea35d3ab9ee8b59b2a5c22dfe1467c434d33d23064b93440d2a"
+    },
+    {
+      "id": "nuget-netstandard-ref-005",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Collections.dll",
+      "byteLength": 21640,
+      "sha256": "f387ca05ce6e507e81cfbfa619b52c1823a69b9b5dd5ee251b90762f0d4b180a"
+    },
+    {
+      "id": "nuget-netstandard-ref-006",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Collections.NonGeneric.dll",
+      "byteLength": 21128,
+      "sha256": "c29f06343a5be5d642853ef37ac7854004c0c74884bd1885557fc90ce6d0ba90"
+    },
+    {
+      "id": "nuget-netstandard-ref-007",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Collections.Specialized.dll",
+      "byteLength": 21128,
+      "sha256": "3a7b50db13fc72aaca03f683f85455426aeddb4e67cf1f389d25d36f6a8bcbc7"
+    },
+    {
+      "id": "nuget-netstandard-ref-008",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ComponentModel.Composition.dll",
+      "byteLength": 21128,
+      "sha256": "a3f4f6323bf0c44b33e2ba16c42f8c2f700e3e94750c0f48289c0388edf0253d"
+    },
+    {
+      "id": "nuget-netstandard-ref-009",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ComponentModel.dll",
+      "byteLength": 21128,
+      "sha256": "10a1f22bc680eeddb5f0629bb6abc533b39540061db2462990ee4f86e7284a31"
+    },
+    {
+      "id": "nuget-netstandard-ref-010",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ComponentModel.EventBasedAsync.dll",
+      "byteLength": 21640,
+      "sha256": "c1352bce7f739ae6e9e357dda29832150b304ba9382eb1a5d04cac5a114f98d7"
+    },
+    {
+      "id": "nuget-netstandard-ref-011",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ComponentModel.Primitives.dll",
+      "byteLength": 21640,
+      "sha256": "cc44ce9986ec0df0e046a86a0f1beb0afe27469098b7e8538690fcb1cc69fe80"
+    },
+    {
+      "id": "nuget-netstandard-ref-012",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ComponentModel.TypeConverter.dll",
+      "byteLength": 22664,
+      "sha256": "efbacd372bcace3444cd21a32dc3ecc52b7ea4d8f10e3714533644ca391a45f9"
+    },
+    {
+      "id": "nuget-netstandard-ref-013",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Console.dll",
+      "byteLength": 21128,
+      "sha256": "bb558edd9a959d8fb9788febcccd16f6186a10d47a58e46b14029a885fefaf51"
+    },
+    {
+      "id": "nuget-netstandard-ref-014",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Core.dll",
+      "byteLength": 26248,
+      "sha256": "66fd316a9ad1a1084ab55e63df6ec3efef157e56d8aac98b3a0c96f630b3ab63"
+    },
+    {
+      "id": "nuget-netstandard-ref-015",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Data.Common.dll",
+      "byteLength": 22152,
+      "sha256": "af6baefeb070f1e81e60c7e97283b03012b2550f209f543060b92bde25039d0c"
+    },
+    {
+      "id": "nuget-netstandard-ref-016",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Data.dll",
+      "byteLength": 25736,
+      "sha256": "7dcc20161fe2799714bd47b6d080fa7d04a1b785909fc1f2a2694a7b0b0047e3"
+    },
+    {
+      "id": "nuget-netstandard-ref-017",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.Contracts.dll",
+      "byteLength": 21640,
+      "sha256": "7eb33f956bbdcb7c7e44797496be103b22ea20ce6bdc9f53351b5a868cc19d54"
+    },
+    {
+      "id": "nuget-netstandard-ref-018",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.Debug.dll",
+      "byteLength": 21128,
+      "sha256": "ad00c1fd56fbc9dd5a9801d74deef17fdf2f913e0eea8943a7d7eb3c03f91390"
+    },
+    {
+      "id": "nuget-netstandard-ref-019",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.FileVersionInfo.dll",
+      "byteLength": 21128,
+      "sha256": "e976a1c177189587718bd2965a965793b870e43b825baa0c035862b6c1ea5ba1"
+    },
+    {
+      "id": "nuget-netstandard-ref-020",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.Process.dll",
+      "byteLength": 21640,
+      "sha256": "3e6680ec1b89ae9be5bf0f3487e061e595ef8d04a335fc75956b35d7611117cd"
+    },
+    {
+      "id": "nuget-netstandard-ref-021",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.StackTrace.dll",
+      "byteLength": 21128,
+      "sha256": "c9e8b82471e1832a84c4068e2ea2cc6d90be0c5d8164d5591fb9c427c4edacd8"
+    },
+    {
+      "id": "nuget-netstandard-ref-022",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.TextWriterTraceListener.dll",
+      "byteLength": 21128,
+      "sha256": "c56c60bd0b39141ff175d30cf7984386ab9083449a7d1c137ca6e797aca9d512"
+    },
+    {
+      "id": "nuget-netstandard-ref-023",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.Tools.dll",
+      "byteLength": 21128,
+      "sha256": "06cbfd8b3ccf85afe1e0631b1f6db173c36c45b74f8742b7fc6e2b66a1b947f8"
+    },
+    {
+      "id": "nuget-netstandard-ref-024",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.TraceSource.dll",
+      "byteLength": 21640,
+      "sha256": "9ad060f843b175a8357f11a52aff388163ea63d9e2251822bdb56ddfa4c60acc"
+    },
+    {
+      "id": "nuget-netstandard-ref-025",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Diagnostics.Tracing.dll",
+      "byteLength": 21640,
+      "sha256": "5770623fb31a40cb49cc792351178a90097792eca62e34becfca7b4d238f689c"
+    },
+    {
+      "id": "nuget-netstandard-ref-026",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.dll",
+      "byteLength": 47240,
+      "sha256": "37f473d28c96dfd316b3eb55f30791bfcca1cde1b0f1e01932d939f007f72361"
+    },
+    {
+      "id": "nuget-netstandard-ref-027",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Drawing.dll",
+      "byteLength": 21128,
+      "sha256": "5988b97c3eb512befb752e7df66ff9e0620bf69f0348bd60eb030bebfad01409"
+    },
+    {
+      "id": "nuget-netstandard-ref-028",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Drawing.Primitives.dll",
+      "byteLength": 21128,
+      "sha256": "3f250cdbe1b791eaca2e8c0e562d598b415ae7e7398c7a9f9d3fa3a4f367f63d"
+    },
+    {
+      "id": "nuget-netstandard-ref-029",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Dynamic.Runtime.dll",
+      "byteLength": 22152,
+      "sha256": "535b47c29c69b7b936d112586371cca83ed41a7de8fef99e7f9270840202e02f"
+    },
+    {
+      "id": "nuget-netstandard-ref-030",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Globalization.Calendars.dll",
+      "byteLength": 21640,
+      "sha256": "5b13dce0f61bc1b927468f8127a895f251bab0bec405826b096e858aeacd3d3d"
+    },
+    {
+      "id": "nuget-netstandard-ref-031",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Globalization.dll",
+      "byteLength": 21128,
+      "sha256": "3bab5438f831f59127fc3a2107a29ec903ebe86d7c43f0ce3a105589375dc3e9"
+    },
+    {
+      "id": "nuget-netstandard-ref-032",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Globalization.Extensions.dll",
+      "byteLength": 21128,
+      "sha256": "6a9106a1db163af79205a326612031b0b4000c61e339b8461ce5a9495ef2f9b0"
+    },
+    {
+      "id": "nuget-netstandard-ref-033",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.Compression.dll",
+      "byteLength": 21128,
+      "sha256": "77c16c8c99fa0af8faef97f69bc37fc5c1e0214a343bbc05c80c6df830363572"
+    },
+    {
+      "id": "nuget-netstandard-ref-034",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.Compression.FileSystem.dll",
+      "byteLength": 21128,
+      "sha256": "874a197377557404fbcbcef4ce65eafce737cb0367c2e02d164846eabdcd3f71"
+    },
+    {
+      "id": "nuget-netstandard-ref-035",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.Compression.ZipFile.dll",
+      "byteLength": 21128,
+      "sha256": "e37b6dce4241396276e894ce6a4e9f90c5c2f6cc7675aea4552338a22b7f7604"
+    },
+    {
+      "id": "nuget-netstandard-ref-036",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.dll",
+      "byteLength": 21128,
+      "sha256": "eaac1e774ef989e29e07e0d1867d3df09df9d5b89868326540d9392c3778e40b"
+    },
+    {
+      "id": "nuget-netstandard-ref-037",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.FileSystem.dll",
+      "byteLength": 21128,
+      "sha256": "03b7dd0118acd4633834715383539a939f88b2ce8c199c757d13f3c0232bd99c"
+    },
+    {
+      "id": "nuget-netstandard-ref-038",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.FileSystem.DriveInfo.dll",
+      "byteLength": 21128,
+      "sha256": "baece66f4ae1bdab2d2eaaf635fb088012fbe499476047a4f0cc342208a5f705"
+    },
+    {
+      "id": "nuget-netstandard-ref-039",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.FileSystem.Primitives.dll",
+      "byteLength": 21128,
+      "sha256": "7cfb58882c12d4d1a06da0bedaee737423845919baafb48d4691967534fedbc7"
+    },
+    {
+      "id": "nuget-netstandard-ref-040",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.FileSystem.Watcher.dll",
+      "byteLength": 21128,
+      "sha256": "800daf635ab332ade00a8391be4cbcc0ed590eb7c8bf7e6aa971e3d4f4e4a617"
+    },
+    {
+      "id": "nuget-netstandard-ref-041",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.IsolatedStorage.dll",
+      "byteLength": 21128,
+      "sha256": "85f9cf89c900081abeec8d80c78cbb66e85c76776e54a35a7267031aa9a542e1"
+    },
+    {
+      "id": "nuget-netstandard-ref-042",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.MemoryMappedFiles.dll",
+      "byteLength": 21128,
+      "sha256": "c560b0586970f7635bcecf85cb3a6491fdc6fad9d087049f461531cc1122703a"
+    },
+    {
+      "id": "nuget-netstandard-ref-043",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.Pipes.dll",
+      "byteLength": 21128,
+      "sha256": "d1cd3b9dc20847857fbc79a190348769f041c994bd914ec84110f699f26c4231"
+    },
+    {
+      "id": "nuget-netstandard-ref-044",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.IO.UnmanagedMemoryStream.dll",
+      "byteLength": 21128,
+      "sha256": "c171ea075745d62147e112518d77243310df6e7808c863016b47bb8e986c0093"
+    },
+    {
+      "id": "nuget-netstandard-ref-045",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Linq.dll",
+      "byteLength": 21128,
+      "sha256": "83ebfb5a373011986771f0c33826566ee1bf8bc8d59d6b98bbec72f3a6849024"
+    },
+    {
+      "id": "nuget-netstandard-ref-046",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Linq.Expressions.dll",
+      "byteLength": 22152,
+      "sha256": "f4ffc1701fa0be59fe6516d09705e2459b7c99f6a276586a5a6402fe6e9a5c75"
+    },
+    {
+      "id": "nuget-netstandard-ref-047",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Linq.Parallel.dll",
+      "byteLength": 21128,
+      "sha256": "12e2f57a9dbcea22620079bb5389d6fe50319a92e78fdfe4831d59398d6bb218"
+    },
+    {
+      "id": "nuget-netstandard-ref-048",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Linq.Queryable.dll",
+      "byteLength": 21128,
+      "sha256": "6d2c05685ac0da3ea878f02b15e1eb547f665c9269788313676505bf60ba295d"
+    },
+    {
+      "id": "nuget-netstandard-ref-049",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.dll",
+      "byteLength": 22664,
+      "sha256": "a99db3c022efd17ccd03bfcecaa97b8cfe413d589d6e21c045b9fc60e86436e0"
+    },
+    {
+      "id": "nuget-netstandard-ref-050",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.Http.dll",
+      "byteLength": 22664,
+      "sha256": "31b697fa1e85328f31c919c16ccaaf979b5d1452e57c85f389b4efe4de19df5a"
+    },
+    {
+      "id": "nuget-netstandard-ref-051",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.NameResolution.dll",
+      "byteLength": 21128,
+      "sha256": "f5510cf12662eae4bf076cb238c1fe632cc749d6d294c5b69d3c62fbbc8ddfa7"
+    },
+    {
+      "id": "nuget-netstandard-ref-052",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.NetworkInformation.dll",
+      "byteLength": 22152,
+      "sha256": "46a23da1feb0c432d30284ae488bc960d5e1443a8ae836f0b348f8ae18238275"
+    },
+    {
+      "id": "nuget-netstandard-ref-053",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.Ping.dll",
+      "byteLength": 21128,
+      "sha256": "e57d979336c98a35512250a52ccc62f6bc66feb1a7ba5deb0e456efbde6e5538"
+    },
+    {
+      "id": "nuget-netstandard-ref-054",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.Primitives.dll",
+      "byteLength": 22152,
+      "sha256": "c36816f947a14cc16ba6e539701198a5af5b3e0669871ee3a28bde4d3c6602f4"
+    },
+    {
+      "id": "nuget-netstandard-ref-055",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.Requests.dll",
+      "byteLength": 21128,
+      "sha256": "97ec4907fbb226a0fe275aeca159ddcdad16a049e7e26ff5fce80fef08d7fed4"
+    },
+    {
+      "id": "nuget-netstandard-ref-056",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.Security.dll",
+      "byteLength": 21640,
+      "sha256": "02913b443b29f211134ee4fb3a100571cc72ce52df9b3918c907b9794979a796"
+    },
+    {
+      "id": "nuget-netstandard-ref-057",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.Sockets.dll",
+      "byteLength": 21640,
+      "sha256": "f9276aa0f7fa72985d73c84d44235b22f2f11b76f866e74fd4d9ae44abb7ee0d"
+    },
+    {
+      "id": "nuget-netstandard-ref-058",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.WebHeaderCollection.dll",
+      "byteLength": 21128,
+      "sha256": "4ea8c322c4c70c648560938b1482dfe83be0aeade64171b47e2160572aef43c3"
+    },
+    {
+      "id": "nuget-netstandard-ref-059",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.WebSockets.Client.dll",
+      "byteLength": 21128,
+      "sha256": "416a1bf7d6b3841725f0924a1c8ae5773dd0d694f20d9a124eb584ae7f37ffa0"
+    },
+    {
+      "id": "nuget-netstandard-ref-060",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Net.WebSockets.dll",
+      "byteLength": 21128,
+      "sha256": "dcf495424661d3d6287c3fcf682449d0a5fde8bfa0bcb7a47231d3daf620954b"
+    },
+    {
+      "id": "nuget-netstandard-ref-061",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Numerics.dll",
+      "byteLength": 20616,
+      "sha256": "6eb195f7b7b457b57d4112ca6da70388705f6d082fdb7355f1f9b20dbb941dcf"
+    },
+    {
+      "id": "nuget-netstandard-ref-062",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ObjectModel.dll",
+      "byteLength": 21640,
+      "sha256": "96ffb8515daf1229528335556ff4b661b5b08e9cadfdafb6f9c82c75897bb859"
+    },
+    {
+      "id": "nuget-netstandard-ref-063",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Reflection.dll",
+      "byteLength": 22152,
+      "sha256": "608830ca1557924eb064bdfd7d96bff451dd98f5be27700fc3dc17dffe4c6f29"
+    },
+    {
+      "id": "nuget-netstandard-ref-064",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Reflection.Extensions.dll",
+      "byteLength": 21128,
+      "sha256": "b55b22473640d3d742664de2777d5c010e1f7acee570b86aac8a4c3f0de4fb67"
+    },
+    {
+      "id": "nuget-netstandard-ref-065",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Reflection.Primitives.dll",
+      "byteLength": 21640,
+      "sha256": "412f0025c810e065f4d1321d6a9818c04d22508b07f7942c3da679bbf8d231fb"
+    },
+    {
+      "id": "nuget-netstandard-ref-066",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Resources.Reader.dll",
+      "byteLength": 21128,
+      "sha256": "009364c3c35caaa3268edcf2750836199bc60e2064e510366025cde1ff26bf51"
+    },
+    {
+      "id": "nuget-netstandard-ref-067",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Resources.ResourceManager.dll",
+      "byteLength": 21128,
+      "sha256": "b1bc68928be5e9ee081eb9a07b84f575a9f20fbc3214097d1a79cb67ae60542d"
+    },
+    {
+      "id": "nuget-netstandard-ref-068",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Resources.Writer.dll",
+      "byteLength": 21128,
+      "sha256": "0cb6645d832bb339c83c3b40632ede568ec3fbf7d483573f7cee01dbcdc2f7cb"
+    },
+    {
+      "id": "nuget-netstandard-ref-069",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.CompilerServices.VisualC.dll",
+      "byteLength": 21640,
+      "sha256": "d3230432e2aa60dd4c59cac90fefdcba93d074c7685f25049833aa59ba907b05"
+    },
+    {
+      "id": "nuget-netstandard-ref-070",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.dll",
+      "byteLength": 29320,
+      "sha256": "d90393df667ef057a1411da6cd90ad0001468cf5ccad9155af216a6fd2e91304"
+    },
+    {
+      "id": "nuget-netstandard-ref-071",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Extensions.dll",
+      "byteLength": 21640,
+      "sha256": "ed49cc9c0411d9195a886f43e7b7ce54916c3949232fc2b00ee172259bec6dfa"
+    },
+    {
+      "id": "nuget-netstandard-ref-072",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Handles.dll",
+      "byteLength": 21128,
+      "sha256": "adc2cde02f7dd1e466f825404fa1421fef55b9707176682b7ff3afbb63cef825"
+    },
+    {
+      "id": "nuget-netstandard-ref-073",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.InteropServices.dll",
+      "byteLength": 24200,
+      "sha256": "de66340c0ab89ea3d1ea39d25bd2269050385c075b9db20851abe62e7e97de41"
+    },
+    {
+      "id": "nuget-netstandard-ref-074",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.InteropServices.RuntimeInformation.dll",
+      "byteLength": 21128,
+      "sha256": "8e2e73e4dc590d0e5da1ee7f109a0fa5428a79dce441b2ab17556579a6b57e34"
+    },
+    {
+      "id": "nuget-netstandard-ref-075",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Numerics.dll",
+      "byteLength": 21128,
+      "sha256": "ca3cd25bc10b61b6f3b1fc2e1c742292600d6cf446433533224d8a91464484b5"
+    },
+    {
+      "id": "nuget-netstandard-ref-076",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Serialization.dll",
+      "byteLength": 22152,
+      "sha256": "9f4dca1345c9a6158eebfc31ef4f71469cbb3ac007ebd942baf31a550818be7f"
+    },
+    {
+      "id": "nuget-netstandard-ref-077",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Serialization.Formatters.dll",
+      "byteLength": 21128,
+      "sha256": "07a12edbd5c03b57c12cd6d01f2f7f8a0fa129ebae4f9fbb6ba8269b4acc1384"
+    },
+    {
+      "id": "nuget-netstandard-ref-078",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Serialization.Json.dll",
+      "byteLength": 21128,
+      "sha256": "ff82a7db9b4aae45f0868c079da72ce49257dc3cfa2b1949ec6cdf4296527378"
+    },
+    {
+      "id": "nuget-netstandard-ref-079",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Serialization.Primitives.dll",
+      "byteLength": 21640,
+      "sha256": "4a36266a5a46760293addb5b078bcee2a2ca23ad8050f6ac32b380aa7fb616d4"
+    },
+    {
+      "id": "nuget-netstandard-ref-080",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Runtime.Serialization.Xml.dll",
+      "byteLength": 21640,
+      "sha256": "5772cd0f431123bd76375f57f6ed61522cbd116591b1b5d5034c42dee5075c93"
+    },
+    {
+      "id": "nuget-netstandard-ref-081",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Claims.dll",
+      "byteLength": 21128,
+      "sha256": "d544e53cc31285961a3cde5ae1f6e1180f9e256d0fb1c8933d422761460eb2a4"
+    },
+    {
+      "id": "nuget-netstandard-ref-082",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Cryptography.Algorithms.dll",
+      "byteLength": 21640,
+      "sha256": "40252e22ce42ec073497fc74801f484617ee9dc9727350484716807dcea83514"
+    },
+    {
+      "id": "nuget-netstandard-ref-083",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Cryptography.Csp.dll",
+      "byteLength": 21128,
+      "sha256": "fda20fad95f47ee2f998b19b5f6236bb09e635d9dc5eb5e796efac7300052cb7"
+    },
+    {
+      "id": "nuget-netstandard-ref-084",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Cryptography.Encoding.dll",
+      "byteLength": 21128,
+      "sha256": "4e7b3f0015238f35087743328645c0fc8dc08867fa61dc277879e04eb511ee82"
+    },
+    {
+      "id": "nuget-netstandard-ref-085",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Cryptography.Primitives.dll",
+      "byteLength": 21640,
+      "sha256": "a68087a0f5584956e4b4d64d2b98c5ba838089aa75017be2449a5b1079aa1df8"
+    },
+    {
+      "id": "nuget-netstandard-ref-086",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Cryptography.X509Certificates.dll",
+      "byteLength": 22664,
+      "sha256": "9a74eb6a04ccd1be17b971c7cf3a911feb6a8246c6dea66bcce98afccb00a752"
+    },
+    {
+      "id": "nuget-netstandard-ref-087",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.Principal.dll",
+      "byteLength": 21128,
+      "sha256": "deac45b26217ce79300186054d6ae136870980a9cd6eb1f2e146c9e24ea024b7"
+    },
+    {
+      "id": "nuget-netstandard-ref-088",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Security.SecureString.dll",
+      "byteLength": 21128,
+      "sha256": "d332006ab59f7b439e0f984ddf10ad860d68f1190ea5de737654aa2663141b0c"
+    },
+    {
+      "id": "nuget-netstandard-ref-089",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ServiceModel.Web.dll",
+      "byteLength": 21128,
+      "sha256": "a64d6b7eacdc8c150803d599766105d69311f0da4336c0b57e4ab7dfce2e4584"
+    },
+    {
+      "id": "nuget-netstandard-ref-090",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Text.Encoding.dll",
+      "byteLength": 21640,
+      "sha256": "a42c8751fabe969c861e0d36af6e5cfb6a11ba7103a83009339acb9da3c8d60a"
+    },
+    {
+      "id": "nuget-netstandard-ref-091",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Text.Encoding.Extensions.dll",
+      "byteLength": 21128,
+      "sha256": "7c503fb88ee21a14f82e73bc48b1a01dec1eb5d9b88eee27f8488a94a0193efa"
+    },
+    {
+      "id": "nuget-netstandard-ref-092",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Text.RegularExpressions.dll",
+      "byteLength": 21128,
+      "sha256": "a08dd07c81ce700e3bd5a451551c3ecee8952bf27402f2ff25876e8ab868fedc"
+    },
+    {
+      "id": "nuget-netstandard-ref-093",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.dll",
+      "byteLength": 22152,
+      "sha256": "8460bd6d2dae27f934203b7e3276081172aea51e36870dfede9100659e4ec457"
+    },
+    {
+      "id": "nuget-netstandard-ref-094",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.Overlapped.dll",
+      "byteLength": 21128,
+      "sha256": "301662b3bdcca9c9f6e4fe6476c98e024413684a3cb9c12d17b377f08f982a07"
+    },
+    {
+      "id": "nuget-netstandard-ref-095",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.Tasks.dll",
+      "byteLength": 22152,
+      "sha256": "8bc6ffe40bde4f681f8d8ab1a46df08d5b57a5ae3bf2cccdb8a8daafef1730e7"
+    },
+    {
+      "id": "nuget-netstandard-ref-096",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.Tasks.Parallel.dll",
+      "byteLength": 21128,
+      "sha256": "3100abfc4ed3bf071b835085d0d593a5245f302cad529e2496ea135f316595ba"
+    },
+    {
+      "id": "nuget-netstandard-ref-097",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.Thread.dll",
+      "byteLength": 21128,
+      "sha256": "9f8a8cede31e7e62a7d84fc608a5ab3206ac30099f9dc5c46ead2110a5070c0d"
+    },
+    {
+      "id": "nuget-netstandard-ref-098",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.ThreadPool.dll",
+      "byteLength": 21128,
+      "sha256": "c07265ff8c2906a033c54591c6bb4832c6b4ab325060544ea8cc8576ee67a23f"
+    },
+    {
+      "id": "nuget-netstandard-ref-099",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Threading.Timer.dll",
+      "byteLength": 21128,
+      "sha256": "7ff2e33ce2a16fa36154cd416b0cefdac12598fdd69061f3f937fd2900f03b19"
+    },
+    {
+      "id": "nuget-netstandard-ref-100",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Transactions.dll",
+      "byteLength": 22152,
+      "sha256": "f3e4222b90cfa87955e64590a2877a9169906da62b5e5583c2eec2aca5d17d99"
+    },
+    {
+      "id": "nuget-netstandard-ref-101",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.ValueTuple.dll",
+      "byteLength": 21128,
+      "sha256": "83ef375c550d64a941e4372ec770f68f099aa0a42291ecf08456438db03993ed"
+    },
+    {
+      "id": "nuget-netstandard-ref-102",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Web.dll",
+      "byteLength": 21128,
+      "sha256": "87334668aea76e1bbf8c45a44dd22c5c0cbffe5d2a60d7509b438357d58003a0"
+    },
+    {
+      "id": "nuget-netstandard-ref-103",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Windows.dll",
+      "byteLength": 21640,
+      "sha256": "cd37efaf7f5368c161d744147b3d0388013b1f7728f35ba12bb159ed62df4939"
+    },
+    {
+      "id": "nuget-netstandard-ref-104",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.dll",
+      "byteLength": 29320,
+      "sha256": "8a3390f450fc4407d723605c28ab767795cc54e9f72152da522f93a3752ff6cc"
+    },
+    {
+      "id": "nuget-netstandard-ref-105",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.Linq.dll",
+      "byteLength": 21640,
+      "sha256": "5d5f93ed70faa392750c4033f806676dc88da96109accfa9b0f190319d582e16"
+    },
+    {
+      "id": "nuget-netstandard-ref-106",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.ReaderWriter.dll",
+      "byteLength": 21640,
+      "sha256": "aa697da49bebea7101f2a0b085b24d2e3becba31b40964e13ccda360164aaf41"
+    },
+    {
+      "id": "nuget-netstandard-ref-107",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.Serialization.dll",
+      "byteLength": 21640,
+      "sha256": "139e9c981e15801cfce4baabc15f6e3acfd11360b0e11b51eaf9b604cad5a123"
+    },
+    {
+      "id": "nuget-netstandard-ref-108",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.XDocument.dll",
+      "byteLength": 21640,
+      "sha256": "896db686bbfe7472850b4b13e3b81a8a4e5debb7bec64a4826bde98a8d493d68"
+    },
+    {
+      "id": "nuget-netstandard-ref-109",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.XmlDocument.dll",
+      "byteLength": 21640,
+      "sha256": "a8f2a56cfae1b463a375c27fa1113d550d7f59a88663cbc78b76083c50f4d328"
+    },
+    {
+      "id": "nuget-netstandard-ref-110",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.XmlSerializer.dll",
+      "byteLength": 21640,
+      "sha256": "3e420882723d12ca591416f305c57e368c00c58bcc3bf357fe0d405a17d632ec"
+    },
+    {
+      "id": "nuget-netstandard-ref-111",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.XPath.dll",
+      "byteLength": 21128,
+      "sha256": "a9e91245ed7a84bab79a801b53d4f88ba88130dab4299ff851461091b84ae5e0"
+    },
+    {
+      "id": "nuget-netstandard-ref-112",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\netstandard.library\\2.0.3\\build\\netstandard2.0\\ref\\System.Xml.XPath.XDocument.dll",
+      "byteLength": 21128,
+      "sha256": "76ae697aa1825c282e1ef6156358f66c502d77dfbd209312d5fcaedeb6dfc2fd"
+    },
+    {
+      "id": "system-memory-candidate-00",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\microsoft.net.illink.tasks\\10.0.14\\tools\\netframework\\System.Memory.dll",
+      "byteLength": 142240,
+      "sha256": "bf3fb84664f4097f1a8a9bc71a51dcf8cf1a905d4080a4d290da1730866e856f"
+    },
+    {
+      "id": "system-memory-candidate-01",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\microsoft.net.illink.tasks\\10.0.15\\tools\\netframework\\System.Memory.dll",
+      "byteLength": 142240,
+      "sha256": "bf3fb84664f4097f1a8a9bc71a51dcf8cf1a905d4080a4d290da1730866e856f"
+    },
+    {
+      "id": "system-memory-candidate-02",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\microsoft.net.illink.tasks\\11.0.0\\tools\\netframework\\System.Memory.dll",
+      "byteLength": 142240,
+      "sha256": "bf3fb84664f4097f1a8a9bc71a51dcf8cf1a905d4080a4d290da1730866e856f"
+    },
+    {
+      "id": "system-memory-candidate-03",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\microsoft.net.illink.tasks\\11.0.0-rc.2.26504.105\\tools\\netframework\\System.Memory.dll",
+      "byteLength": 142240,
+      "sha256": "bf3fb84664f4097f1a8a9bc71a51dcf8cf1a905d4080a4d290da1730866e856f"
+    },
+    {
+      "id": "system-memory-candidate-04",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\microsoft.net.illink.tasks\\11.0.0-rc.3.26522.148\\tools\\netframework\\System.Memory.dll",
+      "byteLength": 142240,
+      "sha256": "bf3fb84664f4097f1a8a9bc71a51dcf8cf1a905d4080a4d290da1730866e856f"
+    },
+    {
+      "id": "system-memory-candidate-05",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\system.memory\\4.5.5\\lib\\net461\\System.Memory.dll",
+      "byteLength": 142240,
+      "sha256": "bf3fb84664f4097f1a8a9bc71a51dcf8cf1a905d4080a4d290da1730866e856f"
+    },
+    {
+      "id": "system-memory-candidate-06",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\system.memory\\4.5.5\\lib\\netstandard1.1\\System.Memory.dll",
+      "byteLength": 138144,
+      "sha256": "06ea95f8388a6b031acb2449fd5663d9d26d720ae13df80c800805f896734430"
+    },
+    {
+      "id": "system-memory-candidate-07",
+      "path": "C:\\Users\\Yuriy\\.nuget\\packages\\system.memory\\4.5.5\\lib\\netstandard2.0\\System.Memory.dll",
+      "byteLength": 142752,
+      "sha256": "11590d8bb3b12f29f4202b3ef8593229a5cd6debb61e76cba9ac5493a82ee382"
+    }
+  ],
+  "roots": [
+    "csc-analyzer-02",
+    "csc-analyzer-03",
+    "csc-analyzer-04",
+    "csc-analyzer-05",
+    "csc-analyzer-06",
+    "csc-analyzer-07",
+    "csc-analyzer-08",
+    "csc-analyzer-09"
+  ]
+}

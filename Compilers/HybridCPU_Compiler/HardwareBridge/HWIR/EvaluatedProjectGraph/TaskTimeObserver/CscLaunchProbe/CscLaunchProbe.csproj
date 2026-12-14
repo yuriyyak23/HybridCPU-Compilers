@@ -7,5 +7,5 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
-  <ItemGroup><Compile Include="Program.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="Program.cs" /><Compile Include="GeneratedOutputCapture.cs" /><Compile Include="TargetInputCapture.cs" /></ItemGroup>
 </Project>

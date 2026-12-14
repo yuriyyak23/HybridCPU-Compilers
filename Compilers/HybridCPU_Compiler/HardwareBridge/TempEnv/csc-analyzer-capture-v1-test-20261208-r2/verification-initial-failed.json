@@ -1,0 +1,21 @@
+{
+  "schema": "hardwarebridge.csc-analyzer-capture-v1-fixture-run/v1",
+  "qualification": "SyntheticFixtureOnly",
+  "status": "Failed",
+  "sdkVersion": "11.0.100",
+  "cliProject": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\TaskTimeObserver\\CscAnalyzerCaptureV1\\CscAnalyzerCaptureV1.csproj",
+  "cliProjectSha256": "13d367adb074ec4d434c2ef8792aa75b90f46e59c6c12f3b06001e55d573d3e8",
+  "testsProject": "C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\HWIR\\EvaluatedProjectGraph\\TaskTimeObserver\\CscAnalyzerCaptureV1\\Tests\\CscAnalyzerCaptureV1.Tests.csproj",
+  "testsProjectSha256": "24b803bcec0479d7ac4b426b15ee9d20f27dfc9c74bf952cd317b2ad002e5a14",
+  "cliBuildExitCode": 0,
+  "testsBuildExitCode": 0,
+  "fixtureExitCode": -2147450751,
+  "fixtureResultLines": [
+    "The application to execute does not exist: 'C:\\Users\\Yuriy\\Desktop\\HybridCPU Compilers\\Compilers\\HybridCPU_Compiler\\HardwareBridge\\TempEnv\\csc-analyzer-capture-v1-test-20261208-r2\\build\\bin\\CscAnalyzerCaptureV1.Tests\\net11.0\\CscAnalyzerCaptureV1.Tests.dll'"
+  ],
+  "limitations": [
+    "No analyzer was loaded or executed.",
+    "No generated-source output was captured.",
+    "No Csc consumption, production admission, or qualification is established."
+  ]
+}

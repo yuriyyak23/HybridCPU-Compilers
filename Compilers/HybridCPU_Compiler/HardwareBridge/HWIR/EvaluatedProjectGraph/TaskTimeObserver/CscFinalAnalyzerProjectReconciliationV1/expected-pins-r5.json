@@ -1,0 +1,12 @@
+{
+  "schema": "hardwarebridge.csc-final-analyzer-project-reconciliation-pins/v1",
+  "runId": "20261210T071223773Z-c2adf2abb75046dca826972e137688d4",
+  "nodeKey": "emu8080.Core/net11.0/Release",
+  "inputs": {
+    "runManifest": { "path": "run-manifest.json", "bytes": 6378, "sha256": "d5b9fc14f9b377d329468825075c64a12f97cef5019cfee7ab04f5cea9b0bf98" },
+    "sdkProjectCapture": { "path": "sdk-project-capture.json", "bytes": 23120285, "sha256": "c6facb4d8ec5f0935a43bac6a25937b5de57231c48112daedc3fe65eee03b070" },
+    "cscTargetInputCapture": { "path": "csc-target-input-capture.json", "bytes": 39018, "sha256": "b49857eda7e5118af25ab02a396fb848f4c575cfcd0bc36386945594ab92b142" },
+    "cscInputCapture": { "path": "csc-inputs/csc-input-capture.json", "bytes": 38883, "sha256": "6a6411c5d682981b161975b56e7b28b5333ba70f0eed8e453e6a392a4a683644" },
+    "runtimeCrosswalk": { "bytes": 7774, "sha256": "cf6ab9083710664c7b2a5497de79049bf95d0467a3d772e0741aecc50ea0020c" }
+  }
+}

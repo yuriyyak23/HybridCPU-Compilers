@@ -24,6 +24,13 @@ internal static class Program
         string? responseSha256 = null;
         string? responseCaptureFailure = null;
         long? responseLength = null;
+        string? generatedOutputReceipt = null;
+        string? generatedOutputCaptureStatus = null;
+        string? generatedOutputCaptureReason = null;
+        string? targetInputCaptureReceipt = null;
+        string? targetInputCaptureStatus = null;
+        string? targetInputCaptureReason = null;
+        TargetInputCapture? targetInputCapture = null;
         Dictionary<string, object?>? startRecord = null;
 
         try
@@ -105,6 +112,11 @@ internal static class Program
                 ["arguments"] = commandArguments,
                 ["responseFilePath"] = responsePath,
                 ["responseCopyPath"] = responseCopyPath,
+                ["targetInputManifestPath"] = Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST"),
+                ["targetInputCaptureEnabled"] = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST")),
+                ["childTempDirectory"] = Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP"),
+                ["inheritedTemp"] = Environment.GetEnvironmentVariable("TEMP"),
+                ["inheritedTmp"] = Environment.GetEnvironmentVariable("TMP"),
                 ["stdio"] = "inherited",
                 ["environment"] = "inherited",
                 ["childWorkingDirectory"] = cwd,
@@ -165,6 +177,26 @@ internal static class Program
                 return PinMismatchExitCode;
             }
 
+            string? targetInputManifest = Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST");
+            if (!string.IsNullOrWhiteSpace(targetInputManifest))
+            {
+                string captureDirectory = RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY");
+                string runId = RequiredEnvironment("CW_CSC_PROBE_RUN_ID");
+                string nodeKey = RequiredEnvironment("CW_CSC_PROBE_NODE_KEY");
+                if (responsePath is null || responseSha256 is null)
+                    throw new InvalidDataException("Same-run target-input capture requires the pinned Csc response snapshot.");
+                targetInputCapture = TargetInputCapture.Prepare(targetInputManifest, captureDirectory,
+                    runId, nodeKey, Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."),
+                    HashFileSha256(Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable.")),
+                    responseCopyPath!, responseSha256,
+                    cwd, ownPid);
+                targetInputCaptureStatus = "Prepared";
+            }
+            else if (new[] { "CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY", "CW_CSC_PROBE_RUN_ID",
+                             "CW_CSC_PROBE_NODE_KEY" }
+                     .Any(name => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name))))
+                throw new InvalidDataException("Target-input capture environment must be supplied as a complete set.");
+
             var startInfo = new ProcessStartInfo
             {
                 FileName = targetPath,
@@ -176,6 +208,15 @@ internal static class Program
             };
             foreach (var argument in commandArguments)
                 startInfo.ArgumentList.Add(argument);
+            string? childTemp = Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP");
+            if (!string.IsNullOrWhiteSpace(childTemp))
+            {
+                childTemp = Path.GetFullPath(childTemp);
+                if (!Directory.Exists(childTemp))
+                    throw new DirectoryNotFoundException("Pinned Csc child TEMP directory is missing: " + childTemp);
+                startInfo.Environment["TEMP"] = childTemp;
+                startInfo.Environment["TMP"] = childTemp;
+            }
 
             using var child = new Process { StartInfo = startInfo };
             if (!child.Start())
@@ -186,6 +227,44 @@ internal static class Program
             var childStartedUtc = DateTimeOffset.UtcNow;
             child.WaitForExit();
             childExitCode = child.ExitCode;
+            if (targetInputCapture is not null)
+            {
+                try
+                {
+                    targetInputCaptureReceipt = targetInputCapture.Complete(child.Id, childExitCode.Value,
+                        responseSha256 ?? throw new InvalidDataException("Pinned Csc response SHA is unavailable."));
+                    targetInputCaptureStatus = "Captured";
+                }
+                catch (Exception ex)
+                {
+                    targetInputCaptureStatus = "Refused";
+                    targetInputCaptureReason = BoundedTargetInputCaptureReason(ex);
+                    targetInputCaptureReceipt = null;
+                }
+            }
+            var generatedCaptureDirectory = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY");
+            if (!string.IsNullOrWhiteSpace(generatedCaptureDirectory))
+            {
+                try
+                {
+                    string? responseText = responseCopyPath is null ? null : File.ReadAllText(responseCopyPath);
+                    string? generatedRoot = GeneratedOutputCapture.FindGeneratedRoot(commandArguments, responseText);
+                    if (generatedRoot is null)
+                        throw new InvalidDataException("Exact argv/response has no /generatedfilesout option.");
+                    var published = GeneratedOutputCapture.Capture(generatedRoot, generatedCaptureDirectory,
+                        ownPid, child.Id, childExitCode.Value, targetPath, observedSha!, commandArguments, responseSha256);
+                    generatedOutputReceipt = published.ReceiptPath;
+                    generatedOutputCaptureStatus = "Captured";
+                }
+                catch (Exception ex)
+                {
+                    generatedOutputCaptureStatus = ex is DirectoryNotFoundException
+                        ? "OutputDirectoryMissing"
+                        : "Refused";
+                    generatedOutputCaptureReason = BoundedCaptureReason(ex);
+                    generatedOutputReceipt = null;
+                }
+            }
             AppendRecord(log, new Dictionary<string, object?>
             {
                 ["schema"] = "hybridcpu.csc-launch-probe/v1",
@@ -198,6 +277,12 @@ internal static class Program
                 ["responseCopyPath"] = responseCopyPath,
                 ["responseBytes"] = responseLength,
                 ["responseSha256"] = responseSha256,
+                ["generatedOutputReceipt"] = generatedOutputReceipt,
+                ["generatedOutputCaptureStatus"] = generatedOutputCaptureStatus,
+                ["generatedOutputCaptureReason"] = generatedOutputCaptureReason,
+                ["targetInputCaptureReceipt"] = targetInputCaptureReceipt,
+                ["targetInputCaptureStatus"] = targetInputCaptureStatus,
+                ["targetInputCaptureReason"] = targetInputCaptureReason,
                 ["childExitCode"] = childExitCode
             });
             log.Flush(flushToDisk: true);
@@ -256,6 +341,40 @@ internal static class Program
         if (normalized.Length != 64 || normalized.Any(c => !Uri.IsHexDigit(c)))
             throw new InvalidOperationException("CW_CSC_PROBE_EXPECTED_SHA256 must be 64 hexadecimal characters.");
         return normalized;
+    }
+
+    private static string HashFileSha256(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+    }
+
+    private static string BoundedCaptureReason(Exception ex)
+    {
+        string reason = ex switch
+        {
+            DirectoryNotFoundException => "Generated output directory is missing.",
+            InvalidDataException => "Generated output capture was refused by path or budget policy.",
+            UnauthorizedAccessException => "Generated output capture access was refused.",
+            IOException => "Generated output changed or could not be captured.",
+            ArgumentException or NotSupportedException => "Generated output path is invalid or unsupported.",
+            _ => "Generated output capture failed."
+        };
+        return reason.Length <= 160 ? reason : reason[..160];
+    }
+
+    private static string BoundedTargetInputCaptureReason(Exception ex)
+    {
+        string reason = ex switch
+        {
+            DirectoryNotFoundException => "Target-input capture directory or input is missing.",
+            InvalidDataException => "Target-input journal, pin, schema, or budget was refused.",
+            UnauthorizedAccessException => "Target-input capture access was refused.",
+            IOException => "Target-input source changed or could not be captured.",
+            ArgumentException or NotSupportedException => "Target-input path is invalid or unsupported.",
+            _ => "Target-input capture failed."
+        };
+        return reason.Length <= 160 ? reason : reason[..160];
     }
 
     private static void AppendRecord(Stream stream, object value)

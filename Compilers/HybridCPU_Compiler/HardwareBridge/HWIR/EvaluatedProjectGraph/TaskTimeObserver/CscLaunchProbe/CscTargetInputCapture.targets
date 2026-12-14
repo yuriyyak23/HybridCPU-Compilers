@@ -1,0 +1,50 @@
+<Project>
+  <!-- Opt-in producer-side input journal. The host must provide a fresh, node-unique path. -->
+  <Target Name="_CwCscTargetInputCaptureValidate" BeforeTargets="ResolveTargetingPackAssets;ResolveLockFileAnalyzers"
+          Condition="'$(CwCscTargetInputManifestPath)' != ''">
+    <Error Condition="Exists('$(CwCscTargetInputManifestPath)')"
+           Text="CwCscTargetInputManifestPath must name a new file for this build node." />
+    <Error Condition="'$(CwCscRunId)' == '' or '$(CwCscNodeKey)' == ''"
+           Text="CwCscRunId and CwCscNodeKey are required when target-input capture is enabled." />
+    <Error Condition="'$(CwCscTargetInputCaptureVersion)' != '' and '$(CwCscTargetInputCaptureVersion)' != '1' and '$(CwCscTargetInputCaptureVersion)' != '2'"
+           Text="CwCscTargetInputCaptureVersion must be 1 or 2." />
+    <ItemGroup>
+      <_CwCscTargetInputHeader Include="META|circuitweave.csharp-hls-csc-target-input-capture-input/v1|$(CwCscRunId)|$(CwCscNodeKey)|$(MSBuildProjectFullPath)|$(ProjectAssetsFile)|$(TargetFramework)|$(Configuration)|$(NETCoreSdkVersion)|hardwarebridge.csc-launch-probe/v1" Condition="'$(CwCscTargetInputCaptureVersion)' != '2'" />
+      <_CwCscTargetInputHeader Include="META|circuitweave.csharp-hls-csc-target-input-capture-input/v2|$(CwCscRunId)|$(CwCscNodeKey)|$(MSBuildProjectFullPath)|$(ProjectAssetsFile)|$(TargetFramework)|$(Configuration)|$(NETCoreSdkVersion)|hardwarebridge.csc-launch-probe/v1" Condition="'$(CwCscTargetInputCaptureVersion)' == '2'" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(_CwCscTargetInputHeader)" Overwrite="false" Encoding="UTF-8" />
+  </Target>
+
+  <Target Name="_CwCscTargetInputCaptureStartTargetingPackAssets" BeforeTargets="ResolveTargetingPackAssets"
+          Condition="'$(CwCscTargetInputManifestPath)' != ''">
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|ResolveTargetingPackAssets|Start" Overwrite="false" Encoding="UTF-8" />
+  </Target>
+
+  <Target Name="_CwCscTargetInputCaptureEndTargetingPackAssets" AfterTargets="ResolveTargetingPackAssets"
+          Condition="'$(CwCscTargetInputManifestPath)' != ''">
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(Analyzer->'ITEM|ResolveTargetingPackAssets|Analyzer|%(Identity)|%(FullPath)')" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(AnalyzerDependency->'ITEM|ResolveTargetingPackAssets|AnalyzerDependency|%(Identity)|%(FullPath)')" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|ResolveTargetingPackAssets|End|Success|0|true" Overwrite="false" Encoding="UTF-8" />
+  </Target>
+
+  <Target Name="_CwCscTargetInputCaptureStartLockFileAnalyzers" BeforeTargets="ResolveLockFileAnalyzers"
+          Condition="'$(CwCscTargetInputManifestPath)' != ''">
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|ResolveLockFileAnalyzers|Start" Overwrite="false" Encoding="UTF-8" />
+  </Target>
+
+  <Target Name="_CwCscTargetInputCaptureEndLockFileAnalyzers" AfterTargets="ResolveLockFileAnalyzers"
+          Condition="'$(CwCscTargetInputManifestPath)' != ''">
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(Analyzer->'ITEM|ResolveLockFileAnalyzers|Analyzer|%(Identity)|%(FullPath)')" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(AnalyzerDependency->'ITEM|ResolveLockFileAnalyzers|AnalyzerDependency|%(Identity)|%(FullPath)')" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|ResolveLockFileAnalyzers|End|Success|0|true" Overwrite="false" Encoding="UTF-8" />
+  </Target>
+
+  <!-- Final evaluated analyzer items after SDK/NuGet merges, immediately before Csc is invoked. -->
+  <Target Name="_CwCscTargetInputCaptureBeforeCoreCompile" BeforeTargets="CoreCompile"
+          Condition="'$(CwCscTargetInputManifestPath)' != '' and '$(CwCscTargetInputCaptureVersion)' == '2'">
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|BeforeCoreCompile|Start" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(Analyzer->'ITEM|BeforeCoreCompile|Analyzer|%(Identity)|%(FullPath)|%(NuGetPackageId)|%(NuGetPackageVersion)')" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(AnalyzerDependency->'ITEM|BeforeCoreCompile|AnalyzerDependency|%(Identity)|%(FullPath)|%(NuGetPackageId)|%(NuGetPackageVersion)')" Overwrite="false" Encoding="UTF-8" />
+    <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|BeforeCoreCompile|End|Success|0|true" Overwrite="false" Encoding="UTF-8" />
+  </Target>
+</Project>

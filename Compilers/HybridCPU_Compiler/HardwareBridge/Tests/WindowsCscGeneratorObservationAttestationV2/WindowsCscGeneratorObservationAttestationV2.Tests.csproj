@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../HWIR/EvaluatedProjectGraph/TaskTimeObserver/WindowsCscGeneratorObservationAttestationV2/WindowsCscGeneratorObservationAttestationV2.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="$(CoreCheckout)\schemas\fixtures\windows-csc-zero-output-v2\*"
+             Link="fixtures/windows-csc-zero-output-v2/%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

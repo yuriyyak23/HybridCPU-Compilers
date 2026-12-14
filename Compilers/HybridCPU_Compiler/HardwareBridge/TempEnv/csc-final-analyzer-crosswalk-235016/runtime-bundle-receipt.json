@@ -1,0 +1,20 @@
+{
+  "schema": "hardwarebridge.csc-runtime-image-bundle-replay/v1",
+  "qualification": "DiagnosticOnly",
+  "admission": "NotAdmitted",
+  "runId": "20261210T235016015Z-741b85c47a574195bf773a40a6e57e14",
+  "cscProcessId": 36148,
+  "imageCount": 49,
+  "totalBytes": 69210152,
+  "status": "RetainedImagesVerifiedNotAdmitted",
+  "dependencyClosure": "DependencyClosureNotEstablished",
+  "lineageToTargetInput": "NotValidatedByThisReader",
+  "cscConsumption": "NotEstablished",
+  "generatorCallbacks": "NotEstablished",
+  "acceptedZeroOutput": "NotEstablished",
+  "runManifestSha256": "2217d32707eefd79595dd9fa8a0e89069a7c94e6551877c574dcb60ead56ac46",
+  "runtimeBundleManifestSha256": "5bec66a66dd76541ead76e4891a841e11c01dd5ba896a351cbc3977991c27112",
+  "runtimeObservationSha256": "b7dd16512449817c43ff52c4a7c7d7803f209df8bf9972a4470bca8662d175ca",
+  "runtimeJoinSha256": "3b4051cc5f04348b2c1a054370ac0f36f262a2c281f931dbba7eba797b017ab3",
+  "callerPinsSha256": "ba7169bdd8d2210d1b1133a32305f190391933e34a429e7992d2c67436d5ee49"
+}

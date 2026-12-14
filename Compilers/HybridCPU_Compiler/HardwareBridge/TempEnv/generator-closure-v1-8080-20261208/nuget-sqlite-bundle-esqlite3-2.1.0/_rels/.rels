@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Type="http://schemas.microsoft.com/packaging/2010/07/manifest" Target="/SQLitePCLRaw.bundle_e_sqlite3.nuspec" Id="R3385B658C9E6729E" />
+  <Relationship Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="/package/services/metadata/core-properties/c2553eb7df4f4b07862cceb727dc8b8a.psmdcp" Id="R5A348C59ED641BBA" />
+</Relationships>

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <CircuitWeaveRepoRoot Condition="'$(CircuitWeaveRepoRoot)' == ''">C:\Users\Yuriy\Desktop\CircuitWeave-main</CircuitWeaveRepoRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../CscGeneratedOutputCaptureV2.csproj" />
+    <Content Include="$(CircuitWeaveRepoRoot)\schemas\fixtures\csc-generated-output-capture-v2\**\*"
+             Link="fixtures/csc-generated-output-capture-v2/%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
