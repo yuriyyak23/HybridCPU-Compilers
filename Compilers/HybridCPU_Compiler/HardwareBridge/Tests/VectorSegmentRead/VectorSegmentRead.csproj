@@ -12,7 +12,7 @@
     <Compile Include="VectorSegmentReadOracle.cs" />
     <PackageReference Include="Microsoft.CodeAnalysis" Version="5.12.0" />
     <ProjectReference Include="..\..\HWIR\HardwareBridge.Hwir.csproj" />
-    <ProjectReference Include="C:\Users\Yuriy\Desktop\CircuitWeave-main\src\CircuitWeave.Backend.Circt\CircuitWeave.Backend.Circt.csproj" />
-    <ProjectReference Include="C:\Users\Yuriy\Desktop\CircuitWeave-main\src\CircuitWeave.Visualization.Publishing\CircuitWeave.Visualization.Publishing.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.Backend.Circt\CircuitWeave.Backend.Circt.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.Visualization.Publishing\CircuitWeave.Visualization.Publishing.csproj" />
   </ItemGroup>
 </Project>

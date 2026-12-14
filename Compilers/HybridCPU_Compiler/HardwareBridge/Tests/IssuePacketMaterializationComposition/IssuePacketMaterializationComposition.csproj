@@ -5,6 +5,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../HWIR/HardwareBridge.Hwir.csproj" />
-    <ProjectReference Include="../../../../../../CircuitWeave-main/src/CircuitWeave.Backend.Circt/CircuitWeave.Backend.Circt.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.Backend.Circt\CircuitWeave.Backend.Circt.csproj" />
   </ItemGroup>
 </Project>

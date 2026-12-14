@@ -10,7 +10,10 @@
     <Compile Include="SourceSnapshot\*.cs" />
     <Compile Include="CompilerFacts\*.cs" />
     <Compile Include="GoldenOracle\*.cs" />
-    <!-- This additional dependency is confined to this opt-in project. -->
+    <!-- These are direct dependencies of the Companion projection sources. -->
     <ProjectReference Include="..\Roslyn\HybridCPU.Compiler.Roslyn.csproj" />
+    <ProjectReference Include="..\Cil\HybridCPU.Compiler.Cil.csproj" />
+    <ProjectReference Include="..\Core\HybridCPU.Compiler.Core.csproj" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
   </ItemGroup>
 </Project>
