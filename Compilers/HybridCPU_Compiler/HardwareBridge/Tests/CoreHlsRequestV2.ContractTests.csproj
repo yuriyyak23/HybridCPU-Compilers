@@ -13,5 +13,6 @@
     <Compile Include="CoreCSharpHlsRequestV2Tests.cs" />
     <Compile Include="CoreHlsSdkProjectCaptureAdapterV1Tests.cs" />
     <Compile Include="CoreHlsRequestTestHost.cs" />
+    <Compile Include="UniversalCaptureDiagnostic\CaptureRunBindingV1.cs" />
   </ItemGroup>
 </Project>

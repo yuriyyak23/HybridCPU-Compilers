@@ -2,6 +2,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using HardwareBridge.UniversalCaptureDiagnostic;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
@@ -15,6 +16,7 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
         byte[] reference = File.ReadAllBytes(typeof(object).Assembly.Location);
 
         RunSyntheticGetLowFixture(helper, reference);
+        CheckCaptureReuse(helper, reference);
 
         bool isLiveCapture = Environment.GetEnvironmentVariable("HB_CORE_HLS_PROJECT_CAPTURE_IN") is { Length: > 0 };
         byte[] capture = Environment.GetEnvironmentVariable("HB_CORE_HLS_PROJECT_CAPTURE_IN") is { Length: > 0 } capturePath
@@ -779,6 +781,79 @@ internal static class CoreHlsSdkProjectCaptureAdapterV1Tests
             new("fixture/repo", "0123456789abcdef0123456789abcdef01234567"), companion,
             configuration, targetFramework, coverage, projectSha, compileItemMode,
             snapshot.TryGetProperty("projectReferences", out _) ? projectReferences : null);
+    }
+
+    // Exercise the standalone adapter graph. No host run or Csc observation is synthesized.
+    private static void CheckCaptureReuse(byte[] helper, byte[] reference)
+    {
+        byte[] source = Encoding.UTF8.GetBytes("namespace Captured { public static class Logic { " +
+            AddFixtureRoot.Declaration + " " + GetLowFixtureRoot.Declaration + " } }");
+        byte[] capture = MakeCapture(source, helper, reference, null, "net11.0");
+        string pin = Sha(capture);
+        string? snapshotPin = null, companionSnapshotPin = null;
+        var bindingSession = new CaptureRunBindingSessionV1(capture, pin);
+        var bindings = new List<CaptureRunBindingV1>();
+        int nextRun = 0;
+
+        string Replay(FixtureSemanticRoot selector, string target)
+        {
+            var context = ContextForCapture(capture, selector);
+            context = context with { Target = context.Target with { Name = target } };
+            var result = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(capture, pin, context);
+            var binding = bindingSession.CreateFreshRun($"capture-run-{++nextRun:D2}", context);
+            if (binding.RequestSha256 != result.Sha256 || !binding.RequestBytes.AsSpan().SequenceEqual(result.RequestBytes))
+                throw new InvalidOperationException("Fresh-run binding did not use the existing adapter request bytes.");
+            bindingSession.Verify(binding, binding.RunId, binding.RequestBytes);
+            bindings.Add(binding);
+            using var request = JsonDocument.Parse(result.RequestBytes);
+            var wire = request.RootElement;
+            using var companion = JsonDocument.Parse(wire.GetProperty("companion").GetProperty("base64").GetBytesFromBase64());
+            string digest = Sha(Encoding.UTF8.GetBytes(wire.GetProperty("snapshot").GetRawText()));
+            string companionDigest = companion.RootElement.GetProperty("snapshotSha256").GetString()!;
+            snapshotPin ??= digest;
+            companionSnapshotPin ??= companionDigest;
+            if (digest != snapshotPin || companionDigest != companionSnapshotPin || companionDigest.Length != 64 ||
+                wire.GetProperty("captureSha256").GetString() != pin || result.Artifact.UpstreamCaptureSha256 != pin ||
+                Sha(result.RequestBytes) != result.Sha256 || result.Artifact.RequestSha256 != result.Sha256 ||
+                result.Artifact.Status != "CandidateOnly" || result.Artifact.Admission != "NotAdmitted" ||
+                wire.GetProperty("root").GetProperty("member").GetString() != selector.Member ||
+                wire.GetProperty("intent").GetProperty("moduleName").GetString() != selector.ModuleName ||
+                wire.GetProperty("target").GetProperty("name").GetString() != target)
+                throw new InvalidOperationException("Reused capture changed snapshot or lost request identity.");
+            return result.Sha256;
+        }
+
+        string first = Replay(AddFixtureRoot, "generic");
+        string second = Replay(GetLowFixtureRoot, "generic");
+        string intent = Replay(AddFixtureRoot with { ModuleName = "alternate_add" }, "generic");
+        string target = Replay(AddFixtureRoot, "alternate");
+        string sameRequestFreshRun = Replay(AddFixtureRoot, "generic");
+        if (new HashSet<string> { first, second, intent, target }.Count != 4 ||
+            first != sameRequestFreshRun || bindings[0].RunId == bindings[4].RunId || Sha(capture) != pin)
+            throw new InvalidOperationException("Request replay is unstable or aliases another request.");
+
+        Refuse(() => bindingSession.Verify(bindings[0], "capture-run-stale", bindings[0].RequestBytes),
+            "stale run binding");
+        Refuse(() => bindingSession.Verify(bindings[0] with { RunId = bindings[4].RunId },
+                bindings[4].RunId, bindings[0].RequestBytes), "relabelled same-request run binding");
+        Refuse(() => bindingSession.Verify(bindings[0], bindings[0].RunId, bindings[1].RequestBytes),
+            "cross-request replay");
+        byte[] changedRequest = [.. bindings[0].RequestBytes, (byte)' '];
+        Refuse(() => bindingSession.Verify(bindings[0], bindings[0].RunId, changedRequest),
+            "mutated request bytes");
+        Refuse(() => bindingSession.CreateFreshRun(bindings[0].RunId,
+                ContextForCapture(capture, AddFixtureRoot)), "duplicate run identity");
+
+        var original = ContextForCapture(capture);
+        // Valid JSON with identical semantics must still fail the original byte pin.
+        byte[] changed = [.. capture, (byte)' '];
+        Refuse(() => CoreHlsSdkProjectCaptureAdapterV1.AdaptAndWrite(changed, pin, original),
+            "reused capture with changed raw bytes");
+        bindingSession.VerifyCaptureBytes(capture);
+        Refuse(() => bindingSession.VerifyCaptureBytes(changed), "mutated frozen capture bytes");
+        Console.WriteLine($"Capture reuse PASS capture={pin} snapshotWire={snapshotPin} " +
+            $"companionSnapshot={companionSnapshotPin} requests={first},{second},{intent},{target}; " +
+            $"freshRunRequest={sameRequestFreshRun} distinctRunIds=true DiagnosticOnly/NotAdmitted");
     }
 
     private static void RunSyntheticGetLowFixture(byte[] helper, byte[] reference)
