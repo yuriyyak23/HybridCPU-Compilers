@@ -27,6 +27,8 @@ public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] 
 /// </summary>
 public static class CoreHlsSdkProjectCaptureAdapterV1
 {
+    public const string PackedTransitionProfile = "hwp-packed-transition-v1";
+    public const string PackedTransitionSchema = "circuitweave.packed-transition/v1";
     public const string TransitionSchema = "circuitweave.csharp-hls-transition-request/v1";
     public const string Schema = "circuitweave.csharp-hls-sdk-project-capture/v1";
     public const string SchemaWithGeneratorAttestations = "circuitweave.csharp-hls-sdk-project-capture/v2";
@@ -814,6 +816,37 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             foreach (JsonElement item in element.EnumerateArray()) RejectDuplicateProperties(item);
     }
 
+    internal static bool IsPackedTransition(ReadOnlySpan<byte> bytes) =>
+        CoreHlsCompilationSnapshotV1.IsPackedTransition(bytes);
+
+    internal static void ValidatePackedTransition(ReadOnlySpan<byte> bytes, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent) => CoreHlsCompilationSnapshotV1.ValidatePackedTransition(bytes, root, intent);
+
+    internal static void ValidatePackedSourcePin(ReadOnlySpan<byte> bytes, CoreHlsRequestInputV2 input)
+    {
+        using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 12 });
+        var selection = document.RootElement.GetProperty("selection");
+        string assembly = selection.GetProperty("assemblyName").GetString()!;
+        string path = selection.GetProperty("sourcePath").GetString()!;
+        string expected = selection.GetProperty("sourceSha256").GetString()!;
+        var matches = new List<CoreHlsFileV1>();
+        if (input.AssemblyName == assembly) matches.AddRange(input.Sources.Where(f => f.Path == path));
+        void Visit(IReadOnlyList<CoreHlsProjectNodeInputV1>? nodes)
+        {
+            if (nodes is null) return;
+            foreach (var node in nodes)
+            {
+                if (node.AssemblyName == assembly)
+                    matches.AddRange(node.Sources.Where(f => "project/" + node.ProjectId + "/" + f.Path == path));
+                Visit(node.ProjectReferences);
+            }
+        }
+        Visit(input.ProjectReferences);
+        if (matches.Count != 1 || !StringComparer.OrdinalIgnoreCase.Equals(expected,
+                Convert.ToHexStringLower(SHA256.HashData(matches[0].Bytes.Span))))
+            throw new InvalidDataException("Packed-state source path and SHA-256 must identify one captured Csc source.");
+    }
+
     private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
     private static bool PortableAbsolutePath(string value)
@@ -931,7 +964,7 @@ public sealed class CoreHlsCompilationSnapshotV1
             !StringComparer.Ordinal.Equals(schemaValue, artifact.Schema) ||
             !StringComparer.Ordinal.Equals(profileValue, artifact.ProfileId) ||
             !StringComparer.Ordinal.Equals(configurationValue, artifact.Configuration) ||
-            profileValue != CoreCSharpHlsRequestV2.Profile ||
+            profileValue is not (CoreCSharpHlsRequestV2.Profile or CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile) ||
             artifact.Status != "CandidateOnly" || artifact.Admission != "NotAdmitted")
             throw new InvalidDataException("Core request capture identity or artifact metadata is inconsistent.");
 
@@ -953,7 +986,7 @@ public sealed class CoreHlsCompilationSnapshotV1
             !CryptographicOperations.FixedTimeEquals(SHA256.HashData(companionBytes), Convert.FromHexString(companion.Sha256)))
             throw new InvalidDataException("Pinned Companion payload does not match its SHA-256.");
         CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(initialRoot, initialIntent, initialTarget,
-            toolchain, companionBytes);
+            toolchain, companionBytes, profileValue);
         JsonElement frozenSnapshot = snapshot.Clone();
         CoreHlsRequestArtifactV2 frozenArtifact = new(schemaValue, profileValue, configurationValue,
             frozenSnapshot, initialRoot, initialIntent, initialTarget, toolchain, sourceIdentity, companion,
@@ -972,7 +1005,7 @@ public sealed class CoreHlsCompilationSnapshotV1
             sourceIdentity
         });
         string snapshotSha256 = Convert.ToHexString(SHA256.HashData(identityBytes)).ToLowerInvariant();
-        string companionSnapshot = CheckCompanion(companionBytes, initialRoot, initialIntent);
+        string companionSnapshot = CheckCompanion(companionBytes, initialRoot, initialIntent, profileValue);
         return new(companionSnapshot, configurationValue, captureSha256.ToLowerInvariant(),
             projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256);
     }
@@ -985,10 +1018,14 @@ public sealed class CoreHlsCompilationSnapshotV1
         root = Freeze(root);
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(target);
-        CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(root, intent, target, _toolchain, canonicalCompanionJson);
+        if (_originalArtifact.ProfileId != (IsPackedTransition(canonicalCompanionJson.Span)
+                ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile : CoreCSharpHlsRequestV2.Profile))
+            throw new InvalidDataException("A request cannot change its pinned hardware profile.");
+        CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(root, intent, target, _toolchain,
+            canonicalCompanionJson, _originalArtifact.ProfileId);
 
         byte[] companion = canonicalCompanionJson.ToArray();
-        if (CheckCompanion(companion, root, intent) != _companionSnapshot)
+        if (CheckCompanion(companion, root, intent, _originalArtifact.ProfileId) != _companionSnapshot)
             throw new InvalidDataException("Companion must bind the original Core input snapshot.");
         return CoreCSharpHlsRequestV2.WriteEnvelope(_originalArtifact with
         {
@@ -999,10 +1036,16 @@ public sealed class CoreHlsCompilationSnapshotV1
 
     // Check continuity with the initial selection. Core remains responsible for recomputing
     // the compiler-input digest, canonical Companion validation and symbol resolution.
-    private static string CheckCompanion(byte[] bytes, CoreHlsRootV1 root, CoreHlsIntentV1 intent)
+    private static string CheckCompanion(byte[] bytes, CoreHlsRootV1 root, CoreHlsIntentV1 intent,
+        string profile = CoreCSharpHlsRequestV2.Profile)
     {
         try
         {
+            if (profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile)
+            {
+                ValidatePackedTransition(bytes, root, intent);
+                return Convert.ToHexStringLower(SHA256.HashData(bytes));
+            }
             using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 16 });
             var set = document.RootElement;
             if (HasDuplicateProperties(set) ||
@@ -1030,6 +1073,98 @@ public sealed class CoreHlsCompilationSnapshotV1
             throw new InvalidDataException("Malformed Core Companion selection.", ex);
         }
     }
+
+    internal static bool IsPackedTransition(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty || bytes.Length > 1024 * 1024) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 12 });
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("schema", out var schema) &&
+                schema.ValueKind == JsonValueKind.String && schema.GetString() == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    internal static void ValidatePackedTransition(ReadOnlySpan<byte> bytes, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 12 });
+            var value = document.RootElement;
+            if (value.ValueKind != JsonValueKind.Object || HasDuplicateProperties(value) ||
+                value.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)
+                    .SequenceEqual(new[] { "clockPort", "enablePort", "moduleName", "outputPorts",
+                        "resetBits", "resetPort", "schema", "selection", "semanticId" }
+                        .Order(StringComparer.Ordinal), StringComparer.Ordinal) is false ||
+                Text(value, "schema") != CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema ||
+                Text(value, "moduleName") != intent.ModuleName ||
+                Text(value, "semanticId") != intent.SemanticId ||
+                !PackedName(Text(value, "clockPort")) || !PackedName(Text(value, "resetPort")) ||
+                !PackedName(Text(value, "enablePort")) ||
+                Text(value, "resetBits") is not { Length: > 0 and <= 64 } reset ||
+                reset.Any(c => c is not ('0' or '1')) ||
+                !value.TryGetProperty("selection", out var selection) ||
+                selection.ValueKind != JsonValueKind.Object ||
+                !value.TryGetProperty("outputPorts", out var outputPorts) ||
+                outputPorts.ValueKind != JsonValueKind.Object ||
+                selection.GetProperty("stateRefKind").GetString() != "Ref" ||
+                Text(selection, "methodDocumentationId") is not { Length: > 2 and <= 2048 } documentationId ||
+                Text(selection, "assemblyName") is not { Length: > 0 and <= 512 } ||
+                Text(selection, "sourcePath") is not { Length: > 0 and <= 4096 } sourcePath ||
+                Text(selection, "sourceSha256") is not { Length: 64 } sourceSha || !IsSha(sourceSha) ||
+                selection.GetProperty("packedWidth").GetInt32() is < 1 or > 4096 ||
+                selection.GetProperty("stateOrdinal").GetInt32() is < 0 ||
+                selection.GetProperty("fields") is not { ValueKind: JsonValueKind.Array } fields ||
+                fields.GetArrayLength() is < 1 or > 16 ||
+                outputPorts.EnumerateObject().Count() != fields.GetArrayLength() ||
+                root.ReturnType != "System.Void" || root.GenericArity != 0 ||
+                intent.ResultWidth != selection.GetProperty("packedWidth").GetInt32() ||
+                intent.Signedness != "unsigned" || intent.Overflow != "wrap" ||
+                intent.LatencyCycles != 1 || intent.InitiationInterval != 1)
+                throw new InvalidDataException("Packed transition profile or contract is malformed.");
+            int stateOrdinal = selection.GetProperty("stateOrdinal").GetInt32();
+            if ((uint)stateOrdinal >= (uint)root.ParameterTypes.Count ||
+                root.ParameterTypes.Count > 16)
+                throw new InvalidDataException("Packed state formal is outside the root signature.");
+            string[] parameters = root.ParameterTypes.ToArray();
+            parameters[stateOrdinal] += "@";
+            string expectedMethod = "M:" + root.MetadataType + "." + root.Member +
+                "(" + string.Join(",", parameters) + ")";
+            if (!StringComparer.Ordinal.Equals(documentationId, expectedMethod))
+                throw new InvalidDataException("Packed state selector differs from the request root.");
+            var names = new HashSet<string>(StringComparer.Ordinal)
+            {
+                Text(value, "clockPort"), Text(value, "resetPort"), Text(value, "enablePort")
+            };
+            foreach (var field in fields.EnumerateArray())
+            {
+                string name = Text(field, "fieldName");
+                if (!PackedName(name) || !names.Add(name) ||
+                    field.GetProperty("width").GetInt32() is < 1 or > 64 ||
+                    field.GetProperty("width").GetInt32() != reset.Length ||
+                    !outputPorts.TryGetProperty(name, out var output) ||
+                    output.ValueKind != JsonValueKind.String || !PackedName(output.GetString()) ||
+                    !names.Add(output.GetString()!))
+                    throw new InvalidDataException("Packed field, reset width or output mapping is invalid.");
+            }
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or
+            KeyNotFoundException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException("Malformed packed-transition contract.", ex);
+        }
+    }
+
+    private static bool PackedName(string? value) => value is { Length: > 0 and <= 128 } &&
+        (char.IsAsciiLetter(value[0]) || value[0] == '_') &&
+        value.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+
+    private static string Text(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()! : throw new InvalidDataException("Missing packed transition field " + property + ".");
 
     private static T Deserialize<T>(JsonElement element) =>
         JsonSerializer.Deserialize<T>(element, WireJson) ?? throw new InvalidDataException("Core request semantic identity is missing.");
@@ -1302,3 +1437,5 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 }
+
+

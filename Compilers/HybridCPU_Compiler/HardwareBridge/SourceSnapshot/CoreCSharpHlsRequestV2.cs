@@ -139,7 +139,14 @@ public static class CoreCSharpHlsRequestV2
             input.Defines.Distinct(StringComparer.Ordinal).Count() != input.Defines.Count)
             throw new InvalidDataException("Define list must be unique, ordinal-sorted and within Core's 32-symbol bound.");
         ValidateRoot(input.Root);
-        ValidateIntentTarget(input.Intent, input.Target);
+        if (input.Intent is null || input.Target is null || input.CanonicalCompanionJson.IsEmpty ||
+            input.CanonicalCompanionJson.Length > MaxCompanionBytes)
+            throw new InvalidDataException("A bounded request intent, target and Companion payload are required.");
+        string profile = input.CanonicalCompanionJson.IsEmpty ? Profile :
+            CoreHlsSdkProjectCaptureAdapterV1.IsPackedTransition(input.CanonicalCompanionJson.Span)
+                ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile : Profile;
+        ValidateReboundSemanticFields(input.Root, input.Intent, input.Target, input.Toolchain,
+            input.CanonicalCompanionJson, profile);
         if (input.Toolchain is null || string.IsNullOrWhiteSpace(input.Toolchain.SdkVersion) || input.Toolchain.SdkVersion.Length > 64 ||
             input.Toolchain.LanguageVersion != "15.0" || string.IsNullOrWhiteSpace(input.Toolchain.RoslynVersion) ||
             input.Toolchain.RoslynVersion.Length > 64 || input.Toolchain.BackendId != "circt")
@@ -269,10 +276,12 @@ public static class CoreCSharpHlsRequestV2
                 schema is SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
                 schema == SchemaWithIncomingGlobalProperties,
                 cancellationToken));
+        if (profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile)
+            CoreHlsSdkProjectCaptureAdapterV1.ValidatePackedSourcePin(companion, input);
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
         object snapshot = BuildSnapshot(input, sources, references, projectRows, schema);
-        var artifact = new CoreHlsRequestArtifactV2(schema, Profile, input.Configuration,
+        var artifact = new CoreHlsRequestArtifactV2(schema, profile, input.Configuration,
             snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
             "", "CandidateOnly", "NotAdmitted");
         return WriteEnvelope(artifact, hasCaptureIdentity ? input.CaptureSha256!.ToLowerInvariant() : null);
@@ -750,10 +759,17 @@ public static class CoreCSharpHlsRequestV2
     }
 
     internal static void ValidateReboundSemanticFields(CoreHlsRootV1? root, CoreHlsIntentV1? intent,
-        CoreHlsTargetV1? target, CoreHlsToolchainV1? toolchain, ReadOnlyMemory<byte> companion)
+        CoreHlsTargetV1? target, CoreHlsToolchainV1? toolchain, ReadOnlyMemory<byte> companion,
+        string profile = Profile)
     {
         ValidateRoot(root);
-        ValidateIntentTarget(intent, target);
+        bool packed = profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile;
+        if (packed) CoreHlsSdkProjectCaptureAdapterV1.ValidatePackedTransition(companion.Span, root!, intent!);
+        else if (profile != Profile) throw new InvalidDataException("Unsupported Core hardware profile.");
+        else ValidateIntentTarget(intent, target);
+        if (target is null || string.IsNullOrWhiteSpace(target.Name) || target.Name.Length > 128 ||
+            string.IsNullOrWhiteSpace(target.Family) || target.Family.Length > 128 || target.Backend != "circt")
+            throw new InvalidDataException("Target is outside the bounded Core contract.");
         if (toolchain is null || toolchain.BackendId != target!.Backend ||
             string.IsNullOrWhiteSpace(toolchain.SdkVersion) || toolchain.LanguageVersion != "15.0" ||
             string.IsNullOrWhiteSpace(toolchain.RoslynVersion) || toolchain.BackendId != "circt" ||
