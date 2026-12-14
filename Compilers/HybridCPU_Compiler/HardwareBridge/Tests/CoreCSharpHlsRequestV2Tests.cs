@@ -2,6 +2,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 internal static class CoreCSharpHlsRequestV2Tests
@@ -138,7 +139,125 @@ internal static class CoreCSharpHlsRequestV2Tests
         bool cancellationObserved = false;
         try { _ = CoreCSharpHlsRequestV2.Write(input, cancelled.Token); } catch (OperationCanceledException) { cancellationObserved = true; }
         if (!cancellationObserved) throw new InvalidOperationException("Pre-cancelled request was processed.");
+        RunSnapshotStoreChecks(input, source, reference, companion);
         Console.WriteLine("CORE C# HLS REQUEST V2 PASS positive + traversal/collision/size/cancel refusals");
+    }
+
+    private static void RunSnapshotStoreChecks(CoreHlsRequestInputV2 semanticContext,
+        byte[] source, byte[] reference, byte[] originalCompanion)
+    {
+        CoreHlsFileV1[] capturedSources = semanticContext.Sources.ToArray();
+        CoreHlsFileV1[] capturedReferences =
+            [new("refs/net11.0/core.dll", reference)];
+        string projectSha = new string('b', 64);
+        string[] defines = ["RELEASE"];
+        string snapshotDigest = ComputeCoreSnapshotDigest(semanticContext.PrimarySourcePath,
+            semanticContext.AssemblyName, capturedSources, capturedReferences, defines,
+            semanticContext.Toolchain, "Release", "net11.0", projectSha,
+            "ProjectEvaluated", "ExplicitIncludes");
+        JsonNode companionNode = JsonNode.Parse(originalCompanion) ??
+            throw new InvalidOperationException("Snapshot store companion fixture is invalid.");
+        companionNode["snapshotSha256"] = snapshotDigest;
+        byte[] companion = JsonSerializer.SerializeToUtf8Bytes(companionNode);
+        var capture = new
+        {
+            schemaVersion = CoreHlsSdkProjectCaptureAdapterV1.Schema,
+            status = CoreHlsSdkProjectCaptureAdapterV1.CapturedStatus,
+            coverage = "ProjectEvaluated",
+            targetFramework = "net11.0",
+            configuration = "Release",
+            sdkVersion = semanticContext.Toolchain.SdkVersion,
+            projectSha256 = projectSha,
+            snapshot = new
+            {
+                coverage = "ProjectEvaluated",
+                assemblyName = semanticContext.AssemblyName,
+                primarySourcePath = semanticContext.PrimarySourcePath,
+                sources = capturedSources.Select(file => new
+                {
+                    path = file.Path,
+                    sha256 = Convert.ToHexString(SHA256.HashData(file.Bytes.Span)).ToLowerInvariant(),
+                    base64 = Convert.ToBase64String(file.Bytes.Span)
+                }).ToArray(),
+                metadataReferences = capturedReferences.Select(file => new
+                {
+                    path = file.Path,
+                    sha256 = Convert.ToHexString(SHA256.HashData(file.Bytes.Span)).ToLowerInvariant(),
+                    base64 = Convert.ToBase64String(file.Bytes.Span)
+                }).ToArray(),
+                defines,
+                sourceRoot = "C:/fixture/project",
+                targetFramework = "net11.0",
+                projectSha256 = projectSha,
+                compileItemMode = "ExplicitIncludes"
+            }
+        };
+        byte[] captureBytes = JsonSerializer.SerializeToUtf8Bytes(capture);
+        string captureSha = Convert.ToHexString(SHA256.HashData(captureBytes)).ToLowerInvariant();
+        CoreHlsRequestInputV2 context = semanticContext with { CanonicalCompanionJson = companion };
+
+        using var store = new CoreHlsSnapshotStoreV1(capacity: 1);
+        CoreHlsCompilationRequestV1 imported = store.Import("capture-run-a", captureBytes, captureSha, context);
+        if (imported.Run.RunId != "capture-run-a" || imported.Run.CaptureSha256 != captureSha ||
+            imported.RequestSha256 != Convert.ToHexString(SHA256.HashData(imported.RequestBytes)).ToLowerInvariant() ||
+            imported.Artifact.UpstreamCaptureSha256 != captureSha)
+            throw new InvalidOperationException("Snapshot store import lost run, capture or request identity pins.");
+
+        ExpectStoreRefusal(() => store.Import("capture-run-a", captureBytes, captureSha, context),
+            "duplicate run identifier");
+        ExpectStoreRefusal(() => store.Import("capture-run-b", captureBytes, captureSha, context),
+            "capacity limit");
+        ExpectStoreRefusal(() => store.CreateRequest(imported.Run with { LeaseId = Guid.NewGuid() },
+            context.Root, context.Intent, context.Target, companion), "substituted lease");
+
+        CoreHlsCompilationRequestV1 rebound = store.CreateRequest(imported.Run, context.Root, context.Intent,
+            context.Target with { Name = "test-target-rebound" }, companion);
+        if (rebound.RequestSha256 == imported.RequestSha256 || rebound.Run != imported.Run ||
+            rebound.Artifact.UpstreamCaptureSha256 != imported.Run.CaptureSha256 ||
+            !rebound.RequestBytes.AsSpan().SequenceEqual(
+                store.CreateRequest(imported.Run, context.Root, context.Intent,
+                    context.Target with { Name = "test-target-rebound" }, companion).RequestBytes))
+            throw new InvalidOperationException("Snapshot reuse did not preserve run pins or deterministic rebound bytes.");
+
+        JsonNode alteredCompanion = JsonNode.Parse(companion) ?? throw new InvalidOperationException();
+        alteredCompanion["snapshotSha256"] = new string('0', 64);
+        ExpectStoreRefusal(() => store.CreateRequest(imported.Run, context.Root, context.Intent,
+            context.Target, JsonSerializer.SerializeToUtf8Bytes(alteredCompanion)),
+            "changed companion snapshot identity");
+
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            using var emptyStore = new CoreHlsSnapshotStoreV1(capacity: 1);
+            bool importCancelled = false;
+            try { _ = emptyStore.Import("capture-run-cancelled", captureBytes, captureSha, context, cancelled.Token); }
+            catch (OperationCanceledException) { importCancelled = true; }
+            if (!importCancelled) throw new InvalidOperationException("Pre-cancelled snapshot import was accepted.");
+            bool requestCancelled = false;
+            try { _ = store.CreateRequest(imported.Run, context.Root, context.Intent,
+                context.Target, companion, cancelled.Token); }
+            catch (OperationCanceledException) { requestCancelled = true; }
+            if (!requestCancelled) throw new InvalidOperationException("Pre-cancelled snapshot request was accepted.");
+        }
+
+        store.Release(imported.Run);
+        ExpectStoreRefusal(() => store.CreateRequest(imported.Run, context.Root, context.Intent,
+            context.Target, companion), "released run");
+        store.Dispose();
+        ExpectStoreRefusal(() => store.Import("capture-run-after-dispose", captureBytes, captureSha, context),
+            "disposed store");
+        Console.WriteLine("DiagnosticOnly CSharp capture snapshot store PASS; import/rebind=passed; " +
+            "refusals=duplicate/capacity/lease/companion/cancel/release/dispose; requestSha=distinct; captureSha=stable");
+    }
+
+    private static void ExpectStoreRefusal(Action action, string label)
+    {
+        try { action(); }
+        catch (Exception error) when (error is InvalidDataException or InvalidOperationException or ObjectDisposedException)
+        {
+            return;
+        }
+        throw new InvalidOperationException("Snapshot store accepted invalid operation: " + label);
     }
 
     private static string ComputeCoreSnapshotDigest(string sourcePath, string assemblyName,
