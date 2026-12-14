@@ -1,5 +1,9 @@
 # HardwareBridge status
 
+## R21 · current capture/fresh-run QA
+
+HEAD `098da8db8b17c5f593bfac3822ffea609e2f3a9a` capture, Companion, request-contract and Csc fixture builds/runs passed; exact scope and test commands are recorded in [R21](STATUS-recheck-2026-12-14-r21-capture-test-coverage.md). The passing request-contract runner does not invoke `AdaptAndWrite`, `AdaptAndPin` or reusable snapshot `CreateRequest`; coverage of those new APIs is absent. The target-input receipt binds run/node, child PID/exit and response/analyzer facts but does not carry a request SHA/ID or prove exact-input Csc consumption. No admission or qualification status is promoted.
+
 As of 2026-12-14, the current verified HardwareBridge integration state is tracked in the CircuitWeave Core unified plan and its dated status report. HardwareBridge local checks below are historical evidence and do not independently authorize production capture, ToolBridge execution, admission, or Studio import.
 
 Historical HB revision `52cf4e563c72b256184045b7ea3b0e0d96ba8cd5` adds retained Stage A and project-check evidence over tested revision `97c0d7ed1225e30dc548d81c92d10b8d5d11c33b`. The evidence binds the original test inputs. Local documentation edits are pending. See the [dated Core recheck](../../../../../../CircuitWeave-main/docs/current/STATUS-recheck-2026-12-14-r8.md).

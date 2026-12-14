@@ -220,3 +220,95 @@ public sealed class CoreHlsCompilationSnapshotV1
 public sealed record CoreHlsSnapshotBindingV1(
     byte[] RequestBytes, string RequestSha256, CoreHlsRequestArtifactV2 Artifact,
     CoreHlsCompilationSnapshotV1 Snapshot);
+
+/// <summary>Host-supplied run identity and the two independently computed pins. No capture attestation.</summary>
+public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, string SnapshotSha256, Guid LeaseId);
+
+/// <summary>Request bytes belong to the caller. Their digest is independent of the run identifier.</summary>
+public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
+    string RequestSha256, CoreHlsRequestArtifactV2 Artifact);
+
+/// <summary>
+/// Bounded process-local storage. Releasing a run drops the store's reference.
+/// A request already holding a snapshot can finish independently of release.
+/// </summary>
+public sealed class CoreHlsSnapshotStoreV1 : IDisposable
+{
+    private readonly object _gate = new();
+    private readonly int _capacity;
+    private readonly Dictionary<string, (CoreHlsCaptureRunV1 Run, CoreHlsCompilationSnapshotV1 Snapshot)> _runs =
+        new(StringComparer.Ordinal);
+    private bool _disposed;
+
+    public CoreHlsSnapshotStoreV1(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        _capacity = capacity;
+    }
+
+    public CoreHlsCompilationRequestV1 Import(string runId, ReadOnlyMemory<byte> captureBytes,
+        string expectedCaptureSha256, CoreHlsRequestInputV2 context, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl))
+            throw new ArgumentException("Expected a bounded capture run identifier.", nameof(runId));
+        lock (_gate) EnsureAvailable(runId);
+        var binding = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndPin(captureBytes, expectedCaptureSha256,
+            context, cancellationToken);
+        var snapshot = binding.Snapshot;
+        // A stale release must not evict a later import of identical content under the same run ID.
+        var run = new CoreHlsCaptureRunV1(runId, snapshot.CaptureSha256, snapshot.SnapshotSha256, Guid.NewGuid());
+        lock (_gate)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureAvailable(runId);
+            _runs.Add(runId, (run, snapshot));
+        }
+        return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
+    }
+
+    public CoreHlsCompilationRequestV1 CreateRequest(CoreHlsCaptureRunV1 run, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent, CoreHlsTargetV1 target, ReadOnlyMemory<byte> canonicalCompanionJson,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CoreHlsCompilationSnapshotV1 snapshot;
+        lock (_gate) snapshot = Resolve(run);
+        var request = snapshot.CreateRequest(root, intent, target, canonicalCompanionJson);
+        cancellationToken.ThrowIfCancellationRequested();
+        return new(run, request.RequestBytes, request.Sha256, request.Artifact);
+    }
+
+    public void Release(CoreHlsCaptureRunV1 run)
+    {
+        lock (_gate)
+        {
+            Resolve(run);
+            _runs.Remove(run.RunId);
+        }
+    }
+
+    private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(run);
+        if (run.RunId is null || !_runs.TryGetValue(run.RunId, out var entry) || entry.Run != run)
+            throw new InvalidDataException("Capture run is missing or its lease or snapshot pins differ.");
+        return entry.Snapshot;
+    }
+
+    private void EnsureAvailable(string runId)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_runs.Count >= _capacity || _runs.ContainsKey(runId))
+            throw new InvalidOperationException("Snapshot store full or capture run already bound.");
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            _disposed = true;
+            _runs.Clear();
+        }
+    }
+}

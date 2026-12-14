@@ -103,27 +103,18 @@ public sealed record CompilerProductionLoweringResult(
                 "A production package cannot weaken the runtime authority dependency map.");
         }
 
-        if (!package.SeparationProof.CarrierSeparatedFromSideband ||
-            !package.SeparationProof.DescriptorSeparatedFromAuthority ||
-            !package.SeparationProof.TypedSlotFactsSeparatedFromLegality ||
-            !package.SeparationProof.EvidenceSeparatedFromProductionLowering ||
-            !package.SeparationProof.BridgeSeparatedFromExecution)
-        {
+        if (gateResult.MissingGates is not { Count: 0 } ||
+            !CompilerProductionLoweringGateEvaluator.HasRequiredArtifacts(gateResult.ContourKind, package) ||
+            noFallbackProof.PolicyKind != FallbackPolicyKind.Forbidden ||
+            string.IsNullOrWhiteSpace(noFallbackProof.ProofId) || string.IsNullOrWhiteSpace(noFallbackProof.Reason) ||
+            telemetryEvidence.Count == 0 || System.Linq.Enumerable.Any(telemetryEvidence, string.IsNullOrWhiteSpace))
             throw new InvalidOperationException(
-                "A production package must preserve separated artifact envelopes.");
-        }
+                "The emitted package, telemetry or no-fallback proof does not match the production gates.");
 
-        RuntimeBridgeEnvelope? runtimeBridge = package.RuntimeBridgeInput;
-        if (runtimeBridge is null ||
-            !runtimeBridge.RuntimeLegalityAStillRequired ||
-            !runtimeBridge.RuntimeLegalityBStillRequired ||
-            !runtimeBridge.RuntimeCommitStillRequired ||
-            !runtimeBridge.RuntimeRetireStillRequired ||
-            !runtimeBridge.RuntimePublicationStillRequired)
-        {
-            throw new InvalidOperationException(
-                "A production package must retain the complete runtime lifecycle dependency map.");
-        }
+        // Check the actual envelopes after emission. Preflight describes the provider's proposed artifacts.
+        var ingress = Bridge.CompilerRuntimeBridge.Instance.AcceptEmissionPackage(package);
+        if (ingress.Status != Bridge.BridgeIngressStatus.BridgeIngressAccepted)
+            throw new InvalidOperationException($"Production package rejected by bridge ({ingress.Status}): {ingress.Reason}");
 
         return new(
             CompilerProductionLoweringResultKind.RuntimeAuthorityPending,

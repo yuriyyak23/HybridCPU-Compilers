@@ -227,13 +227,7 @@ public static class CompilerProductionLoweringGateEvaluator
         bool exactContour =
             request.ContourKind == request.ClassifiedContourKind &&
             context.ProductionProfile.EnabledContours.Contains(request.ContourKind) &&
-            request.ContourKind is not
-                (ExecutionContourKind.None or
-                 ExecutionContourKind.UnknownRejected or
-                 ExecutionContourKind.FutureGated or
-                 ExecutionContourKind.VmxProjectionOnly or
-                 ExecutionContourKind.SecureComputePolicyAdmissionOnly or
-                 ExecutionContourKind.NoEmission);
+            IsProductionContour(request.ContourKind);
         Check(CompilerProductionLoweringGateIds.Contour(request.ContourKind), exactContour);
 
         Check(
@@ -242,7 +236,7 @@ public static class CompilerProductionLoweringGateEvaluator
 
         Check(
             CompilerProductionLoweringGateIds.Intent,
-            request.IntentClassifierComplete && request.IntentKind != SemanticIntentKind.NonExecutable);
+            request.IntentClassifierComplete && IsProductionIntent(request.IntentKind));
 
         Check(
             CompilerProductionLoweringGateIds.Artifact,
@@ -287,6 +281,36 @@ public static class CompilerProductionLoweringGateEvaluator
             missing,
             RuntimeAuthorityPending,
             reason);
+    }
+
+    private static bool IsProductionIntent(SemanticIntentKind intent) =>
+        Enum.IsDefined(intent) && intent is not (SemanticIntentKind.Unknown or SemanticIntentKind.NonExecutable);
+
+    private static bool IsProductionContour(ExecutionContourKind contour) =>
+        Enum.IsDefined(contour) && contour is not
+            (ExecutionContourKind.None or ExecutionContourKind.UnknownRejected or
+             ExecutionContourKind.FutureGated or ExecutionContourKind.VmxProjectionOnly or
+             ExecutionContourKind.SecureComputePolicyAdmissionOnly or ExecutionContourKind.NoEmission);
+
+    internal static bool HasRequiredArtifacts(ExecutionContourKind contour, CompilerEmissionPackage package)
+    {
+        if (!IsProductionContour(contour) || package.Identity is null || package.Identity.ContourKind != contour ||
+            package.Identity.PackageId == Guid.Empty || !IsProductionIntent(package.Identity.IntentKind))
+            return false;
+        var present = new HashSet<CompilerProductionArtifactEnvelopeKind>();
+        if (package.Carrier is { EmissionClass: CompilerEmissionClass.CarrierCandidate, Image.Bundles.Count: > 0 })
+            present.Add(CompilerProductionArtifactEnvelopeKind.Carrier);
+        if (package.Sideband is { IsEmptyCompatibilitySideband: false, BundleAnnotations.Count: > 0 })
+            present.Add(CompilerProductionArtifactEnvelopeKind.Sideband);
+        if (package.Descriptor is { Status: DescriptorAbiStatus.ValidTransportDescriptor, Descriptors.Count: > 0 })
+            present.Add(CompilerProductionArtifactEnvelopeKind.Descriptor);
+        if (package.TypedSlotFacts is { TypedSlotFactBundleCount: > 0, Facts.Count: > 0 })
+            present.Add(CompilerProductionArtifactEnvelopeKind.TypedSlotFacts);
+        if (package.Evidence is { EvidenceArtifacts.Count: > 0 })
+            present.Add(CompilerProductionArtifactEnvelopeKind.Evidence);
+        if (package.RuntimeBridgeInput is { BridgeIngressPrepared: true })
+            present.Add(CompilerProductionArtifactEnvelopeKind.RuntimeBridge);
+        return RequiredArtifacts(contour).IsSubsetOf(present);
     }
 
     private static IReadOnlySet<CompilerProductionArtifactEnvelopeKind> RequiredArtifacts(
