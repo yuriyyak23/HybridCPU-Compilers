@@ -1,1 +1,0 @@
-public static class SdkRootFixture { public static int Value => 1; }

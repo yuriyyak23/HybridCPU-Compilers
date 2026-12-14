@@ -1,1 +1,0 @@
-internal static class Child { public static int Value => 1; }
