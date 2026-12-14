@@ -1,0 +1,35 @@
+{
+  "sdk": "11.0.101",
+  "trackedLocks": [
+    {
+      "sha256": "6edeef6c7516add2e1c25bcea4c1809b4eddd1721b0a8118349209297c7cd227",
+      "bytes": 1169,
+      "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/packages.lock.json"
+    },
+    {
+      "sha256": "c0ab31dd6c6fe7fd63bd58506cf8a2b6c73d494c3407774b6f9de3948acbb26c",
+      "bytes": 1036,
+      "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/packages.lock.json"
+    }
+  ],
+  "head": "ee4e5130e9de59934a3303159399e5130a553add",
+  "status": [
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Directory.Build.props",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Directory.Build.targets",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistAttemptChain/AssistAttemptChain.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistQuota/AssistQuota.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/CsrStorageEvent/CsrStorageEvent.Runner.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/LaneMaterialization/LaneMaterialization.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtAssistReachability/SmtAssistReachability.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtDuplicateRetry/SmtDuplicateRetry.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtLegalityGuardPlane/SmtLegalityGuardPlane.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtRankTailHwir/SmtRankTailHwir.csproj",
+    " M Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VmxValidationCurrent/VmxValidationCurrent.csproj",
+    " M \"HybridCPU Compilers.slnx\"",
+    "?? Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/hb-ee4e-stage-a-cscfileio-r2/hb-root-locks-before.json",
+    "?? Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/hb-ee4e-stage-a-cscfileio/hb-root-locks-before.json"
+  ],
+  "statusRows": 14,
+  "repo": "hardwarebridge",
+  "trackedLockCount": 2
+}

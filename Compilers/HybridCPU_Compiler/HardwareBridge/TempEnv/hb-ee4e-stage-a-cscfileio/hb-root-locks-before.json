@@ -1,0 +1,12 @@
+[
+  {
+    "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/Tests/packages.lock.json",
+    "length": 1169,
+    "sha256": "6edeef6c7516add2e1c25bcea4c1809b4eddd1721b0a8118349209297c7cd227"
+  },
+  {
+    "path": "Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/EvaluatedProjectGraph/TaskTimeObserver/NodeBuildEvidenceV2/packages.lock.json",
+    "length": 1036,
+    "sha256": "c0ab31dd6c6fe7fd63bd58506cf8a2b6c73d494c3407774b6f9de3948acbb26c"
+  }
+]

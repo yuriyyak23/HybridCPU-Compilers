@@ -348,4 +348,5 @@
   <Folder Name="/Tests/">
     <Project Path="Tests/HybridCPU.Compiler.Tests.csproj" />
   </Folder>
+  <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Frontend.Roslyn/CircuitWeave.Frontend.Roslyn.csproj" />
 </Solution>

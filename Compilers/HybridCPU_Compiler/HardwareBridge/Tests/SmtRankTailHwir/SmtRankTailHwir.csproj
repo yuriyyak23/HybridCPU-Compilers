@@ -10,10 +10,10 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\HWIR\HardwareBridge.Hwir.csproj" />
-    <ProjectReference Include="..\..\..\..\..\..\CircuitWeave-main\src\CircuitWeave.Backend.Circt\CircuitWeave.Backend.Circt.csproj" />
-    <ProjectReference Include="..\..\..\..\..\..\CircuitWeave-main\src\CircuitWeave.Visualization.Publishing\CircuitWeave.Visualization.Publishing.csproj" />
-    <ProjectReference Include="C:\Users\Yuriy\Desktop\CircuitWeave-main\artifacts\processor-20261114\csr-clear-retire-studio-consumer-v3\consumer\src\CircuitWeave.Studio.Integration\CircuitWeave.Studio.Integration.csproj" />
-    <ProjectReference Include="C:\Users\Yuriy\Desktop\CircuitWeave-main\artifacts\processor-20261114\csr-clear-retire-studio-consumer-v3\consumer\src\CircuitWeave.Studio.GraphNavigation\CircuitWeave.Studio.GraphNavigation.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.Backend.Circt\CircuitWeave.Backend.Circt.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.Visualization.Publishing\CircuitWeave.Visualization.Publishing.csproj" />
+    <ProjectReference Include="$(CircuitWeaveStudioRepoRoot)\src\CircuitWeave.Studio.Integration\CircuitWeave.Studio.Integration.csproj" />
+    <ProjectReference Include="$(CircuitWeaveStudioRepoRoot)\src\CircuitWeave.Studio.GraphNavigation\CircuitWeave.Studio.GraphNavigation.csproj" />
   </ItemGroup>
   <ItemGroup><None Update="SmtRankTailHwir.tb.sv" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
 </Project>

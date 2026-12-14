@@ -5,7 +5,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\HWIR\HardwareBridge.Hwir.csproj" />
-    <ProjectReference Include="$(CircuitWeaveRepoRoot)\src\CircuitWeave.Contracts\CircuitWeave.Contracts.csproj" />
-    <ProjectReference Include="$(CircuitWeaveRepoRoot)\src\CircuitWeave.HWIR\CircuitWeave.HWIR.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.Contracts\CircuitWeave.Contracts.csproj" />
+    <ProjectReference Include="$(CircuitWeaveHwirRepoRoot)\src\CircuitWeave.HWIR\CircuitWeave.HWIR.csproj" />
   </ItemGroup>
 </Project>
