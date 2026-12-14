@@ -8,7 +8,15 @@ public sealed record CoreHlsStateResultV1(string RootId, string StateParameter, 
 public sealed record CoreHlsTransitionV1(string ModuleName, string SemanticId, string ClockPort,
     string ResetPort, string ResetBits, string EnablePort, IReadOnlyList<CoreHlsStateResultV1> Results);
 public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
-    string RequestSha256, string ScalarRequestSha256);
+    string RequestSha256, string ScalarRequestSha256)
+{
+    public string? CaptureBindingSha256 => Run.Evidence is null ? null :
+        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            domain = "hardwarebridge/csc-transition-binding/v1", Run.RunId, Run.CaptureSha256,
+            Run.SnapshotSha256, Run.Evidence, ScalarRequestSha256, RequestSha256
+        })));
+}
 
 /// <summary>
 /// Maps only Core's bounded SDK project-capture v1-v11 envelope into the existing Core HLS

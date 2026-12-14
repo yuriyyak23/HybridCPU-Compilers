@@ -10,7 +10,8 @@ public sealed partial class CoreHlsSnapshotStoreV1
         ArgumentNullException.ThrowIfNull(evidence);
         if (string.IsNullOrWhiteSpace(evidence.RunId) || !IsSha(evidence.CscLogSha256) ||
             !IsSha(evidence.CompilerSha256) || !IsSha(evidence.ResponseSha256) ||
-            !IsSha(evidence.TargetInputReceiptSha256))
+            !IsSha(evidence.TargetInputReceiptSha256) || !evidence.ResponseBytesRechecked ||
+            string.IsNullOrWhiteSpace(evidence.BuildRunId) || string.IsNullOrWhiteSpace(evidence.NodeKey))
             throw new InvalidDataException("Pinned Csc run evidence is incomplete.");
         return ImportCore(evidence.RunId, captureBytes, expectedCaptureSha256, context, evidence, cancellationToken);
     }

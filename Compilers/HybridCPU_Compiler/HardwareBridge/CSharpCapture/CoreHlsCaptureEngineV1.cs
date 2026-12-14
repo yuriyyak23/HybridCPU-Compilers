@@ -35,13 +35,36 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             captureSha256, semanticContext, responseSnapshot.ToArray(), cancellationToken);
     }
 
-    /// <summary>Validates actual Csc host records and input receipt before binding an evaluated graph.</summary>
+    /// <summary>Bind the scalar and transition requests to one observed run and one snapshot lease.</summary>
+    public CoreHlsTransitionRequestV1 CaptureAndBindTransition(ReadOnlyMemory<byte> cscHostLog,
+        string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
+        ReadOnlyMemory<byte> responseSnapshot, ReadOnlyMemory<byte> evaluatedProjectCapture,
+        string captureSha256, CoreHlsRequestInputV2 semanticContext, CoreHlsTransitionV1 transition,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(transition);
+        var scalar = CaptureAndBindWithResponse(cscHostLog, expectedCscHostLogSha256, targetInputReceipt,
+            responseSnapshot, evaluatedProjectCapture, captureSha256, semanticContext, cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var result = scalar.WithTransition(transition);
+            cancellationToken.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch
+        {
+            _snapshots.Release(scalar.Run);
+            throw;
+        }
+    }
+
+    /// <summary>Legacy metadata-only overload. A same-run response byte snapshot is required for binding.</summary>
     public CoreHlsCompilationRequestV1 CaptureAndBind(ReadOnlyMemory<byte> cscHostLog,
         string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
         ReadOnlyMemory<byte> evaluatedProjectCapture, string captureSha256,
         CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default) =>
-        Bind(cscHostLog, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
-            captureSha256, semanticContext, null, cancellationToken);
+        throw new InvalidDataException("Same-run binding requires the retained Csc response bytes; use CaptureAndBindWithResponse.");
 
     private CoreHlsCompilationRequestV1 Bind(ReadOnlyMemory<byte> cscHostLog,
         string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
@@ -125,8 +148,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
 
         JsonElement receipt = ReadJson(receiptBytes, "target-input receipt");
         string receiptSchema = Text(receipt, "schema");
-        if (receiptSchema is not ("circuitweave.csharp-hls-csc-target-input-capture/v1" or
-            "circuitweave.csharp-hls-csc-target-input-capture/v2") ||
+        if (receiptSchema != "circuitweave.csharp-hls-csc-target-input-capture/v2" ||
             Text(receipt, "qualification") != "DiagnosticOnly" || Text(receipt, "admission") != "NotAdmitted" ||
             Text(receipt, "captureBoundary") != "same-build-invocation" ||
             Text(receipt, "runId") != buildId || Text(receipt, "nodeKey") != nodeKey ||
@@ -162,11 +184,12 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (!targetNames.Contains("ResolveTargetingPackAssets") || !targetNames.Contains("ResolveLockFileAnalyzers") ||
             !hasTargetInput)
             throw new InvalidDataException("Target-input receipt omits successful SDK or analyzer input inventories.");
-        foreach (JsonElement analyzer in invocation.GetProperty("analyzerRoots").EnumerateArray())
-            ValidateArtifact(analyzer);
-        if (Integer(invocation, "analyzerRootCount") != invocation.GetProperty("analyzerRoots").GetArrayLength() ||
-            invocation.GetProperty("analyzerRoots").GetArrayLength() == 0)
+        JsonElement analyzerRoots = invocation.GetProperty("analyzerRoots");
+        foreach (JsonElement analyzer in analyzerRoots.EnumerateArray()) ValidateArtifact(analyzer);
+        if (Integer(invocation, "analyzerRootCount") != analyzerRoots.GetArrayLength() ||
+            analyzerRoots.GetArrayLength() == 0)
             throw new InvalidDataException("Target-input receipt analyzer root inventory is incomplete.");
+        ValidateSameRunAnalyzerInventory(receipt, analyzerRoots);
 
         string logSha = Convert.ToHexStringLower(SHA256.HashData(logBytes.Span));
         return new(runId, logSha, compilerSha, responseSha, receiptSha,
@@ -174,6 +197,38 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
             responseSnapshot is not null);
     }
+
+    private static void ValidateSameRunAnalyzerInventory(JsonElement receipt, JsonElement analyzerRoots)
+    {
+        JsonElement targets = receipt.GetProperty("targets");
+        JsonElement finalTarget = targets.EnumerateArray().SingleOrDefault(target =>
+            Text(target, "name") == "BeforeCoreCompile");
+        if (finalTarget.ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("Target-input receipt omits the same-run BeforeCoreCompile inventory.");
+        var targetAnalyzers = new Dictionary<string, (long Length, string Sha)>(PathComparer);
+        foreach (JsonElement item in finalTarget.GetProperty("items").EnumerateArray())
+        {
+            if (Text(item, "itemKind") != "Analyzer") continue;
+            ValidateArtifact(item);
+            string path = Path.GetFullPath(Text(item, "fullPath"));
+            if (!targetAnalyzers.TryAdd(path, (Integer(item, "byteLength"), Sha(Text(item, "sha256"), "analyzer item SHA-256"))))
+                throw new InvalidDataException("Same-run final analyzer inventory contains duplicate paths.");
+        }
+        var responseAnalyzers = new HashSet<string>(PathComparer);
+        foreach (JsonElement root in analyzerRoots.EnumerateArray())
+        {
+            string path = Path.GetFullPath(Text(root, "fullPath"));
+            if (!responseAnalyzers.Add(path) || !targetAnalyzers.TryGetValue(path, out var item) ||
+                item.Length != Integer(root, "byteLength") ||
+                !StringComparer.Ordinal.Equals(item.Sha, Sha(Text(root, "sha256"), "response analyzer SHA-256")))
+                throw new InvalidDataException("Csc response analyzer roots differ from the same-run final compiler inputs.");
+        }
+        if (responseAnalyzers.Count != targetAnalyzers.Count)
+            throw new InvalidDataException("Same-run final analyzer inventory contains roots absent from the pinned Csc response.");
+    }
+
+    private static StringComparer PathComparer => OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     private static JsonElement[] ReadJsonLines(ReadOnlyMemory<byte> bytes, int expectedCount, string label)
     {
