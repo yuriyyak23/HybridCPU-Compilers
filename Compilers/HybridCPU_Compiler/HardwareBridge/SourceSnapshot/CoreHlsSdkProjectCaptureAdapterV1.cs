@@ -10,6 +10,9 @@ public sealed record CoreHlsTransitionV1(string ModuleName, string SemanticId, s
 public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
     string RequestSha256, string ScalarRequestSha256)
 {
+    public CoreHlsCaptureBindingReceiptV1 CreateCaptureBindingReceipt() =>
+        CoreHlsCaptureBindingReceiptV1.Create(this);
+
     public string? CaptureBindingSha256 => Run.Evidence is null ? null :
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -1106,6 +1109,9 @@ public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, str
 public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
     string RequestSha256, CoreHlsRequestArtifactV2 Artifact)
 {
+    public CoreHlsCaptureBindingReceiptV1 CreateCaptureBindingReceipt() =>
+        CoreHlsCaptureBindingReceiptV1.Create(this);
+
     /// <summary>Stable binding to the observed Csc run. Lease IDs never participate in content hashes.</summary>
     public string? CaptureBindingSha256 => Run.Evidence is null ? null :
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
@@ -1113,6 +1119,60 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             domain = "hardwarebridge/csc-request-binding/v1", Run.RunId, Run.CaptureSha256,
             Run.SnapshotSha256, Run.Evidence, RequestSha256
         })));
+}
+
+/// <summary>Portable, content-addressed proof that request bytes bind to one observed capture run.</summary>
+public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId, string CaptureSha256,
+    string SnapshotSha256, string RequestSha256, string? ScalarRequestSha256, string CscLogSha256,
+    string CompilerSha256, string ResponseSha256, string TargetInputReceiptSha256, string ProjectSha256,
+    string Configuration, string TargetFramework, string SdkVersion, string BuildRunId, string NodeKey,
+    string ReceiptSha256)
+{
+    public const string CurrentSchema = "hardwarebridge/csc-request-binding-receipt/v1";
+
+    internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCompilationRequestV1 request) =>
+        Create(request.Run, request.RequestBytes, request.RequestSha256, null);
+
+    internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsTransitionRequestV1 request) =>
+        Create(request.Run, request.RequestBytes, request.RequestSha256, request.ScalarRequestSha256);
+
+    public bool Verify(CoreHlsCompilationRequestV1 request) =>
+        request is not null && Equals(Create(request));
+
+    public bool Verify(CoreHlsTransitionRequestV1 request) =>
+        request is not null && Equals(Create(request));
+
+    private static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCaptureRunV1 run,
+        byte[] requestBytes, string requestSha256, string? scalarRequestSha256)
+    {
+        ArgumentNullException.ThrowIfNull(run);
+        ArgumentNullException.ThrowIfNull(requestBytes);
+        var evidence = run.Evidence ?? throw new InvalidDataException("A verified Csc run is required.");
+        if (!evidence.ResponseBytesRechecked || !IsDigest(requestSha256) ||
+            Convert.ToHexStringLower(SHA256.HashData(requestBytes)) != requestSha256 ||
+            !IsDigest(run.CaptureSha256) || !IsDigest(run.SnapshotSha256) ||
+            (scalarRequestSha256 is not null && !IsDigest(scalarRequestSha256)))
+            throw new InvalidDataException("The request bytes or capture evidence are not bound.");
+        var content = new ReceiptContent(CurrentSchema, run.RunId, run.CaptureSha256, run.SnapshotSha256,
+            requestSha256, scalarRequestSha256, evidence.CscLogSha256, evidence.CompilerSha256,
+            evidence.ResponseSha256, evidence.TargetInputReceiptSha256, evidence.ProjectSha256,
+            evidence.Configuration, evidence.TargetFramework, evidence.SdkVersion, evidence.BuildRunId,
+            evidence.NodeKey);
+        string digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(content)));
+        return new(content.Schema, content.RunId, content.CaptureSha256, content.SnapshotSha256,
+            content.RequestSha256, content.ScalarRequestSha256, content.CscLogSha256, content.CompilerSha256,
+            content.ResponseSha256, content.TargetInputReceiptSha256, content.ProjectSha256,
+            content.Configuration, content.TargetFramework, content.SdkVersion, content.BuildRunId,
+            content.NodeKey, digest);
+    }
+
+    private static bool IsDigest(string? value) =>
+        value is { Length: 64 } && value.All(Uri.IsHexDigit);
+
+    private sealed record ReceiptContent(string Schema, string RunId, string CaptureSha256,
+        string SnapshotSha256, string RequestSha256, string? ScalarRequestSha256, string CscLogSha256,
+        string CompilerSha256, string ResponseSha256, string TargetInputReceiptSha256, string ProjectSha256,
+        string Configuration, string TargetFramework, string SdkVersion, string BuildRunId, string NodeKey);
 }
 
 /// <summary>
