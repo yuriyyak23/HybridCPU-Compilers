@@ -1,0 +1,1 @@
+dotnet run --project Tests\ProcessIsolationReceiptV1\HardwareBridge.ProcessIsolationReceiptV1.ContractTests.csproj --configuration Release --artifacts-path "C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\stage-a-current-r2\process-isolation"

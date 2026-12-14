@@ -1,0 +1,1 @@
+dotnet run --project Tests\CscFileIoObservationV2\HardwareBridge.CscFileIoObservationV2.ContractTests.csproj --configuration Release --artifacts-path "C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\stage-a-current-r2\csc-fileio"
