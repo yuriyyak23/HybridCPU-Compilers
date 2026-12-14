@@ -14,6 +14,8 @@ public static class CscCaptureHost
         ArgumentNullException.ThrowIfNull(arguments);
         if (cancellationToken.IsCancellationRequested) return 130;
         string[] commandArguments = arguments.ToArray();
+        string? configuredRun = Environment.GetEnvironmentVariable("CW_CSC_PROBE_RUN_ID");
+        // One MSBuild run can launch several compiler processes. Keep their identities separate.
         string runId = HybridCPU.Compiler.HardwareBridge.CSharpCapture.CoreHlsCaptureEngineV1.CreateRunId();
         FileStream? pinnedExecutable = null;
         FileStream? pinnedResponse = null;
@@ -40,7 +42,12 @@ public static class CscCaptureHost
 
         try
         {
+            if (configuredRun is { Length: > 128 } || configuredRun?.Any(char.IsControl) == true)
+                throw new InvalidDataException("Invalid capture run identity.");
             var cwd = Environment.CurrentDirectory;
+            string? targetInputManifest = Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST");
+            string? probeSha = string.IsNullOrWhiteSpace(targetInputManifest) ? null :
+                HashFileSha256(Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."));
             var targetPathRaw = RequiredEnvironment("CW_CSC_PROBE_TARGET_PATH");
             var expectedPathRaw = RequiredEnvironment("CW_CSC_PROBE_EXPECTED_PATH");
             var expectedSha = NormalizeSha256(RequiredEnvironment("CW_CSC_PROBE_EXPECTED_SHA256"));
@@ -105,6 +112,9 @@ public static class CscCaptureHost
                 ["runId"] = runId,
                 ["timestampUtc"] = timestamp,
                 ["probePid"] = ownPid,
+                ["probeSha256"] = probeSha,
+                ["buildRunId"] = configuredRun,
+                ["nodeKey"] = Environment.GetEnvironmentVariable("CW_CSC_PROBE_NODE_KEY"),
                 ["workingDirectory"] = cwd,
                 ["targetExecutablePath"] = targetPath,
                 ["expectedExecutablePath"] = expectedPath,
@@ -185,17 +195,17 @@ public static class CscCaptureHost
                 return PinMismatchExitCode;
             }
 
-            string? targetInputManifest = Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST");
             if (!string.IsNullOrWhiteSpace(targetInputManifest))
             {
                 string captureDirectory = RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY");
-                string runId = RequiredEnvironment("CW_CSC_PROBE_RUN_ID");
+                if (string.IsNullOrWhiteSpace(configuredRun))
+                    throw new InvalidDataException("Target-input capture requires the build run ID.");
                 string nodeKey = RequiredEnvironment("CW_CSC_PROBE_NODE_KEY");
                 if (responsePath is null || responseSha256 is null)
                     throw new InvalidDataException("Same-run target-input capture requires the pinned Csc response snapshot.");
                 targetInputCapture = TargetInputCapture.Prepare(targetInputManifest, captureDirectory,
-                    runId, nodeKey, Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."),
-                    HashFileSha256(Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable.")),
+                    configuredRun, nodeKey, Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."),
+                    probeSha!,
                     responseCopyPath!, responseSha256,
                     cwd, ownPid);
                 targetInputCaptureStatus = "Prepared";
@@ -311,7 +321,7 @@ public static class CscCaptureHost
             {
                 ["schema"] = "hybridcpu.csc-launch-probe/v1",
                 ["record"] = "result",
-                    ["runId"] = runId,
+                ["runId"] = runId,
                 ["timestampUtc"] = DateTimeOffset.UtcNow,
                 ["status"] = "Exited",
                 ["childStarted"] = true,

@@ -21,17 +21,46 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>
     public static int RunCscCapture(IReadOnlyList<string> arguments,
         CancellationToken cancellationToken = default) =>
-        CscCaptureHost.Run(arguments, cancellationToken);
+        global::HardwareBridge.CscLaunchProbe.CscCaptureHost.Run(arguments, cancellationToken);
+
+    /// <summary>Recheck retained response bytes as well as the externally pinned launch and target receipt.</summary>
+    public CoreHlsCompilationRequestV1 CaptureAndBindWithResponse(ReadOnlyMemory<byte> cscHostLog,
+        string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
+        ReadOnlyMemory<byte> responseSnapshot, ReadOnlyMemory<byte> evaluatedProjectCapture,
+        string captureSha256, CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default)
+    {
+        if (responseSnapshot.Length is < 1 or > 2 * 1024 * 1024)
+            throw new InvalidDataException("A bounded response snapshot is required.");
+        return Bind(cscHostLog, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
+            captureSha256, semanticContext, responseSnapshot.ToArray(), cancellationToken);
+    }
 
     /// <summary>Validates actual Csc host records and input receipt before binding an evaluated graph.</summary>
     public CoreHlsCompilationRequestV1 CaptureAndBind(ReadOnlyMemory<byte> cscHostLog,
         string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
         ReadOnlyMemory<byte> evaluatedProjectCapture, string captureSha256,
-        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default)
+        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default) =>
+        Bind(cscHostLog, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
+            captureSha256, semanticContext, null, cancellationToken);
+
+    private CoreHlsCompilationRequestV1 Bind(ReadOnlyMemory<byte> cscHostLog,
+        string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
+        ReadOnlyMemory<byte> evaluatedProjectCapture, string captureSha256, CoreHlsRequestInputV2 semanticContext,
+        byte[]? responseSnapshot, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(semanticContext);
-        CoreHlsCaptureRunEvidenceV1 evidence = ReadCscEvidence(cscHostLog,
-            expectedCscHostLogSha256, targetInputReceipt, semanticContext.Toolchain.SdkVersion);
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(semanticContext.Toolchain);
+        CoreHlsCaptureRunEvidenceV1 evidence;
+        try
+        {
+            evidence = ReadCscEvidence(cscHostLog, expectedCscHostLogSha256, targetInputReceipt,
+                semanticContext.Toolchain.SdkVersion, responseSnapshot);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new InvalidDataException("Malformed Csc capture evidence.", ex);
+        }
         return _snapshots.ImportBound(evidence, evaluatedProjectCapture, captureSha256,
             semanticContext, cancellationToken);
     }
@@ -46,13 +75,16 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     public void Dispose() => _snapshots.Dispose();
 
     private static CoreHlsCaptureRunEvidenceV1 ReadCscEvidence(ReadOnlyMemory<byte> logBytes,
-        string expectedLogSha256, ReadOnlyMemory<byte> receiptBytes, string expectedSdk)
+        string expectedLogSha256, ReadOnlyMemory<byte> receiptBytes, string expectedSdk, byte[]? responseSnapshot)
     {
         const int maxLogBytes = 4 * 1024 * 1024;
         const int maxReceiptBytes = 2 * 1024 * 1024;
         if (logBytes.IsEmpty || logBytes.Length > maxLogBytes || receiptBytes.IsEmpty ||
-            receiptBytes.Length > maxReceiptBytes || !IsSha(expectedLogSha256) ||
-            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(logBytes.Span), Convert.FromHexString(expectedLogSha256)))
+            receiptBytes.Length > maxReceiptBytes || !IsSha(expectedLogSha256))
+            throw new InvalidDataException("Invalid capture evidence size or log pin.");
+        logBytes = logBytes.ToArray();
+        receiptBytes = receiptBytes.ToArray();
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(logBytes.Span), Convert.FromHexString(expectedLogSha256)))
             throw new InvalidDataException("Csc host log or target-input receipt exceeds its bound or differs from its external SHA-256 pin.");
 
         JsonElement[] rows = ReadJsonLines(logBytes, 3, "Csc host log");
@@ -61,7 +93,12 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Text(rows[2], "record") != "result")
             throw new InvalidDataException("Csc host log schema or record order is unsupported.");
         string runId = Text(rows[0], "runId");
-        if (!CoreHlsCaptureRunIdentityV1.IsValid(runId) || rows.Skip(1).Any(row => Text(row, "runId") != runId))
+        string buildId = Text(rows[0], "buildRunId");
+        string nodeKey = Text(rows[0], "nodeKey");
+        if (!CoreHlsCaptureRunIdentityV1.IsValid(runId) ||
+            string.IsNullOrWhiteSpace(buildId) || buildId.Length > 128 || buildId.Any(char.IsControl) ||
+            string.IsNullOrWhiteSpace(nodeKey) || nodeKey.Length > 512 || nodeKey.Any(char.IsControl) ||
+            rows.Skip(1).Any(row => Text(row, "runId") != runId))
             throw new InvalidDataException("Csc host run identity is malformed or inconsistent.");
         JsonElement launch = rows[0], response = rows[1], result = rows[2];
         string compilerSha = Sha(Text(launch, "targetExecutableSha256"), "Csc executable pin");
@@ -72,7 +109,13 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Integer(result, "childExitCode") != 0)
             throw new InvalidDataException("Csc run lacks matching executable, response-handle or successful child evidence.");
         string responseSha = Sha(Text(response, "responseSha256"), "Csc response pin");
-        if (Text(result, "responseSha256") != responseSha || Integer(response, "responseBytes") is < 1 or > 2 * 1024 * 1024 ||
+        if (responseSnapshot is not null && (responseSnapshot.LongLength != Integer(response, "responseBytes") ||
+            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(responseSnapshot), Convert.FromHexString(responseSha))))
+            throw new InvalidDataException("Retained response bytes differ from the observed Csc run.");
+        if (Text(launch, "responseFilePath") != Text(response, "responseFilePath") ||
+            Text(launch, "responseCopyPath") != Text(response, "responseCopyPath") ||
+            Text(result, "responseCopyPath") != Text(response, "responseCopyPath") ||
+            Text(result, "responseSha256") != responseSha || Integer(response, "responseBytes") is < 1 or > 2 * 1024 * 1024 ||
             Integer(result, "responseBytes") != Integer(response, "responseBytes"))
             throw new InvalidDataException("Csc response snapshot and child result pins disagree.");
         string receiptSha = Sha(Text(result, "targetInputCaptureSha256"), "target-input receipt pin");
@@ -86,19 +129,22 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             "circuitweave.csharp-hls-csc-target-input-capture/v2") ||
             Text(receipt, "qualification") != "DiagnosticOnly" || Text(receipt, "admission") != "NotAdmitted" ||
             Text(receipt, "captureBoundary") != "same-build-invocation" ||
+            Text(receipt, "runId") != buildId || Text(receipt, "nodeKey") != nodeKey ||
             Text(receipt, "sdkVersion") != expectedSdk)
             throw new InvalidDataException("Target-input receipt schema, status or SDK differs from the semantic request.");
         JsonElement producer = receipt.GetProperty("producerIdentity");
         if (Text(producer, "id") != "hardwarebridge.csc-launch-probe/v1" ||
-            Sha(Text(producer, "sha256"), "target-input probe executable pin") != compilerSha)
+            Sha(Text(producer, "sha256"), "probe executable pin") != Sha(Text(launch, "probeSha256"), "launch probe pin"))
             throw new InvalidDataException("Target-input receipt compiler host pin differs from Csc launch evidence.");
         JsonElement invocation = receipt.GetProperty("cscInvocation");
-        if (Integer(invocation, "pid") != Integer(result, "childPid") ||
+        if (Text(invocation, "nodeKey") != Text(receipt, "nodeKey") ||
+            Integer(invocation, "pid") <= 0 || Integer(invocation, "pid") != Integer(result, "childPid") ||
             Integer(invocation, "childExitCode") != 0 || Text(invocation, "responseSha256") != responseSha)
             throw new InvalidDataException("Target-input receipt does not bind the exact Csc child and response bytes.");
 
-        ValidateArtifact(receipt.GetProperty("project"));
-        ValidateArtifact(receipt.GetProperty("projectAssets"));
+        ValidateArtifact(receipt.GetProperty("project"), "path");
+        ValidateArtifact(receipt.GetProperty("projectAssets"), "path");
+        ValidateArtifact(producer, "path");
         var targetNames = new HashSet<string>(StringComparer.Ordinal);
         bool hasTargetInput = false;
         foreach (JsonElement target in receipt.GetProperty("targets").EnumerateArray())
@@ -123,7 +169,10 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             throw new InvalidDataException("Target-input receipt analyzer root inventory is incomplete.");
 
         string logSha = Convert.ToHexStringLower(SHA256.HashData(logBytes.Span));
-        return new(runId, logSha, compilerSha, responseSha, receiptSha);
+        return new(runId, logSha, compilerSha, responseSha, receiptSha,
+            Sha(Text(receipt.GetProperty("project"), "sha256"), "project pin"),
+            Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
+            responseSnapshot is not null);
     }
 
     private static JsonElement[] ReadJsonLines(ReadOnlyMemory<byte> bytes, int expectedCount, string label)
@@ -150,9 +199,9 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return document.RootElement.Clone();
     }
 
-    private static void ValidateArtifact(JsonElement artifact)
+    private static void ValidateArtifact(JsonElement artifact, string pathProperty = "fullPath")
     {
-        if (string.IsNullOrWhiteSpace(Text(artifact, "fullPath")) ||
+        if (string.IsNullOrWhiteSpace(Text(artifact, pathProperty)) ||
             string.IsNullOrWhiteSpace(Text(artifact, "capturedPath")) ||
             Integer(artifact, "byteLength") is < 1 or > 64L * 1024 * 1024)
             throw new InvalidDataException("Target-input artifact identity or byte length is outside its bound.");
