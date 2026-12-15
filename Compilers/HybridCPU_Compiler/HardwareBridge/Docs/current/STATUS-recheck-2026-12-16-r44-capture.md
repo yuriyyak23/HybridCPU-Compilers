@@ -16,14 +16,15 @@ CW-AUD-45 removes 17 tracked .dotnet cache entries from the index. Git ignore co
 
 Additional packed v1/v2/v3 validator tests passed for valid signatures and refused missing/duplicate return ports, legacy non-void returns, generic arity, missing shared reset, contradictory shared reset and wrong per-register reset width. Tests exercise the public CoreCSharpHlsRequestV2.Write boundary with pinned source bytes. Full locked restore/build/runner was repeated after the adapter change with exit codes 0/0/0.
 
-Logs in TempEnv/r44-packed-contract-20261216/.
-- $(C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\r44-contract-recheck-20261216\build.log.Name) — 572 bytes, SHA-256 542399e75866e59b5d3f8dd6e42c98f38b178f6bf2bf4578a4044d0363175a25
-- $(C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\r44-contract-recheck-20261216\exit.txt.Name) — 28 bytes, SHA-256 8177d1dce29f94f0e9ab440d202be106370598223ff7a1a80dffbcdd058a16e5
-- $(C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\r44-contract-recheck-20261216\head.txt.Name) — 42 bytes, SHA-256 fce2f1e632125dda7ad0a06ff133939d6bc5e5e5c18c505d805068e9c5955efc
-- $(C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\r44-contract-recheck-20261216\restore.log.Name) — 351 bytes, SHA-256 b1f4dcac8b7b1b269bf07a6044fcf8b4931d5e803b64de25d7abbf2c9be838ed
-- $(C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\r44-contract-recheck-20261216\runner.log.Name) — 1530 bytes, SHA-256 716efcfd39f2fea426c474127c80b20ab7f711c821cc786d13227e419e467824
-- $(C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\r44-contract-recheck-20261216\sdk.txt.Name) — 10 bytes, SHA-256 477f4428cb6d0c4a478d2634443b4c1adfe1bc189d7f0e8c1165545e6282d23a
+## Current HEAD recheck
 
+HEAD ead7cb5fd3e186a28435a6de8de1777ab1a6a78b, clean checkout before this receipt update. SDK 11.0.101. Locked restore, Release build and complete runner exited 0/0/0. Build had 0 warnings and 0 errors. Packed tests use public Write. The Git index contains no .dotnet or .nuget paths under TempEnv; git check-ignore confirmed both cache rules. Historical probe sources and receipts remain tracked.
+
+Logs are local at C:\Users\Yuriy\AppData\Local\Temp\cw-hb-r44-04710f2fcc7d4948b0370ecd9270b662. SHA-256 values
+
+- build.log 3d37a7cb6b55103b5055adc773468bff227c8411f10309442ccee316bfa104f7
+- restore.log bbfb8fd30ce0a502ff32b7b591540f8178652f9a9f7accd5e682d32a53976424
+- runner.log ad49b9c91cd0672846920201b064928dcd3616b80da35332437bf9b209e4ae2b
 ## Remaining consumption evidence
 
 HardwareBridge capture tooling owns the next proof. Target journals and retained response bytes establish captured inputs and launch identity. The FileIO observation v2 reader currently reports BytesReturnedIdentity=NotEstablishedByETW and CollectorAuthentication=NotEstablished. Its synthetic fixtures cannot establish semantic consumption. Supply an authenticated same-run collector and evidence binding actual Csc reads to exact immutable input bytes, with substitution and replay refusals, before re-evaluating production admission. See Tests/CscFileIoObservationV2/README.md. No production qualification is claimed.
