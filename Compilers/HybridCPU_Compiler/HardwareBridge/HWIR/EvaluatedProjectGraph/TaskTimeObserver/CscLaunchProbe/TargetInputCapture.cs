@@ -9,6 +9,8 @@ namespace HardwareBridge.CscLaunchProbe;
 /// <summary>Captures same-invocation target-resolved compiler inputs as diagnostic evidence.</summary>
 internal sealed class TargetInputCapture
 {
+    private static StringComparer PathComparer => OperatingSystem.IsWindows()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private const int MaximumManifestBytes = 2 * 1024 * 1024;
     private const int MaximumRows = 512;
     private const int MaximumArguments = 8194;
@@ -318,7 +320,7 @@ internal sealed class TargetInputCapture
         foreach (Artifact root in _analyzerRoots)
         {
             ItemArtifact[] pathMatches = finalAnalyzerItems.Where(item =>
-                StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(root.FullPath)))
+                PathComparer.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(root.FullPath)))
                 .ToArray();
             bool exact = pathMatches.Length == 1 && pathMatches[0].ByteLength == root.ByteLength &&
                          StringComparer.Ordinal.Equals(pathMatches[0].Sha256, root.Sha256);
@@ -334,7 +336,7 @@ internal sealed class TargetInputCapture
             });
         }
         int extraItems = finalAnalyzerItems.Count(item => !_analyzerRoots.Any(root =>
-            StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(root.FullPath))));
+            PathComparer.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(root.FullPath))));
         bool complete = matched == _analyzerRoots.Length && finalAnalyzerItems.Length == _analyzerRoots.Length &&
                         extraItems == 0;
         return new
@@ -375,7 +377,7 @@ internal sealed class TargetInputCapture
             if (paths.Any(string.IsNullOrWhiteSpace)) throw new InvalidDataException("Csc analyzer switch has an empty path.");
             foreach (string path in paths) roots.Add(Path.GetFullPath(path, cwd));
         }
-        if (roots.Count == 0 || roots.Count > MaximumRows || roots.Distinct(StringComparer.OrdinalIgnoreCase).Count() != roots.Count)
+        if (roots.Count == 0 || roots.Count > MaximumRows || roots.Distinct(PathComparer).Count() != roots.Count)
             throw new InvalidDataException("Csc analyzer roots are absent, duplicated, or outside the diagnostic bound.");
         return roots.ToArray();
     }

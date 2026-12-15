@@ -35,6 +35,83 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             captureSha256, semanticContext, responseSnapshot.ToArray(), cancellationToken);
     }
 
+    /// <summary>Bind diagnostic file observations to the exact successful Csc launch.</summary>
+    public (CoreHlsCompilationRequestV1 Request, HardwareBridgeCscFileIoObservationResultV2 Observation)
+        CaptureAndBindWithObservation(ReadOnlyMemory<byte> cscHostLog, string expectedCscHostLogSha256,
+            ReadOnlyMemory<byte> targetInputReceipt, ReadOnlyMemory<byte> responseSnapshot,
+            ReadOnlyMemory<byte> evaluatedProjectCapture, string captureSha256,
+            CoreHlsRequestInputV2 semanticContext, ReadOnlyMemory<byte> observationBytes,
+            HardwareBridgeCscFileIoExpectedPinsV2 expected, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (cscHostLog.Length is < 1 or > 4 * 1024 * 1024 || responseSnapshot.Length is < 1 or > 2 * 1024 * 1024)
+            throw new InvalidDataException("A bounded launch log and retained response are required.");
+        var frozenLog = cscHostLog.ToArray();
+        var frozenResponse = responseSnapshot.ToArray();
+        var request = Bind(frozenLog, expectedCscHostLogSha256, targetInputReceipt,
+            evaluatedProjectCapture, captureSha256, semanticContext, frozenResponse, cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var records = ReadJsonLines(frozenLog, 3, "Csc host log");
+            var launch = records.Single(r => Text(r, "record") == "launch");
+            var result = records.Single(r => Text(r, "record") == "result");
+            if (Integer(launch, "probePid") != expected.ParentProcessId ||
+                Integer(result, "childPid") != expected.ChildProcessId ||
+                GetOptionalFileTime(launch, "probeCreationFileTimeUtc") is not long parentTime ||
+                GetOptionalFileTime(result, "childCreationFileTimeUtc") is not long childTime ||
+                parentTime != expected.ParentCreationFileTimeUtc || childTime != expected.ChildCreationFileTimeUtc)
+                throw new InvalidDataException("Observation process identities differ from the captured launch.");
+            var snapshot = _snapshots.GetCompilerInputs(request.Run);
+            if (snapshot.TryGetProperty("projectReferences", out var projects) && projects.GetArrayLength() > 0 ||
+                snapshot.TryGetProperty("generatedSources", out var generated) && generated.GetArrayLength() > 0)
+                throw new InvalidDataException("Observation binding requires a complete staged inventory for this project graph.");
+            var staged = new List<HardwareBridgeCscFileIoExpectedInputV2>();
+            string responsePath = Path.GetRelativePath(Text(launch, "workingDirectory"),
+                Text(records[1], "responseFilePath")).Replace('\\', '/');
+            if (Path.IsPathRooted(responsePath) || responsePath == ".." ||
+                responsePath.StartsWith("../", StringComparison.Ordinal))
+                throw new InvalidDataException("Csc response is outside the captured working directory.");
+            staged.Add(new("responseFile", responsePath, request.Run.Evidence!.ResponseSha256, frozenResponse.Length));
+            void AddFiles(string kind, JsonElement files)
+            {
+                foreach (var file in files.EnumerateArray())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (staged.Count >= HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount)
+                        throw new InvalidDataException("The captured inventory exceeds the observation input budget.");
+                    // File rows were hashed and base64-encoded from owned bytes when the snapshot was pinned.
+                    string encoded = file.GetProperty("base64").GetString()!;
+                    int padding = encoded.EndsWith("==", StringComparison.Ordinal) ? 2 : encoded.EndsWith('=') ? 1 : 0;
+                    staged.Add(new(kind, Text(file, "path"), Text(file, "sha256"), encoded.Length / 4 * 3 - padding));
+                }
+            }
+            AddFiles("source", snapshot.GetProperty("sources"));
+            if (snapshot.TryGetProperty("generatorInputs", out var generator))
+            {
+                AddFiles("analyzer", generator.GetProperty("analyzers"));
+                AddFiles("additionalFile", generator.GetProperty("additionalFiles"));
+                AddFiles("analyzerConfig", generator.GetProperty("analyzerConfigs"));
+                AddFiles("embeddedFile", generator.GetProperty("embeddedFiles"));
+            }
+            if (!CoreHlsCscObservationBindingV1.TryBind(request, observationBytes.Span, expected, staged,
+                    out var observation, out string error) || observation is null)
+                throw new InvalidDataException(error);
+            cancellationToken.ThrowIfCancellationRequested();
+            return (request, observation);
+        }
+        catch
+        {
+            _snapshots.Release(request.Run);
+            throw;
+        }
+    }
+
+    private static long? GetOptionalFileTime(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.Number &&
+        value.TryGetInt64(out long time) && time > 0 ? time : null;
+
     /// <summary>Bind the scalar and transition requests to one observed run and one snapshot lease.</summary>
     public CoreHlsTransitionRequestV1 CaptureAndBindTransition(ReadOnlyMemory<byte> cscHostLog,
         string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,

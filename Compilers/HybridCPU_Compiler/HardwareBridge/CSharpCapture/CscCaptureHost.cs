@@ -55,6 +55,7 @@ public static class CscCaptureHost
             var targetPath = Path.GetFullPath(targetPathRaw);
             var expectedPath = Path.GetFullPath(expectedPathRaw);
             var ownPid = Environment.ProcessId;
+            using var ownProcess = Process.GetCurrentProcess();
             var timestamp = DateTimeOffset.UtcNow;
             var responseDirectoryRaw = Environment.GetEnvironmentVariable("CW_CSC_PROBE_RSP_DIRECTORY");
             if (!string.IsNullOrWhiteSpace(responseDirectoryRaw))
@@ -112,6 +113,7 @@ public static class CscCaptureHost
                 ["runId"] = runId,
                 ["timestampUtc"] = timestamp,
                 ["probePid"] = ownPid,
+                ["probeCreationFileTimeUtc"] = TryGetCreationFileTimeUtc(ownProcess),
                 ["probeSha256"] = probeSha,
                 ["buildRunId"] = configuredRun,
                 ["nodeKey"] = Environment.GetEnvironmentVariable("CW_CSC_PROBE_NODE_KEY"),
@@ -243,6 +245,7 @@ public static class CscCaptureHost
 
             childStarted = true;
             var childPid = child.Id;
+            long? childCreationFileTimeUtc = TryGetCreationFileTimeUtc(child);
             var childStartedUtc = DateTimeOffset.UtcNow;
             try
             {
@@ -326,6 +329,7 @@ public static class CscCaptureHost
                 ["status"] = "Exited",
                 ["childStarted"] = true,
                 ["childPid"] = childPid,
+                ["childCreationFileTimeUtc"] = childCreationFileTimeUtc,
                 ["childStartedUtc"] = childStartedUtc,
                 ["responseCopyPath"] = responseCopyPath,
                 ["responseBytes"] = responseLength,
@@ -380,6 +384,21 @@ public static class CscCaptureHost
             log?.Dispose();
             pinnedResponse?.Dispose();
             pinnedExecutable?.Dispose();
+        }
+    }
+
+    // Process creation times are host observations. ETW process keys and read events
+    // still require an independently collected observation.
+    private static long? TryGetCreationFileTimeUtc(Process process)
+    {
+        try
+        {
+            return process.StartTime.ToUniversalTime().ToFileTimeUtc();
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException
+                                   or NotSupportedException)
+        {
+            return null;
         }
     }
 

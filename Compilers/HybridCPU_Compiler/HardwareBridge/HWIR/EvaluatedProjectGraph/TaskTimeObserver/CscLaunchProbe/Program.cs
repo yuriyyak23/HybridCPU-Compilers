@@ -49,7 +49,38 @@ internal static class Program
             byte[] requestBytes;
             string requestSha256;
             CoreHlsCaptureRunV1 run;
-            if (options.TryGetValue("--transition", out string? transitionPath))
+            HardwareBridgeCscFileIoObservationResultV2? observation = null;
+            if (options.TryGetValue("--observation", out string? observationPath))
+            {
+                var pins = JsonSerializer.Deserialize<HardwareBridgeCscFileIoExpectedPinsV2>(
+                    ReadBounded(options["--observation-pins"], 1024 * 1024), json)
+                    ?? throw new InvalidDataException("Observation pins are empty.");
+                var bound = engine.CaptureAndBindWithObservation(cscLog, options["--csc-log-sha256"],
+                    targetReceipt, response, capture, options["--capture-sha256"], semantic,
+                    ReadBounded(observationPath, HardwareBridgeCscFileIoObservationV2Reader.MaximumReceiptBytes),
+                    pins, cancellationToken);
+                observation = bound.Observation;
+                var request = bound.Request;
+                if (options.TryGetValue("--transition", out string? observedTransitionPath))
+                {
+                    var transition = JsonSerializer.Deserialize<CoreHlsTransitionV1>(
+                        ReadBounded(observedTransitionPath, 256 * 1024), json)
+                        ?? throw new InvalidDataException("Transition contract is empty.");
+                    var transitioned = request.WithTransition(transition);
+                    receipt = transitioned.CreateCaptureBindingReceipt();
+                    requestBytes = transitioned.RequestBytes;
+                    requestSha256 = transitioned.RequestSha256;
+                    run = transitioned.Run;
+                }
+                else
+                {
+                    receipt = request.CreateCaptureBindingReceipt();
+                    requestBytes = request.RequestBytes;
+                    requestSha256 = request.RequestSha256;
+                    run = request.Run;
+                }
+            }
+            else if (options.TryGetValue("--transition", out string? transitionPath))
             {
                 byte[] transitionBytes = ReadBounded(transitionPath, 256 * 1024);
                 var transition = JsonSerializer.Deserialize<CoreHlsTransitionV1>(transitionBytes, json)
@@ -82,6 +113,15 @@ internal static class Program
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 status = "Bound", runId = run.RunId, requestSha256,
+                diagnosticObservation = observation is null ? null : new
+                {
+                    requestSha256,
+                    scope = "ResponseAndExplicitSourceGeneratorInputs",
+                    metadataReferenceCountOutsideScope = semantic.MetadataReferences.Count,
+                    analyzerDependencyCountOutsideScope = semantic.GeneratorInputs?.AnalyzerDependencies?.Count ?? 0,
+                    semanticConsumption = "NotEstablished",
+                    observation
+                },
                 captureReceiptSha256 = Convert.ToHexStringLower(SHA256.HashData(receiptBytes)),
                 captureReceipt = Path.GetFullPath(options["--capture-receipt"]),
                 request = Path.GetFullPath(options["--request-output"])
@@ -111,7 +151,9 @@ internal static class Program
                 throw new InvalidDataException("Malformed or repeated bind option.");
         }
         if (required.Any(key => !parsed.ContainsKey(key)) ||
-            parsed.Keys.Any(key => !required.Contains(key, StringComparer.Ordinal) && key != "--transition"))
+            parsed.ContainsKey("--observation") != parsed.ContainsKey("--observation-pins") ||
+            parsed.Keys.Any(key => !required.Contains(key, StringComparer.Ordinal) &&
+                key is not ("--transition" or "--observation" or "--observation-pins")))
             throw new InvalidDataException("Required bind options are missing or an unknown option was supplied.");
         return parsed;
     }

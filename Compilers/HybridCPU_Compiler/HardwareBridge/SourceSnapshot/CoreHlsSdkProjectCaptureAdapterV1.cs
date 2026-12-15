@@ -935,6 +935,7 @@ public sealed class CoreHlsCompilationSnapshotV1
 
     /// <summary>A domain-separated identity for the pinned compiler inputs and build configuration.</summary>
     public string SnapshotSha256 { get; }
+    internal JsonElement FrozenCompilerInputs => (JsonElement)_originalArtifact.Snapshot;
     public string CaptureSha256 => _captureSha256;
     public string ProjectSha256 => _projectSha256;
     public string Configuration => _configuration;
@@ -1128,7 +1129,8 @@ public sealed class CoreHlsCompilationSnapshotV1
             return document.RootElement.ValueKind == JsonValueKind.Object &&
                 document.RootElement.TryGetProperty("schema", out var schema) &&
                 schema.ValueKind == JsonValueKind.String && schema.GetString() is
-                    CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema or "circuitweave.packed-transition/v2";
+                    CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema or "circuitweave.packed-transition/v2"
+                    or "circuitweave.packed-transition/v3";
         }
         catch (JsonException) { return false; }
     }
@@ -1200,10 +1202,13 @@ public sealed class CoreHlsCompilationSnapshotV1
             if (value.ValueKind != JsonValueKind.Object || HasDuplicateProperties(value))
                 throw new InvalidDataException("Malformed packed transition object.");
             string schema = Text(value, "schema");
-            bool individual = schema == "circuitweave.packed-transition/v2";
+            bool objectState = schema == "circuitweave.packed-transition/v3";
+            bool individual = objectState || schema == "circuitweave.packed-transition/v2";
             var fieldsOnWire = new HashSet<string>(StringComparer.Ordinal)
                 { "clockPort", "enablePort", "moduleName", "outputPorts", "resetPort", "schema", "selection", "semanticId" };
             fieldsOnWire.Add(individual ? "registerControls" : "resetBits");
+            bool hasReturnPort = value.TryGetProperty("returnPort", out JsonElement returnPort);
+            if (hasReturnPort) fieldsOnWire.Add("returnPort");
             bool nullSharedReset = individual && value.TryGetProperty("resetBits", out var resetNode) &&
                 resetNode.ValueKind == JsonValueKind.Null;
             if (nullSharedReset) fieldsOnWire.Add("resetBits");
@@ -1214,6 +1219,10 @@ public sealed class CoreHlsCompilationSnapshotV1
                 (individual ? controls.ValueKind != JsonValueKind.Object : !ResetBits(reset)) ||
                 Text(value, "moduleName") != intent.ModuleName ||
                 Text(value, "semanticId") != intent.SemanticId ||
+                (hasReturnPort && (!objectState || root.ReturnType == "System.Void" ||
+                    !PackedName(returnPort.ValueKind == JsonValueKind.String ? returnPort.GetString() : null))) ||
+                (objectState && root.ReturnType != "System.Void" && !hasReturnPort) ||
+                (!objectState && root.ReturnType != "System.Void") ||
                 !PackedName(Text(value, "clockPort")) || !PackedName(Text(value, "resetPort")) ||
                 !PackedName(Text(value, "enablePort")) ||
                 (individual && controls.EnumerateObject().Count() > 16) ||
@@ -1221,7 +1230,9 @@ public sealed class CoreHlsCompilationSnapshotV1
                 selection.ValueKind != JsonValueKind.Object ||
                 !value.TryGetProperty("outputPorts", out var outputPorts) ||
                 outputPorts.ValueKind != JsonValueKind.Object ||
-                selection.GetProperty("stateRefKind").GetString() != "Ref" ||
+                selection.GetProperty("stateRefKind").GetString() != (objectState ? "None" : "Ref") ||
+                (objectState ? Text(selection, "receiverDomain") != "NonNullSelectedPaths" :
+                    selection.TryGetProperty("receiverDomain", out _)) ||
                 Text(selection, "methodDocumentationId") is not { Length: > 2 and <= 2048 } documentationId ||
                 Text(selection, "assemblyName") is not { Length: > 0 and <= 512 } ||
                 Text(selection, "sourcePath") is not { Length: > 0 and <= 4096 } sourcePath ||
@@ -1241,7 +1252,7 @@ public sealed class CoreHlsCompilationSnapshotV1
                 root.ParameterTypes.Count > 16)
                 throw new InvalidDataException("Packed state formal is outside the root signature.");
             string[] parameters = root.ParameterTypes.ToArray();
-            parameters[stateOrdinal] += "@";
+            if (!objectState) parameters[stateOrdinal] += "@";
             string expectedMethod = "M:" + root.MetadataType + "." + root.Member +
                 "(" + string.Join(",", parameters) + ")";
             if (!StringComparer.Ordinal.Equals(documentationId, expectedMethod))
@@ -1250,25 +1261,38 @@ public sealed class CoreHlsCompilationSnapshotV1
             {
                 Text(value, "clockPort"), Text(value, "resetPort"), Text(value, "enablePort")
             };
+            if (names.Count != 3)
+                throw new InvalidDataException("Packed clock, reset and enable names must be distinct.");
+            var enables = new HashSet<string>(StringComparer.Ordinal) { Text(value, "enablePort") };
+            var occupied = new bool[selection.GetProperty("packedWidth").GetInt32()];
             foreach (var field in fields.EnumerateArray())
             {
                 string name = Text(field, "fieldName");
-                if (!PackedName(name) || !names.Add(name) ||
-                    field.GetProperty("width").GetInt32() is < 1 or > 64 ||
+                string physical = name.Replace(".", "__", StringComparison.Ordinal);
+                int start = field.GetProperty("leastSignificantBit").GetInt32();
+                int width = field.GetProperty("width").GetInt32();
+                if (!PackedFieldPath(name) || !PackedName(physical) || !names.Add(physical) ||
+                    width is < 1 or > 64 || start < 0 || start > occupied.Length - width ||
                     (!individual && field.GetProperty("width").GetInt32() != reset!.Length) ||
                     !outputPorts.TryGetProperty(name, out var output) ||
                     output.ValueKind != JsonValueKind.String || !PackedName(output.GetString()) ||
                     !names.Add(output.GetString()!))
                     throw new InvalidDataException("Packed field, reset width or output mapping is invalid.");
+                var slice = occupied.AsSpan(start, width);
+                if (slice.Contains(true)) throw new InvalidDataException("Packed state fields overlap.");
+                slice.Fill(true);
                 if (individual && (!controls.TryGetProperty(name, out var control) ||
                     control.ValueKind != JsonValueKind.Object ||
                     control.EnumerateObject().Any(p => p.Name is not ("resetBits" or "enablePort")) ||
                     Text(control, "resetBits") is not { } bits || !ResetBits(bits) ||
                     bits.Length != field.GetProperty("width").GetInt32() ||
                     (control.TryGetProperty("enablePort", out var enable) && enable.ValueKind != JsonValueKind.Null &&
-                     (enable.ValueKind != JsonValueKind.String || !PackedName(enable.GetString())))))
+                     (enable.ValueKind != JsonValueKind.String || !PackedName(enable.GetString()) ||
+                      enables.Add(enable.GetString()!) && !names.Add(enable.GetString()!)))))
                     throw new InvalidDataException("Packed register control is invalid.");
             }
+            if (hasReturnPort && !names.Add(returnPort.GetString()!))
+                throw new InvalidDataException("Packed return port must have a unique name.");
             if (individual && controls.EnumerateObject().Count() != fields.GetArrayLength())
                 throw new InvalidDataException("Unexpected packed register controls.");
 
@@ -1285,6 +1309,9 @@ public sealed class CoreHlsCompilationSnapshotV1
     private static bool PackedName(string? value) => value is { Length: > 0 and <= 128 } &&
         (char.IsAsciiLetter(value[0]) || value[0] == '_') &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c == '_');
+
+    private static bool PackedFieldPath(string? value) => value is { Length: > 0 and <= 128 } &&
+        value.Split('.').All(PackedName);
 
     private static string Text(JsonElement element, string property) =>
         element.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String

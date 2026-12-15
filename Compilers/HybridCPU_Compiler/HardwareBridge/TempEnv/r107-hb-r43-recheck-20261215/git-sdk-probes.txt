@@ -1,0 +1,9 @@
+SDK: 11.0.101
+HEAD command: git -C <root> rev-parse HEAD
+HEAD exit: -1073741801
+HEAD output:
+
+Status command: git -C <root> status --short
+Status exit: -1073741801
+Status output:
+
