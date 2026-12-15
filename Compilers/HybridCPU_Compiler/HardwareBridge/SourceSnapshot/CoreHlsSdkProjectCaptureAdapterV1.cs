@@ -29,6 +29,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
 {
     public const string PackedTransitionProfile = "hwp-packed-transition-v1";
     public const string PackedTransitionSchema = "circuitweave.packed-transition/v1";
+    public const string BoundedRamProfile = "hwp-bounded-ram-1r1w-v1";
+    public const string BoundedRamSchema = "circuitweave.ram-transition/v1";
     public const string TransitionSchema = "circuitweave.csharp-hls-transition-request/v1";
     public const string Schema = "circuitweave.csharp-hls-sdk-project-capture/v1";
     public const string SchemaWithGeneratorAttestations = "circuitweave.csharp-hls-sdk-project-capture/v2";
@@ -847,6 +849,41 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             throw new InvalidDataException("Packed-state source path and SHA-256 must identify one captured Csc source.");
     }
 
+    internal static bool IsBoundedRamTransition(ReadOnlySpan<byte> bytes) =>
+        CoreHlsCompilationSnapshotV1.IsBoundedRamTransition(bytes);
+
+    internal static void ValidateBoundedRamTransition(ReadOnlySpan<byte> bytes, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent) => CoreHlsCompilationSnapshotV1.ValidateBoundedRamTransition(bytes, root, intent);
+
+    internal static void ValidateBoundedRamSourcePin(ReadOnlySpan<byte> bytes, CoreHlsRequestInputV2 input)
+    {
+        using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 4 });
+        JsonElement value = document.RootElement;
+        string assembly = ReadText(value, "assemblyName");
+        string path = ReadText(value, "sourcePath");
+        string expected = ReadText(value, "sourceSha256");
+        var matches = new List<CoreHlsFileV1>();
+        if (input.AssemblyName == assembly) matches.AddRange(input.Sources.Where(f => f.Path == path));
+        void Visit(IReadOnlyList<CoreHlsProjectNodeInputV1>? nodes)
+        {
+            if (nodes is null) return;
+            foreach (var node in nodes)
+            {
+                if (node.AssemblyName == assembly)
+                    matches.AddRange(node.Sources.Where(f => "project/" + node.ProjectId + "/" + f.Path == path));
+                Visit(node.ProjectReferences);
+            }
+        }
+        Visit(input.ProjectReferences);
+        if (!IsSha(expected) || expected.Any(char.IsUpper) || matches.Count != 1 || !StringComparer.Ordinal.Equals(expected,
+                Convert.ToHexStringLower(SHA256.HashData(matches[0].Bytes.Span))))
+            throw new InvalidDataException("Bounded-RAM source path and SHA-256 must identify one captured Csc source.");
+
+        static string ReadText(JsonElement element, string property) =>
+            element.TryGetProperty(property, out JsonElement item) && item.ValueKind == JsonValueKind.String
+                ? item.GetString()! : throw new InvalidDataException("Missing bounded-RAM contract field " + property + ".");
+    }
+
     private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
     private static bool PortableAbsolutePath(string value)
@@ -964,7 +1001,7 @@ public sealed class CoreHlsCompilationSnapshotV1
             !StringComparer.Ordinal.Equals(schemaValue, artifact.Schema) ||
             !StringComparer.Ordinal.Equals(profileValue, artifact.ProfileId) ||
             !StringComparer.Ordinal.Equals(configurationValue, artifact.Configuration) ||
-            profileValue is not (CoreCSharpHlsRequestV2.Profile or CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile) ||
+            profileValue is not (CoreCSharpHlsRequestV2.Profile or CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile or CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile) ||
             artifact.Status != "CandidateOnly" || artifact.Admission != "NotAdmitted")
             throw new InvalidDataException("Core request capture identity or artifact metadata is inconsistent.");
 
@@ -1018,8 +1055,11 @@ public sealed class CoreHlsCompilationSnapshotV1
         root = Freeze(root);
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(target);
-        if (_originalArtifact.ProfileId != (IsPackedTransition(canonicalCompanionJson.Span)
-                ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile : CoreCSharpHlsRequestV2.Profile))
+        string requestedProfile = IsPackedTransition(canonicalCompanionJson.Span)
+            ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile
+            : IsBoundedRamTransition(canonicalCompanionJson.Span)
+                ? CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile : CoreCSharpHlsRequestV2.Profile;
+        if (_originalArtifact.ProfileId != requestedProfile)
             throw new InvalidDataException("A request cannot change its pinned hardware profile.");
         CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(root, intent, target, _toolchain,
             canonicalCompanionJson, _originalArtifact.ProfileId);
@@ -1044,6 +1084,11 @@ public sealed class CoreHlsCompilationSnapshotV1
             if (profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile)
             {
                 ValidatePackedTransition(bytes, root, intent);
+                return Convert.ToHexStringLower(SHA256.HashData(bytes));
+            }
+            if (profile == CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile)
+            {
+                ValidateBoundedRamTransition(bytes, root, intent);
                 return Convert.ToHexStringLower(SHA256.HashData(bytes));
             }
             using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 16 });
@@ -1082,10 +1127,68 @@ public sealed class CoreHlsCompilationSnapshotV1
             using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 12 });
             return document.RootElement.ValueKind == JsonValueKind.Object &&
                 document.RootElement.TryGetProperty("schema", out var schema) &&
-                schema.ValueKind == JsonValueKind.String && schema.GetString() == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema;
+                schema.ValueKind == JsonValueKind.String && schema.GetString() is
+                    CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema or "circuitweave.packed-transition/v2";
         }
         catch (JsonException) { return false; }
     }
+
+    internal static bool IsBoundedRamTransition(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty || bytes.Length > 16 * 1024) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 4 });
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                document.RootElement.TryGetProperty("schema", out JsonElement schema) &&
+                schema.ValueKind == JsonValueKind.String &&
+                schema.GetString() == CoreHlsSdkProjectCaptureAdapterV1.BoundedRamSchema;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    internal static void ValidateBoundedRamTransition(ReadOnlySpan<byte> bytes, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 4 });
+            JsonElement value = document.RootElement;
+            string[] expectedFields = ["assemblyName", "clockPort", "initialBytes", "initialBytesSha256",
+                "readDataPort", "schema", "sourcePath", "sourceSha256", "symbolSha256"];
+            if (value.ValueKind != JsonValueKind.Object || HasDuplicateProperties(value) ||
+                !expectedFields.ToHashSet(StringComparer.Ordinal).SetEquals(value.EnumerateObject().Select(p => p.Name)) ||
+                Text(value, "schema") != CoreHlsSdkProjectCaptureAdapterV1.BoundedRamSchema ||
+                Text(value, "assemblyName") is not { Length: > 0 and <= 512 } ||
+                Text(value, "sourcePath") is not { Length: > 0 and <= 4096 } sourcePath ||
+                sourcePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries).Any(p => p is "." or "..") ||
+                !RamSha(Text(value, "sourceSha256")) || !RamSha(Text(value, "symbolSha256")) ||
+                !PackedName(Text(value, "clockPort")) || !PackedName(Text(value, "readDataPort")) ||
+                Text(value, "clockPort") == Text(value, "readDataPort") ||
+                value.GetProperty("initialBytes").ValueKind != JsonValueKind.String ||
+                value.GetProperty("initialBytesSha256").ValueKind != JsonValueKind.String ||
+                root.ReturnType != "System.Byte" || root.GenericArity != 0 ||
+                intent.ResultWidth != 8 || intent.Signedness != "unsigned" || intent.Overflow != "wrap" ||
+                intent.LatencyCycles != 1 || intent.InitiationInterval != 1)
+                throw new InvalidDataException("Bounded-RAM profile or contract is malformed.");
+            byte[] initial;
+            try { initial = Convert.FromBase64String(value.GetProperty("initialBytes").GetString()!); }
+            catch (FormatException error) { throw new InvalidDataException("Bounded-RAM initial image is not base64.", error); }
+            string initialSha = Text(value, "initialBytesSha256");
+            if (initial.Length is < 2 or > 4096 || (initial.Length & (initial.Length - 1)) != 0 ||
+                !StringComparer.Ordinal.Equals(Convert.ToBase64String(initial), value.GetProperty("initialBytes").GetString()) ||
+                !RamSha(initialSha) || !StringComparer.Ordinal.Equals(initialSha, Convert.ToHexStringLower(SHA256.HashData(initial))))
+                throw new InvalidDataException("Bounded-RAM initial image length or SHA-256 is invalid.");
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or
+            KeyNotFoundException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException("Malformed bounded-RAM transition contract.", ex);
+        }
+    }
+
+    private static bool RamSha(string? value) => value is { Length: 64 } &&
+        value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
     internal static void ValidatePackedTransition(ReadOnlySpan<byte> bytes, CoreHlsRootV1 root,
         CoreHlsIntentV1 intent)
@@ -1094,18 +1197,26 @@ public sealed class CoreHlsCompilationSnapshotV1
         {
             using var document = JsonDocument.Parse(bytes.ToArray(), new JsonDocumentOptions { MaxDepth = 12 });
             var value = document.RootElement;
-            if (value.ValueKind != JsonValueKind.Object || HasDuplicateProperties(value) ||
-                value.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal)
-                    .SequenceEqual(new[] { "clockPort", "enablePort", "moduleName", "outputPorts",
-                        "resetBits", "resetPort", "schema", "selection", "semanticId" }
-                        .Order(StringComparer.Ordinal), StringComparer.Ordinal) is false ||
-                Text(value, "schema") != CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema ||
+            if (value.ValueKind != JsonValueKind.Object || HasDuplicateProperties(value))
+                throw new InvalidDataException("Malformed packed transition object.");
+            string schema = Text(value, "schema");
+            bool individual = schema == "circuitweave.packed-transition/v2";
+            var fieldsOnWire = new HashSet<string>(StringComparer.Ordinal)
+                { "clockPort", "enablePort", "moduleName", "outputPorts", "resetPort", "schema", "selection", "semanticId" };
+            fieldsOnWire.Add(individual ? "registerControls" : "resetBits");
+            bool nullSharedReset = individual && value.TryGetProperty("resetBits", out var resetNode) &&
+                resetNode.ValueKind == JsonValueKind.Null;
+            if (nullSharedReset) fieldsOnWire.Add("resetBits");
+            string? reset = individual ? null : Text(value, "resetBits");
+            JsonElement controls = individual ? value.GetProperty("registerControls") : default;
+            if ((!individual && schema != CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema) ||
+                !fieldsOnWire.SetEquals(value.EnumerateObject().Select(p => p.Name)) ||
+                (individual ? controls.ValueKind != JsonValueKind.Object : !ResetBits(reset)) ||
                 Text(value, "moduleName") != intent.ModuleName ||
                 Text(value, "semanticId") != intent.SemanticId ||
                 !PackedName(Text(value, "clockPort")) || !PackedName(Text(value, "resetPort")) ||
                 !PackedName(Text(value, "enablePort")) ||
-                Text(value, "resetBits") is not { Length: > 0 and <= 64 } reset ||
-                reset.Any(c => c is not ('0' or '1')) ||
+                (individual && controls.EnumerateObject().Count() > 16) ||
                 !value.TryGetProperty("selection", out var selection) ||
                 selection.ValueKind != JsonValueKind.Object ||
                 !value.TryGetProperty("outputPorts", out var outputPorts) ||
@@ -1144,12 +1255,25 @@ public sealed class CoreHlsCompilationSnapshotV1
                 string name = Text(field, "fieldName");
                 if (!PackedName(name) || !names.Add(name) ||
                     field.GetProperty("width").GetInt32() is < 1 or > 64 ||
-                    field.GetProperty("width").GetInt32() != reset.Length ||
+                    (!individual && field.GetProperty("width").GetInt32() != reset!.Length) ||
                     !outputPorts.TryGetProperty(name, out var output) ||
                     output.ValueKind != JsonValueKind.String || !PackedName(output.GetString()) ||
                     !names.Add(output.GetString()!))
                     throw new InvalidDataException("Packed field, reset width or output mapping is invalid.");
+                if (individual && (!controls.TryGetProperty(name, out var control) ||
+                    control.ValueKind != JsonValueKind.Object ||
+                    control.EnumerateObject().Any(p => p.Name is not ("resetBits" or "enablePort")) ||
+                    Text(control, "resetBits") is not { } bits || !ResetBits(bits) ||
+                    bits.Length != field.GetProperty("width").GetInt32() ||
+                    (control.TryGetProperty("enablePort", out var enable) && enable.ValueKind != JsonValueKind.Null &&
+                     (enable.ValueKind != JsonValueKind.String || !PackedName(enable.GetString())))))
+                    throw new InvalidDataException("Packed register control is invalid.");
             }
+            if (individual && controls.EnumerateObject().Count() != fields.GetArrayLength())
+                throw new InvalidDataException("Unexpected packed register controls.");
+
+            static bool ResetBits(string? bits) => bits is { Length: > 0 and <= 64 } &&
+                bits.All(c => c is '0' or '1');
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or
             KeyNotFoundException or FormatException or OverflowException)

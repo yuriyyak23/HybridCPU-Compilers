@@ -144,7 +144,9 @@ public static class CoreCSharpHlsRequestV2
             throw new InvalidDataException("A bounded request intent, target and Companion payload are required.");
         string profile = input.CanonicalCompanionJson.IsEmpty ? Profile :
             CoreHlsSdkProjectCaptureAdapterV1.IsPackedTransition(input.CanonicalCompanionJson.Span)
-                ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile : Profile;
+                ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile :
+            CoreHlsSdkProjectCaptureAdapterV1.IsBoundedRamTransition(input.CanonicalCompanionJson.Span)
+                ? CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile : Profile;
         ValidateReboundSemanticFields(input.Root, input.Intent, input.Target, input.Toolchain,
             input.CanonicalCompanionJson, profile);
         if (input.Toolchain is null || string.IsNullOrWhiteSpace(input.Toolchain.SdkVersion) || input.Toolchain.SdkVersion.Length > 64 ||
@@ -278,6 +280,8 @@ public static class CoreCSharpHlsRequestV2
                 cancellationToken));
         if (profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile)
             CoreHlsSdkProjectCaptureAdapterV1.ValidatePackedSourcePin(companion, input);
+        if (profile == CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile)
+            CoreHlsSdkProjectCaptureAdapterV1.ValidateBoundedRamSourcePin(companion, input);
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
         object snapshot = BuildSnapshot(input, sources, references, projectRows, schema);
@@ -764,7 +768,13 @@ public static class CoreCSharpHlsRequestV2
     {
         ValidateRoot(root);
         bool packed = profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile;
+        bool ram = profile == CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile;
         if (packed) CoreHlsSdkProjectCaptureAdapterV1.ValidatePackedTransition(companion.Span, root!, intent!);
+        else if (ram)
+        {
+            CoreHlsSdkProjectCaptureAdapterV1.ValidateBoundedRamTransition(companion.Span, root!, intent!);
+            ValidateRamIntentTarget(intent, target);
+        }
         else if (profile != Profile) throw new InvalidDataException("Unsupported Core hardware profile.");
         else ValidateIntentTarget(intent, target);
         if (target is null || string.IsNullOrWhiteSpace(target.Name) || target.Name.Length > 128 ||
@@ -787,5 +797,15 @@ public static class CoreCSharpHlsRequestV2
             target is null || string.IsNullOrWhiteSpace(target.Name) || target.Name.Length > 128 ||
             string.IsNullOrWhiteSpace(target.Family) || target.Family.Length > 128 || target.Backend != "circt")
             throw new InvalidDataException("Intent/target is outside current Core scalar profile bounds.");
+    }
+
+    private static void ValidateRamIntentTarget(CoreHlsIntentV1? intent, CoreHlsTargetV1? target)
+    {
+        if (intent is null || !Identifier(intent.ModuleName) || string.IsNullOrWhiteSpace(intent.SemanticId) ||
+            intent.SemanticId.Length > 256 || intent.ResultWidth != 8 || intent.Signedness != "unsigned" ||
+            intent.Overflow != "wrap" || intent.LatencyCycles != 1 || intent.InitiationInterval != 1 ||
+            target is null || string.IsNullOrWhiteSpace(target.Name) || target.Name.Length > 128 ||
+            string.IsNullOrWhiteSpace(target.Family) || target.Family.Length > 128 || target.Backend != "circt")
+            throw new InvalidDataException("Intent/target is outside current bounded-RAM profile bounds.");
     }
 }
