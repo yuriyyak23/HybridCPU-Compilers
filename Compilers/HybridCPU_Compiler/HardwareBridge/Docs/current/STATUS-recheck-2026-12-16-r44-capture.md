@@ -32,3 +32,24 @@ HardwareBridge capture tooling owns the next proof. Target journals and retained
 ## V2 contract test project references
 
 HardwareBridge.V2.ContractTests now references HardwareBridge.CSharpCapture and includes CoreHlsRealCscCaptureChecks and CoreHlsCaptureProjectGraphChecks. Release build passed with SDK 11.0.101, 0 warnings and 0 errors. The runner passed request, packed and Csc capture checks, then exited 1 when File.CreateSymbolicLink was denied by Windows. The owned-workspace symlink test remains required. Repeat the full runner on a Windows host with symlink privilege or a supported Linux runner.
+
+## V2 test host references and focused mode
+
+HardwareBridge.V2.ContractTests now references the CSharpCapture project and includes the shared capture test helpers. Release build passed with zero warnings and errors. The optional --capture-contracts mode invokes only CoreCSharpHlsRequestV2Tests.Run and passed on SDK 11.0.101.
+
+`	ext
+dotnet build Tests/HardwareBridge.V2.ContractTests.csproj -c Release
+dotnet exec .artifacts/bin/HardwareBridge.V2.ContractTests/net11.0/HardwareBridge.V2.ContractTests.dll --capture-contracts
+``r
+
+The default full gate still requires a real Windows symlink. Its local run failed with access denied when creating the symlink. The focused mode excludes bridge index and workspace tests and does not qualify the full gate.
+
+## Replay after lease release
+
+The same bound Csc run could previously be imported again after release. The store now retains accepted bound run IDs for its lifetime, up to 65,536 identities. It refuses further bound imports when full and never evicts accepted IDs. This is a per-store guarantee and does not provide durable replay protection across processes or store instances. Failed and cancelled imports do not consume an ID.
+
+The regression reproduced with runner exit 1 before the fix. Release builds and the CoreHlsRequestV2 runner and V2 --capture-contracts mode passed after the fix. Tests cover identical replay after release, changed response under the same ID, cancelled fresh import and successful distinct run with the same snapshot.
+
+## Packed identity validation
+
+Core limits module names to ASCII identifiers and semantic IDs to 1–128 ASCII letters, digits, underscore, hyphen or dot. HB previously accepted matching but invalid intent/companion identities. Public Write tests reproduced the discrepancy and now refuse these inputs. Arity, timing, reset widths, return ports and null mutations are covered by the focused suite. Release build and --capture-contracts passed after correction.

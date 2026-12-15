@@ -1217,6 +1217,9 @@ public sealed class CoreHlsCompilationSnapshotV1
             if ((!individual && schema != CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema) ||
                 !fieldsOnWire.SetEquals(value.EnumerateObject().Select(p => p.Name)) ||
                 (individual ? !nullSharedReset || controls.ValueKind != JsonValueKind.Object : !ResetBits(reset)) ||
+                !PackedName(Text(value, "moduleName")) ||
+                Text(value, "semanticId") is not { Length: > 0 and <= 128 } semanticId ||
+                semanticId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.')) ||
                 Text(value, "moduleName") != intent.ModuleName ||
                 Text(value, "semanticId") != intent.SemanticId ||
                 (hasReturnPort && (!objectState || root.ReturnType == "System.Void" ||
@@ -1468,6 +1471,9 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
 public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 {
     private readonly object _gate = new();
+    // Accepted bound identities remain consumed after snapshot release.
+    private const int MaxBoundRunIdentities = 65536;
+    private readonly HashSet<string> _acceptedBoundRuns = new(StringComparer.Ordinal);
     private readonly int _capacity;
     private readonly Dictionary<string, (CoreHlsCaptureRunV1 Run, CoreHlsCompilationSnapshotV1 Snapshot, long Bytes)> _runs =
         new(StringComparer.Ordinal);
@@ -1499,6 +1505,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate)
         {
             EnsureAvailable(runId);
+            if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
+                throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
             ReserveBytes(reservation);
         }
         bool reserved = true;
@@ -1517,10 +1525,13 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 _reservedBytes -= reservation;
                 reserved = false;
                 EnsureAvailable(runId);
+                if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
+                    throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
                 _retainedBytes += retained;
                 _runs.Add(runId, (run, snapshot, retained));
+                if (evidence is not null) _acceptedBoundRuns.Add(runId);
             }
             return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
         }

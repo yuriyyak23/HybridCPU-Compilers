@@ -90,6 +90,18 @@ internal static class CoreCSharpHlsRequestV2Tests
         duplicateReturn["returnPort"] = "word_out";
         Refuse(duplicateReturn, root, "duplicate return port");
         Refuse(Fixture(3), root with { ReturnType = "System.Void" }, "void return with port");
+        foreach (var (module, semantic) in new[] { ("bad.name", "step-id"), ("step", "invalid id"), ("step", new string('a', 129)) })
+        {
+            var invalid = Fixture(3);
+            invalid["moduleName"] = module;
+            invalid["semanticId"] = semantic;
+            bool refused = false;
+            try { _ = CoreCSharpHlsRequestV2.Write(input with { Root = root,
+                Intent = intent with { ModuleName = module, SemanticId = semantic },
+                CanonicalCompanionJson = JsonSerializer.SerializeToUtf8Bytes(invalid) }); }
+            catch (InvalidDataException) { refused = true; }
+            if (!refused) throw new InvalidOperationException("Packed contract accepted invalid module or semantic identity.");
+        }
         Console.WriteLine("Packed v1/v2/v3 contract validation PASS; reset/return/arity mutations refused.");
     }
     public static void Run()
@@ -385,6 +397,32 @@ internal static class CoreCSharpHlsRequestV2Tests
                 reboundAfterRefusal.RequestSha256 != bound.RequestSha256)
                 throw new InvalidOperationException("Failed or cancelled same-engine replay damaged the last accepted capture binding.");
             engine.Release(bound.Run);
+            ExpectStoreRefusal(() => engine.CaptureAndBindWithResponse(log,
+                Convert.ToHexString(SHA256.HashData(log)).ToLowerInvariant(), receipt, response,
+                captureBytes, captureSha, context), "released run replay");
+            byte[] changedResponse = "different response payload"u8.ToArray();
+            (byte[] changedLog, byte[] changedReceipt) = CreateCscBindingEvidence(changedResponse);
+            ExpectStoreRefusal(() => engine.CaptureAndBindWithResponse(changedLog,
+                Convert.ToHexString(SHA256.HashData(changedLog)).ToLowerInvariant(), changedReceipt,
+                changedResponse, captureBytes, captureSha, context), "released run with changed payload");
+            (byte[] freshLog, byte[] freshReceipt) = CreateCscBindingEvidence(response,
+                captureRunId: "fedcba9876543210fedcba9876543210");
+            using (var cancellation = new CancellationTokenSource())
+            {
+                cancellation.Cancel();
+                bool cancelledFresh = false;
+                try { _ = engine.CaptureAndBindWithResponse(freshLog,
+                    Convert.ToHexString(SHA256.HashData(freshLog)).ToLowerInvariant(), freshReceipt,
+                    response, captureBytes, captureSha, context, cancellation.Token); }
+                catch (OperationCanceledException) { cancelledFresh = true; }
+                if (!cancelledFresh) throw new InvalidOperationException("Cancelled fresh run was accepted.");
+            }
+            var fresh = engine.CaptureAndBindWithResponse(freshLog,
+                Convert.ToHexString(SHA256.HashData(freshLog)).ToLowerInvariant(), freshReceipt,
+                response, captureBytes, captureSha, context);
+            if (fresh.Run.SnapshotSha256 != firstSnapshotSha || fresh.CaptureBindingSha256 == firstBindingSha)
+                throw new InvalidOperationException("Fresh run failed after release.");
+            engine.Release(fresh.Run);
         }
         (byte[] nextLog, byte[] nextReceipt) = CreateCscBindingEvidence(response,
             captureRunId: "fedcba9876543210fedcba9876543210");

@@ -1,11 +1,17 @@
 #if HARDWAREBRIDGE_TESTS
-// Isolated production codec contract test host; never runs Csc/Golden or hardware authority.
+// Isolated production contract test host.
 internal static class BridgeIndexV2TestHost
 {
-    public static int Main()
+    public static int Main(string[] args)
     {
         try
         {
+            if (args.Length == 1 && args[0] == "--capture-contracts")
+            {
+                CoreCSharpHlsRequestV2Tests.Run();
+                return 0;
+            }
+            if (args.Length != 0) throw new ArgumentException("Unknown test host arguments.");
             BridgeIndexV2Tests.Run();
             CoreCSharpHlsRequestV2Tests.Run();
             BridgeV2OwnedWorkspaceTests.Run();
