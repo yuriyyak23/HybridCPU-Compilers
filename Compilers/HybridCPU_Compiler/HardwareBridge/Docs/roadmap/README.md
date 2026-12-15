@@ -9,3 +9,5 @@ This folder contains the HardwareBridge workstream plans and historical audits.
 - [Current status](../current/STATUS.md) is the compact cross-project dashboard. Detailed receipts remain in [historical status archive](../current/HISTORICAL_STATUS_2026-12-14.md).
 
 The [shared Core plan](../../../../../../CircuitWeave-main/docs/roadmap/unified-refactoring/README.md) governs cross-repository U and S package status, admission gates, and actual-route sequencing. HardwareBridge local plans do not override those contracts.
+
+[R44 capture recheck](../current/STATUS-recheck-2026-12-16-r44-capture.md) records the current diagnostic scope and qualification limits.

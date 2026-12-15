@@ -8,6 +8,75 @@ using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 internal static class CoreCSharpHlsRequestV2Tests
 {
+    private static void CheckPackedContracts(CoreHlsRequestInputV2 input)
+    {
+        var root = new CoreHlsRootV1("Example.State", "Step", ["Example.State"], "System.UInt32");
+        var intent = new CoreHlsIntentV1("step", "step-id", 8, "unsigned", "wrap", 1, 1);
+        JsonObject Fixture(int version)
+        {
+            bool objectState = version == 3;
+            var value = new JsonObject
+            {
+                ["schema"] = "circuitweave.packed-transition/v" + version,
+                ["moduleName"] = "step", ["semanticId"] = "step-id",
+                ["clockPort"] = "clk", ["resetPort"] = "rst", ["enablePort"] = "en",
+                ["selection"] = new JsonObject
+                {
+                    ["stateRefKind"] = objectState ? "None" : "Ref",
+                    ["methodDocumentationId"] = "M:Example.State.Step(Example.State" + (objectState ? "" : "@") + ")",
+                    ["assemblyName"] = input.AssemblyName, ["sourcePath"] = input.PrimarySourcePath,
+                    ["sourceSha256"] = Convert.ToHexStringLower(SHA256.HashData(input.Sources[0].Bytes.Span)), ["packedWidth"] = 8, ["stateOrdinal"] = 0,
+                    ["fields"] = new JsonArray(new JsonObject { ["fieldName"] = "word", ["leastSignificantBit"] = 0, ["width"] = 8 })
+                },
+                ["outputPorts"] = new JsonObject { ["word"] = "word_out" }
+            };
+            if (objectState) value["selection"]!["receiverDomain"] = "NonNullSelectedPaths";
+            if (version == 1) value["resetBits"] = "00000000";
+            else
+            {
+                value["resetBits"] = null;
+                value["registerControls"] = new JsonObject { ["word"] = new JsonObject { ["resetBits"] = "00000000" } };
+            }
+            if (objectState) value["returnPort"] = "result";
+            return value;
+        }
+        void Validate(JsonNode node, CoreHlsRootV1 signature) =>
+            _ = CoreCSharpHlsRequestV2.Write(input with { Root = signature, Intent = intent, CanonicalCompanionJson = JsonSerializer.SerializeToUtf8Bytes(node) });
+        void Refuse(JsonNode node, CoreHlsRootV1 signature, string name)
+        {
+            try { Validate(node, signature); }
+            catch (InvalidDataException) { return; }
+            throw new InvalidOperationException("Packed contract accepted " + name);
+        }
+        Validate(Fixture(3), root);
+        for (int version = 1; version <= 3; version++)
+        {
+            var signature = version == 3 ? root : root with { ReturnType = "System.Void" };
+            Validate(Fixture(version), signature);
+            Refuse(Fixture(version), signature with { GenericArity = 1 }, "generic arity");
+            if (version < 3) Refuse(Fixture(version), root, "non-void legacy return");
+            var missingReset = Fixture(version);
+            missingReset.Remove("resetBits");
+            Refuse(missingReset, signature, "missing resetBits");
+            var badReset = Fixture(version);
+            badReset["resetBits"] = version == 1 ? "000" : "00000000";
+            Refuse(badReset, signature, "contradictory shared reset");
+            if (version > 1)
+            {
+                var badWidth = Fixture(version);
+                badWidth["registerControls"]!["word"]!["resetBits"] = "000";
+                Refuse(badWidth, signature, "reset width");
+            }
+        }
+        var missingReturn = Fixture(3);
+        missingReturn.Remove("returnPort");
+        Refuse(missingReturn, root, "missing return port");
+        var duplicateReturn = Fixture(3);
+        duplicateReturn["returnPort"] = "word_out";
+        Refuse(duplicateReturn, root, "duplicate return port");
+        Refuse(Fixture(3), root with { ReturnType = "System.Void" }, "void return with port");
+        Console.WriteLine("Packed v1/v2/v3 contract validation PASS; reset/return/arity mutations refused.");
+    }
     public static void Run()
     {
         byte[] source = "namespace GoldenShape { public static class Words { public static uint AddWord(uint a, uint b) => unchecked(a + b); } }"u8.ToArray();
@@ -43,6 +112,7 @@ internal static class CoreCSharpHlsRequestV2Tests
             new("test_AddWord", "test-only-AddWord", 32, "unsigned"),
             new("test-target", "generic"), toolchain,
             new("fixture/repo", "0123456789abcdef0123456789abcdef01234567"), companion);
+        CheckPackedContracts(input);
         var written = CoreCSharpHlsRequestV2.Write(input);
         var linuxPinned = CoreCSharpHlsRequestV2.Write(input with
         {

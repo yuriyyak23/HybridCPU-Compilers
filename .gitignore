@@ -364,3 +364,8 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# Local SDK/NuGet/telemetry caches created by isolated HardwareBridge runs.
+/Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/**/.dotnet/
+
+/Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/**/.nuget/

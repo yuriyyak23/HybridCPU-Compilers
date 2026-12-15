@@ -1,3 +1,7 @@
+## R44 · universal capture and fresh-run recheck · 2026-12-16
+
+Locked restore, Release build and complete request runner passed (0/0/0), SDK 11.0.101, zero build warnings/errors. Graph mutation, replay, cancellation, lease rollback and two pinned real Csc fixture runs passed. CscInputConsumption=NotEstablished; production capture NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun, qualification NotEstablished. CW-AUD-45 removes 17 indexed cache entries and ignores .dotnet/.nuget caches. See [R44 receipt](STATUS-recheck-2026-12-16-r44-capture.md).
+
 ## R43 · locked test graph and fresh-run binding recheck · 2026-12-15
 
 The previously unlocked CoreHlsRequestV2.ContractTests graph now has a leaf packages lock. Locked restore, Release build, and the complete runner passed (0/0/0; 0 warnings/errors). The fixture rechecked snapshot reuse with distinct fresh-run bindings and two pinned Csc runs. This is diagnostic only: CscInputConsumption=NotEstablished, production capture NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun, qualification NotEstablished. See [R43 receipt](STATUS-recheck-2026-12-15-r43-corehls-request-locked.md).

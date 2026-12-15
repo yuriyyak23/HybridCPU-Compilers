@@ -1211,12 +1211,12 @@ public sealed class CoreHlsCompilationSnapshotV1
             if (hasReturnPort) fieldsOnWire.Add("returnPort");
             bool nullSharedReset = individual && value.TryGetProperty("resetBits", out var resetNode) &&
                 resetNode.ValueKind == JsonValueKind.Null;
-            if (nullSharedReset) fieldsOnWire.Add("resetBits");
+            if (individual) fieldsOnWire.Add("resetBits");
             string? reset = individual ? null : Text(value, "resetBits");
             JsonElement controls = individual ? value.GetProperty("registerControls") : default;
             if ((!individual && schema != CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionSchema) ||
                 !fieldsOnWire.SetEquals(value.EnumerateObject().Select(p => p.Name)) ||
-                (individual ? controls.ValueKind != JsonValueKind.Object : !ResetBits(reset)) ||
+                (individual ? !nullSharedReset || controls.ValueKind != JsonValueKind.Object : !ResetBits(reset)) ||
                 Text(value, "moduleName") != intent.ModuleName ||
                 Text(value, "semanticId") != intent.SemanticId ||
                 (hasReturnPort && (!objectState || root.ReturnType == "System.Void" ||
@@ -1242,7 +1242,7 @@ public sealed class CoreHlsCompilationSnapshotV1
                 selection.GetProperty("fields") is not { ValueKind: JsonValueKind.Array } fields ||
                 fields.GetArrayLength() is < 1 or > 16 ||
                 outputPorts.EnumerateObject().Count() != fields.GetArrayLength() ||
-                root.ReturnType != "System.Void" || root.GenericArity != 0 ||
+                root.GenericArity != 0 ||
                 intent.ResultWidth != selection.GetProperty("packedWidth").GetInt32() ||
                 intent.Signedness != "unsigned" || intent.Overflow != "wrap" ||
                 intent.LatencyCycles != 1 || intent.InitiationInterval != 1)
