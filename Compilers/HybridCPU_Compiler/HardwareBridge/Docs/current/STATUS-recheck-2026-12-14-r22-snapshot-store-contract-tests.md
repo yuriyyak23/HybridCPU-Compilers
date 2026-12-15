@@ -4,7 +4,7 @@ Date: 2026-12-14 (Europe/Moscow)
 
 ## Revision and verification
 
-HardwareBridge HEAD: `7bf7d05f22c0487818b4b3ecd40fc50838994ff5`; SDK `11.0.101`, `rollForward=disable`; worktree clean after the test-only change was committed.
+HardwareBridge HEAD: `7bf7d05f22c0487818b4b3ecd40fc50838994ff5`; SDK `11.0.101`, `rollForward=disable`. The worktree was clean immediately after the test-only commit; current follow-up edits are documentation-only (`Docs/current/STATUS.md` and this receipt).
 
 - `dotnet build Tests/CoreHlsRequestV2.ContractTests.csproj -c Release --no-restore -v:q` — exit 0, zero warnings/errors; log `C:\TempEnv\hb-snapshot-tests-build.log`, 152 B, SHA-256 `07C1C3B68ECEB5A5FF2033E4ED2DE1553BEF95789F9533499C5A6F0F27BDF935`.
 - `dotnet run --project Tests/CoreHlsRequestV2.ContractTests.csproj -c Release --no-build --no-restore` — exit 0; log `C:\TempEnv\hb-snapshot-tests-run.log`, 262 B, SHA-256 `9B995095E0CE8674D31B1622CE1943C91ADA1F07337B2A08853B808B96C70034`.

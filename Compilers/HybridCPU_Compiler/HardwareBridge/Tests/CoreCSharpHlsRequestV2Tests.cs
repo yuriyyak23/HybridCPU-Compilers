@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 internal static class CoreCSharpHlsRequestV2Tests
@@ -246,8 +247,312 @@ internal static class CoreCSharpHlsRequestV2Tests
         store.Dispose();
         ExpectStoreRefusal(() => store.Import("capture-run-after-dispose", captureBytes, captureSha, context),
             "disposed store");
+        RunCaptureEngineBindingChecks(context, captureBytes, captureSha);
+        CoreHlsRealCscCaptureChecks.Run(context);
         Console.WriteLine("DiagnosticOnly CSharp capture snapshot store PASS; import/rebind=passed; " +
             "refusals=duplicate/capacity/lease/companion/cancel/release/dispose; requestSha=distinct; captureSha=stable");
+    }
+
+    private static void RunCaptureEngineBindingChecks(CoreHlsRequestInputV2 context,
+        byte[] captureBytes, string captureSha)
+    {
+        byte[] response = "fixture Csc response bytes\n"u8.ToArray();
+        (byte[] log, byte[] receipt) = CreateCscBindingEvidence(response);
+        string firstBindingSha;
+        string firstSnapshotSha;
+        using (var engine = new CoreHlsCaptureEngineV1())
+        {
+            CoreHlsCompilationRequestV1 bound = engine.CaptureAndBindWithResponse(log,
+                Convert.ToHexString(SHA256.HashData(log)).ToLowerInvariant(), receipt, response,
+                captureBytes, captureSha, context);
+            if (bound.Run.RunId != "0123456789abcdef0123456789abcdef" ||
+                bound.Run.Evidence is not { ResponseBytesRechecked: true, BuildRunId: "build-run-fixture", NodeKey: "node-fixture" } ||
+                bound.RequestSha256 != Convert.ToHexString(SHA256.HashData(bound.RequestBytes)).ToLowerInvariant() ||
+                bound.Artifact.Status != "CandidateOnly" || bound.Artifact.Admission != "NotAdmitted" ||
+                !bound.CreateCaptureBindingReceipt().Verify(bound))
+                throw new InvalidOperationException("Capture engine did not preserve the synthetic fresh-run binding pins.");
+            firstBindingSha = bound.CaptureBindingSha256 ?? throw new InvalidOperationException("Capture binding digest is absent.");
+            firstSnapshotSha = bound.Run.SnapshotSha256;
+            var badEvidence = CreateCscBindingEvidence(response, receiptNodeKey: "mutated-node");
+            bool refused = false;
+            try
+            {
+                _ = engine.CaptureAndBindWithResponse(badEvidence.Log,
+                    Convert.ToHexString(SHA256.HashData(badEvidence.Log)).ToLowerInvariant(), badEvidence.Receipt,
+                    response, captureBytes, captureSha, context);
+            }
+            catch (InvalidDataException) { refused = true; }
+            using var cancelledBind = new CancellationTokenSource();
+            cancelledBind.Cancel();
+            bool cancelled = false;
+            try
+            {
+                _ = engine.CaptureAndBindWithResponse(log,
+                    Convert.ToHexString(SHA256.HashData(log)).ToLowerInvariant(), receipt, response,
+                    captureBytes, captureSha, context, cancelledBind.Token);
+            }
+            catch (OperationCanceledException) { cancelled = true; }
+            CoreHlsCompilationRequestV1 reboundAfterRefusal = engine.CreateRequest(bound.Run, context.Root,
+                context.Intent, context.Target, context.CanonicalCompanionJson);
+            if (!refused || !cancelled || reboundAfterRefusal.Run.SnapshotSha256 != firstSnapshotSha ||
+                reboundAfterRefusal.CaptureBindingSha256 != firstBindingSha ||
+                !reboundAfterRefusal.RequestBytes.SequenceEqual(bound.RequestBytes) ||
+                reboundAfterRefusal.RequestSha256 != bound.RequestSha256)
+                throw new InvalidOperationException("Failed or cancelled same-engine replay damaged the last accepted capture binding.");
+            engine.Release(bound.Run);
+        }
+        (byte[] nextLog, byte[] nextReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "fedcba9876543210fedcba9876543210");
+        using (var nextEngine = new CoreHlsCaptureEngineV1())
+        {
+            CoreHlsCompilationRequestV1 next = nextEngine.CaptureAndBindWithResponse(nextLog,
+                Convert.ToHexString(SHA256.HashData(nextLog)).ToLowerInvariant(), nextReceipt, response,
+                captureBytes, captureSha, context);
+            if (next.Run.RunId == "0123456789abcdef0123456789abcdef" || next.Run.SnapshotSha256 != firstSnapshotSha ||
+                next.CaptureBindingSha256 == firstBindingSha || !next.CreateCaptureBindingReceipt().Verify(next))
+                throw new InvalidOperationException("Fresh-run binding did not change independently from the immutable snapshot identity.");
+            nextEngine.Release(next.Run);
+        }
+
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, responseRunId: "ffffffffffffffffffffffffffffffff"), response,
+            "cross-record run ID mismatch");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, receiptRunId: "different-build-run"), response,
+            "receipt build-run mismatch");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, receiptNodeKey: "different-node"), response,
+            "receipt node mismatch");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, receiptPid: 54322), response,
+            "Csc child PID mismatch");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response), "mutated Csc response bytes\n"u8.ToArray(),
+            "retained response byte mutation");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, invocationResponseSha: new string('f', 64)), response,
+            "target-receipt response SHA mutation");
+        bool legacyMetadataOnlyRefused = false;
+        try
+        {
+            using var legacyEngine = new CoreHlsCaptureEngineV1();
+            _ = legacyEngine.CaptureAndBind(log, Convert.ToHexString(SHA256.HashData(log)).ToLowerInvariant(),
+                receipt, captureBytes, captureSha, context);
+        }
+        catch (InvalidDataException) { legacyMetadataOnlyRefused = true; }
+        if (!legacyMetadataOnlyRefused)
+            throw new InvalidOperationException("Legacy metadata-only capture binding unexpectedly accepted missing response bytes.");
+        RunFailedTransitionLeaseRollbackChecks(context, captureBytes, captureSha, response);
+        RunCancelledTransitionLeaseRollbackChecks(context, captureBytes, captureSha, response);
+        Console.WriteLine("DiagnosticOnly CoreHlsCaptureEngineV1 binding PASS; responseBytesRechecked=true; refusals=run/build/node/PID/response-bytes/receipt-SHA/cancellation/transition-validation; failedReplayAndCancellationRetainAcceptedBinding=true; failedTransitionLeaseReleased=true; postImportTransitionCancellationReleasesLease=true.");
+    }
+
+    private static void RunFailedTransitionLeaseRollbackChecks(CoreHlsRequestInputV2 context,
+        byte[] captureBytes, string captureSha, byte[] response)
+    {
+        using var engine = new CoreHlsCaptureEngineV1(maxPinnedSnapshots: 2);
+        (byte[] acceptedLog, byte[] acceptedReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        CoreHlsCompilationRequestV1 accepted = engine.CaptureAndBindWithResponse(acceptedLog,
+            Convert.ToHexString(SHA256.HashData(acceptedLog)).ToLowerInvariant(), acceptedReceipt,
+            response, captureBytes, captureSha, context);
+        byte[] acceptedRequest = accepted.RequestBytes.ToArray();
+        string acceptedRequestSha = accepted.RequestSha256;
+        string acceptedSnapshotSha = accepted.Run.SnapshotSha256;
+        string acceptedBindingSha = accepted.CaptureBindingSha256 ??
+            throw new InvalidOperationException("Accepted binding digest is absent before transition rollback check.");
+
+        (byte[] rejectedLog, byte[] rejectedReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        bool transitionRefused = false;
+        try
+        {
+            _ = engine.CaptureAndBindTransition(rejectedLog,
+                Convert.ToHexString(SHA256.HashData(rejectedLog)).ToLowerInvariant(), rejectedReceipt,
+                response, captureBytes, captureSha, context,
+                new CoreHlsTransitionV1("invalid module", "semantic", "clk", "rst", "0", "en",
+                    [new("fixture-addword", "state", "out")]));
+        }
+        catch (InvalidDataException) { transitionRefused = true; }
+        CoreHlsCompilationRequestV1 retained = engine.CreateRequest(accepted.Run, context.Root,
+            context.Intent, context.Target, context.CanonicalCompanionJson);
+        if (!transitionRefused || retained.RequestSha256 != acceptedRequestSha ||
+            retained.Run.SnapshotSha256 != acceptedSnapshotSha ||
+            retained.CaptureBindingSha256 != acceptedBindingSha ||
+            !retained.RequestBytes.SequenceEqual(acceptedRequest))
+            throw new InvalidOperationException("Failed transition binding changed the retained accepted run.");
+
+        (byte[] freshLog, byte[] freshReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "cccccccccccccccccccccccccccccccc");
+        CoreHlsCompilationRequestV1 fresh = engine.CaptureAndBindWithResponse(freshLog,
+            Convert.ToHexString(SHA256.HashData(freshLog)).ToLowerInvariant(), freshReceipt,
+            response, captureBytes, captureSha, context);
+        if (fresh.Run.RunId == accepted.Run.RunId || fresh.CaptureBindingSha256 == acceptedBindingSha)
+            throw new InvalidOperationException("Fresh run did not receive an independent binding after failed transition rollback.");
+        engine.Release(fresh.Run);
+        engine.Release(accepted.Run);
+    }
+
+    private static void RunCancelledTransitionLeaseRollbackChecks(CoreHlsRequestInputV2 context,
+        byte[] captureBytes, string captureSha, byte[] response)
+    {
+        using var engine = new CoreHlsCaptureEngineV1(maxPinnedSnapshots: 2);
+        (byte[] acceptedLog, byte[] acceptedReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "dddddddddddddddddddddddddddddddd");
+        CoreHlsCompilationRequestV1 accepted = engine.CaptureAndBindWithResponse(acceptedLog,
+            Convert.ToHexString(SHA256.HashData(acceptedLog)).ToLowerInvariant(), acceptedReceipt,
+            response, captureBytes, captureSha, context);
+        byte[] acceptedRequest = accepted.RequestBytes.ToArray();
+        string acceptedRequestSha = accepted.RequestSha256;
+        string acceptedSnapshotSha = accepted.Run.SnapshotSha256;
+        string acceptedBindingSha = accepted.CaptureBindingSha256 ??
+            throw new InvalidOperationException("Accepted binding digest is absent before cancellation rollback check.");
+
+        (byte[] cancelledLog, byte[] cancelledReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        using var cancellation = new CancellationTokenSource();
+        var transition = new CoreHlsTransitionV1("test_AddWord", "test-only-AddWord", "clock", "reset",
+            new string('0', 32), "enable",
+            new CancelOnEnumerationList<CoreHlsStateResultV1>(
+                new("fixture-addword", "state", "output"), cancellation.Cancel));
+        bool cancelled = false;
+        try
+        {
+            _ = engine.CaptureAndBindTransition(cancelledLog,
+                Convert.ToHexString(SHA256.HashData(cancelledLog)).ToLowerInvariant(), cancelledReceipt,
+                response, captureBytes, captureSha, context, transition, cancellation.Token);
+        }
+        catch (OperationCanceledException) { cancelled = true; }
+        CoreHlsCompilationRequestV1 retained = engine.CreateRequest(accepted.Run, context.Root,
+            context.Intent, context.Target, context.CanonicalCompanionJson);
+        if (!cancelled || retained.RequestSha256 != acceptedRequestSha ||
+            retained.Run.SnapshotSha256 != acceptedSnapshotSha ||
+            retained.CaptureBindingSha256 != acceptedBindingSha ||
+            !retained.RequestBytes.SequenceEqual(acceptedRequest))
+            throw new InvalidOperationException("Post-import transition cancellation changed the retained accepted run.");
+
+        (byte[] freshLog, byte[] freshReceipt) = CreateCscBindingEvidence(response,
+            captureRunId: "ffffffffffffffffffffffffffffffff");
+        CoreHlsCompilationRequestV1 fresh = engine.CaptureAndBindWithResponse(freshLog,
+            Convert.ToHexString(SHA256.HashData(freshLog)).ToLowerInvariant(), freshReceipt,
+            response, captureBytes, captureSha, context);
+        if (fresh.Run.RunId == accepted.Run.RunId || fresh.CaptureBindingSha256 == acceptedBindingSha)
+            throw new InvalidOperationException("Fresh run did not bind after post-import transition cancellation.");
+        engine.Release(fresh.Run);
+        engine.Release(accepted.Run);
+    }
+
+    private sealed class CancelOnEnumerationList<T>(T value, Action cancel) : IReadOnlyList<T>
+    {
+        public int Count => 1;
+        public T this[int index] => index == 0 ? value : throw new ArgumentOutOfRangeException(nameof(index));
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            cancel();
+            return ((IEnumerable<T>)[value]).GetEnumerator();
+        }
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private static void ExpectCaptureEngineRefusal(CoreHlsRequestInputV2 context, byte[] captureBytes,
+        string captureSha, (byte[] Log, byte[] Receipt) evidence, byte[] response, string label)
+    {
+        using var engine = new CoreHlsCaptureEngineV1();
+        try
+        {
+            _ = engine.CaptureAndBindWithResponse(evidence.Log,
+                Convert.ToHexString(SHA256.HashData(evidence.Log)).ToLowerInvariant(), evidence.Receipt,
+                response, captureBytes, captureSha, context);
+        }
+        catch (InvalidDataException) { return; }
+        throw new InvalidOperationException("Capture engine accepted invalid Csc binding: " + label);
+    }
+
+    private static (byte[] Log, byte[] Receipt) CreateCscBindingEvidence(byte[] response,
+        string? responseRunId = null, string? receiptRunId = null, string? receiptNodeKey = null,
+        int receiptPid = 54321, string? invocationResponseSha = null, string? captureRunId = null)
+    {
+        string runId = captureRunId ?? "0123456789abcdef0123456789abcdef";
+        const string buildRunId = "build-run-fixture";
+        const string nodeKey = "node-fixture";
+        const string executableSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string probeSha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const string responsePath = "C:/fixture/obj/CoreCompile.rsp";
+        const string responseCopyPath = "C:/fixture/capture/response.rsp";
+        string responseSha = Convert.ToHexString(SHA256.HashData(response)).ToLowerInvariant();
+        string projectPath = "C:/fixture/project/Test.csproj";
+        string assetsPath = "C:/fixture/project/obj/project.assets.json";
+        string producerPath = "C:/fixture/HardwareBridge.CscLaunchProbe.exe";
+        string analyzerPath = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "cw-hb-fixture-analyzer.dll"));
+        byte[] projectBytes = "fixture project"u8.ToArray();
+        byte[] assetsBytes = "fixture project assets"u8.ToArray();
+        byte[] producerBytes = "fixture producer"u8.ToArray();
+        byte[] analyzerBytes = "fixture analyzer"u8.ToArray();
+        string projectSha = new('b', 64);
+        string assetsSha = Convert.ToHexString(SHA256.HashData(assetsBytes)).ToLowerInvariant();
+        string analyzerSha = Convert.ToHexString(SHA256.HashData(analyzerBytes)).ToLowerInvariant();
+        string capturedRoot = "inputs/capture-engine-fixture";
+        object projectArtifact = new { path = projectPath, capturedPath = capturedRoot + "/project.csproj",
+            byteLength = projectBytes.Length, sha256 = projectSha };
+        object assetsArtifact = new { path = assetsPath, capturedPath = capturedRoot + "/project.assets.json",
+            byteLength = assetsBytes.Length, sha256 = assetsSha };
+        object producerIdentity = new { id = "hardwarebridge.csc-launch-probe/v1", path = producerPath,
+            capturedPath = capturedRoot + "/producer.exe", byteLength = producerBytes.Length,
+            sha256 = probeSha };
+        object analyzerRoot = new { fullPath = analyzerPath, capturedPath = capturedRoot + "/analyzer.dll",
+            byteLength = analyzerBytes.Length, sha256 = analyzerSha };
+        object analyzerItem = new { itemKind = "Analyzer", itemIdentity = analyzerPath, fullPath = analyzerPath,
+            capturedPath = capturedRoot + "/analyzer.dll", byteLength = analyzerBytes.Length, sha256 = analyzerSha,
+            nuGetPackageId = "", nuGetPackageVersion = "" };
+        object[] targets =
+        [
+            new { name = "ResolveTargetingPackAssets", result = "Success", exitCode = 0,
+                outputsComplete = true, items = Array.Empty<object>() },
+            new { name = "ResolveLockFileAnalyzers", result = "Success", exitCode = 0,
+                outputsComplete = true, items = Array.Empty<object>() },
+            new { name = "BeforeCoreCompile", result = "Success", exitCode = 0,
+                outputsComplete = true, items = new[] { analyzerItem } }
+        ];
+        object receipt = new
+        {
+            schema = "circuitweave.csharp-hls-csc-target-input-capture/v2",
+            qualification = "DiagnosticOnly", admission = "NotAdmitted", captureBoundary = "same-build-invocation",
+            runId = receiptRunId ?? buildRunId, nodeKey = receiptNodeKey ?? nodeKey,
+            project = projectArtifact, projectAssets = assetsArtifact,
+            targetFramework = "net11.0", configuration = "Release", sdkVersion = "11.0.100",
+            producerIdentity, targets,
+            cscInvocation = new { nodeKey = receiptNodeKey ?? nodeKey, pid = receiptPid,
+                childExitCode = 0, responseSha256 = invocationResponseSha ?? responseSha,
+                analyzerRootCount = 1, analyzerRoots = new[] { analyzerRoot } }
+        };
+        byte[] receiptBytes = JsonSerializer.SerializeToUtf8Bytes(receipt);
+        string receiptSha = Convert.ToHexString(SHA256.HashData(receiptBytes)).ToLowerInvariant();
+        object launch = new
+        {
+            schema = "hybridcpu.csc-launch-probe/v1", record = "launch", runId,
+            buildRunId, nodeKey, targetExecutableSha256 = executableSha, expectedExecutableSha256 = executableSha,
+            targetPathPinMatched = true, targetHashPinMatched = true, probeSha256 = probeSha,
+            responseFilePath = responsePath, responseCopyPath
+        };
+        object responseRow = new
+        {
+            schema = "hybridcpu.csc-launch-probe/v1", record = "response-snapshot",
+            runId = responseRunId ?? runId, sourceHeldReadOnlyUntilChildExit = true,
+            responseSha256 = responseSha, responseBytes = response.Length,
+            responseFilePath = responsePath, responseCopyPath
+        };
+        object result = new
+        {
+            schema = "hybridcpu.csc-launch-probe/v1", record = "result", runId,
+            status = "Exited", childStarted = true, childExitCode = 0, childPid = 54321,
+            responseCopyPath, responseSha256 = responseSha, responseBytes = response.Length,
+            targetInputCaptureStatus = "Captured", targetInputCaptureSha256 = receiptSha
+        };
+        byte[] logBytes = Encoding.UTF8.GetBytes(string.Join("\n",
+            JsonSerializer.Serialize(launch), JsonSerializer.Serialize(responseRow), JsonSerializer.Serialize(result)) + "\n");
+        return (logBytes, receiptBytes);
     }
 
     private static void ExpectStoreRefusal(Action action, string label)

@@ -4,6 +4,7 @@ internal static class CoreHlsRequestTestHost
     {
         try
         {
+            CoreHlsCaptureProjectGraphChecks.Run();
             CoreCSharpHlsRequestV2Tests.Run();
             return 0;
         }

@@ -8,10 +8,10 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
-    <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />
-    <Compile Include="..\SourceSnapshot\CoreHlsCompilationSnapshotV1.cs" />
+    <ProjectReference Include="..\CSharpCapture\HardwareBridge.CSharpCapture.csproj" />
     <Compile Include="CoreCSharpHlsRequestV2Tests.cs" />
+    <Compile Include="CoreHlsRealCscCaptureChecks.cs" />
     <Compile Include="CoreHlsRequestTestHost.cs" />
+    <Compile Include="CoreHlsCaptureProjectGraphChecks.cs" />
   </ItemGroup>
 </Project>

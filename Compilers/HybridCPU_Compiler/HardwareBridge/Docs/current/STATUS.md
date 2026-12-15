@@ -1,4 +1,81 @@
+## R35 · rollback lease after post-import cancellation · 2026-12-15
+
+Added deterministic cancellation during `CaptureAndBindTransition` result enumeration, after scalar snapshot import and before the transition request returns. The test verifies cancellation releases the temporary lease, preserves the earlier accepted request/snapshot/binding bytes, and allows a third fresh run under capacity two. Locked restore/build/runner passed (`0/0/0`), 0 build warnings/errors; two actual pinned Csc fixture runs passed. `CscInputConsumption=NotEstablished`, complete closure `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, Qualification `NotEstablished`. See [R35 receipt](STATUS-recheck-2026-12-15-r35-post-import-cancel-rollback.md).
+## R34 · release failed transition capture lease · 2026-12-15
+
+Extended the same-engine capture contract with a transition-validation failure after scalar snapshot import. The invalid transition releases its temporary lease; the prior accepted run retains identical request bytes/SHA, snapshot SHA, and binding digest, and a third fresh run binds under the two-slot capacity. Locked restore/build/runner passed (`0/0/0`), 0 build warnings/errors; two actual pinned Csc fixture runs passed. `CscInputConsumption=NotEstablished`, complete closure `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, Qualification `NotEstablished`. See [R34 receipt](STATUS-recheck-2026-12-15-r34-transition-lease-rollback.md).
+## R33 · pin SDK analyzer bytes in the evaluated capture graph · 2026-12-15
+
+The CSharpCapture graph fixture now binds the actual two resolved SDK analyzer byte lengths and SHA-256 values into its graph digest and refuses altered or missing bytes using disposable copies. Locked restore/build/runner passed (`0/0/0`), 0 build warnings/errors; two pinned real Csc fixture runs passed. This remains partial test evidence: `CscInputConsumption=NotEstablished`, complete SDK/import/compiler/runtime closure `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, Qualification `NotEstablished`. See [R33 receipt](STATUS-recheck-2026-12-15-r33-sdk-analyzer-byte-pins.md).
 # HardwareBridge status
+
+## R42 · CoreHlsRequestV2 capture and fresh-run contract recheck · 2026-12-15
+
+Locked restore/build/runner for `CoreHlsRequestV2.ContractTests` passed (`0/0/0`) on SDK `11.0.101`; build had 0 warnings/errors. The complete fixture suite rechecked evaluated capture graph refusals, response-byte/replay/cancellation/transition handling, snapshot-store lifecycle, and two pinned real Csc runs. Snapshot reuse remains stable across distinct fresh-run bindings, with request/response bytes rechecked. This remains diagnostic fixture evidence: `CscInputConsumption=NotEstablished`, production capture `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. See [R42 receipt](STATUS-recheck-2026-12-15-r42-corehls-request-contract.md).
+
+## R41 · Core/HB NodeBuildEvidenceV2 shared-fixture parity · 2026-12-15
+
+The paired Core `NodeBuildEvidenceV2.Tests` runner passed the same linked shared fixture corpus used by HB R40: three positive analyzer-config shapes, 38 shared refusal cases, and duplicate response-operand refusal. Restore/build/runner exited `0/0/0`; Core build reported 3,429 warnings and 0 errors. Core logs are retained in `CircuitWeave-main/TempEnv/r41-nodebuild-v2-reader-parity-20261215`; HB R40 logs remain in their separate checkout. Logs are not hash-pinned. This establishes parity only for shared positive fixtures/refusal cases, not byte-identical result serialization or production capture. Csc consumption `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`; ADR-0028 gates remain open. See [R41 receipt](STATUS-recheck-2026-12-15-r41-nodebuild-v2-reader-parity.md).
+
+## R39 · scoped CoreHlsRequestV2 recheck · 2026-12-15
+
+On SDK `11.0.101` (`rollForward=disable`), the exact locked restore, Release build and complete request-contract runner passed (`0/0/0`). Build reported 0 warnings and 0 errors. The runner reports two actual pinned Csc fixture runs with SHA-256 `66a4b08bb735117af8009749b55c9f00ece75529249d8ce1e63247c276c72433`, 10 analyzer roots, stable immutable snapshot, fresh run binding digest and response-byte recheck; lifecycle, graph mutation and refusal checks passed. Logs and exit files are in `TempEnv/r39-corehls-request-recheck-20261215/`. This remains diagnostic fixture evidence: `CscInputConsumption=NotEstablished`, complete closure `NotEstablished`, production admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`; ADR-0028 owner approval remains pending. See [R39 receipt](STATUS-recheck-2026-12-15-r39-corehls-request-contract.md).
+
+## R38 · ADR-0028 fresh-run and capture boundary · 2026-12-15
+
+Read-only review confirms R24/R37 already cover stable snapshot reuse, distinct fixture capture identities/bindings, response-byte checks and last-accepted-binding retention. They do not prove Csc consumed captured inputs. Capture `runId` and receipt `buildRunId` are distinct; a new capture ID reusing a receipt within one build invocation cannot be rejected without an owner-approved join contract. Production universal capture remains `NotAdmitted`, `CscInputConsumption=NotEstablished`, complete closure `NotEstablished`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, readiness `NotEstablished`. No implementation/admission change. Owners and retry conditions are in the [R38 receipt](STATUS-recheck-2026-12-15-r38-adr0028-fresh-run-boundary.md); applicable [Core ADR-0028](../../../../../../CircuitWeave-main/docs/adr/ADR-0028-same-run-analyzerconfig-capture.md) remains Proposed/Pending with no owner approvals.
+
+## R37 · locked fresh-run binding regression recheck · 2026-12-15
+
+Reran the exact R24 request-contract fixture on SDK `11.0.101`: locked restore, Release build and complete runner exited `0/0/0`; build had 0 warnings and 0 errors. The test launched pinned Csc twice, retained one immutable `SnapshotSha`, produced distinct run identities/binding digests, and rechecked response bytes. The capture binding lifecycle, cancellation/replay retention and evaluated project/analyzer graph refusals also passed. This is diagnostic fixture evidence only: actual Csc input consumption `NotEstablished`, production admission `NotAdmitted`, complete toolchain closure `NotEstablished`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. Exact logs are under `TempEnv/r25-fresh-run-recheck-20261215/`; the paired Core metadata-boundary continuation is [R85](../../../../../../CircuitWeave-main/docs/current/STATUS-recheck-2026-12-15-r85-origin-span-overflow.md). The R24 real-Csc fixture remains the historical detailed record.
+
+## R36 · explicit analyzer graph pin refusals · 2026-12-15
+
+The test-only evaluated CSharpCapture graph fixture now rejects extra analyzer paths and stale expected length/SHA pins, alongside changed/missing bytes and unexpected imports. `CoreHlsRequestV2.ContractTests` Release build and full runner passed (`0/0`, 0 warnings/errors); the runner also passed the existing fresh-run binding, response-byte recheck, and lease rollback checks. Csc consumption remains `NotEstablished`; production capture `NotAdmitted`; complete SDK/import/compiler/runtime closure `NotEstablished`. See [R36 receipt](STATUS-recheck-2026-12-15-r36-analyzer-pin-refusals.md).
+
+## R32 · retain accepted binding after cancelled replay · 2026-12-15
+
+The same-engine capture fixture now tests both malformed-receipt refusal and a pre-cancelled bind while a prior successful run remains leased. After each failure, the accepted snapshot, capture-binding digest, request bytes, and request SHA remain unchanged and usable. Locked restore/build/runner passed (`0/0/0`), with 0 warnings/errors; two pinned real Csc fixture runs also passed. This is diagnostic engine lifecycle evidence only: full SDK/import/compiler/runtime closure and actual Csc input consumption remain `NotEstablished`; admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. See [R32 receipt](STATUS-recheck-2026-12-15-r32-cancelled-replay-retention.md).
+
+## R31 · retain accepted binding after failed replay · 2026-12-15
+
+The same-engine capture fixture now holds a successful request leased, refuses a mutated receipt, and confirms the previously accepted snapshot, capture-binding digest, request bytes, and request SHA remain usable and unchanged. Locked restore/build/runner passed (`0/0/0`); the build emitted five MSB3026 apphost-copy retry warnings and no errors. Two pinned real Csc fixture runs also passed. This is diagnostic engine lifecycle evidence only: full SDK/import/compiler/runtime closure and actual Csc input consumption remain `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. See [R31 receipt](STATUS-recheck-2026-12-15-r31-failed-replay-retention.md).
+
+## R30 · evaluated CSharpCapture project graph contract · 2026-12-15
+
+Added an evaluated MSBuild graph contract to the locked request runner: exact nine Compile sources, SDK `11.0.101`, `net11.0`, two SDK analyzers, one framework reference and empty package/project/extra-file groups are checked. An injected `.targets` mutation that changes import identity and adds a Compile item is observed and refused. Full restore/build/runner replay passed `0/0/0`, 0 warnings/errors; the runner also completed two pinned real Csc fixture runs and fresh-run/snapshot mutations. This improves direct graph evidence only: complete SDK/import and resolved compiler/runtime closure remain `NotEstablished`, `CscInputConsumption=NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, qualification `NotEstablished`. See [R30 receipt](STATUS-recheck-2026-12-15-r30-evaluated-capture-graph.md).
+
+## R29 · CSharpCapture real-host fresh-run binding replay · 2026-12-15
+
+Replayed the locked Core HLS request contract runner on SDK `11.0.101`; restore/build/runner exited `0/0/0`, Release build 0 warnings/errors. The real-host fixture passed two pinned Csc runs, ten analyzer roots, stable immutable snapshot identity, separate request/run binding digest, response-byte recheck and snapshot-store lifecycle refusals. `CscInputConsumption=NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, qualification `NotEstablished`; full SDK/import closure and ADR-0028 owner review remain open. See [R29 replay receipt](STATUS-recheck-2026-12-15-r29-capture-fresh-run-replay.md).
+
+## R28 · CSharpCapture real-host fresh-run binding replay · 2026-12-15
+
+Locked Core HLS request restore/build/runner replayed on SDK `11.0.101`; exits `0/0/0`, Release build 0 warnings/errors. The real-host fixture again completed two pinned Csc runs, checked ten analyzer roots, stable immutable snapshot, separate request/run binding digest and response-byte recheck; refusal mutations and snapshot-store lifecycle checks passed. This remains diagnostic fixture evidence: `CscInputConsumption=NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, qualification `NotEstablished`; ADR-0028 owner review and independent observed Csc reads remain open. See [R28 replay receipt](STATUS-recheck-2026-12-15-r28-capture-fresh-run-replay.md).
+
+## R26 · universal CSharpCapture project graph · 2026-12-15
+
+The standalone `CSharpCapture` project graph reports no package or project references and compiles only its bounded explicit source list, including linked target-input/output observer sources. Locked restore, standalone Release build and contract runner passed; the build had zero warnings/errors. The real-host fixture still records two pinned Csc runs and separate fresh-run bindings. R60 cross-route replay again passed both locked project builds and the full contract runner. These results do not prove complete SDK/import closure or compiler input consumption: `CscInputConsumption=NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. ADR-0028 owner review and an applicable consumption/output observer remain open. See [R26 build-graph receipt](STATUS-recheck-2026-12-15-r26-capture-build-graph.md), [R25 replay](STATUS-recheck-2026-12-15-r25-capture-replay.md), and original [R24 real-host fixture](STATUS-recheck-2026-12-15-r24-real-csc-fresh-run-binding.md).
+
+## R27 · CSharpCapture legacy-fixture isolation · 2026-12-15
+
+`HardwareBridge.CSharpCapture.csproj` now explicitly sets `EnableBridgeHwirLegacyFixtures=false`, so it no longer inherits the parent `Directory.Build.props` opt-in. Current SDK evaluation reports that property as false even though the parent still provides legacy fixture paths. The evaluated graph has 9 explicit Compile items, no PackageReference/ProjectReference/resource/content/additional-file items, and the two implicit SDK analyzers under pinned SDK `11.0.101`. Standalone restore/build and the Core request contract build/run passed. This removes a hidden project-property coupling only; full SDK/import closure, Csc byte consumption and admission remain unestablished. `CscInputConsumption=NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. See [R27 receipt](STATUS-recheck-2026-12-15-r27-capture-isolation.md).
+
+## R25 · universal capture and fresh-run binding replay · 2026-12-15
+
+The locked request contract restore, Release build and complete runner replayed on SDK `11.0.101`; exits `0/0/0`, build 0 warnings/errors. The real-host fixture again passed two pinned Csc runs, stable immutable snapshot, separate request/run binding and response-byte recheck; refusal mutations also passed. `CscInputConsumption=NotEstablished`, production admission `NotAdmitted`, and M0-Q remains `Blocked`; qualification is `NotEstablished`. Strict `CWHLS1017`/`CWHLS2010` behavior is unchanged. See [R25 replay receipt](STATUS-recheck-2026-12-15-r25-capture-replay.md) and original [R24 fixture receipt](STATUS-recheck-2026-12-15-r24-real-csc-fresh-run-binding.md).
+
+## R24 · real Csc host capture and fresh-run binding · 2026-12-15
+
+At parent revision `891c1ecfdea25e6bdf56b9a3b9c342bd5a56269c`, `git status --short` failed with `-1073741801`; dirty inventory is `EvidenceUnavailable`. SDK `11.0.101` (`rollForward=disable`). Locked restore/build/contract runner exited `0/0/0` (Release build: 0 warnings, 0 errors). The runner exercised the production capture engine and a Windows-only real Csc host fixture: two actual pinned SDK Csc runs (`C:\Program Files\dotnet\sdk\11.0.101\Roslyn\bincore\csc.exe`, SHA-256 `66a4b08bb735117af8009749b55c9f00ece75529249d8ce1e63247c276c72433`), actual MSBuild v2 target-input journal, complete analyzer crosswalk (10 roots), stable immutable snapshot, distinct fresh-run binding digest and response-byte recheck.
+
+This establishes a diagnostic real-host capture and fresh-run binding fixture only. Actual Csc input consumption is `NotEstablished`; production admission remains `NotAdmitted`; qualification, RTL, publisher and loader acceptance are not promoted. Strict reader refusals remain unchanged. See [R24 receipt](STATUS-recheck-2026-12-15-r24-real-csc-fresh-run-binding.md) and preceding [R23 synthetic engine binding receipt](STATUS-recheck-2026-12-15-r23-fresh-run-binding.md).
+
+## R23 · engine fresh-run binding regression check · 2026-12-15
+
+The parent `HybridCPU Compilers` repository raw branch ref and final HEAD reflog agree on `891c1ecfdea25e6bdf56b9a3b9c342bd5a56269c`. Git status fails with exit `-1073741801`, so the full dirty inventory is `EvidenceUnavailable`. SDK pin is `11.0.101` (`rollForward=disable`). Locked restore, Release build and the focused request-contract runner all exited `0`; the build had zero warnings/errors. The test project references the production `HardwareBridge.CSharpCapture` assembly.
+
+The direct binding fixture rechecks retained response bytes and refuses run/build/node/PID mismatches, mutated response bytes and a mutated receipt response SHA. Fresh-run rebinding keeps the immutable capture SHA stable while changing request identity and binding digest. Evidence rows are synthetic: this verifies the production engine and fresh-run contract, but does not execute the Csc capture host or establish universal capture or actual Csc input consumption. Those remain `NotEstablished`; no admission or qualification status is promoted. See [R23 receipt](STATUS-recheck-2026-12-15-r23-fresh-run-binding.md).
 
 ## R21 · current capture/fresh-run QA
 
@@ -271,3 +348,24 @@ At the same HardwareBridge HEAD `b1de8d263fe04317cff838e123f5f05a30863595`, the 
 ## R20 · current NodeBuildEvidenceV2 reader/identity gate · 2026-12-14
 
 At HEAD `b1de8d263fe04317cff838e123f5f05a30863595`, SDK `11.0.101`, a current locked restore, Release build and complete reader/identity runner passed `0/0/0` using a short `subst X:` artifacts path. The first long output-path attempt failed `MSB3021` at MAX_PATH; the retry changed only the artifact root. Both tracked lockfiles retained their exact length and SHA-256. The runner passed one/two/relative analyzer-config fixture positives, 41 reader refusals and 12 synthetic snapshot/request identity refusals. It remains `DiagnosticOnly/NotAdmitted`; actual production Csc child-exit consumption and dependency closure remain `NotEstablished`. No production host, writer, or admission code changed. See [R20 receipt](STATUS-recheck-2026-12-14-r20-nodebuild-evidence-reader.md).
+
+## Fresh Csc launch and target-input recheck · 2026-12-15
+
+Under SDK `11.0.101`, the independent `CSharpCapture` Release build and `CscLaunchProbe`, `FixtureCsc`, and probe-test Release builds passed. The synthetic Csc harness passed exact same-run target-input inventory/byte snapshot and a pre-launch run-binding mismatch refusal. It does not mutate an already formed Csc log/receipt and does not invoke `CoreHlsCaptureEngineV1` request binding. Production universal capture and actual captured-input Csc consumption remain `NotEstablished`; no qualification promotion follows. Detailed commands and outcome are linked from the [R32 Core/HB receipt](../../../../CircuitWeave-main/docs/current/STATUS-recheck-2026-12-15-r32-typed-state-capture.md).
+
+## Fresh-run binding recheck · 2026-12-15
+
+With SDK 11.0.101, dotnet restore Tests/CoreHlsRequestV2.ContractTests.csproj --locked-mode -v:q, Release build with --no-restore, and the complete runner all exited 0 (build: zero warnings/errors). The test project references the production HardwareBridge.CSharpCapture assembly. Synthetic evidence exercised positive CoreHlsCaptureEngineV1 response binding, response-byte recheck, and refusal mutations for run/build/node/PID, changed response bytes, and receipt SHA. A repeat run reused the immutable snapshot SHA while binding a distinct request/run identity and binding digest. This establishes synthetic engine/binding behavior only: production universal capture and actual Csc consumption remain NotEstablished; production host/writer NotRun. See Core [R53 receipt](../../../../CircuitWeave-main/docs/current/STATUS-recheck-2026-12-15-r53-select-def-use.md).
+
+
+
+
+## R40 · NodeBuildEvidenceV2 reader/refusal recheck · 2026-12-15
+
+Locked restore, Release build and complete runner for NodeBuildEvidenceV2.Tests passed ( /0/0, 0 warnings/errors). The shared fixtures passed single/two/relative analyzerconfig positive cases and 41 refusals; duplicate operand cases refuse, and response path/order/retained-byte pins remain checked. Adjacent identity fixture passed 12 refusals and two distinct run/request bindings. Reader/fixture evidence only: CscInputConsumption=NotEstablished, production writer/host NotRun, admission NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun. ADR-0028 owner review and approved through-exit path/byte stability remain prerequisites. See [R40 receipt](STATUS-recheck-2026-12-15-r40-nodebuild-v2-reader.md).
+
+
+## R41 · Core/HB NodeBuildEvidenceV2 shared-fixture parity · 2026-12-15
+
+Core's paired reader test passed against the common fixture corpus on SDK 11.0.101 ( /0/0); the shared three positive analyzerconfig fixture shapes and 38 shared refusal matrix cases passed, plus its duplicate response-operand refusal. This corresponds to the shared corpus also exercised by HB R40 (HB reports 41 total local+shared refusal mutations). Core build had 3,429 warnings and 0 errors. This verifies reader acceptance/refusal parity for shared fixture cases, not byte-identical result serialization or production capture. Csc consumption NotEstablished, admission NotAdmitted, writer/host NotRun, M0-Q Blocked, M6-Q/M8-Q NotRun; ADR-0028 owner review and through-exit stability remain prerequisites. See [R41 receipt](STATUS-recheck-2026-12-15-r41-nodebuild-v2-reader-parity.md).
+
