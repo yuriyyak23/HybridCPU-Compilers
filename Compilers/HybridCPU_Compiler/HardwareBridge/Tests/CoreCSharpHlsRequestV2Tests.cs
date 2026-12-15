@@ -58,6 +58,18 @@ internal static class CoreCSharpHlsRequestV2Tests
             var missingReset = Fixture(version);
             missingReset.Remove("resetBits");
             Refuse(missingReset, signature, "missing resetBits");
+            var nullReset = Fixture(version);
+            nullReset["resetBits"] = null;
+            if (version == 1) Refuse(nullReset, signature, "null shared reset");
+            if (version > 1)
+            {
+                var nullControls = Fixture(version);
+                nullControls["registerControls"] = null;
+                Refuse(nullControls, signature, "null register controls");
+                var nullField = Fixture(version);
+                nullField["selection"]!["fields"]![0] = null;
+                Refuse(nullField, signature, "null field");
+            }
             var badReset = Fixture(version);
             badReset["resetBits"] = version == 1 ? "000" : "00000000";
             Refuse(badReset, signature, "contradictory shared reset");
@@ -71,6 +83,9 @@ internal static class CoreCSharpHlsRequestV2Tests
         var missingReturn = Fixture(3);
         missingReturn.Remove("returnPort");
         Refuse(missingReturn, root, "missing return port");
+        var nullReturn = Fixture(3);
+        nullReturn["returnPort"] = null;
+        Refuse(nullReturn, root, "null return port");
         var duplicateReturn = Fixture(3);
         duplicateReturn["returnPort"] = "word_out";
         Refuse(duplicateReturn, root, "duplicate return port");

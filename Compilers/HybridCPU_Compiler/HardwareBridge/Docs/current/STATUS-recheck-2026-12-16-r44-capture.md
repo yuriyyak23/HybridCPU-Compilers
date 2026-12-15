@@ -28,3 +28,7 @@ Logs are local at C:\Users\Yuriy\AppData\Local\Temp\cw-hb-r44-04710f2fcc7d4948b0
 ## Remaining consumption evidence
 
 HardwareBridge capture tooling owns the next proof. Target journals and retained response bytes establish captured inputs and launch identity. The FileIO observation v2 reader currently reports BytesReturnedIdentity=NotEstablishedByETW and CollectorAuthentication=NotEstablished. Its synthetic fixtures cannot establish semantic consumption. Supply an authenticated same-run collector and evidence binding actual Csc reads to exact immutable input bytes, with substitution and replay refusals, before re-evaluating production admission. See Tests/CscFileIoObservationV2/README.md. No production qualification is claimed.
+
+## V2 contract test project references
+
+HardwareBridge.V2.ContractTests now references HardwareBridge.CSharpCapture and includes CoreHlsRealCscCaptureChecks and CoreHlsCaptureProjectGraphChecks. Release build passed with SDK 11.0.101, 0 warnings and 0 errors. The runner passed request, packed and Csc capture checks, then exited 1 when File.CreateSymbolicLink was denied by Windows. The owned-workspace symlink test remains required. Repeat the full runner on a Windows host with symlink privilege or a supported Linux runner.
