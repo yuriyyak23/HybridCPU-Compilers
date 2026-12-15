@@ -1,3 +1,7 @@
+## R43 · locked test graph and fresh-run binding recheck · 2026-12-15
+
+The previously unlocked CoreHlsRequestV2.ContractTests graph now has a leaf packages lock. Locked restore, Release build, and the complete runner passed (0/0/0; 0 warnings/errors). The fixture rechecked snapshot reuse with distinct fresh-run bindings and two pinned Csc runs. This is diagnostic only: CscInputConsumption=NotEstablished, production capture NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun, qualification NotEstablished. See [R43 receipt](STATUS-recheck-2026-12-15-r43-corehls-request-locked.md).
+
 ## R35 · rollback lease after post-import cancellation · 2026-12-15
 
 Added deterministic cancellation during `CaptureAndBindTransition` result enumeration, after scalar snapshot import and before the transition request returns. The test verifies cancellation releases the temporary lease, preserves the earlier accepted request/snapshot/binding bytes, and allows a third fresh run under capacity two. Locked restore/build/runner passed (`0/0/0`), 0 build warnings/errors; two actual pinned Csc fixture runs passed. `CscInputConsumption=NotEstablished`, complete closure `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, Qualification `NotEstablished`. See [R35 receipt](STATUS-recheck-2026-12-15-r35-post-import-cancel-rollback.md).
