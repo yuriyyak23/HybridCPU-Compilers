@@ -31,6 +31,11 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         CoreHlsRequestInputV2 context, CancellationToken token = default) =>
         _snapshots.Reopen(CreateRunId(), snapshotSha256, captureSha256, context, token);
 
+    public void PinProject(string projectId, CoreHlsCaptureRunV1 run) => _snapshots.PinProject(projectId, run);
+
+    public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
+        _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
+
     public void CollectUnleasedCaptures() => _snapshots.CollectUnleasedCaptures();
 
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();

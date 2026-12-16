@@ -1628,6 +1628,27 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         return ImportCore(runId, bytes, captureSha256, context, null, token, reopen: true);
     }
 
+    public void PinProject(string projectId, CoreHlsCaptureRunV1 run)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ResolveEntry(run);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ChangePin(projectId, run.SnapshotSha256, run.CaptureSha256, run);
+        }
+    }
+
+    public void UnpinProject(string projectId, string snapshotSha256, string captureSha256)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ChangePin(projectId, snapshotSha256, captureSha256, null);
+        }
+    }
+
     public void CollectUnleasedCaptures()
     {
         lock (_gate)
@@ -1844,7 +1865,8 @@ internal sealed class CaptureWorkspace : IDisposable
     private sealed record Blob(string Capture, string Snapshot, int Length);
     private sealed record Lease(Guid Id, string Capture, long Until);
     private sealed record State(int Version, int Capacity, long Budget, long Clock,
-        Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed);
+        Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed,
+        Dictionary<string, string>? ProjectCaptures = null);
 
     private readonly string root;
     private readonly byte[] key;
@@ -1909,7 +1931,9 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Invalid workspace authority.");
         var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
         long now = DateTime.UtcNow.Ticks;
-        if (state.Version != 1 || state.Capacity != capacity || state.Budget != budget || now < state.Clock)
+        if (state.Version is not (1 or 2) || (state.Version == 2) != (state.ProjectCaptures is not null) ||
+            state.ProjectCaptures is { } pins && (pins.Count > 4096 || pins.Values.Any(id => !state.Blobs.ContainsKey(id))) ||
+            state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
         int before = state.Active.Count;
         foreach (var id in state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToArray())
@@ -2020,6 +2044,38 @@ internal sealed class CaptureWorkspace : IDisposable
         if (changed) Commit(state);
     }
 
+    internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run)
+    {
+        if (string.IsNullOrWhiteSpace(projectId) || projectId.Length > 128 || projectId.Any(char.IsControl))
+            throw new InvalidDataException("Expected a bounded project identity.");
+        using var gate = Lock();
+        var state = Load();
+        if (!state.Blobs.TryGetValue(capture, out var blob) || blob.Snapshot != snapshot)
+            throw new InvalidDataException("Unknown capture and snapshot pair.");
+        var pins = state.ProjectCaptures ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        if (run is null)
+        {
+            if (!pins.TryGetValue(projectId, out var bound) || bound != capture)
+                throw new InvalidDataException("Project retention changed or missing.");
+            pins.Remove(projectId);
+        }
+        else
+        {
+            if (!state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
+                lease.Capture != capture || run.SnapshotSha256 != snapshot)
+                throw new InvalidDataException("Retention requires an active lease for this capture.");
+            if (pins.TryGetValue(projectId, out var current))
+            {
+                if (current == capture) return;
+                throw new InvalidOperationException("Release the previous project pin explicitly.");
+            }
+            if (pins.Count >= 4096) throw new InvalidOperationException("Project retention budget exhausted.");
+            pins.Add(projectId, capture);
+        }
+        // Earlier collectors must reject the ledger even when the last pin was just removed.
+        Commit(state with { Version = 2, ProjectCaptures = pins });
+    }
+
     internal HashSet<Guid> ActiveLeases()
     {
         using var gate = Lock();
@@ -2031,6 +2087,7 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         var state = Load();
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
+        if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
         foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
         Commit(state);
         RemoveOrphans(state);
