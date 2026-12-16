@@ -104,7 +104,7 @@ internal static class CoreCSharpHlsRequestV2Tests
         }
         Console.WriteLine("Packed v1/v2/v3 contract validation PASS; reset/return/arity mutations refused.");
     }
-    public static void Run()
+    public static void Run(bool snapshotOnly = false)
     {
         byte[] source = "namespace GoldenShape { public static class Words { public static uint AddWord(uint a, uint b) => unchecked(a + b); } }"u8.ToArray();
         byte[] companionSource = "namespace GoldenShape { internal static class Supplement { internal const int Marker = 0; } }"u8.ToArray();
@@ -139,6 +139,11 @@ internal static class CoreCSharpHlsRequestV2Tests
             new("test_AddWord", "test-only-AddWord", 32, "unsigned"),
             new("test-target", "generic"), toolchain,
             new("fixture/repo", "0123456789abcdef0123456789abcdef01234567"), companion);
+        if (snapshotOnly)
+        {
+            RunSnapshotStoreChecks(input, source, reference, companion, snapshotOnly: true);
+            return;
+        }
         CheckPackedContracts(input);
         var written = CoreCSharpHlsRequestV2.Write(input);
         var linuxPinned = CoreCSharpHlsRequestV2.Write(input with
@@ -242,7 +247,7 @@ internal static class CoreCSharpHlsRequestV2Tests
     }
 
     private static void RunSnapshotStoreChecks(CoreHlsRequestInputV2 semanticContext,
-        byte[] source, byte[] reference, byte[] originalCompanion)
+        byte[] source, byte[] reference, byte[] originalCompanion, bool snapshotOnly = false)
     {
         CoreHlsFileV1[] capturedSources = semanticContext.Sources.ToArray();
         CoreHlsFileV1[] capturedReferences =
@@ -344,10 +349,90 @@ internal static class CoreCSharpHlsRequestV2Tests
         store.Dispose();
         ExpectStoreRefusal(() => store.Import("capture-run-after-dispose", captureBytes, captureSha, context),
             "disposed store");
+        CheckLeaseRevocation(context, captureBytes, captureSha, companion, imported.RequestBytes.LongLength);
+        if (snapshotOnly) return;
         RunCaptureEngineBindingChecks(context, captureBytes, captureSha);
         CoreHlsRealCscCaptureChecks.Run(context);
         Console.WriteLine("DiagnosticOnly CSharp capture snapshot store PASS; import/rebind=passed; " +
             "refusals=duplicate/capacity/lease/companion/cancel/release/dispose; requestSha=distinct; captureSha=stable");
+    }
+
+    private static void CheckLeaseRevocation(CoreHlsRequestInputV2 context, byte[] capture,
+        string captureSha, byte[] companion, long requestSize)
+    {
+        using var store = new CoreHlsSnapshotStoreV1(1, Math.Max(capture.LongLength, requestSize));
+        var lease = store.Import("lease-run", capture, captureSha, context).Run;
+        using var first = new BlockingCompanion(companion);
+        using var second = new BlockingCompanion(companion);
+        Task Read(BlockingCompanion memory) => Task.Run(() =>
+        {
+            try
+            {
+                store.CreateRequest(lease, context.Root, context.Intent, context.Target, memory.Buffer);
+                throw new InvalidOperationException("Request escaped a revoked lease.");
+            }
+            catch (InvalidDataException ex) when (ex.Message.Contains("lease", StringComparison.Ordinal)) { }
+        });
+        void RequireCharged()
+        {
+            try
+            {
+                store.Import(lease.RunId, capture, captureSha, context);
+                throw new InvalidOperationException("The graph was uncharged before all readers exited.");
+            }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("byte budget", StringComparison.Ordinal)) { }
+        }
+
+        Task one = Read(first), two = Read(second);
+        try
+        {
+            first.WaitUntilReading();
+            second.WaitUntilReading();
+            store.Release(lease);
+            RequireCharged();
+            first.Resume.Set();
+            one.GetAwaiter().GetResult();
+            RequireCharged();
+        }
+        finally
+        {
+            first.Resume.Set();
+            second.Resume.Set();
+            Task.WhenAll(one, two).GetAwaiter().GetResult();
+        }
+        var replacement = store.Import(lease.RunId, capture, captureSha, context).Run;
+        if (replacement.LeaseId == lease.LeaseId)
+            throw new InvalidOperationException("Re-import reused the revoked lease.");
+        ExpectStoreRefusal(() => store.CreateRequest(lease, context.Root, context.Intent,
+            context.Target, companion), "old lease after run re-import");
+    }
+
+    // CreateMemory defers the first span access until serialization holds a reader.
+    private sealed class BlockingCompanion(byte[] bytes) : System.Buffers.MemoryManager<byte>
+    {
+        private readonly ManualResetEventSlim _entered = new(false);
+        public ManualResetEventSlim Resume { get; } = new(false);
+        public ReadOnlyMemory<byte> Buffer => CreateMemory(bytes.Length);
+        public void WaitUntilReading()
+        {
+            if (!_entered.Wait(TimeSpan.FromSeconds(30)))
+                throw new TimeoutException("Serializer did not enter the companion reader.");
+        }
+        public override Span<byte> GetSpan()
+        {
+            _entered.Set();
+            if (!Resume.Wait(TimeSpan.FromSeconds(60)))
+                throw new TimeoutException("Companion reader did not resume.");
+            return bytes;
+        }
+        public override System.Buffers.MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing)
+        {
+            if (!disposing) return;
+            _entered.Dispose();
+            Resume.Dispose();
+        }
     }
 
     private static void RunCaptureEngineBindingChecks(CoreHlsRequestInputV2 context,
