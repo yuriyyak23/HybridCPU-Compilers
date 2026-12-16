@@ -106,6 +106,12 @@ public static class CoreCSharpHlsRequestV2
     private const int MaxReferences = 2048, MaxReferenceBytes = 32 * 1024 * 1024;
     private const long MaxSourceTotal = 16 * 1024 * 1024, MaxReferenceTotal = 128 * 1024 * 1024;
     private const int MaxCompanionBytes = 1024 * 1024;
+    internal static byte[] FreezeCompanion(ReadOnlyMemory<byte> bytes)
+    {
+        if (bytes.IsEmpty || bytes.Length > MaxCompanionBytes)
+            throw new InvalidDataException("Canonical companion bytes are required and limited to 1 MiB.");
+        return bytes.ToArray();
+    }
     private static readonly JsonSerializerOptions CoreWireJson = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -139,16 +145,15 @@ public static class CoreCSharpHlsRequestV2
             input.Defines.Distinct(StringComparer.Ordinal).Count() != input.Defines.Count)
             throw new InvalidDataException("Define list must be unique, ordinal-sorted and within Core's 32-symbol bound.");
         ValidateRoot(input.Root);
-        if (input.Intent is null || input.Target is null || input.CanonicalCompanionJson.IsEmpty ||
-            input.CanonicalCompanionJson.Length > MaxCompanionBytes)
+        if (input.Intent is null || input.Target is null)
             throw new InvalidDataException("A bounded request intent, target and Companion payload are required.");
-        string profile = input.CanonicalCompanionJson.IsEmpty ? Profile :
-            CoreHlsSdkProjectCaptureAdapterV1.IsPackedTransition(input.CanonicalCompanionJson.Span)
+        byte[] companion = FreezeCompanion(input.CanonicalCompanionJson);
+        string profile = CoreHlsSdkProjectCaptureAdapterV1.IsPackedTransition(companion)
                 ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile :
-            CoreHlsSdkProjectCaptureAdapterV1.IsBoundedRamTransition(input.CanonicalCompanionJson.Span)
+            CoreHlsSdkProjectCaptureAdapterV1.IsBoundedRamTransition(companion)
                 ? CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile : Profile;
         ValidateReboundSemanticFields(input.Root, input.Intent, input.Target, input.Toolchain,
-            input.CanonicalCompanionJson, profile);
+            companion, profile);
         if (input.Toolchain is null || string.IsNullOrWhiteSpace(input.Toolchain.SdkVersion) || input.Toolchain.SdkVersion.Length > 64 ||
             input.Toolchain.LanguageVersion != "15.0" || string.IsNullOrWhiteSpace(input.Toolchain.RoslynVersion) ||
             input.Toolchain.RoslynVersion.Length > 64 || input.Toolchain.BackendId != "circt")
@@ -179,9 +184,6 @@ public static class CoreCSharpHlsRequestV2
                 (!PortableAbsolutePath(circtPath) || circtPath.Length > 4096 || circtPath.Any(char.IsControl)) ||
             input.Toolchain.CirctExecutableSha256 is { } circtSha && !Digest(circtSha))
             throw new InvalidDataException("Optional CIRCT executable path/SHA pin is incomplete or malformed.");
-        if (input.CanonicalCompanionJson.IsEmpty || input.CanonicalCompanionJson.Length > MaxCompanionBytes)
-            throw new InvalidDataException("Canonical companion bytes are required and limited to 1 MiB.");
-        byte[] companion = input.CanonicalCompanionJson.ToArray();
         CoreHlsToolchainV1 toolchain = input.Toolchain with
         { CirctExecutableSha256 = input.Toolchain.CirctExecutableSha256?.ToLowerInvariant() };
         var companionPayload = new CoreHlsCompanionPayloadV1(
@@ -288,12 +290,14 @@ public static class CoreCSharpHlsRequestV2
         var artifact = new CoreHlsRequestArtifactV2(schema, profile, input.Configuration,
             snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
             "", "CandidateOnly", "NotAdmitted");
-        return WriteEnvelope(artifact, hasCaptureIdentity ? input.CaptureSha256!.ToLowerInvariant() : null);
+        return WriteEnvelope(artifact, hasCaptureIdentity ? input.CaptureSha256!.ToLowerInvariant() : null,
+            cancellationToken);
     }
 
     internal static (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact)
-        WriteEnvelope(CoreHlsRequestArtifactV2 artifact, string? captureSha256)
+        WriteEnvelope(CoreHlsRequestArtifactV2 artifact, string? captureSha256, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         Dictionary<string, object?> request = new()
         {
             ["schemaVersion"] = artifact.Schema, ["profileId"] = artifact.ProfileId,
@@ -303,11 +307,71 @@ public static class CoreCSharpHlsRequestV2
             ["companion"] = artifact.Companion
         };
         if (captureSha256 is not null) request["captureSha256"] = captureSha256;
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(request, CoreWireJson);
-        if (bytes.Length is < 1 or > MaxRequestBytes)
-            throw new InvalidDataException("Serialized Core HLS request exceeds the 384 MiB wire limit.");
-        string sha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        using var buffer = new RequestBuffer(token);
+        JsonSerializer.Serialize(buffer, request, CoreWireJson);
+        var (bytes, sha) = buffer.Finish();
         return (bytes, sha, artifact with { RequestSha256 = sha });
+    }
+
+    // Keep only used chunks while writing. A large snapshot need not grow a contiguous
+    // MemoryStream beyond the wire budget or make a second pass for its SHA-256.
+    private sealed class RequestBuffer(CancellationToken token) : Stream
+    {
+        private const int ChunkSize = 64 * 1024;
+        private readonly List<byte[]> chunks = [];
+        private readonly IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private int size;
+
+        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.Length > MaxRequestBytes - size)
+                throw new InvalidDataException("Serialized Core HLS request exceeds the 384 MiB wire limit.");
+            while (!buffer.IsEmpty)
+            {
+                token.ThrowIfCancellationRequested();
+                int offset = size % ChunkSize;
+                if (offset == 0) chunks.Add(GC.AllocateUninitializedArray<byte>(ChunkSize));
+                int count = Math.Min(ChunkSize - offset, buffer.Length);
+                buffer[..count].CopyTo(chunks[^1].AsSpan(offset));
+                hash.AppendData(chunks[^1].AsSpan(offset, count));
+                size += count;
+                buffer = buffer[count..];
+            }
+        }
+
+        internal (byte[], string) Finish()
+        {
+            token.ThrowIfCancellationRequested();
+            if (size == 0) throw new InvalidDataException("Empty Core HLS request.");
+            byte[] result = GC.AllocateUninitializedArray<byte>(size);
+            int offset = 0;
+            foreach (byte[] chunk in chunks)
+            {
+                token.ThrowIfCancellationRequested();
+                int length = Math.Min(ChunkSize, size - offset);
+                chunk.AsSpan(0, length).CopyTo(result.AsSpan(offset));
+                offset += length;
+            }
+            token.ThrowIfCancellationRequested();
+            return (result, Convert.ToHexStringLower(hash.GetHashAndReset()));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) hash.Dispose();
+            base.Dispose(disposing);
+        }
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => size;
+        public override long Position { get => size; set => throw new NotSupportedException(); }
+        public override void Flush() => token.ThrowIfCancellationRequested();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private static List<object> Files(IReadOnlyList<CoreHlsFileV1> files, int maxCount,

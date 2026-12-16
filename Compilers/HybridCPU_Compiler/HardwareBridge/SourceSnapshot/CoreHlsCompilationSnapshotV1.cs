@@ -63,7 +63,14 @@ public static class CoreHlsCscObservationBindingV1
         IReadOnlyList<HardwareBridgeCscFileIoExpectedInputV2> stagedInputs,
         out HardwareBridgeCscFileIoObservationResultV2? observation, out string error)
     {
-        return TryBindNode(request?.Run.Evidence, receipt, expected, stagedInputs, out observation, out error);
+        if (request?.Run is not { } run || expected is null ||
+            !string.Equals(run.CaptureSha256, expected.ProjectCaptureSha256, StringComparison.Ordinal))
+        {
+            observation = null;
+            error = "Observation belongs to a different project capture.";
+            return false;
+        }
+        return TryBindNode(run.Evidence, receipt, expected, stagedInputs, out observation, out error);
     }
 
     internal static bool TryBindNode(CoreHlsCaptureRunEvidenceV1? evidence, ReadOnlySpan<byte> receipt,
@@ -72,11 +79,14 @@ public static class CoreHlsCscObservationBindingV1
     {
         observation = null;
         if (evidence is null || expected is null || stagedInputs is null || expected.Inputs is null ||
+            stagedInputs.Count is < 1 or > HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount ||
+            stagedInputs.Count != expected.Inputs.Count ||
+            !string.Equals(evidence.CompilerSha256, expected.ChildImageSha256, StringComparison.Ordinal) ||
             !string.Equals(evidence.BuildRunId, expected.RunId, StringComparison.Ordinal) ||
             !string.Equals(evidence.NodeKey, expected.ProjectNodeId, StringComparison.Ordinal) ||
             !string.Equals(evidence.ResponseSha256, expected.ResponseSha256, StringComparison.Ordinal))
         {
-            error = "Observation pins do not match the bound Csc build, node and response.";
+            error = "Observation pins do not match the bound Csc build, node, compiler, inputs or response.";
             return false;
         }
 
@@ -144,9 +154,14 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
         error = string.Empty;
         if (receiptBytes.Length is < 2 or > MaximumReceiptBytes)
             return Refuse("Receipt length is outside the 2 MiB bound.", out error);
-        if (expected is null || !ValidExpected(expected))
+        if (expected?.Inputs is not { Count: >= 1 and <= MaximumInputCount })
+            return Refuse("Caller-supplied input inventory is missing or outside bounds.", out error);
+        expected = expected with { Inputs = expected.Inputs.ToArray() };
+        if (!ValidExpected(expected))
             return Refuse("Caller-supplied expected pins are malformed.", out error);
-        string receiptSha = Sha(receiptBytes);
+        // A span can refer to a caller-owned mutable array. Hash and parse the same copy.
+        byte[] frozenReceipt = receiptBytes.ToArray();
+        string receiptSha = Sha(frozenReceipt);
         if (!Eq(receiptSha, expected.ReceiptSha256) || receiptBytes.Length != expected.ReceiptByteLength)
             return Refuse("Receipt byte length or SHA-256 differs from the external pin.", out error);
 
@@ -154,7 +169,7 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
         {
             // JsonDocument's UTF-8 parser rejects invalid/overlong UTF-8. Duplicate and unknown
             // members are rejected at every object boundary below; no legacy version fallback.
-            using JsonDocument document = JsonDocument.Parse(receiptBytes.ToArray(), new JsonDocumentOptions
+            using JsonDocument document = JsonDocument.Parse(frozenReceipt, new JsonDocumentOptions
             {
                 MaxDepth = MaximumJsonDepth,
                 AllowTrailingCommas = false,

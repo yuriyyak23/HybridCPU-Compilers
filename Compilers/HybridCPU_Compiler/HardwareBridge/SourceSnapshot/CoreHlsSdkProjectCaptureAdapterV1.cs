@@ -1051,28 +1051,34 @@ public sealed class CoreHlsCompilationSnapshotV1
     /// <summary>Creates a new versioned request while reusing the captured project graph byte-for-byte.</summary>
     public (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) CreateRequest(
         CoreHlsRootV1 root, CoreHlsIntentV1 intent, CoreHlsTargetV1 target,
-        ReadOnlyMemory<byte> canonicalCompanionJson)
+        ReadOnlyMemory<byte> canonicalCompanionJson) =>
+        CreateRequest(root, intent, target, canonicalCompanionJson, default);
+
+    internal (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) CreateRequest(
+        CoreHlsRootV1 root, CoreHlsIntentV1 intent, CoreHlsTargetV1 target,
+        ReadOnlyMemory<byte> canonicalCompanionJson, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         root = Freeze(root);
         ArgumentNullException.ThrowIfNull(intent);
         ArgumentNullException.ThrowIfNull(target);
-        string requestedProfile = IsPackedTransition(canonicalCompanionJson.Span)
+        byte[] companion = CoreCSharpHlsRequestV2.FreezeCompanion(canonicalCompanionJson);
+        string requestedProfile = IsPackedTransition(companion)
             ? CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile
-            : IsBoundedRamTransition(canonicalCompanionJson.Span)
+            : IsBoundedRamTransition(companion)
                 ? CoreHlsSdkProjectCaptureAdapterV1.BoundedRamProfile : CoreCSharpHlsRequestV2.Profile;
         if (_originalArtifact.ProfileId != requestedProfile)
             throw new InvalidDataException("A request cannot change its pinned hardware profile.");
         CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(root, intent, target, _toolchain,
-            canonicalCompanionJson, _originalArtifact.ProfileId);
+            companion, _originalArtifact.ProfileId);
 
-        byte[] companion = canonicalCompanionJson.ToArray();
         if (CheckCompanion(companion, root, intent, _originalArtifact.ProfileId) != _companionSnapshot)
             throw new InvalidDataException("Companion must bind the original Core input snapshot.");
         return CoreCSharpHlsRequestV2.WriteEnvelope(_originalArtifact with
         {
             Root = root, Intent = intent, Target = target,
             Companion = new(Convert.ToHexStringLower(SHA256.HashData(companion)), Convert.ToBase64String(companion))
-        }, CaptureSha256);
+        }, CaptureSha256, cancellationToken);
     }
 
     // Check continuity with the initial selection. Core remains responsible for recomputing
@@ -1477,6 +1483,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     // Accepted bound identities remain consumed after snapshot release.
     private const int MaxBoundRunIdentities = 65536;
     private readonly HashSet<string> _acceptedBoundRuns = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _pendingImports = new(StringComparer.Ordinal);
     private readonly int _capacity;
     private readonly Dictionary<string, (CoreHlsCaptureRunV1 Run, CoreHlsCompilationSnapshotV1 Snapshot, long Bytes)> _runs =
         new(StringComparer.Ordinal);
@@ -1511,6 +1518,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                 throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
             ReserveBytes(reservation);
+            _pendingImports.Add(runId);
         }
         bool reserved = true;
         try
@@ -1526,6 +1534,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _reservedBytes -= reservation;
+                _pendingImports.Remove(runId);
                 reserved = false;
                 EnsureAvailable(runId);
                 if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
@@ -1541,7 +1550,13 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally
         {
             if (reserved)
-                lock (_gate) _reservedBytes -= reservation;
+            {
+                lock (_gate)
+                {
+                    _pendingImports.Remove(runId);
+                    _reservedBytes -= reservation;
+                }
+            }
         }
     }
 
@@ -1552,7 +1567,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         cancellationToken.ThrowIfCancellationRequested();
         CoreHlsCompilationSnapshotV1 snapshot;
         lock (_gate) snapshot = Resolve(run);
-        var request = snapshot.CreateRequest(root, intent, target, canonicalCompanionJson);
+        var request = snapshot.CreateRequest(root, intent, target, canonicalCompanionJson, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate) Resolve(run);
         return new(run, request.RequestBytes, request.Sha256, request.Artifact);
@@ -1580,7 +1595,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     private void EnsureAvailable(string runId)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_runs.Count >= _capacity || _runs.ContainsKey(runId))
+        if (_runs.Count >= _capacity - _pendingImports.Count ||
+            _runs.ContainsKey(runId) || _pendingImports.Contains(runId))
             throw new InvalidOperationException("Snapshot store full or capture run already bound.");
     }
 

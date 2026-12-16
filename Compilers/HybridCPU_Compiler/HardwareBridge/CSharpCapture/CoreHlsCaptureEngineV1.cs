@@ -262,12 +262,17 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         foreach (var reference in references.EnumerateArray())
         {
             string referencePath = Text(reference, "path").Replace('\\', '/');
+            if (!TryReadDigest(reference, "sha256", out string referenceSha)) continue;
             const string projectPrefix = "refs/project/";
             if (!referencePath.StartsWith(projectPrefix, StringComparison.Ordinal)) continue;
             string referenceName = Path.GetFileName(referencePath);
-            string referenceSha = Text(reference, "sha256");
             string encoded = Text(reference, "base64");
+            if (encoded.Length == 0 || encoded.Length % 4 != 0 ||
+                encoded.Any(character => !(char.IsAsciiLetterOrDigit(character) || character is '+' or '/' or '=')))
+                continue;
             int padding = encoded.EndsWith("==", StringComparison.Ordinal) ? 2 : encoded.EndsWith('=') ? 1 : 0;
+            if (encoded.AsSpan(0, encoded.Length - padding).Contains('='))
+                continue;
             long referenceBytes = encoded.Length / 4L * 3 - padding;
             foreach (CompilerOutputIdentity output in outputs)
             {
@@ -284,11 +289,43 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 {
                     if (match is not null)
                         throw new InvalidDataException("Ambiguous child compiler output binding.");
+                    VerifyProjectReferenceBytes(encoded, output.Bytes, output.Sha256);
                     match = referencePath;
                 }
             }
         }
         return match ?? throw new InvalidDataException("Child Csc output is not bound to a parent project-reference input.");
+    }
+
+    private static void VerifyProjectReferenceBytes(ReadOnlySpan<char> encoded, long expectedBytes, string expectedSha)
+    {
+        // Hash exactly the retained parent input without allocating another assembly-sized array.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[3072];
+        long length = 0;
+        while (!encoded.IsEmpty)
+        {
+            int count = Math.Min(4096, encoded.Length);
+            if (!Convert.TryFromBase64Chars(encoded[..count], buffer, out int decoded))
+                throw new InvalidDataException("Invalid captured project-reference bytes.");
+            hash.AppendData(buffer[..decoded]);
+            length += decoded;
+            encoded = encoded[count..];
+        }
+        if (length != expectedBytes ||
+            !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(expectedSha)))
+            throw new InvalidDataException("Captured parent reference bytes differ from the child compiler output.");
+    }
+
+    private static bool TryReadDigest(JsonElement element, string property, out string digest)
+    {
+        digest = string.Empty;
+        if (!element.TryGetProperty(property, out JsonElement value) || value.ValueKind != JsonValueKind.String)
+            return false;
+        string? candidate = value.GetString();
+        if (candidate is not { Length: 64 } || !candidate.All(Uri.IsHexDigit)) return false;
+        digest = candidate;
+        return true;
     }
 
     private static long? GetOptionalFileTime(JsonElement element, string property) =>
