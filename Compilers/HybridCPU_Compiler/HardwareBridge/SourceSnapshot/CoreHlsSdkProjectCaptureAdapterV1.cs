@@ -1499,8 +1499,16 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     private readonly HashSet<string> _acceptedBoundRuns = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pendingImports = new(StringComparer.Ordinal);
     private readonly int _capacity;
-    private readonly Dictionary<string, (CoreHlsCaptureRunV1 Run, CoreHlsCompilationSnapshotV1 Snapshot, long Bytes)> _runs =
-        new(StringComparer.Ordinal);
+    private sealed class SnapshotEntry(CoreHlsCaptureRunV1 run, CoreHlsCompilationSnapshotV1 snapshot, long bytes)
+    {
+        internal CoreHlsCaptureRunV1 Run { get; set; } = run;
+        internal CoreHlsCompilationSnapshotV1 Snapshot { get; } = snapshot;
+        internal long Bytes { get; set; } = bytes;
+        internal int Readers { get; set; }
+        internal bool Revoked { get; set; }
+    }
+
+    private readonly Dictionary<string, SnapshotEntry> _runs = new(StringComparer.Ordinal);
     private readonly long _maxRetainedBytes;
     private long _retainedBytes;
     private long _reservedBytes;
@@ -1556,7 +1564,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
                 _retainedBytes += retained;
-                _runs.Add(runId, (run, snapshot, retained));
+                _runs.Add(runId, new(run, snapshot, retained));
                 if (evidence is not null) _acceptedBoundRuns.Add(runId);
             }
             return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
@@ -1579,31 +1587,61 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CoreHlsCompilationSnapshotV1 snapshot;
-        lock (_gate) snapshot = Resolve(run);
-        var request = snapshot.CreateRequest(root, intent, target, canonicalCompanionJson, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        lock (_gate) Resolve(run);
-        return new(run, request.RequestBytes, request.Sha256, request.Artifact);
+        SnapshotEntry entry;
+        lock (_gate)
+        {
+            entry = ResolveEntry(run);
+            entry.Readers++;
+        }
+        try
+        {
+            var request = entry.Snapshot.CreateRequest(root, intent, target, canonicalCompanionJson, cancellationToken);
+            lock (_gate)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                ResolveEntry(run);
+            }
+            return new(run, request.RequestBytes, request.Sha256, request.Artifact);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                entry.Readers--;
+                if (entry.Revoked && entry.Readers == 0)
+                    _retainedBytes -= entry.Bytes;
+            }
+        }
     }
 
     public void Release(CoreHlsCaptureRunV1 run)
     {
         lock (_gate)
         {
-            Resolve(run);
-            _retainedBytes -= _runs[run.RunId].Bytes;
+            var entry = ResolveEntry(run);
             _runs.Remove(run.RunId);
+            Revoke(entry);
         }
     }
 
-    private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run)
+    // Revocation denies new requests immediately. An in-flight serializer still
+    // owns the frozen graph, so its original byte charge stays until it exits.
+    private void Revoke(SnapshotEntry entry)
+    {
+        entry.Revoked = true;
+        if (entry.Readers == 0)
+            _retainedBytes -= entry.Bytes;
+    }
+
+    private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run) => ResolveEntry(run).Snapshot;
+
+    private SnapshotEntry ResolveEntry(CoreHlsCaptureRunV1 run)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(run);
         if (run.RunId is null || !_runs.TryGetValue(run.RunId, out var entry) || entry.Run != run)
             throw new InvalidDataException("Capture run is missing or its lease or snapshot pins differ.");
-        return entry.Snapshot;
+        return entry;
     }
 
     private void EnsureAvailable(string runId)
@@ -1628,8 +1666,9 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate)
         {
             _disposed = true;
+            foreach (var entry in _runs.Values)
+                Revoke(entry);
             _runs.Clear();
-            _retainedBytes = 0;
         }
     }
 }

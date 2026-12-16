@@ -19,7 +19,7 @@ public sealed partial class CoreHlsSnapshotStoreV1
         {
             token.ThrowIfCancellationRequested();
             var run = request.Run;
-            var snapshot = Resolve(run);
+            var entry = ResolveEntry(run);
             if (run.FileObservation is not null || run.Evidence is not { } evidence ||
                 evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
                 evidence.ResponseSha256 != observation.ResponseSha256 || run.CaptureSha256 != observation.ProjectCaptureSha256)
@@ -28,11 +28,12 @@ public sealed partial class CoreHlsSnapshotStoreV1
                 ReferencedNodeObservations = Array.AsReadOnly(nodes.ToArray()) };
             var bound = request with { Run = observed };
             long bytes = observation.ReceiptByteLength + nodes.Sum(node => (long)node.Observation.ReceiptByteLength);
-            long retained = checked(_runs[run.RunId].Bytes + bytes);
+            long retained = checked(entry.Bytes + bytes);
             ReserveBytes(bytes);
             _reservedBytes -= bytes;
             _retainedBytes += bytes;
-            _runs[run.RunId] = (observed, snapshot, retained);
+            entry.Run = observed;
+            entry.Bytes = retained;
             return bound;
         }
     }
