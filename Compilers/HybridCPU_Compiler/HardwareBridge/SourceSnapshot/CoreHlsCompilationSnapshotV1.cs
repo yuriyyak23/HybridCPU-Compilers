@@ -11,6 +11,30 @@ public sealed partial class CoreHlsSnapshotStoreV1
         lock (_gate) return Resolve(run).FrozenCompilerInputs;
     }
 
+    internal CoreHlsCompilationRequestV1 AttachObservation(CoreHlsCompilationRequestV1 request,
+        HardwareBridgeCscFileIoObservationResultV2 observation, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            var run = request.Run;
+            var snapshot = Resolve(run);
+            if (run.FileObservation is not null || run.Evidence is not { } evidence ||
+                evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
+                evidence.ResponseSha256 != observation.ResponseSha256 || run.CaptureSha256 != observation.ProjectCaptureSha256)
+                throw new InvalidDataException("Observation belongs to another capture lease.");
+            var observed = run with { FileObservation = observation };
+            var bound = request with { Run = observed };
+            long bytes = observation.ReceiptByteLength;
+            long retained = checked(_runs[run.RunId].Bytes + bytes);
+            ReserveBytes(bytes);
+            _reservedBytes -= bytes;
+            _retainedBytes += bytes;
+            _runs[run.RunId] = (observed, snapshot, retained);
+            return bound;
+        }
+    }
+
     internal CoreHlsCompilationRequestV1 ImportBound(CoreHlsCaptureRunEvidenceV1 evidence,
         ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256, CoreHlsRequestInputV2 context,
         CancellationToken cancellationToken = default)
@@ -221,7 +245,7 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
                 CheckObject(input, "kind", "relativePath", "sha256", "byteLength", "beforeSha256", "afterSha256",
                     "beforeByteLength", "afterByteLength", "beforeLastWriteFileTimeUtc", "afterLastWriteFileTimeUtc", "readRanges");
                 string kind = Text(input, "kind", 32);
-                if (kind is not ("responseFile" or "source" or "analyzer" or "additionalFile" or "analyzerConfig" or "embeddedFile"))
+                if (!InputKind(kind))
                     throw new InvalidDataException("Unsupported compiler input kind.");
                 string relativePath = NormalizeRelativePath(Text(input, "relativePath", MaximumPathCharacters));
                 if (!observedPaths.Add(relativePath)) throw new InvalidDataException("Input path is duplicated after normalization.");
@@ -274,7 +298,7 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
                 expected.ResponseSha256, receiptSha, receiptBytes.Length, expected.ParentProcessId,
                 expected.ParentCreationFileTimeUtc, expected.ParentProcessKey, expected.ChildProcessId,
                 expected.ChildCreationFileTimeUtc, expected.ChildProcessKey, matchedEvents, ignoredEvents,
-                observedInputs, "StructureAndExternalPinsMatched;HostOutcomeSelfAsserted;ETWDoesNotExposeReturnedBytes;CollectorUnauthenticated");
+                observedInputs.AsReadOnly(), "StructureAndExternalPinsMatched;HostOutcomeSelfAsserted;ETWDoesNotExposeReturnedBytes;CollectorUnauthenticated");
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or FormatException or OverflowException or
@@ -306,7 +330,7 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
             foreach (HardwareBridgeCscFileIoExpectedInputV2 input in value.Inputs)
             {
                 if (input is null || !IsSha(input.Sha256) || input.ByteLength is < 1 or > MaximumInputBytes ||
-                    input.Kind is not ("responseFile" or "source" or "analyzer" or "additionalFile" or "analyzerConfig" or "embeddedFile") ||
+                    !InputKind(input.Kind) ||
                     !paths.Add(NormalizeRelativePath(input.RelativePath))) return false;
                 bytes = checked(bytes + input.ByteLength);
             }
@@ -314,6 +338,9 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
         }
         catch (Exception ex) when (ex is ArgumentException or OverflowException or InvalidDataException) { return false; }
     }
+
+    private static bool InputKind(string kind) => kind is "responseFile" or "source" or "metadataReference" or
+        "analyzer" or "analyzerDependency" or "additionalFile" or "analyzerConfig" or "embeddedFile";
 
     private static string NormalizeRelativePath(string value)
     {

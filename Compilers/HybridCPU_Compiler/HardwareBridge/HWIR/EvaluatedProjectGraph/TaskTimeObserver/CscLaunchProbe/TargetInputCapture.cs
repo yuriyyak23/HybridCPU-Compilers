@@ -356,7 +356,7 @@ internal sealed class TargetInputCapture
         };
     }
 
-    private static string[] ParseAnalyzerPaths(byte[] response, string cwd)
+    internal static string[] ResponseArguments(byte[] response)
     {
         string text;
         try { text = new UTF8Encoding(false, true).GetString(response); }
@@ -365,8 +365,13 @@ internal sealed class TargetInputCapture
         string[] arguments = CommandLineToArgv("csc.exe " + text.Replace("\r\n", " ", StringComparison.Ordinal)
             .Replace('\r', ' ').Replace('\n', ' '));
         if (arguments.Length > MaximumArguments) throw new InvalidDataException("Csc response argument count exceeds 8194.");
+        return arguments[1..];
+    }
+
+    private static string[] ParseAnalyzerPaths(byte[] response, string cwd)
+    {
         var roots = new List<string>();
-        foreach (string argument in arguments.Skip(1))
+        foreach (string argument in ResponseArguments(response))
         {
             if (argument.StartsWith('@')) throw new InvalidDataException("Nested response files are outside this capture profile.");
             string? value = argument.StartsWith("/analyzer:", StringComparison.OrdinalIgnoreCase) ||
@@ -409,7 +414,7 @@ internal sealed class TargetInputCapture
         return memory.ToArray();
     }
 
-    private static void RejectReparsePath(string path)
+    internal static void RejectReparsePath(string path)
     {
         string full = Path.GetFullPath(path);
         string? configuredSandboxRoot = Environment.GetEnvironmentVariable("CW_APP_CONTAINER_SANDBOX_ROOT");

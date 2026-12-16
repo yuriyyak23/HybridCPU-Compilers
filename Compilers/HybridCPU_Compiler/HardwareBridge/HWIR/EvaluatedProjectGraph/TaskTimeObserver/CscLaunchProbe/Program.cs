@@ -49,58 +49,38 @@ internal static class Program
             byte[] requestBytes;
             string requestSha256;
             CoreHlsCaptureRunV1 run;
-            HardwareBridgeCscFileIoObservationResultV2? observation = null;
+            CoreHlsCompilationRequestV1 scalar;
             if (options.TryGetValue("--observation", out string? observationPath))
             {
                 var pins = JsonSerializer.Deserialize<HardwareBridgeCscFileIoExpectedPinsV2>(
                     ReadBounded(options["--observation-pins"], 1024 * 1024), json)
                     ?? throw new InvalidDataException("Observation pins are empty.");
-                var bound = engine.CaptureAndBindWithObservation(cscLog, options["--csc-log-sha256"],
+                scalar = engine.CaptureAndBindWithObservation(cscLog, options["--csc-log-sha256"],
                     targetReceipt, response, capture, options["--capture-sha256"], semantic,
                     ReadBounded(observationPath, HardwareBridgeCscFileIoObservationV2Reader.MaximumReceiptBytes),
-                    pins, cancellationToken);
-                observation = bound.Observation;
-                var request = bound.Request;
-                if (options.TryGetValue("--transition", out string? observedTransitionPath))
-                {
-                    var transition = JsonSerializer.Deserialize<CoreHlsTransitionV1>(
-                        ReadBounded(observedTransitionPath, 256 * 1024), json)
-                        ?? throw new InvalidDataException("Transition contract is empty.");
-                    var transitioned = request.WithTransition(transition);
-                    receipt = transitioned.CreateCaptureBindingReceipt();
-                    requestBytes = transitioned.RequestBytes;
-                    requestSha256 = transitioned.RequestSha256;
-                    run = transitioned.Run;
-                }
-                else
-                {
-                    receipt = request.CreateCaptureBindingReceipt();
-                    requestBytes = request.RequestBytes;
-                    requestSha256 = request.RequestSha256;
-                    run = request.Run;
-                }
+                    pins, cancellationToken).Request;
             }
-            else if (options.TryGetValue("--transition", out string? transitionPath))
+            else
+                scalar = engine.CaptureAndBindWithResponse(cscLog, options["--csc-log-sha256"],
+                    targetReceipt, response, capture, options["--capture-sha256"], semantic, cancellationToken);
+
+            run = scalar.Run;
+            var observation = run.FileObservation;
+            if (options.TryGetValue("--transition", out string? transitionPath))
             {
-                byte[] transitionBytes = ReadBounded(transitionPath, 256 * 1024);
-                var transition = JsonSerializer.Deserialize<CoreHlsTransitionV1>(transitionBytes, json)
+                var transition = JsonSerializer.Deserialize<CoreHlsTransitionV1>(
+                    ReadBounded(transitionPath, 256 * 1024), json)
                     ?? throw new InvalidDataException("Transition contract is empty.");
-                var bound = engine.CaptureAndBindTransition(cscLog, options["--csc-log-sha256"],
-                    targetReceipt, response, capture, options["--capture-sha256"], semantic, transition,
-                    cancellationToken);
+                var bound = scalar.WithTransition(transition);
                 receipt = bound.CreateCaptureBindingReceipt();
                 requestBytes = bound.RequestBytes;
                 requestSha256 = bound.RequestSha256;
-                run = bound.Run;
             }
             else
             {
-                var bound = engine.CaptureAndBindWithResponse(cscLog, options["--csc-log-sha256"],
-                    targetReceipt, response, capture, options["--capture-sha256"], semantic, cancellationToken);
-                receipt = bound.CreateCaptureBindingReceipt();
-                requestBytes = bound.RequestBytes;
-                requestSha256 = bound.RequestSha256;
-                run = bound.Run;
+                receipt = scalar.CreateCaptureBindingReceipt();
+                requestBytes = scalar.RequestBytes;
+                requestSha256 = scalar.RequestSha256;
             }
 
             byte[] receiptBytes = JsonSerializer.SerializeToUtf8Bytes(receipt, new JsonSerializerOptions
@@ -116,10 +96,11 @@ internal static class Program
                 diagnosticObservation = observation is null ? null : new
                 {
                     requestSha256,
-                    scope = "ResponseAndExplicitSourceGeneratorInputs",
-                    metadataReferenceCountOutsideScope = semantic.MetadataReferences.Count,
-                    analyzerDependencyCountOutsideScope = semantic.GeneratorInputs?.AnalyzerDependencies?.Count ?? 0,
-                    semanticConsumption = "NotEstablished",
+                    scope = "SingleCscNodeStagedInputs",
+                    run.CaptureSha256, run.SnapshotSha256, receipt.CscLogSha256, receipt.ReceiptSha256,
+                    metadataReferenceCount = observation.Inputs.Count(input => input.Kind == "metadataReference"),
+                    analyzerDependencyCount = observation.Inputs.Count(input => input.Kind == "analyzerDependency"),
+                    semanticConsumption = observation.CscConsumption,
                     observation
                 },
                 captureReceiptSha256 = Convert.ToHexStringLower(SHA256.HashData(receiptBytes)),

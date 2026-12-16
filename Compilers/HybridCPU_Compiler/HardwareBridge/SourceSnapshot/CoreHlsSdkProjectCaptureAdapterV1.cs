@@ -1392,6 +1392,8 @@ public sealed record CoreHlsCaptureRunEvidenceV1
 public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, string SnapshotSha256, Guid LeaseId)
 {
     public CoreHlsCaptureRunEvidenceV1? Evidence { get; init; }
+    // Per-run diagnostic evidence. Never included in the reusable semantic snapshot.
+    public HardwareBridgeCscFileIoObservationResultV2? FileObservation { get; internal init; }
 }
 
 /// <summary>Request bytes belong to the caller. Their digest is independent of the run identifier.</summary>
@@ -1551,6 +1553,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate) snapshot = Resolve(run);
         var request = snapshot.CreateRequest(root, intent, target, canonicalCompanionJson);
         cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate) Resolve(run);
         return new(run, request.RequestBytes, request.Sha256, request.Artifact);
     }
 

@@ -64,9 +64,6 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 parentTime != expected.ParentCreationFileTimeUtc || childTime != expected.ChildCreationFileTimeUtc)
                 throw new InvalidDataException("Observation process identities differ from the captured launch.");
             var snapshot = _snapshots.GetCompilerInputs(request.Run);
-            if (snapshot.TryGetProperty("projectReferences", out var projects) && projects.GetArrayLength() > 0 ||
-                snapshot.TryGetProperty("generatedSources", out var generated) && generated.GetArrayLength() > 0)
-                throw new InvalidDataException("Observation binding requires a complete staged inventory for this project graph.");
             var staged = new List<HardwareBridgeCscFileIoExpectedInputV2>();
             string responsePath = Path.GetRelativePath(Text(launch, "workingDirectory"),
                 Text(records[1], "responseFilePath")).Replace('\\', '/');
@@ -74,32 +71,89 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 responsePath.StartsWith("../", StringComparison.Ordinal))
                 throw new InvalidDataException("Csc response is outside the captured working directory.");
             staged.Add(new("responseFile", responsePath, request.Run.Evidence!.ResponseSha256, frozenResponse.Length));
+            if (!string.Equals(Text(launch, "targetExecutablePath"), expected.ChildImagePath,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
+                request.Run.Evidence.CompilerSha256 != expected.ChildImageSha256 ||
+                request.Run.CaptureSha256 != expected.ProjectCaptureSha256)
+                throw new InvalidDataException("Observation compiler or project capture differs from the pinned launch.");
+
+            // This process cannot attest to the source reads of a referenced project's compiler.
+            if (snapshot.TryGetProperty("projectReferences", out var projects) && projects.GetArrayLength() != 0)
+                throw new InvalidDataException("Project references require separate observations for their Csc nodes.");
+            var generated = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (snapshot.TryGetProperty("generatedSources", out var outputs))
+                foreach (var output in outputs.EnumerateArray())
+                    generated.Add(Text(output, "path").Replace('\\', '/'), Text(output, "sha256"));
+
+            var retainedOutputs = new Dictionary<string, (string Sha, long Length)>(StringComparer.OrdinalIgnoreCase);
             void AddFiles(string kind, JsonElement files)
             {
                 foreach (var file in files.EnumerateArray())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (staged.Count >= HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount)
-                        throw new InvalidDataException("The captured inventory exceeds the observation input budget.");
-                    // File rows were hashed and base64-encoded from owned bytes when the snapshot was pinned.
-                    string encoded = file.GetProperty("base64").GetString()!;
+                    string path = Text(file, "path").Replace('\\', '/');
+                    string sha = Text(file, "sha256");
+                    string encoded = Text(file, "base64");
                     int padding = encoded.EndsWith("==", StringComparison.Ordinal) ? 2 : encoded.EndsWith('=') ? 1 : 0;
-                    staged.Add(new(kind, Text(file, "path"), Text(file, "sha256"), encoded.Length / 4 * 3 - padding));
+                    long length = encoded.Length / 4L * 3 - padding;
+                    if (kind == "source" && generated.TryGetValue(path, out string? outputSha))
+                    {
+                        if (outputSha != sha || !retainedOutputs.TryAdd(path, (sha, length)))
+                            throw new InvalidDataException("Generated source does not match the retained source bytes.");
+                        continue;
+                    }
+                    staged.Add(new(kind, path, sha, length));
+                    if (staged.Count > HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount)
+                        throw new InvalidDataException("Compiler input observation budget exceeded.");
                 }
             }
             AddFiles("source", snapshot.GetProperty("sources"));
+            AddFiles("metadataReference", snapshot.GetProperty("metadataReferences"));
             if (snapshot.TryGetProperty("generatorInputs", out var generator))
             {
                 AddFiles("analyzer", generator.GetProperty("analyzers"));
                 AddFiles("additionalFile", generator.GetProperty("additionalFiles"));
                 AddFiles("analyzerConfig", generator.GetProperty("analyzerConfigs"));
                 AddFiles("embeddedFile", generator.GetProperty("embeddedFiles"));
+                if (generator.TryGetProperty("analyzerDependencies", out var dependencies))
+                    AddFiles("analyzerDependency", dependencies);
+            }
+            if (generated.Count != retainedOutputs.Count)
+                throw new InvalidDataException("Generated sources are missing from the frozen source inventory.");
+            if (generated.Count != 0 || result.TryGetProperty("generatedOutputCaptureStatus", out var status) &&
+                status.ValueKind != JsonValueKind.Null)
+            {
+                if (Text(result, "generatedOutputCaptureStatus") != "Captured" ||
+                    !result.TryGetProperty("generatedOutputPins", out var pins) || pins.GetArrayLength() != generated.Count)
+                    throw new InvalidDataException("Generated outputs lack a complete same-run compiler inventory.");
+                foreach (var pin in pins.EnumerateArray())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!retainedOutputs.Remove(Text(pin, "path").Replace('\\', '/'), out var retained) ||
+                        retained.Sha != Text(pin, "sha256") || retained.Length != Integer(pin, "bytes"))
+                        throw new InvalidDataException("Generated output differs from the same-run compiler output.");
+                }
+            }
+            // Only the independently observed inventory can account for dynamically
+            // loaded analyzer dependencies. They are not direct response switches.
+            var direct = staged.Where(input => input.Kind is not ("responseFile" or "analyzerDependency"))
+                .ToDictionary(input => input.RelativePath, StringComparer.OrdinalIgnoreCase);
+            if (!result.TryGetProperty("leasedResponseInputs", out var leases) ||
+                leases.ValueKind != JsonValueKind.Array || leases.GetArrayLength() != direct.Count)
+                throw new InvalidDataException("A complete same-run local Csc input lease inventory is required.");
+            foreach (var lease in leases.EnumerateArray())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!direct.Remove(Text(lease, "RelativePath"), out var input) ||
+                    Text(lease, "Kind") != input.Kind || Text(lease, "Sha256") != input.Sha256 ||
+                    Integer(lease, "Bytes") != input.ByteLength)
+                    throw new InvalidDataException("The Csc response lease differs from the frozen compiler input.");
             }
             if (!CoreHlsCscObservationBindingV1.TryBind(request, observationBytes.Span, expected, staged,
                     out var observation, out string error) || observation is null)
                 throw new InvalidDataException(error);
             cancellationToken.ThrowIfCancellationRequested();
-            return (request, observation);
+            return (_snapshots.AttachObservation(request, observation, cancellationToken), observation);
         }
         catch
         {

@@ -19,6 +19,8 @@ public static class CscCaptureHost
         string runId = HybridCPU.Compiler.HardwareBridge.CSharpCapture.CoreHlsCaptureEngineV1.CreateRunId();
         FileStream? pinnedExecutable = null;
         FileStream? pinnedResponse = null;
+        var compilerLeases = new List<FileStream>();
+        var compilerInputs = new List<CompilerInput>();
         FileStream? log = null;
         var childStarted = false;
         var logFinalized = false;
@@ -31,6 +33,7 @@ public static class CscCaptureHost
         string? responseCaptureFailure = null;
         long? responseLength = null;
         string? generatedOutputReceipt = null;
+        GeneratedOutputCapture.FilePin[]? generatedOutputPins = null;
         string? generatedOutputCaptureStatus = null;
         string? generatedOutputCaptureReason = null;
         string? targetInputCaptureReceipt = null;
@@ -211,6 +214,12 @@ public static class CscCaptureHost
                     responseCopyPath!, responseSha256,
                     cwd, ownPid);
                 targetInputCaptureStatus = "Prepared";
+                if (pinnedResponse is null) throw new InvalidDataException("Missing Csc response lease.");
+                byte[] responseBytes = new byte[checked((int)pinnedResponse.Length)];
+                pinnedResponse.ReadExactly(responseBytes);
+                pinnedResponse.Position = 0;
+                HoldCompilerInputs(cwd, TargetInputCapture.ResponseArguments(responseBytes),
+                    compilerLeases, compilerInputs, cancellationToken);
             }
             else if (new[] { "CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY", "CW_CSC_PROBE_RUN_ID",
                              "CW_CSC_PROBE_NODE_KEY" }
@@ -309,6 +318,7 @@ public static class CscCaptureHost
                     var published = GeneratedOutputCapture.Capture(generatedRoot, generatedCaptureDirectory,
                         ownPid, child.Id, childExitCode.Value, targetPath, observedSha!, commandArguments, responseSha256);
                     generatedOutputReceipt = published.ReceiptPath;
+                    generatedOutputPins = published.Files;
                     generatedOutputCaptureStatus = "Captured";
                 }
                 catch (Exception ex)
@@ -335,6 +345,11 @@ public static class CscCaptureHost
                 ["responseBytes"] = responseLength,
                 ["responseSha256"] = responseSha256,
                 ["generatedOutputReceipt"] = generatedOutputReceipt,
+                ["leasedResponseInputs"] = targetInputCapture is null ? null : compilerInputs,
+                ["generatedOutputPins"] = generatedOutputPins?.Select(file => new
+                {
+                    path = file.Path.Replace('\\', '/'), bytes = file.Bytes, sha256 = file.Sha256
+                }).ToArray(),
                 ["generatedOutputCaptureStatus"] = generatedOutputCaptureStatus,
                 ["generatedOutputCaptureReason"] = generatedOutputCaptureReason,
                 ["targetInputCaptureReceipt"] = targetInputCaptureReceipt,
@@ -382,6 +397,7 @@ public static class CscCaptureHost
         finally
         {
             log?.Dispose();
+            foreach (var lease in compilerLeases) lease.Dispose();
             pinnedResponse?.Dispose();
             pinnedExecutable?.Dispose();
         }
@@ -399,6 +415,65 @@ public static class CscCaptureHost
                                    or NotSupportedException)
         {
             return null;
+        }
+    }
+
+    private sealed record CompilerInput(string Kind, string RelativePath, long Bytes, string Sha256);
+
+    // Keep the response's local compiler inputs open without write/delete sharing
+    // for the lifetime of the child. These leases alone do not prove any reads.
+    private static void HoldCompilerInputs(string cwd, string[] arguments, List<FileStream> leases,
+        List<CompilerInput> inputs, CancellationToken token)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long total = 0;
+        foreach (string argument in arguments)
+        {
+            token.ThrowIfCancellationRequested();
+            string value = argument;
+            string kind = "source";
+            if (argument.StartsWith('/') || argument.StartsWith('-'))
+            {
+                int colon = argument.IndexOf(':');
+                if (colon < 2) continue;
+                kind = argument[1..colon].ToLowerInvariant() switch
+                {
+                    "r" or "reference" or "link" => "metadataReference",
+                    "a" or "analyzer" => "analyzer",
+                    "additionalfile" => "additionalFile",
+                    "analyzerconfig" => "analyzerConfig",
+                    "embed" => "embeddedFile",
+                    _ => ""
+                };
+                if (kind.Length == 0) continue;
+                value = argument[(colon + 1)..];
+                if (kind == "metadataReference" && value.IndexOf('=') is > 0 and var equal &&
+                    !value[..equal].Contains('\\') && !value[..equal].Contains('/'))
+                    value = value[(equal + 1)..];
+            }
+            else if (!argument.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (string part in value.Split(';'))
+            {
+                token.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(part)) throw new InvalidDataException("Empty Csc input path.");
+                string path = Path.GetFullPath(part, cwd);
+                string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
+                // External framework files are not local staged inputs. An observation
+                // requiring one of these paths must fail the inventory join.
+                if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith("../", StringComparison.Ordinal))
+                    continue;
+                if (!paths.Add(path)) continue;
+                if (leases.Count >= 512) throw new InvalidDataException("Too many local Csc input leases.");
+                TargetInputCapture.RejectReparsePath(path);
+                var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                leases.Add(stream);
+                long length = stream.Length;
+                total = checked(total + length);
+                if (length > 64L * 1024 * 1024 || total > 256L * 1024 * 1024)
+                    throw new InvalidDataException("Local Csc input leases exceed the capture budget.");
+                string hash = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
+                inputs.Add(new(kind, relative, length, hash));
+            }
         }
     }
 
