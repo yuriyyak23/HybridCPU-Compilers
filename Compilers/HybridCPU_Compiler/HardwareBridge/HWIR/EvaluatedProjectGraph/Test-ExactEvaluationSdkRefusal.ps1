@@ -14,7 +14,8 @@ if ([string]::IsNullOrWhiteSpace($ContractPath)) {
     $ContractPath = Join-Path $repoRoot 'Docs\roadmap\capture\HB_Exact_CSharp_HLS_Capture_V1.md'
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDirectory)) {
-    $EvidenceDirectory = Join-Path $repoRoot ('TempEnv\ExactEvaluationSdkRefusal-20261205-' + [Guid]::NewGuid().ToString('N'))
+    $EvidenceRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+    $EvidenceDirectory = Join-Path $EvidenceRoot ('ExactEvaluationSdkRefusal-20261205-' + [Guid]::NewGuid().ToString('N'))
 }
 $SdkDirectory = [IO.Path]::GetFullPath($SdkDirectory)
 $EvaluatorDll = [IO.Path]::GetFullPath($EvaluatorDll)
@@ -124,3 +125,5 @@ $receiptText = ConvertTo-Json -InputObject $receipt -Depth 20
 [IO.File]::WriteAllText($receiptPath, $receiptText, [Text.UTF8Encoding]::new($false))
 Write-Output $receiptText
 if (!$refusalExpected -or !$outputAbsent) { exit 1 }
+
+

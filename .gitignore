@@ -365,6 +365,9 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 
+# HardwareBridge temporary run outputs belong under the ignored HWEnv root.
+/Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/
+
 # Local SDK/NuGet/telemetry caches created by isolated HardwareBridge runs.
 /Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/**/.dotnet/
 

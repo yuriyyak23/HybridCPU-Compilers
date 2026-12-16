@@ -48,8 +48,9 @@ if (!(Test-Path -LiteralPath $generatorPath -PathType Leaf) -or (Sha256 $generat
     throw 'The installed System.Text.Json source generator does not match the pinned reference-pack image.'
 }
 
-$tempRoot = Join-Path $repoRoot ('TempEnv\csc-real-generator-capture-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tempRoot | Out-Null
+$hwEnvTempRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+$tempRoot = Join-Path $hwEnvTempRoot ('csc-real-generator-capture-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 $artifactsRoot = Join-Path $tempRoot 'artifacts'
 $probeLogRoot = Join-Path $tempRoot 'probe-jsonl'
 $responseRoot = Join-Path $tempRoot 'response-snapshots'
@@ -206,3 +207,5 @@ Write-Output "VERIFICATION_BYTES $((Get-Item $resultPath).Length)"
 Write-Output "VERIFICATION_SHA256 $resultSha"
 Write-Output "GENERATED_FILES $($generatedFiles.Count)"
 foreach ($file in $generatedFiles) { Write-Output "GENERATED $($file.path) bytes=$($file.bytes) sha256=$($file.sha256)" }
+
+

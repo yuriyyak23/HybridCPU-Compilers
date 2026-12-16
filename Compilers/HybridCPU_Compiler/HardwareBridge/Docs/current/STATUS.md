@@ -1,3 +1,19 @@
+## CW-AUD-55 pinned runner and current ref · 2026-12-16
+
+The retained R45 contract runner exited 0 on SDK 11.0.101 and reported: “Packed v1/v2/v3 contract validation PASS; reset/return/arity mutations refused.” It used HardwareBridge commit `539766ff5d37e1dfe6291208fc929c2013f5d01a`. The test-source SHA-256 still matches the R45 source pin (`1d32d4ebe05a2075417081839f4683adae732478fe8f231f5c28520a524d0e40`). The current branch ref read from `.git/refs/heads/master` is `19ab9e5714a5130299c04f2dfb5144085bb3f9c0`; the runner is historical relative to this ref. Git could not be launched to report dirty state, and a fresh `dotnet.exe` launch failed for insufficient memory. Keep current-revision result `NotRun` until the runner is repeated after resources recover.
+## CW-AUD-55 current source review · 2026-12-16
+
+The current HardwareBridge adapter checks schema-specific reset form, generic arity, and return-port cardinality: v1/v2 legacy struct-state requires `System.Void`; v3 object-state permits a non-void request only with a valid `returnPort` (`SourceSnapshot/CoreHlsSdkProjectCaptureAdapterV1.cs`, lines 1204–1251). Core's packed contract separately binds non-void to v3 object-state and a return port (`src/CircuitWeave.Cli/CSharpHlsPackedTransitionV1.cs`, lines 45–67), then checks exact Roslyn CLR return type in `src/CircuitWeave.Frontend.Roslyn/Behavioral/PackedClockedTransition.cs`, lines 41–46. Existing HB fixture source covers v3 `System.UInt32`, void-with-port refusal, absent/null/duplicate return port and generic arity (`Tests/CoreCSharpHlsRequestV2Tests.cs`, lines 13–92). Thus the alleged unconditional v3-void restriction is not present in the inspected source. Current runner execution remains `NotRun`: `dotnet.exe` fails to start with insufficient system memory; exact behavior must be rechecked after resources recover.
+## HWEnv temporary output routing · 2026-12-16
+
+Changed the default evidence roots in un-real-generator-capture-smoke.ps1, Test-ExactEvaluationGeneratorInputs.ps1, Test-ExactEvaluationSdkRefusal.ps1, and VerifyUniversalCaptureGraph.ps1 to C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge. PowerShell parser reported no syntax errors in all four. Runtime recheck is blocked because dotnet.exe cannot start (0x80070008, insufficient system resources); generated outputs from these scripts are therefore not revalidated on this run.
+
+
+## HardwareBridge TempEnv migration · 2026-12-16
+The attached Git dialog reports `0xC0000017` (`STATUS_NO_MEMORY`), which Windows defines as insufficient virtual-memory or paging-file quota. At recheck, the machine had 251 processes and no Git or dotnet processes; the C: volume had about 328 GB free. This makes a full disk unlikely, but page-file/commit state could not be queried because Windows management instrumentation failed to initialize. Treat the Git/.NET startup block as a machine resource condition; exact recovery cause remains unestablished. Do not mark Git index or fresh runtime gates verified.
+
+Moved the remaining project-local `TempEnv` tree (1,597 files; 154,653,135 bytes) to `C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge/legacy/20261216/project-TempEnv`, preserving its directory layout and historical receipts/probe sources. SHA-256 and length matched for all 1,597 destination files; the source directory is absent. Per-file manifest: `C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge/legacy/20261216/project-TempEnv-migration-20261216.json`. Root `.gitignore` now excludes the old HardwareBridge `TempEnv` path so future generated data there cannot enter the Git index. Runtime and Git-index verification remain `NotRun` while Git/.NET cannot start under current process-resource pressure.
+
 ## Fresh-run replay boundary recheck · 2026-12-16
 
 Two independent processes accepted the same synthetic bound run. Per-store replay refusal passes after release. Cross-process replay protection remains NotEstablished pending a shared durable authority. See [R44 receipt](STATUS-recheck-2026-12-16-r44-capture.md).
@@ -8,7 +24,7 @@ Locked restore, Release build and complete request runner passed (0/0/0), SDK 11
 
 ## CW-AUD-45 index and ignore recheck · 2026-12-16
 
-At repository commit 539766ff5d37e1dfe6291208fc929c2013f5d01a, Git reports zero indexed TempEnv paths containing .dotnet, .nuget, sdk, telemetry, or cache. The existing r40-dotnet-home .dotnet and .nuget directories are ignored by root .gitignore rules at lines 369 and 371 and do not appear in scoped Git status. Historical r37 probe source and R44 receipts remain in the index. The earlier removal of 17 cache entries is preserved.
+At repository commit 539766ff5d37e1dfe6291208fc929c2013f5d01a, Git reports zero indexed TempEnv paths containing .dotnet, .nuget, sdk, telemetry, or cache. The r40-dotnet-home .dotnet and .nuget directories were ignored by root .gitignore rules and have now been moved intact under HWEnv. Historical r37 probe source and R44 receipts remain in the index. The earlier removal of 17 cache entries is preserved.
 
 ## R43 · locked test graph and fresh-run binding recheck · 2026-12-15
 
@@ -23,6 +39,11 @@ Extended the same-engine capture contract with a transition-validation failure a
 ## R33 · pin SDK analyzer bytes in the evaluated capture graph · 2026-12-15
 
 The CSharpCapture graph fixture now binds the actual two resolved SDK analyzer byte lengths and SHA-256 values into its graph digest and refuses altered or missing bytes using disposable copies. Locked restore/build/runner passed (`0/0/0`), 0 build warnings/errors; two pinned real Csc fixture runs passed. This remains partial test evidence: `CscInputConsumption=NotEstablished`, complete SDK/import/compiler/runtime closure `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, Qualification `NotEstablished`. See [R33 receipt](STATUS-recheck-2026-12-15-r33-sdk-analyzer-byte-pins.md).
+
+## TempEnv relocation · 2026-12-16
+
+Moved hb-r7-projects-r1 and 40-dotnet-home from repository TempEnv to C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge/legacy/20261216/. Pre/post file lengths and SHA-256 values match for 8,583 files (787,462,271 bytes); manifest: C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge/legacy/20261216/migration-manifest-legacy.json. Historical probes and receipts were retained. CW-AUD-45 index exclusion claim is historical; current Git index was not rechecked because git.exe fails to start with Windows application error 0xc0000017.
+
 # HardwareBridge status
 
 ## R43 · locked request contract and fresh-run binding · 2026-12-15
@@ -387,12 +408,12 @@ With SDK 11.0.101, dotnet restore Tests/CoreHlsRequestV2.ContractTests.csproj --
 
 ## R40 · NodeBuildEvidenceV2 reader/refusal recheck · 2026-12-15
 
-Locked restore, Release build and complete runner for NodeBuildEvidenceV2.Tests passed ( /0/0, 0 warnings/errors). The shared fixtures passed single/two/relative analyzerconfig positive cases and 41 refusals; duplicate operand cases refuse, and response path/order/retained-byte pins remain checked. Adjacent identity fixture passed 12 refusals and two distinct run/request bindings. Reader/fixture evidence only: CscInputConsumption=NotEstablished, production writer/host NotRun, admission NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun. ADR-0028 owner review and approved through-exit path/byte stability remain prerequisites. See [R40 receipt](STATUS-recheck-2026-12-15-r40-nodebuild-v2-reader.md).
+Locked restore, Release build and complete runner for NodeBuildEvidenceV2.Tests passed (exit 0, 0 warnings/errors). The shared fixtures passed single/two/relative analyzerconfig positive cases and 41 refusals; duplicate operand cases refuse, and response path/order/retained-byte pins remain checked. Adjacent identity fixture passed 12 refusals and two distinct run/request bindings. Reader/fixture evidence only: CscInputConsumption=NotEstablished, production writer/host NotRun, admission NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun. ADR-0028 owner review and approved through-exit path/byte stability remain prerequisites. See [R40 receipt](STATUS-recheck-2026-12-15-r40-nodebuild-v2-reader.md).
 
 
 ## R41 · Core/HB NodeBuildEvidenceV2 shared-fixture parity · 2026-12-15
 
-Core's paired reader test passed against the common fixture corpus on SDK 11.0.101 ( /0/0); the shared three positive analyzerconfig fixture shapes and 38 shared refusal matrix cases passed, plus its duplicate response-operand refusal. This corresponds to the shared corpus also exercised by HB R40 (HB reports 41 total local+shared refusal mutations). Core build had 3,429 warnings and 0 errors. This verifies reader acceptance/refusal parity for shared fixture cases, not byte-identical result serialization or production capture. Csc consumption NotEstablished, admission NotAdmitted, writer/host NotRun, M0-Q Blocked, M6-Q/M8-Q NotRun; ADR-0028 owner review and through-exit stability remain prerequisites. See [R41 receipt](STATUS-recheck-2026-12-15-r41-nodebuild-v2-reader-parity.md).
+Core's paired reader test passed against the common fixture corpus on SDK 11.0.101 (/0/0); the shared three positive analyzerconfig fixture shapes and 38 shared refusal matrix cases passed, plus its duplicate response-operand refusal. This corresponds to the shared corpus also exercised by HB R40 (HB reports 41 total local+shared refusal mutations). Core build had 3,429 warnings and 0 errors. This verifies reader acceptance/refusal parity for shared fixture cases, not byte-identical result serialization or production capture. Csc consumption NotEstablished, admission NotAdmitted, writer/host NotRun, M0-Q Blocked, M6-Q/M8-Q NotRun; ADR-0028 owner review and through-exit stability remain prerequisites. See [R41 receipt](STATUS-recheck-2026-12-15-r41-nodebuild-v2-reader-parity.md).
 
 
 ## Current default runner limitation
@@ -408,3 +429,11 @@ At current HardwareBridge HEAD 539766ff5d37e1dfe6291208fc929c2013f5d01a, recheck
 ### Temporary evidence migration · 2026-12-16
 
 Moved only this goal's R44/R45 temporary evidence folders from the repository-local TempEnv into C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge/20261216/: r44-contract-recheck-20261216 (6 files, 2,533 B), r44-packed-contract-20261216 (6 files, 2,614 B), and r45-linux-full-run-20261216 (10 files, 3,867 B). Per-file relative paths, lengths, and SHA-256 values matched before/after; machine-readable inventory is migration-manifest.json (22 files, 9,014 B total before the manifest). Historical probe sources and older receipt folders remain in repository TempEnv so existing historical links continue to resolve. New evidence from this goal should use the external HWEnv path. The reported Git launch dialog was Windows error code 0xc0000017; process inspection observed 24 idle MSBuild processes, 44 conhost processes, and 29.71 GiB aggregate working set. dotnet build-server shutdown exited 0 but left those Visual Studio MSBuild nodes alive; their ownership is unclear, so they were not terminated.
+
+### CW-AUD-51 · packed v3 cross-project route · 2026-12-16
+
+The production HardwareBridge request writer CoreCSharpHlsRequestV2 generated the canonical packed v3 request consumed by the Core producer. The corrected Core candidate publication includes the canonical, snapshot/companion-pinned RTL location map with status Unmapped; the production Studio request reader and UIv2 workspace loader accepted the candidate. A disposable manifest omission was refused by the UIv2 reader with the required design-index v3 map diagnostic. This verifies the request writer/reader compatibility and candidate loader only; Csc input consumption remains NotEstablished, producer admission NotAdmitted, RTL NotRun, Source→RTL Unmapped. See the [Core route receipt](../../../../../../CircuitWeave-main/docs/current/PACKED-V3-PUBLICATION-RECHECK-2026-12-16.md) and external run evidence at C:/Users/Yuriy/Desktop/HybridCPU Compilers/HWEnv/TempEnv/HardwareBridge/20261216/cross-project-v3/.
+
+
+
+

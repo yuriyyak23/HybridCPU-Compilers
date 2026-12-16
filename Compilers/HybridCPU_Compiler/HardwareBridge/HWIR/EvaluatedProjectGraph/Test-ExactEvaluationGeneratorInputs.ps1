@@ -14,7 +14,8 @@ if ([string]::IsNullOrWhiteSpace($ContractPath)) {
     $ContractPath = Join-Path $repoRoot 'Docs\roadmap\capture\HB_Exact_CSharp_HLS_Capture_V1.md'
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDirectory)) {
-    $EvidenceDirectory = Join-Path $repoRoot ('TempEnv\ExactEvaluationGeneratorInputs-' + [Guid]::NewGuid().ToString('N'))
+    $EvidenceRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+    $EvidenceDirectory = Join-Path $EvidenceRoot ('ExactEvaluationGeneratorInputs-' + [Guid]::NewGuid().ToString('N'))
 }
 $SdkDirectory = [IO.Path]::GetFullPath($SdkDirectory)
 $EvaluatorDll = [IO.Path]::GetFullPath($EvaluatorDll)
@@ -283,3 +284,5 @@ $receiptPath = Join-Path $EvidenceDirectory 'verification.json'
 [IO.File]::WriteAllText($receiptPath, (ConvertTo-Json -InputObject $receipt -Depth 30), $utf8)
 Write-Output (Get-Content $receiptPath -Raw)
 if ($receipt.status -ne 'CandidateOnly / EvidenceVerified') { exit 1 }
+
+

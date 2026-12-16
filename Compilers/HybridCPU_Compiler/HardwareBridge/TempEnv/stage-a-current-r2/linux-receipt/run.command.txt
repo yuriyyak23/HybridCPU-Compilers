@@ -1,1 +1,0 @@
-dotnet "C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge\TempEnv\stage-a-current-r2\linux-receipt\bin\HardwareBridge.PrototypeLinuxRtlCandidateReceiptV2.ContractTests.dll"

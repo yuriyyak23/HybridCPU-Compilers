@@ -1,16 +1,16 @@
 param(
     [Parameter(Mandatory = $false)]
-    [string] $OutputDirectory = 'TempEnv/universal-capture-graph-r1'
+    [string] $OutputDirectory = 'universal-capture-graph-r1'
 )
 
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Get-Location).Path
-$tempRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot 'TempEnv'))
-$outputPath = [System.IO.Path]::GetFullPath((Join-Path $repoRoot $OutputDirectory))
+$tempRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+$outputPath = [System.IO.Path]::GetFullPath((Join-Path $tempRoot $OutputDirectory))
 $tempPrefix = $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
 if (-not $outputPath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw 'OutputDirectory must resolve beneath this repository TempEnv directory.'
+    throw 'OutputDirectory must resolve beneath HWEnv TempEnv/HardwareBridge.'
 }
 if (Test-Path -LiteralPath $outputPath) {
     throw "Output directory already exists; choose a fresh path: $outputPath"
@@ -147,5 +147,7 @@ $reportLength = (Get-Item -LiteralPath $reportPath).Length
 Write-Output 'UNIVERSAL_CAPTURE_GRAPH_ASSERTION=PASS'
 Write-Output "projectGraphs=$($graphs.Count); sdk=$sdkVersion; independentUniversalCaptureHost=Absent; productionWriterHost=NotRun; realCscConsumption=NotEstablished; disposition=DiagnosticOnly/NotAdmitted"
 Write-Output "report=$reportPath; bytes=$reportLength; sha256=$reportHash"
+
+
 
 
