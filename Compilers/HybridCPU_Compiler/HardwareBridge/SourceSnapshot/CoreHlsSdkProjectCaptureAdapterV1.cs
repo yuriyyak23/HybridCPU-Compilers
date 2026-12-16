@@ -1633,7 +1633,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).Collect();
+            ForgetExpired((_workspace ?? throw new InvalidOperationException("No persistent workspace.")).Collect());
         }
     }
 
@@ -1651,7 +1651,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         long reservation = captureBytes.Length;
         lock (_gate)
         {
-            EnsureAvailable(runId);
+            EnsureAvailable(runId, reservation);
             if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                 throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
             ReserveBytes(reservation);
@@ -1674,7 +1674,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 _reservedBytes -= reservation;
                 _pendingImports.Remove(runId);
                 reserved = false;
-                EnsureAvailable(runId);
+                EnsureAvailable(runId, retained);
                 if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                     throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
                 bool hasCachedGraph = _contentSnapshots.TryGetValue(importedSnapshot.CompilerGraphSha256, out JsonElement cachedGraph);
@@ -1782,9 +1782,24 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         return entry;
     }
 
-    private void EnsureAvailable(string runId)
+    // Called under _gate. Existing readers keep their reservation until their final release.
+    private void ForgetExpired(HashSet<Guid> active)
+    {
+        foreach (var entry in _runs.Values.Where(e => !active.Contains(e.Run.LeaseId)).ToArray())
+        {
+            _runs.Remove(entry.Run.RunId);
+            Revoke(entry);
+            RemoveUnreferencedContentSnapshot(entry.Snapshot.CompilerGraphSha256);
+        }
+    }
+
+    private void EnsureAvailable(string runId, long requiredBytes = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_workspace is not null && _runs.Count != 0 &&
+            (_runs.Count >= _capacity - _pendingImports.Count ||
+             requiredBytes > _maxRetainedBytes - _retainedBytes - _reservedBytes))
+            ForgetExpired(_workspace.ActiveLeases());
         if (_runs.Count >= _capacity - _pendingImports.Count ||
             _runs.ContainsKey(runId) || _pendingImports.Contains(runId))
             throw new InvalidOperationException("Snapshot store full or capture run already bound.");
@@ -1896,9 +1911,13 @@ internal sealed class CaptureWorkspace : IDisposable
         long now = DateTime.UtcNow.Ticks;
         if (state.Version != 1 || state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
+        int before = state.Active.Count;
         foreach (var id in state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToArray())
             state.Active.Remove(id);
-        return state with { Clock = now };
+        state = state with { Clock = now };
+        // Once an expiration has been observed a later clock adjustment must not revive it.
+        if (before != state.Active.Count) Commit(state);
+        return state;
     }
 
     private void Write(string name, ReadOnlySpan<byte> bytes, bool replace)
@@ -2001,7 +2020,13 @@ internal sealed class CaptureWorkspace : IDisposable
         if (changed) Commit(state);
     }
 
-    internal void Collect()
+    internal HashSet<Guid> ActiveLeases()
+    {
+        using var gate = Lock();
+        return Load().Active.Values.Select(lease => lease.Id).ToHashSet();
+    }
+
+    internal HashSet<Guid> Collect()
     {
         using var gate = Lock();
         var state = Load();
@@ -2009,6 +2034,7 @@ internal sealed class CaptureWorkspace : IDisposable
         foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
         Commit(state);
         RemoveOrphans(state);
+        return state.Active.Values.Select(lease => lease.Id).ToHashSet();
     }
 
     // Only committed ledger entries count as retained. Crash before a ledger swap
