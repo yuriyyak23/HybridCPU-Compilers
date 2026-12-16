@@ -31,6 +31,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         CoreHlsRequestInputV2 context, CancellationToken token = default) =>
         _snapshots.Reopen(CreateRunId(), snapshotSha256, captureSha256, context, token);
 
+    public CoreHlsProjectRetentionV1 GetProjectRetention(string projectId) =>
+        _snapshots.GetProjectRetention(projectId);
+
+    /// <summary>Open the retained project with a new lease and no inherited Csc evidence.</summary>
+    public CoreHlsCompilationRequestV1 ReopenProject(CoreHlsProjectRetentionV1 expected,
+        CoreHlsRequestInputV2 context, CancellationToken token = default) =>
+        _snapshots.ReopenProject(CreateRunId(), expected, context, token);
+
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) => _snapshots.PinProject(projectId, run);
 
     public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,

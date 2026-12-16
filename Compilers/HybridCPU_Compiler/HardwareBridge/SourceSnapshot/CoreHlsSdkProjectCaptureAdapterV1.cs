@@ -1449,6 +1449,10 @@ public sealed record CoreHlsCaptureRunEvidenceV1
     public bool ResponseBytesRechecked { get; }
 }
 
+/// <summary>Content identities only. Does not confer lease or Csc evidence.</summary>
+public sealed record CoreHlsProjectRetentionV1(string ProjectId, string SnapshotSha256,
+    string CaptureSha256, string CompilerGraphSha256);
+
 public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, string SnapshotSha256, Guid LeaseId)
 {
     public CoreHlsCaptureRunEvidenceV1? Evidence { get; init; }
@@ -1628,6 +1632,32 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         return ImportCore(runId, bytes, captureSha256, context, null, token, reopen: true);
     }
 
+    public CoreHlsProjectRetentionV1 GetProjectRetention(string projectId)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .GetProjectRetention(projectId);
+        }
+    }
+
+    public CoreHlsCompilationRequestV1 ReopenProject(string runId, CoreHlsProjectRetentionV1 expected,
+        CoreHlsRequestInputV2 context, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        token.ThrowIfCancellationRequested();
+        byte[] bytes;
+        lock (_gate)
+        {
+            EnsureAvailable(runId);
+            bytes = (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .Reopen(expected.SnapshotSha256, expected.CaptureSha256, expected);
+        }
+        return ImportCore(runId, bytes, expected.CaptureSha256, context, null, token,
+            reopen: true, project: expected);
+    }
+
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run)
     {
         lock (_gate)
@@ -1677,7 +1707,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     private CoreHlsCompilationRequestV1 ImportCore(string runId, ReadOnlyMemory<byte> captureBytes,
         string expectedCaptureSha256, CoreHlsRequestInputV2 context,
-        CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken, bool reopen = false)
+        CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken, bool reopen = false,
+        CoreHlsProjectRetentionV1? project = null)
     {
         if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl) ||
             evidence is not null && !StringComparer.Ordinal.Equals(runId, evidence.RunId))
@@ -1717,7 +1748,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                     : importedSnapshot;
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
-                _workspace?.Acquire(run, captureBytes, cancellationToken, reopen);
+                _workspace?.Acquire(run, captureBytes, cancellationToken, reopen, snapshot.CompilerGraphSha256, project);
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
@@ -1875,7 +1906,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 // The authenticated ledger is the sole commit point. Blobs never grant a lease or Csc evidence.
 internal sealed class CaptureWorkspace : IDisposable
 {
-    private sealed record Blob(string Capture, string Snapshot, int Length);
+    private sealed record Blob(string Capture, string Snapshot, int Length, string? Graph = null);
     private sealed record Lease(Guid Id, string Capture, long Until);
     private sealed record State(int Version, int Capacity, long Budget, long Clock,
         Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed,
@@ -1944,8 +1975,11 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Invalid workspace authority.");
         var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
         long now = DateTime.UtcNow.Ticks;
-        if (state.Version is not (1 or 2) || (state.Version == 2) != (state.ProjectCaptures is not null) ||
+        if (state.Version is not (1 or 2 or 3) || (state.Version >= 2) != (state.ProjectCaptures is not null) ||
             state.ProjectCaptures is { } pins && (pins.Count > 4096 || pins.Values.Any(id => !state.Blobs.ContainsKey(id))) ||
+            state.Blobs.Any(row => row.Key != row.Value.Capture ||
+                row.Value.Graph is { } graph && (state.Version != 3 || graph.Length != 64 ||
+                    !graph.All(char.IsAsciiHexDigitLower))) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
         int before = state.Active.Count;
@@ -1987,21 +2021,48 @@ internal sealed class CaptureWorkspace : IDisposable
         return bytes;
     }
 
-    internal byte[] Reopen(string snapshot, string capture)
+    private static CoreHlsProjectRetentionV1 Project(State state, string projectId)
+    {
+        ValidateProjectId(projectId);
+        if (state.ProjectCaptures is null || !state.ProjectCaptures.TryGetValue(projectId, out var capture) ||
+            !state.Blobs.TryGetValue(capture, out var blob))
+            throw new InvalidDataException("Project retention changed or missing.");
+        if (blob.Graph is null)
+            throw new InvalidDataException("Reopen the legacy capture by its exact pins to establish compiler graph identity.");
+        return new(projectId, blob.Snapshot, blob.Capture, blob.Graph);
+    }
+
+    internal CoreHlsProjectRetentionV1 GetProjectRetention(string projectId)
+    {
+        using var gate = Lock();
+        return Project(Load(), projectId);
+    }
+
+    internal byte[] Reopen(string snapshot, string capture, CoreHlsProjectRetentionV1? project = null)
     {
         using var gate = Lock();
         var state = Load();
         if (!state.Blobs.TryGetValue(capture, out var blob) || blob.Snapshot != snapshot)
             throw new InvalidDataException("Unknown snapshot and capture pair.");
+        if (project is not null && Project(state, project.ProjectId) != project)
+            throw new InvalidDataException("Project retention changed before reopen.");
         return ReadBlob(blob);
     }
 
-    internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlyMemory<byte> capture, CancellationToken token, bool reopen)
+    internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlyMemory<byte> capture, CancellationToken token, bool reopen,
+        string graph, CoreHlsProjectRetentionV1? project)
     {
         using var gate = Lock();
         var state = Load();
         string id = RunKey(run.RunId);
         RemoveOrphans(state);
+        // Adaptation runs outside the workspace lock. Recheck the project edge
+        // under the same lock that commits the new lease.
+        if (graph.Length != 64 || !graph.All(char.IsAsciiHexDigitLower) ||
+            project is not null && (!reopen || Project(state, project.ProjectId) != project ||
+                project.CaptureSha256 != run.CaptureSha256 || project.SnapshotSha256 != run.SnapshotSha256 ||
+                project.CompilerGraphSha256 != graph))
+            throw new InvalidDataException("Project or compiler graph changed during capture admission.");
         if (state.Active.Count >= capacity || state.Consumed.Count >= 65536 || !state.Consumed.Add(id))
             throw new InvalidOperationException("Replayed run or exhausted workspace capacity.");
         if (!state.Blobs.TryGetValue(run.CaptureSha256, out var blob))
@@ -2024,7 +2085,11 @@ internal sealed class CaptureWorkspace : IDisposable
             if (blob.Snapshot != run.SnapshotSha256) throw new InvalidDataException("Snapshot identity mismatch.");
             _ = ReadBlob(blob);
         }
-        state.Active.Add(id, new(run.LeaseId, blob.Capture, state.Clock + TimeSpan.TicksPerHour));
+        if (blob.Graph is not null && blob.Graph != graph)
+            throw new InvalidDataException("Compiler graph differs from retained capture.");
+        state.Blobs[blob.Capture] = blob with { Graph = graph };
+        state = state with { Version = 3, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal) };
+        state.Active.Add(id, new(run.LeaseId, blob.Capture, checked(state.Clock + TimeSpan.TicksPerHour)));
         token.ThrowIfCancellationRequested();
         Commit(state);
     }
@@ -2057,11 +2122,16 @@ internal sealed class CaptureWorkspace : IDisposable
         if (changed) Commit(state);
     }
 
-    internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
-        (string Snapshot, string Capture)? expected = null)
+    private static void ValidateProjectId(string projectId)
     {
         if (string.IsNullOrWhiteSpace(projectId) || projectId.Length > 128 || projectId.Any(char.IsControl))
             throw new InvalidDataException("Expected a bounded project identity.");
+    }
+
+    internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
+        (string Snapshot, string Capture)? expected = null)
+    {
+        ValidateProjectId(projectId);
         using var gate = Lock();
         var state = Load();
         if (!state.Blobs.TryGetValue(capture, out var blob) || blob.Snapshot != snapshot)
@@ -2078,6 +2148,7 @@ internal sealed class CaptureWorkspace : IDisposable
             if (!state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
                 lease.Capture != capture || run.SnapshotSha256 != snapshot)
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
+            _ = ReadBlob(blob);
             if (expected is { } previous)
             {
                 if (!pins.TryGetValue(projectId, out var pinnedCapture) || pinnedCapture != previous.Capture ||
@@ -2085,7 +2156,7 @@ internal sealed class CaptureWorkspace : IDisposable
                     throw new InvalidDataException("Project retention changed or missing.");
                 if (pinnedCapture == capture) return;
                 pins[projectId] = capture;
-                Commit(state with { Version = 2, ProjectCaptures = pins });
+                Commit(state with { Version = Math.Max(2, state.Version), ProjectCaptures = pins });
                 return;
             }
             if (pins.TryGetValue(projectId, out var current))
@@ -2097,7 +2168,7 @@ internal sealed class CaptureWorkspace : IDisposable
             pins.Add(projectId, capture);
         }
         // Earlier collectors must reject the ledger even when the last pin was just removed.
-        Commit(state with { Version = 2, ProjectCaptures = pins });
+        Commit(state with { Version = Math.Max(2, state.Version), ProjectCaptures = pins });
     }
 
     internal HashSet<Guid> ActiveLeases()
