@@ -35,6 +35,8 @@ bld/
 
 # Local hardware environment files
 /HWEnv/
+# Keep untracked local diagnostics out of Git enumeration.
+/TempEnv/
 
 # Visual Studio 2015/2017 cache/options directory
 .vs/
