@@ -1763,13 +1763,18 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate)
         {
             if (_disposed) return;
-            _workspace?.ReleaseOwned(_runs.Values.Select(entry => entry.Run));
             _disposed = true;
-            foreach (var entry in _runs.Values)
-                Revoke(entry);
-            _runs.Clear();
-            _contentSnapshots.Clear();
-            _workspace?.Dispose();
+            try
+            {
+                if (_runs.Count != 0) _workspace?.ReleaseOwned(_runs.Values.Select(entry => entry.Run));
+            }
+            finally
+            {
+                foreach (var entry in _runs.Values) Revoke(entry);
+                _runs.Clear();
+                _contentSnapshots.Clear();
+                _workspace?.Dispose();
+            }
         }
     }
 }
@@ -1807,13 +1812,17 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidOperationException("Workspace initialization requires an empty private directory.");
             Commit(new(1, capacity, budget, DateTime.UtcNow.Ticks, new(), new(), new()));
         }
-        else _ = Load();
+        else
+        {
+            var state = Load();
+            RemoveOrphans(state);
+        }
     }
 
     private string Local(string name)
     {
         string path = Path.Combine(root, name);
-        if (new FileInfo(path).LinkTarget is not null)
+        if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 || new FileInfo(path).LinkTarget is not null)
             throw new InvalidDataException("Workspace links are forbidden.");
         return path;
     }
@@ -1895,6 +1904,7 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         var state = Load();
         string id = RunKey(run.RunId);
+        RemoveOrphans(state);
         if (state.Active.Count >= capacity || state.Consumed.Count >= 65536 || !state.Consumed.Add(id))
             throw new InvalidOperationException("Replayed run or exhausted workspace capacity.");
         if (!state.Blobs.TryGetValue(run.CaptureSha256, out var blob))
@@ -1910,8 +1920,7 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             File.Delete(Local("pending.v1"));
             string name = blob.Capture + ".capture";
-            if (File.Exists(Local(name))) _ = ReadBlob(blob);
-            else Write(name, frozen, false);
+            Write(name, frozen, false);
         }
         else
         {
@@ -1958,10 +1967,18 @@ internal sealed class CaptureWorkspace : IDisposable
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
         Commit(state);
+        RemoveOrphans(state);
+    }
+
+    // Only committed ledger entries count as retained. Crash before a ledger swap
+    // can leave an unreferenced content file or the private temporary file.
+    private void RemoveOrphans(State state)
+    {
+        File.Delete(Local("pending.v1"));
         foreach (string path in Directory.EnumerateFiles(root, "*.capture", SearchOption.TopDirectoryOnly))
         {
             string id = Path.GetFileNameWithoutExtension(path);
-            if (id.Length == 64 && id.All(char.IsAsciiHexDigit) && id == id.ToLowerInvariant() && !pinned.Contains(id))
+            if (id.Length == 64 && id.All(char.IsAsciiHexDigit) && id == id.ToLowerInvariant() && !state.Blobs.ContainsKey(id))
                 File.Delete(Local(id + ".capture"));
         }
     }
