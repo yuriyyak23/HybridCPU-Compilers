@@ -1394,6 +1394,7 @@ public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, str
     public CoreHlsCaptureRunEvidenceV1? Evidence { get; init; }
     // Per-run diagnostic evidence. Never included in the reusable semantic snapshot.
     public HardwareBridgeCscFileIoObservationResultV2? FileObservation { get; internal init; }
+    public IReadOnlyList<CoreHlsNodeObservationV1> ReferencedNodeObservations { get; internal init; } = [];
 }
 
 /// <summary>Request bytes belong to the caller. Their digest is independent of the run identifier.</summary>

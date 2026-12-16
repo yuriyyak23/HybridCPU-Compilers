@@ -55,10 +55,14 @@ internal static class Program
                 var pins = JsonSerializer.Deserialize<HardwareBridgeCscFileIoExpectedPinsV2>(
                     ReadBounded(options["--observation-pins"], 1024 * 1024), json)
                     ?? throw new InvalidDataException("Observation pins are empty.");
+                CoreHlsNodeObservationInputV1[] nodes = options.TryGetValue("--node-observations", out var graph)
+                    ? JsonSerializer.Deserialize<CoreHlsNodeObservationInputV1[]>(ReadBounded(graph, 64 * 1024 * 1024), json)
+                        ?? throw new InvalidDataException("Missing referenced compiler observations.")
+                    : [];
                 scalar = engine.CaptureAndBindWithObservation(cscLog, options["--csc-log-sha256"],
                     targetReceipt, response, capture, options["--capture-sha256"], semantic,
                     ReadBounded(observationPath, HardwareBridgeCscFileIoObservationV2Reader.MaximumReceiptBytes),
-                    pins, cancellationToken).Request;
+                    pins, cancellationToken, nodes).Request;
             }
             else
                 scalar = engine.CaptureAndBindWithResponse(cscLog, options["--csc-log-sha256"],
@@ -96,7 +100,13 @@ internal static class Program
                 diagnosticObservation = observation is null ? null : new
                 {
                     requestSha256,
-                    scope = "SingleCscNodeStagedInputs",
+                    scope = run.ReferencedNodeObservations.Count == 0 ? "SingleCscNodeStagedInputs" : "ProjectGraphStagedInputs",
+                    referencedNodes = run.ReferencedNodeObservations.Select(node => new
+                    {
+                        node.ProjectId, node.Evidence.NodeKey, node.Evidence.RunId, node.Evidence.CscLogSha256,
+                        node.Evidence.ProjectSha256, node.Evidence.ResponseSha256, node.Observation.ReceiptSha256,
+                        node.Observation.ChildProcessKey, node.Observation.CscConsumption
+                    }),
                     run.CaptureSha256, run.SnapshotSha256, receipt.CscLogSha256, receipt.ReceiptSha256,
                     metadataReferenceCount = observation.Inputs.Count(input => input.Kind == "metadataReference"),
                     analyzerDependencyCount = observation.Inputs.Count(input => input.Kind == "analyzerDependency"),
@@ -133,8 +143,9 @@ internal static class Program
         }
         if (required.Any(key => !parsed.ContainsKey(key)) ||
             parsed.ContainsKey("--observation") != parsed.ContainsKey("--observation-pins") ||
+            parsed.ContainsKey("--node-observations") && !parsed.ContainsKey("--observation") ||
             parsed.Keys.Any(key => !required.Contains(key, StringComparer.Ordinal) &&
-                key is not ("--transition" or "--observation" or "--observation-pins")))
+                key is not ("--transition" or "--observation" or "--observation-pins" or "--node-observations")))
             throw new InvalidDataException("Required bind options are missing or an unknown option was supplied.");
         return parsed;
     }

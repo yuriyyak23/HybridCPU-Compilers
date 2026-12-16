@@ -34,6 +34,9 @@ public static class CscCaptureHost
         long? responseLength = null;
         string? generatedOutputReceipt = null;
         GeneratedOutputCapture.FilePin[]? generatedOutputPins = null;
+        CompilerOutputPin[]? compilerOutputPins = null;
+        string? compilerOutputCaptureStatus = null;
+        string? compilerOutputCaptureReason = null;
         string? generatedOutputCaptureStatus = null;
         string? generatedOutputCaptureReason = null;
         string? targetInputCaptureReceipt = null;
@@ -290,6 +293,23 @@ public static class CscCaptureHost
                 return 130;
             }
             childExitCode = child.ExitCode;
+            if (childExitCode == 0 && targetInputCapture is not null)
+            {
+                try
+                {
+                    string[] responseArguments = TargetInputCapture.ResponseArguments(
+                        File.ReadAllBytes(responseCopyPath ?? throw new InvalidDataException(
+                            "Pinned Csc response snapshot is unavailable.")));
+                    compilerOutputPins = CaptureCompilerOutputs(cwd, responseArguments);
+                    compilerOutputCaptureStatus = "Captured";
+                }
+                catch (Exception ex)
+                {
+                    compilerOutputCaptureStatus = "Refused";
+                    compilerOutputCaptureReason = BoundedCompilerOutputCaptureReason(ex);
+                    compilerOutputPins = null;
+                }
+            }
             if (targetInputCapture is not null)
             {
                 try
@@ -350,6 +370,12 @@ public static class CscCaptureHost
                 {
                     path = file.Path.Replace('\\', '/'), bytes = file.Bytes, sha256 = file.Sha256
                 }).ToArray(),
+                ["compilerOutputPins"] = compilerOutputPins?.Select(file => new
+                {
+                    path = file.Path.Replace('\\', '/'), bytes = file.Bytes, sha256 = file.Sha256
+                }).ToArray(),
+                ["compilerOutputCaptureStatus"] = compilerOutputCaptureStatus,
+                ["compilerOutputCaptureReason"] = compilerOutputCaptureReason,
                 ["generatedOutputCaptureStatus"] = generatedOutputCaptureStatus,
                 ["generatedOutputCaptureReason"] = generatedOutputCaptureReason,
                 ["targetInputCaptureReceipt"] = targetInputCaptureReceipt,
@@ -419,6 +445,51 @@ public static class CscCaptureHost
     }
 
     private sealed record CompilerInput(string Kind, string RelativePath, long Bytes, string Sha256);
+    private sealed record CompilerOutputPin(string Path, long Bytes, string Sha256);
+
+    // Pin the actual output artifacts named by the exact response file after the
+    // compiler exits. Parent project-reference bindings consume these identities.
+    private static CompilerOutputPin[] CaptureCompilerOutputs(string cwd, string[] arguments)
+    {
+        var outputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var switches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string argument in arguments)
+        {
+            if (!(argument.StartsWith("/out:", StringComparison.OrdinalIgnoreCase) ||
+                  argument.StartsWith("-out:", StringComparison.OrdinalIgnoreCase) ||
+                  argument.StartsWith("/refout:", StringComparison.OrdinalIgnoreCase) ||
+                  argument.StartsWith("-refout:", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            int colon = argument.IndexOf(':');
+            if (!switches.Add(argument[1..colon]))
+                throw new InvalidDataException("Csc output switch is duplicated.");
+            string value = argument[(colon + 1)..].Trim().Trim('"');
+            if (value.Length == 0) throw new InvalidDataException("Csc output switch is empty.");
+            string path = Path.GetFullPath(value, cwd);
+            if (!outputs.Add(path)) throw new InvalidDataException("Csc output path is duplicated.");
+        }
+        if (!switches.Contains("out") || outputs.Count is < 1 or > 2)
+            throw new InvalidDataException("Csc response must identify one output and at most one reference output.");
+        var pins = new List<CompilerOutputPin>(outputs.Count);
+        long total = 0;
+        foreach (string path in outputs)
+        {
+            string local = Path.GetRelativePath(cwd, path);
+            if (Path.IsPathRooted(local) || local == ".." || local.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+                throw new InvalidDataException("Csc output is outside the captured working directory.");
+            TargetInputCapture.RejectReparsePath(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (stream.Length is < 1 or > 128L * 1024 * 1024)
+                throw new InvalidDataException("Csc output length is outside its capture bound.");
+            total = checked(total + stream.Length);
+            if (total > 256L * 1024 * 1024)
+                throw new InvalidDataException("Csc outputs exceed their aggregate capture bound.");
+            string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
+            pins.Add(new(relative, stream.Length,
+                Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant()));
+        }
+        return pins.OrderBy(pin => pin.Path, StringComparer.Ordinal).ToArray();
+    }
 
     // Keep the response's local compiler inputs open without write/delete sharing
     // for the lifetime of the child. These leases alone do not prove any reads.
@@ -509,6 +580,19 @@ public static class CscCaptureHost
             IOException => "Generated output changed or could not be captured.",
             ArgumentException or NotSupportedException => "Generated output path is invalid or unsupported.",
             _ => "Generated output capture failed."
+        };
+        return reason.Length <= 160 ? reason : reason[..160];
+    }
+
+    private static string BoundedCompilerOutputCaptureReason(Exception ex)
+    {
+        string reason = ex switch
+        {
+            InvalidDataException => "Compiler output capture was refused by path or byte-budget policy.",
+            UnauthorizedAccessException => "Compiler output capture access was refused.",
+            IOException => "Compiler output changed or could not be captured.",
+            ArgumentException or NotSupportedException => "Compiler output path is invalid or unsupported.",
+            _ => "Compiler output capture failed."
         };
         return reason.Length <= 160 ? reason : reason[..160];
     }

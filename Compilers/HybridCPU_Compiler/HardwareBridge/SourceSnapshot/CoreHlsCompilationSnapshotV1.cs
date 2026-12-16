@@ -12,7 +12,8 @@ public sealed partial class CoreHlsSnapshotStoreV1
     }
 
     internal CoreHlsCompilationRequestV1 AttachObservation(CoreHlsCompilationRequestV1 request,
-        HardwareBridgeCscFileIoObservationResultV2 observation, CancellationToken token)
+        HardwareBridgeCscFileIoObservationResultV2 observation,
+        IReadOnlyList<CoreHlsNodeObservationV1> nodes, CancellationToken token)
     {
         lock (_gate)
         {
@@ -23,9 +24,10 @@ public sealed partial class CoreHlsSnapshotStoreV1
                 evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
                 evidence.ResponseSha256 != observation.ResponseSha256 || run.CaptureSha256 != observation.ProjectCaptureSha256)
                 throw new InvalidDataException("Observation belongs to another capture lease.");
-            var observed = run with { FileObservation = observation };
+            var observed = run with { FileObservation = observation,
+                ReferencedNodeObservations = Array.AsReadOnly(nodes.ToArray()) };
             var bound = request with { Run = observed };
-            long bytes = observation.ReceiptByteLength;
+            long bytes = observation.ReceiptByteLength + nodes.Sum(node => (long)node.Observation.ReceiptByteLength);
             long retained = checked(_runs[run.RunId].Bytes + bytes);
             ReserveBytes(bytes);
             _reservedBytes -= bytes;
@@ -50,6 +52,9 @@ public sealed partial class CoreHlsSnapshotStoreV1
 }
 
 
+public sealed record CoreHlsNodeObservationV1(string ProjectId, CoreHlsCaptureRunEvidenceV1 Evidence,
+    HardwareBridgeCscFileIoObservationResultV2 Observation);
+
 /// <summary>Checks an independently supplied observation against a bound capture.</summary>
 public static class CoreHlsCscObservationBindingV1
 {
@@ -58,8 +63,14 @@ public static class CoreHlsCscObservationBindingV1
         IReadOnlyList<HardwareBridgeCscFileIoExpectedInputV2> stagedInputs,
         out HardwareBridgeCscFileIoObservationResultV2? observation, out string error)
     {
+        return TryBindNode(request?.Run.Evidence, receipt, expected, stagedInputs, out observation, out error);
+    }
+
+    internal static bool TryBindNode(CoreHlsCaptureRunEvidenceV1? evidence, ReadOnlySpan<byte> receipt,
+        HardwareBridgeCscFileIoExpectedPinsV2 expected, IReadOnlyList<HardwareBridgeCscFileIoExpectedInputV2> stagedInputs,
+        out HardwareBridgeCscFileIoObservationResultV2? observation, out string error)
+    {
         observation = null;
-        var evidence = request?.Run.Evidence;
         if (evidence is null || expected is null || stagedInputs is null || expected.Inputs is null ||
             !string.Equals(evidence.BuildRunId, expected.RunId, StringComparison.Ordinal) ||
             !string.Equals(evidence.NodeKey, expected.ProjectNodeId, StringComparison.Ordinal) ||
