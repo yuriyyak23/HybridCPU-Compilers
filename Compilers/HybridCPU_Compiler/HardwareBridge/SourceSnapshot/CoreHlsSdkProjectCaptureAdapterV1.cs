@@ -934,7 +934,7 @@ public sealed class CoreHlsCompilationSnapshotV1
 
     private CoreHlsCompilationSnapshotV1(string companionSnapshot,
         string configuration, string captureSha256, string projectSha256,
-        CoreHlsRequestArtifactV2 artifact, CoreHlsToolchainV1 toolchain, string sha256,
+        CoreHlsRequestArtifactV2 artifact, CoreHlsToolchainV1 toolchain, string sha256, string graphSha256,
         CoreHlsCaptureRunEvidenceV1? captureRunEvidence = null)
     {
         _companionSnapshot = companionSnapshot;
@@ -945,10 +945,14 @@ public sealed class CoreHlsCompilationSnapshotV1
         _toolchain = toolchain;
         _captureRunEvidence = captureRunEvidence;
         SnapshotSha256 = sha256;
+        CompilerGraphSha256 = graphSha256;
     }
 
     /// <summary>A domain-separated identity for the pinned compiler inputs and build configuration.</summary>
     public string SnapshotSha256 { get; }
+    // The portable snapshot retains its legacy capture pin. Only the exact compiler input
+    // JSON is shared between envelopes, never toolchain, source identity, or run evidence.
+    public string CompilerGraphSha256 { get; }
     internal JsonElement FrozenCompilerInputs => (JsonElement)_originalArtifact.Snapshot;
     public string CaptureSha256 => _captureSha256;
     public string ProjectSha256 => _projectSha256;
@@ -967,18 +971,18 @@ public sealed class CoreHlsCompilationSnapshotV1
             throw new InvalidDataException("Csc capture run evidence is incomplete or malformed.");
         // The snapshot is content-addressed. A repeated capture changes the run binding only.
         return new(_companionSnapshot, _configuration, _captureSha256, _projectSha256,
-            _originalArtifact, _toolchain, SnapshotSha256, evidence);
+            _originalArtifact, _toolchain, SnapshotSha256, CompilerGraphSha256, evidence);
     }
 
     // Reuse only the immutable compiler-input graph. Keep this import's envelope
     // fields and run evidence so roots and Companion remain capture-local.
     internal CoreHlsCompilationSnapshotV1 ReuseCompilerInputsFrom(JsonElement cachedGraph, string cachedSnapshotSha256)
     {
-        if (!StringComparer.Ordinal.Equals(SnapshotSha256, cachedSnapshotSha256))
+        if (!StringComparer.Ordinal.Equals(CompilerGraphSha256, cachedSnapshotSha256))
             throw new InvalidDataException("Cached compiler graph identity differs from the imported snapshot.");
         var artifact = _originalArtifact with { Snapshot = cachedGraph };
         return new(_companionSnapshot, _configuration, _captureSha256, _projectSha256,
-            artifact, _toolchain, SnapshotSha256, _captureRunEvidence);
+            artifact, _toolchain, SnapshotSha256, CompilerGraphSha256, _captureRunEvidence);
     }
 
     /// <summary>
@@ -1093,7 +1097,9 @@ public sealed class CoreHlsCompilationSnapshotV1
         cancellationToken.ThrowIfCancellationRequested();
         string companionSnapshot = CheckCompanion(companionBytes, initialRoot, initialIntent, profileValue);
         return new(companionSnapshot, configurationValue, captureSha256.ToLowerInvariant(),
-            projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256);
+            projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256,
+            Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { domain = "hardwarebridge/compiler-graph/v1", snapshot = frozenSnapshot }))));
     }
 
     /// <summary>Creates a new versioned request while reusing the captured project graph byte-for-byte.</summary>
@@ -1630,9 +1636,9 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 EnsureAvailable(runId);
                 if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                     throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
-                bool hasCachedGraph = _contentSnapshots.TryGetValue(importedSnapshot.SnapshotSha256, out JsonElement cachedGraph);
+                bool hasCachedGraph = _contentSnapshots.TryGetValue(importedSnapshot.CompilerGraphSha256, out JsonElement cachedGraph);
                 snapshot = hasCachedGraph
-                    ? importedSnapshot.ReuseCompilerInputsFrom(cachedGraph, importedSnapshot.SnapshotSha256)
+                    ? importedSnapshot.ReuseCompilerInputsFrom(cachedGraph, importedSnapshot.CompilerGraphSha256)
                     : importedSnapshot;
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
@@ -1640,7 +1646,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
-                    _contentSnapshots.Add(snapshot.SnapshotSha256, snapshot.FrozenCompilerInputs);
+                    _contentSnapshots.Add(snapshot.CompilerGraphSha256, snapshot.FrozenCompilerInputs);
                 if (evidence is not null) _acceptedBoundRuns.Add(runId);
             }
             return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
@@ -1696,7 +1702,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             var entry = ResolveEntry(run, release: true);
             _runs.Remove(run.RunId);
-            RemoveUnreferencedContentSnapshot(entry.Snapshot.SnapshotSha256);
+            RemoveUnreferencedContentSnapshot(entry.Snapshot.CompilerGraphSha256);
             Revoke(entry);
         }
     }
@@ -1719,7 +1725,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     private void RemoveUnreferencedContentSnapshot(string snapshotSha256)
     {
-        if (_runs.Values.Any(entry => entry.Snapshot.SnapshotSha256 == snapshotSha256)) return;
+        if (_runs.Values.Any(entry => entry.Snapshot.CompilerGraphSha256 == snapshotSha256)) return;
         _contentSnapshots.Remove(snapshotSha256);
     }
 
@@ -1756,6 +1762,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed) return;
+            _workspace?.ReleaseOwned(_runs.Values.Select(entry => entry.Run));
             _disposed = true;
             foreach (var entry in _runs.Values)
                 Revoke(entry);
@@ -1927,6 +1935,20 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Expired or foreign workspace lease.");
         }
         if (release) { state.Active.Remove(id); Commit(state); }
+    }
+
+    internal void ReleaseOwned(IEnumerable<CoreHlsCaptureRunV1> runs)
+    {
+        using var gate = Lock();
+        var state = Load();
+        bool changed = false;
+        foreach (var run in runs)
+        {
+            string id = RunKey(run.RunId);
+            if (state.Active.TryGetValue(id, out var lease) && lease.Id == run.LeaseId)
+                changed |= state.Active.Remove(id);
+        }
+        if (changed) Commit(state);
     }
 
     internal void Collect()
