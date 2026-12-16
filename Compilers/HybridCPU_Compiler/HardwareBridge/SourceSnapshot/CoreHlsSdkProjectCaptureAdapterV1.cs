@@ -1506,6 +1506,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         internal long Bytes { get; set; } = bytes;
         internal int Readers { get; set; }
         internal bool Revoked { get; set; }
+        internal bool RetentionReleased { get; set; }
     }
 
     private readonly Dictionary<string, SnapshotEntry> _runs = new(StringComparer.Ordinal);
@@ -1609,7 +1610,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             {
                 entry.Readers--;
                 if (entry.Revoked && entry.Readers == 0)
-                    _retainedBytes -= entry.Bytes;
+                    ReleaseRetention(entry);
             }
         }
     }
@@ -1630,7 +1631,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     {
         entry.Revoked = true;
         if (entry.Readers == 0)
-            _retainedBytes -= entry.Bytes;
+            ReleaseRetention(entry);
+    }
+
+    private void ReleaseRetention(SnapshotEntry entry)
+    {
+        if (entry.RetentionReleased) return;
+        entry.RetentionReleased = true;
+        _retainedBytes -= entry.Bytes;
     }
 
     private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run) => ResolveEntry(run).Snapshot;
