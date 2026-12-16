@@ -20,6 +20,19 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         _snapshots = new(maxPinnedSnapshots, maxRetainedBytes);
     }
 
+    public CoreHlsCaptureEngineV1(string directory, ReadOnlySpan<byte> authorityKey, bool create,
+        int maxPinnedSnapshots = 8, long maxRetainedBytes = 512L * 1024 * 1024)
+    {
+        _snapshots = new(directory, authorityKey, create, maxPinnedSnapshots, maxRetainedBytes);
+    }
+
+    /// <summary>Revalidate retained inputs for a new unqualified run. No Csc evidence transfers.</summary>
+    public CoreHlsCompilationRequestV1 Reopen(string snapshotSha256, string captureSha256,
+        CoreHlsRequestInputV2 context, CancellationToken token = default) =>
+        _snapshots.Reopen(CreateRunId(), snapshotSha256, captureSha256, context, token);
+
+    public void CollectUnleasedCaptures() => _snapshots.CollectUnleasedCaptures();
+
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();
 
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>

@@ -1558,13 +1558,45 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         _maxRetainedBytes = maxRetainedBytes;
     }
 
+    private readonly CaptureWorkspace? _workspace;
+
+    public CoreHlsSnapshotStoreV1(string directory, ReadOnlySpan<byte> authorityKey, bool create,
+        int capacity = 8, long maxRetainedBytes = 512L * 1024 * 1024) : this(capacity, maxRetainedBytes)
+    {
+        _workspace = new(directory, authorityKey, capacity, maxRetainedBytes, create);
+    }
+
+    // A reopened capture gets a fresh lease, never another invocation's evidence.
+    public CoreHlsCompilationRequestV1 Reopen(string runId, string snapshotSha256, string captureSha256,
+        CoreHlsRequestInputV2 context, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        byte[] bytes;
+        lock (_gate)
+        {
+            EnsureAvailable(runId);
+            bytes = (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .Reopen(snapshotSha256, captureSha256);
+        }
+        return ImportCore(runId, bytes, captureSha256, context, null, token, reopen: true);
+    }
+
+    public void CollectUnleasedCaptures()
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).Collect();
+        }
+    }
+
     public CoreHlsCompilationRequestV1 Import(string runId, ReadOnlyMemory<byte> captureBytes,
         string expectedCaptureSha256, CoreHlsRequestInputV2 context, CancellationToken cancellationToken = default)
         => ImportCore(runId, captureBytes, expectedCaptureSha256, context, null, cancellationToken);
 
     private CoreHlsCompilationRequestV1 ImportCore(string runId, ReadOnlyMemory<byte> captureBytes,
         string expectedCaptureSha256, CoreHlsRequestInputV2 context,
-        CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken)
+        CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken, bool reopen = false)
     {
         if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl) ||
             evidence is not null && !StringComparer.Ordinal.Equals(runId, evidence.RunId))
@@ -1604,6 +1636,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                     : importedSnapshot;
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
+                _workspace?.Acquire(run, captureBytes, cancellationToken, reopen);
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
@@ -1661,7 +1694,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     {
         lock (_gate)
         {
-            var entry = ResolveEntry(run);
+            var entry = ResolveEntry(run, release: true);
             _runs.Remove(run.RunId);
             RemoveUnreferencedContentSnapshot(entry.Snapshot.SnapshotSha256);
             Revoke(entry);
@@ -1692,12 +1725,13 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run) => ResolveEntry(run).Snapshot;
 
-    private SnapshotEntry ResolveEntry(CoreHlsCaptureRunV1 run)
+    private SnapshotEntry ResolveEntry(CoreHlsCaptureRunV1 run, bool release = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(run);
         if (run.RunId is null || !_runs.TryGetValue(run.RunId, out var entry) || entry.Run != run)
             throw new InvalidDataException("Capture run is missing or its lease or snapshot pins differ.");
+        _workspace?.Check(run, release);
         return entry;
     }
 
@@ -1727,8 +1761,188 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 Revoke(entry);
             _runs.Clear();
             _contentSnapshots.Clear();
+            _workspace?.Dispose();
         }
     }
 }
 
 
+
+// A private local directory and an independently retained 256-bit workspace key are required.
+// The authenticated ledger is the sole commit point. Blobs never grant a lease or Csc evidence.
+internal sealed class CaptureWorkspace : IDisposable
+{
+    private sealed record Blob(string Capture, string Snapshot, int Length);
+    private sealed record Lease(Guid Id, string Capture, long Until);
+    private sealed record State(int Version, int Capacity, long Budget, long Clock,
+        Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed);
+
+    private readonly string root;
+    private readonly byte[] key;
+    private readonly int capacity;
+    private readonly long budget;
+    private const string Ledger = "authority.v1";
+    private const int MaxLedger = 16 * 1024 * 1024;
+
+    internal CaptureWorkspace(string directory, ReadOnlySpan<byte> authorityKey, int capacity, long budget, bool create)
+    {
+        if (!Path.IsPathFullyQualified(directory) || authorityKey.Length != 32 || capacity is < 1 or > 4096)
+            throw new ArgumentException("Expected a private absolute workspace, bounded capacity and a 256-bit key.");
+        root = Path.GetFullPath(directory);
+        this.capacity = capacity;
+        this.budget = budget;
+        key = authorityKey.ToArray();
+        using var gate = Lock();
+        if (create)
+        {
+            if (Directory.EnumerateFileSystemEntries(root).Any(p => Path.GetFileName(p) != "authority.lock"))
+                throw new InvalidOperationException("Workspace initialization requires an empty private directory.");
+            Commit(new(1, capacity, budget, DateTime.UtcNow.Ticks, new(), new(), new()));
+        }
+        else _ = Load();
+    }
+
+    private string Local(string name)
+    {
+        string path = Path.Combine(root, name);
+        if (new FileInfo(path).LinkTarget is not null)
+            throw new InvalidDataException("Workspace links are forbidden.");
+        return path;
+    }
+
+    private FileStream Lock()
+    {
+        for (DirectoryInfo? d = new(root); d is not null; d = d.Parent)
+            if (!d.Exists || (d.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Expected an existing private workspace without redirects.");
+        return new(Local("authority.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    private byte[] Read(string name, int max)
+    {
+        using var stream = File.OpenRead(Local(name));
+        if (stream.Length < 1 || stream.Length > max) throw new InvalidDataException("Invalid workspace file size.");
+        byte[] bytes = new byte[(int)stream.Length];
+        stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1) throw new InvalidDataException("Workspace changed while reading.");
+        return bytes;
+    }
+
+    private State Load()
+    {
+        byte[] bytes = Read(Ledger, MaxLedger);
+        if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
+                HMACSHA256.HashData(key, bytes.AsSpan(32))))
+            throw new InvalidDataException("Invalid workspace authority.");
+        var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
+        long now = DateTime.UtcNow.Ticks;
+        if (state.Version != 1 || state.Capacity != capacity || state.Budget != budget || now < state.Clock)
+            throw new InvalidDataException("Workspace contract or clock mismatch.");
+        foreach (var id in state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToArray())
+            state.Active.Remove(id);
+        return state with { Clock = now };
+    }
+
+    private void Write(string name, ReadOnlySpan<byte> bytes, bool replace)
+    {
+        string temp = Local("pending.v1");
+        using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        {
+            output.Write(bytes);
+            output.Flush(true);
+        }
+        File.Move(temp, Local(name), replace);
+    }
+
+    private void Commit(State state)
+    {
+        byte[] data = JsonSerializer.SerializeToUtf8Bytes(state);
+        if (data.Length > MaxLedger - 32) throw new InvalidOperationException("Authority budget exhausted.");
+        File.Delete(Local("pending.v1"));
+        Write(Ledger, [.. HMACSHA256.HashData(key, data), .. data], true);
+    }
+
+    private static string RunKey(string id) =>
+        Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
+
+    private byte[] ReadBlob(Blob blob)
+    {
+        var bytes = Read(blob.Capture + ".capture", blob.Length);
+        if (bytes.Length != blob.Length || Convert.ToHexStringLower(SHA256.HashData(bytes)) != blob.Capture)
+            throw new InvalidDataException("Workspace capture digest mismatch.");
+        return bytes;
+    }
+
+    internal byte[] Reopen(string snapshot, string capture)
+    {
+        using var gate = Lock();
+        var state = Load();
+        if (!state.Blobs.TryGetValue(capture, out var blob) || blob.Snapshot != snapshot)
+            throw new InvalidDataException("Unknown snapshot and capture pair.");
+        return ReadBlob(blob);
+    }
+
+    internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlyMemory<byte> capture, CancellationToken token, bool reopen)
+    {
+        using var gate = Lock();
+        var state = Load();
+        string id = RunKey(run.RunId);
+        if (state.Active.Count >= capacity || state.Consumed.Count >= 65536 || !state.Consumed.Add(id))
+            throw new InvalidOperationException("Replayed run or exhausted workspace capacity.");
+        if (!state.Blobs.TryGetValue(run.CaptureSha256, out var blob))
+        {
+            if (reopen || state.Blobs.Count >= 4096 ||
+                capture.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
+                throw new InvalidOperationException("Capture no longer retained or workspace budget exhausted.");
+            byte[] frozen = capture.ToArray();
+            if (Convert.ToHexStringLower(SHA256.HashData(frozen)) != run.CaptureSha256)
+                throw new InvalidDataException("Capture changed during admission.");
+            blob = new(run.CaptureSha256, run.SnapshotSha256, frozen.Length);
+            state.Blobs.Add(blob.Capture, blob);
+            token.ThrowIfCancellationRequested();
+            File.Delete(Local("pending.v1"));
+            string name = blob.Capture + ".capture";
+            if (File.Exists(Local(name))) _ = ReadBlob(blob);
+            else Write(name, frozen, false);
+        }
+        else
+        {
+            if (blob.Snapshot != run.SnapshotSha256) throw new InvalidDataException("Snapshot identity mismatch.");
+            _ = ReadBlob(blob);
+        }
+        state.Active.Add(id, new(run.LeaseId, blob.Capture, state.Clock + TimeSpan.TicksPerHour));
+        token.ThrowIfCancellationRequested();
+        Commit(state);
+    }
+
+    internal void Check(CoreHlsCaptureRunV1 run, bool release)
+    {
+        using var gate = Lock();
+        var state = Load();
+        string id = RunKey(run.RunId);
+        if (!state.Active.TryGetValue(id, out var lease) || lease.Id != run.LeaseId ||
+            lease.Capture != run.CaptureSha256)
+        {
+            if (release && !state.Active.ContainsKey(id)) return;
+            throw new InvalidDataException("Expired or foreign workspace lease.");
+        }
+        if (release) { state.Active.Remove(id); Commit(state); }
+    }
+
+    internal void Collect()
+    {
+        using var gate = Lock();
+        var state = Load();
+        var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
+        foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
+        Commit(state);
+        foreach (string path in Directory.EnumerateFiles(root, "*.capture", SearchOption.TopDirectoryOnly))
+        {
+            string id = Path.GetFileNameWithoutExtension(path);
+            if (id.Length == 64 && id.All(char.IsAsciiHexDigit) && id == id.ToLowerInvariant() && !pinned.Contains(id))
+                File.Delete(Local(id + ".capture"));
+        }
+    }
+
+    public void Dispose() => CryptographicOperations.ZeroMemory(key);
+}
