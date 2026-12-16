@@ -7,7 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $module = Split-Path -Parent $PSScriptRoot
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $module '..\..\..\..'))
-$dllPath = Join-Path $repoRoot '.artifacts\bin\CscFinalAnalyzerRuntimeCrosswalkV2\net11.0\CscFinalAnalyzerRuntimeCrosswalkV2.dll'
+. (Join-Path $repoRoot 'HardwareBridge.HWEnvPaths.ps1')
+$dllPath = Join-Path $CwHardwareBridgeArtifactsRoot 'bin\CscFinalAnalyzerRuntimeCrosswalkV2\net11.0\CscFinalAnalyzerRuntimeCrosswalkV2.dll'
 if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) { throw "Build the focused project first; DLL not found: $dllPath" }
 if (Test-Path -LiteralPath $OutputRoot) { throw 'OutputRoot already exists; choose a fresh directory.' }
 [void](New-Item -ItemType Directory -Path $OutputRoot)

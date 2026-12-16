@@ -1,11 +1,13 @@
 param(
     [string]$ProducerRoot = (Join-Path $env:USERPROFILE 'Desktop\CircuitWeave-main'),
-    [string]$Intermediate = (Join-Path $PSScriptRoot '..\..\.artifacts\smt-rank-tail-composed-v11'),
+    [string]$Intermediate,
     [string]$Output = (Join-Path $ProducerRoot 'artifacts\processor-20261114\smt-rank-rtl-v11'),
     [string]$StudioRoot = (Join-Path $ProducerRoot 'artifacts\processor-20261114\smt-rank-collected-composition-v4')
 )
 $ErrorActionPreference = 'Stop'
 $BridgeRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+. (Join-Path $BridgeRoot 'HardwareBridge.HWEnvPaths.ps1')
+if ([string]::IsNullOrWhiteSpace($Intermediate)) { $Intermediate = Get-CwHardwareBridgeTempPath 'SmtRankTail\smt-rank-tail-composed-v11' }
 $RunnerProject = Join-Path $PSScriptRoot 'SmtRankTailHwir.csproj'
 function Get-Sha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 

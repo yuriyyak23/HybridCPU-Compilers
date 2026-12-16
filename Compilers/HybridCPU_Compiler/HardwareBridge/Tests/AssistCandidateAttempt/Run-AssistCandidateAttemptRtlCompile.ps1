@@ -2,7 +2,8 @@ param([string]$Distro='Ubuntu')
 $producer='C:\Users\Yuriy\Desktop\CircuitWeave-main'
 $ErrorActionPreference='Stop'
 $bridge=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-$output=Join-Path $bridge '.artifacts\assist-candidate-attempt-v1'
+. (Join-Path $bridge 'HardwareBridge.HWEnvPaths.ps1')
+$output=Get-CwHardwareBridgeTempPath 'AssistCandidateAttempt\v1'
 $fir=Join-Path $producer 'artifacts\processor-20261114\power-control-candidate\tool\firtool-1.160.0\bin\circt-opt'
 $pins=@{firtool='187c0c0f0f1464a58997a3e99ca96560cc002b97276cc38c12c28addf0112c4e';iverilog='a6681e0b577dcfc4ea83d1591a5714710b0b3535ebb36491ee8177553bab9631'}
 function Sha([string]$p){(Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()}

@@ -322,6 +322,51 @@ internal static class CoreCSharpHlsRequestV2Tests
                     context.Target with { Name = "test-target-rebound" }, companion).RequestBytes))
             throw new InvalidOperationException("Snapshot reuse did not preserve run pins or deterministic rebound bytes.");
 
+        using (var graphReuseStore = new CoreHlsSnapshotStoreV1(capacity: 2))
+        {
+            JsonNode secondCompanionNode = JsonNode.Parse(companion) ?? throw new InvalidOperationException();
+            secondCompanionNode["roots"]![0]!["rootId"] = "fixture-addword-second";
+            secondCompanionNode["roots"]![0]!["moduleName"] = "test_AddWord_second";
+            secondCompanionNode["roots"]![0]!["semanticId"] = "test-only-AddWord-second";
+            byte[] secondCompanion = JsonSerializer.SerializeToUtf8Bytes(secondCompanionNode);
+            CoreHlsRequestInputV2 secondContext = context with
+            {
+                Intent = context.Intent with { ModuleName = "test_AddWord_second", SemanticId = "test-only-AddWord-second" },
+                Target = context.Target with { Name = "test-target-second" },
+                CanonicalCompanionJson = secondCompanion
+            };
+            CoreHlsCompilationRequestV1 firstRun = graphReuseStore.Import("graph-run-first", captureBytes, captureSha, context);
+            CoreHlsCompilationRequestV1 secondRun = graphReuseStore.Import("graph-run-second", captureBytes, captureSha, secondContext);
+            if (secondRun.Run.SnapshotSha256 != firstRun.Run.SnapshotSha256 ||
+                secondRun.Run.LeaseId == firstRun.Run.LeaseId || secondRun.Run.RunId == firstRun.Run.RunId ||
+                secondRun.RequestSha256 == firstRun.RequestSha256)
+                throw new InvalidOperationException("Same-content snapshot import did not produce an independent run envelope and lease.");
+            graphReuseStore.Release(firstRun.Run);
+            CoreHlsCompilationRequestV1 secondRebound = graphReuseStore.CreateRequest(secondRun.Run, secondContext.Root,
+                secondContext.Intent, secondContext.Target with { Name = "test-target-rebound-second" }, secondCompanion);
+            using (JsonDocument secondJson = JsonDocument.Parse(secondRebound.RequestBytes))
+                if (secondRebound.Run != secondRun.Run || secondRebound.Artifact.Target.Name != "test-target-rebound-second" ||
+                    secondJson.RootElement.GetProperty("companion").GetProperty("base64").GetString() is not { } encoded ||
+                    !Convert.FromBase64String(encoded).AsSpan().SequenceEqual(secondCompanion))
+                    throw new InvalidOperationException("Releasing one run damaged another run's target, companion or lease.");
+            graphReuseStore.Release(secondRun.Run);
+        }
+
+        using (var quotaStore = new CoreHlsSnapshotStoreV1(2,
+                   Math.Max(captureBytes.LongLength, imported.RequestBytes.LongLength)))
+        {
+            CoreHlsCompilationRequestV1 quotaOwner = quotaStore.Import("quota-owner-run", captureBytes, captureSha, context);
+            bool quotaRefused = false;
+            try { _ = quotaStore.Import("quota-refused-run", captureBytes, captureSha, context); }
+            catch (InvalidOperationException ex) when (ex.Message.Contains("byte budget", StringComparison.Ordinal))
+            { quotaRefused = true; }
+            if (!quotaRefused)
+                throw new InvalidOperationException("Snapshot import exceeding retained byte budget was accepted.");
+            quotaStore.Release(quotaOwner.Run);
+            CoreHlsCompilationRequestV1 retry = quotaStore.Import("quota-refused-run", captureBytes, captureSha, context);
+            quotaStore.Release(retry.Run);
+        }
+
         JsonNode alteredCompanion = JsonNode.Parse(companion) ?? throw new InvalidOperationException();
         alteredCompanion["snapshotSha256"] = new string('0', 64);
         ExpectStoreRefusal(() => store.CreateRequest(imported.Run, context.Root, context.Intent,

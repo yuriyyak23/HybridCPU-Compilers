@@ -68,7 +68,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     {
         var adapted = AdaptAndWrite(captureBytes, expectedCaptureSha256, semanticContext, cancellationToken);
         CoreHlsCompilationSnapshotV1 snapshot = CoreHlsCompilationSnapshotV1.Pin(
-            adapted.RequestBytes, adapted.Sha256, adapted.Artifact);
+            adapted.RequestBytes, adapted.Sha256, adapted.Artifact, cancellationToken);
         return new(adapted.RequestBytes, adapted.Sha256, adapted.Artifact, snapshot);
     }
 
@@ -970,25 +970,49 @@ public sealed class CoreHlsCompilationSnapshotV1
             _originalArtifact, _toolchain, SnapshotSha256, evidence);
     }
 
+    // Reuse only the immutable compiler-input graph. Keep this import's envelope
+    // fields and run evidence so roots and Companion remain capture-local.
+    internal CoreHlsCompilationSnapshotV1 ReuseCompilerInputsFrom(JsonElement cachedGraph, string cachedSnapshotSha256)
+    {
+        if (!StringComparer.Ordinal.Equals(SnapshotSha256, cachedSnapshotSha256))
+            throw new InvalidDataException("Cached compiler graph identity differs from the imported snapshot.");
+        var artifact = _originalArtifact with { Snapshot = cachedGraph };
+        return new(_companionSnapshot, _configuration, _captureSha256, _projectSha256,
+            artifact, _toolchain, SnapshotSha256, _captureRunEvidence);
+    }
+
     /// <summary>
     /// Pins an already serialized, hash-checked project-capture request for reuse.
     /// This does not read the filesystem or repeat MSBuild evaluation.
     /// </summary>
     internal static CoreHlsCompilationSnapshotV1 Pin(
         ReadOnlyMemory<byte> requestBytes, string expectedRequestSha256,
-        CoreHlsRequestArtifactV2 artifact)
+        CoreHlsRequestArtifactV2 artifact, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(artifact);
         if (requestBytes.IsEmpty || requestBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
             !IsSha(expectedRequestSha256))
             throw new InvalidDataException("Core request bytes do not match the supplied request SHA-256 pin.");
-        byte[] frozenRequest = requestBytes.ToArray();
-        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(frozenRequest),
+        byte[] frozenRequest = new byte[requestBytes.Length];
+        using var requestHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        const int copyChunkBytes = 64 * 1024;
+        for (int offset = 0; offset < frozenRequest.Length; offset += copyChunkBytes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int count = Math.Min(copyChunkBytes, frozenRequest.Length - offset);
+            requestBytes.Span.Slice(offset, count).CopyTo(frozenRequest.AsSpan(offset, count));
+            requestHash.AppendData(frozenRequest.AsSpan(offset, count));
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!CryptographicOperations.FixedTimeEquals(requestHash.GetHashAndReset(),
                 Convert.FromHexString(expectedRequestSha256)) ||
             !StringComparer.OrdinalIgnoreCase.Equals(expectedRequestSha256, artifact.RequestSha256))
             throw new InvalidDataException("Core request bytes do not match the supplied request SHA-256 pin.");
 
+        cancellationToken.ThrowIfCancellationRequested();
         using JsonDocument document = JsonDocument.Parse(frozenRequest, new JsonDocumentOptions { MaxDepth = 32 });
+        cancellationToken.ThrowIfCancellationRequested();
         JsonElement root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object || HasDuplicateProperties(root) ||
             !root.TryGetProperty("snapshot", out JsonElement snapshot) || snapshot.ValueKind != JsonValueKind.Object ||
@@ -1025,11 +1049,17 @@ public sealed class CoreHlsCompilationSnapshotV1
             !StringComparer.OrdinalIgnoreCase.Equals(capturedProject.GetString(), projectSha256Value))
             throw new InvalidDataException("Reusable snapshots require a pinned evaluated project identity.");
         string projectSha256 = projectSha256Value!;
+        cancellationToken.ThrowIfCancellationRequested();
         CoreHlsRootV1 initialRoot = Deserialize<CoreHlsRootV1>(rootSelector);
+        cancellationToken.ThrowIfCancellationRequested();
         CoreHlsIntentV1 initialIntent = Deserialize<CoreHlsIntentV1>(intentElement);
+        cancellationToken.ThrowIfCancellationRequested();
         CoreHlsTargetV1 initialTarget = Deserialize<CoreHlsTargetV1>(targetElement);
+        cancellationToken.ThrowIfCancellationRequested();
         CoreHlsToolchainV1 toolchain = Deserialize<CoreHlsToolchainV1>(toolchainElement);
+        cancellationToken.ThrowIfCancellationRequested();
         CoreHlsSourceIdentityV1 sourceIdentity = Deserialize<CoreHlsSourceIdentityV1>(sourceIdentityElement);
+        cancellationToken.ThrowIfCancellationRequested();
         CoreHlsCompanionPayloadV1 companion = Deserialize<CoreHlsCompanionPayloadV1>(companionElement);
         byte[] companionBytes;
         try { companionBytes = Convert.FromBase64String(companion.Base64); }
@@ -1037,8 +1067,10 @@ public sealed class CoreHlsCompilationSnapshotV1
         if (companionBytes.Length is < 1 or > 1024 * 1024 || !IsSha(companion.Sha256) ||
             !CryptographicOperations.FixedTimeEquals(SHA256.HashData(companionBytes), Convert.FromHexString(companion.Sha256)))
             throw new InvalidDataException("Pinned Companion payload does not match its SHA-256.");
+        cancellationToken.ThrowIfCancellationRequested();
         CoreCSharpHlsRequestV2.ValidateReboundSemanticFields(initialRoot, initialIntent, initialTarget,
             toolchain, companionBytes, profileValue);
+        cancellationToken.ThrowIfCancellationRequested();
         JsonElement frozenSnapshot = snapshot.Clone();
         CoreHlsRequestArtifactV2 frozenArtifact = new(schemaValue, profileValue, configurationValue,
             frozenSnapshot, initialRoot, initialIntent, initialTarget, toolchain, sourceIdentity, companion,
@@ -1056,7 +1088,9 @@ public sealed class CoreHlsCompilationSnapshotV1
             toolchain,
             sourceIdentity
         });
+        cancellationToken.ThrowIfCancellationRequested();
         string snapshotSha256 = Convert.ToHexString(SHA256.HashData(identityBytes)).ToLowerInvariant();
+        cancellationToken.ThrowIfCancellationRequested();
         string companionSnapshot = CheckCompanion(companionBytes, initialRoot, initialIntent, profileValue);
         return new(companionSnapshot, configurationValue, captureSha256.ToLowerInvariant(),
             projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256);
@@ -1498,6 +1532,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     private const int MaxBoundRunIdentities = 65536;
     private readonly HashSet<string> _acceptedBoundRuns = new(StringComparer.Ordinal);
     private readonly HashSet<string> _pendingImports = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, JsonElement> _contentSnapshots = new(StringComparer.Ordinal);
     private readonly int _capacity;
     private sealed class SnapshotEntry(CoreHlsCaptureRunV1 run, CoreHlsCompilationSnapshotV1 snapshot, long bytes)
     {
@@ -1548,10 +1583,11 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             var binding = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndPin(captureBytes, expectedCaptureSha256,
                 context, cancellationToken);
-            var snapshot = evidence is null ? binding.Snapshot : binding.Snapshot.BindCaptureRunEvidence(evidence);
+            var importedSnapshot = evidence is null ? binding.Snapshot : binding.Snapshot.BindCaptureRunEvidence(evidence);
+            CoreHlsCompilationSnapshotV1 snapshot;
             // The request envelope is a conservative retained-size bound for its cloned JSON graph.
             long retained = Math.Max(reservation, binding.RequestBytes.LongLength);
-            var run = new CoreHlsCaptureRunV1(runId, snapshot.CaptureSha256, snapshot.SnapshotSha256, Guid.NewGuid())
+            var run = new CoreHlsCaptureRunV1(runId, importedSnapshot.CaptureSha256, importedSnapshot.SnapshotSha256, Guid.NewGuid())
             { Evidence = evidence };
             lock (_gate)
             {
@@ -1562,10 +1598,16 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 EnsureAvailable(runId);
                 if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                     throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
+                bool hasCachedGraph = _contentSnapshots.TryGetValue(importedSnapshot.SnapshotSha256, out JsonElement cachedGraph);
+                snapshot = hasCachedGraph
+                    ? importedSnapshot.ReuseCompilerInputsFrom(cachedGraph, importedSnapshot.SnapshotSha256)
+                    : importedSnapshot;
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
+                if (!hasCachedGraph)
+                    _contentSnapshots.Add(snapshot.SnapshotSha256, snapshot.FrozenCompilerInputs);
                 if (evidence is not null) _acceptedBoundRuns.Add(runId);
             }
             return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
@@ -1621,6 +1663,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             var entry = ResolveEntry(run);
             _runs.Remove(run.RunId);
+            RemoveUnreferencedContentSnapshot(entry.Snapshot.SnapshotSha256);
             Revoke(entry);
         }
     }
@@ -1639,6 +1682,12 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         if (entry.RetentionReleased) return;
         entry.RetentionReleased = true;
         _retainedBytes -= entry.Bytes;
+    }
+
+    private void RemoveUnreferencedContentSnapshot(string snapshotSha256)
+    {
+        if (_runs.Values.Any(entry => entry.Snapshot.SnapshotSha256 == snapshotSha256)) return;
+        _contentSnapshots.Remove(snapshotSha256);
     }
 
     private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run) => ResolveEntry(run).Snapshot;
@@ -1677,6 +1726,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             foreach (var entry in _runs.Values)
                 Revoke(entry);
             _runs.Clear();
+            _contentSnapshots.Clear();
         }
     }
 }

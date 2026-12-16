@@ -1,7 +1,8 @@
 param([string]$ProducerRoot='C:\Users\Yuriy\Desktop\CircuitWeave-main',[string]$Distro='Ubuntu')
 $ErrorActionPreference='Stop'
 $bridge=Join-Path $PSScriptRoot '..\..'; $bridge=[IO.Path]::GetFullPath($bridge)
-$intermediate=Join-Path $bridge '.artifacts\assist-reservation-v2'
+. (Join-Path $bridge 'HardwareBridge.HWEnvPaths.ps1')
+$intermediate=Get-CwHardwareBridgeTempPath 'AssistQuota\v2'
 $artifactRoot=Join-Path $ProducerRoot 'artifacts\processor-20261114'
 $output=Join-Path $artifactRoot 'assist-reservation-rtl-v2'
 $studio=Join-Path $artifactRoot 'assist-reservation-v2'

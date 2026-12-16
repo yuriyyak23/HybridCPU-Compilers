@@ -1,12 +1,15 @@
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '.artifacts'),
+    [string]$OutputDirectory = '',
     [string]$ProducerPublication = 'C:\Users\Yuriy\Desktop\CircuitWeave-main\artifacts\processor-20261114\assist-attempt-chain-v3'
 )
 $ErrorActionPreference = 'Stop'
 $BridgeRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$HwEnvPaths = Join-Path $BridgeRoot 'HardwareBridge.HWEnvPaths.ps1'
+. $HwEnvPaths
+if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { $OutputDirectory = Get-CwHardwareBridgeTempPath 'AssistAttemptChain' }
 $Output = [IO.Path]::GetFullPath($OutputDirectory)
-if (!$Output.StartsWith($BridgeRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Output must stay under HardwareBridge: $Output"
+if (!$Output.StartsWith($CwHardwareBridgeTempRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Output must stay under the configured HardwareBridge temp root: $Output"
 }
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 $Distro = 'Ubuntu'

@@ -8,7 +8,8 @@ $ErrorActionPreference = 'Stop'
 $module = Split-Path -Parent $PSScriptRoot
 $pinsPath = Join-Path $module 'expected-pins-r5.json'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $module '..\..\..\..'))
-$dllPath = Join-Path $repoRoot '.artifacts\bin\CscFinalAnalyzerProjectReconciliationV1\net11.0\CscFinalAnalyzerProjectReconciliationV1.dll'
+. (Join-Path $repoRoot 'HardwareBridge.HWEnvPaths.ps1')
+$dllPath = Join-Path $CwHardwareBridgeArtifactsRoot 'bin\CscFinalAnalyzerProjectReconciliationV1\net11.0\CscFinalAnalyzerProjectReconciliationV1.dll'
 if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
     throw "Build the focused project first; DLL not found: $dllPath"
 }

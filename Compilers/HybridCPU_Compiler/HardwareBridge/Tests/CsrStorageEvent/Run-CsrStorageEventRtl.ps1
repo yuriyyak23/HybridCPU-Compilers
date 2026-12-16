@@ -7,9 +7,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $bridgeRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+. (Join-Path $bridgeRoot 'HardwareBridge.HWEnvPaths.ps1')
 $project = Join-Path $PSScriptRoot 'CsrStorageEvent.Runner.csproj'
 $runtimeProject = Join-Path $PSScriptRoot 'RuntimeOracle\CsrStorageEvent.RuntimeOracle.csproj'
-$bridgeOutput = Join-Path $bridgeRoot '.artifacts\csr-storage-event-v1'
+$bridgeOutput = Get-CwHardwareBridgeTempPath 'CsrStorageEvent\v1'
 $goldenRoot = Join-Path $ProducerRoot 'artifacts\processor-20261114\golden-csr-storage-runtime-v1'
 $artifact = Join-Path $ProducerRoot (Join-Path 'artifacts\processor-20261114' $ArtifactName)
 if (Test-Path -LiteralPath $artifact) { throw "Immutable output already exists: $artifact" }

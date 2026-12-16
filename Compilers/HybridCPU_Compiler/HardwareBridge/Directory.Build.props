@@ -1,13 +1,12 @@
-<!-- Keep every companion build artifact within HardwareBridge. Studio is a read-only consumer. -->
+<!-- Keep companion build artifacts in the local HWEnv, outside the source checkout. Studio is a read-only consumer. -->
 <Project>
   <PropertyGroup>
-    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory).artifacts\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
-    <OutputPath>$(MSBuildThisFileDirectory).artifacts\bin\$(MSBuildProjectName)\</OutputPath>
+    <ArtifactsPath Condition="'$(ArtifactsPath)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\HWEnv\Artifacts\HardwareBridge\BuildCache'))</ArtifactsPath>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <!-- Honor the caller's isolated artifacts root when a bridge candidate is built from Producer. -->
-    <BaseIntermediateOutputPath Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
-    <OutputPath Condition="'$(ArtifactsPath)' != ''">$(ArtifactsPath)\bin\$(MSBuildProjectName)\</OutputPath>
+    <BaseIntermediateOutputPath>$(ArtifactsPath)\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <OutputPath>$(ArtifactsPath)\bin\$(MSBuildProjectName)\</OutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);$(MSBuildThisFileDirectory).artifacts\**</DefaultItemExcludes>
 
     <!-- Visual Studio evaluates the HWIR project separately from its consumers. Give both

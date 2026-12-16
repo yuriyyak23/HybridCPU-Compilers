@@ -367,10 +367,9 @@ MigrationBackup/
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
 
-# HardwareBridge temporary run outputs belong under the ignored HWEnv root.
+# HardwareBridge local outputs and SDK/NuGet caches remain outside Git during cleanup.
 /Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/
-
-# Local SDK/NuGet/telemetry caches created by isolated HardwareBridge runs.
-/Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/**/.dotnet/
-
-/Compilers/HybridCPU_Compiler/HardwareBridge/TempEnv/**/.nuget/
+/Compilers/HybridCPU_Compiler/HardwareBridge/.artifacts/
+/Compilers/HybridCPU_Compiler/HardwareBridge/**/.artifacts/
+/Compilers/HybridCPU_Compiler/HardwareBridge/**/.dotnet/
+/Compilers/HybridCPU_Compiler/HardwareBridge/**/.nuget/

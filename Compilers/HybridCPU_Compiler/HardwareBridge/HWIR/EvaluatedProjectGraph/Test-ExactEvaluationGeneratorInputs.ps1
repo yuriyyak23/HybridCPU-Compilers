@@ -6,9 +6,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path.Replace('/','\')
+. (Join-Path $repoRoot 'HardwareBridge.HWEnvPaths.ps1')
 if ([string]::IsNullOrWhiteSpace($EvaluatorDll)) {
-    $EvaluatorDll = Join-Path $repoRoot '.artifacts\bin\EvaluatedProjectGraph\net11.0\EvaluatedProjectGraph.dll'
+    $EvaluatorDll = Join-Path $CwHardwareBridgeArtifactsRoot 'bin\EvaluatedProjectGraph\net11.0\EvaluatedProjectGraph.dll'
 }
 if ([string]::IsNullOrWhiteSpace($ContractPath)) {
     $ContractPath = Join-Path $repoRoot 'Docs\roadmap\capture\HB_Exact_CSharp_HLS_Capture_V1.md'

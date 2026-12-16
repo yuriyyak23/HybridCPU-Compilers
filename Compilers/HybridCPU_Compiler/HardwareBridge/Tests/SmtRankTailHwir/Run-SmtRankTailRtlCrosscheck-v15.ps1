@@ -5,7 +5,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $BridgeRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $RunnerProject = Join-Path $PSScriptRoot 'SmtRankTailHwir.csproj'
-$Intermediate = Join-Path $BridgeRoot '.artifacts\smt-rank-tail-composed-v15'
+. (Join-Path $BridgeRoot 'HardwareBridge.HWEnvPaths.ps1')
+$Intermediate = Get-CwHardwareBridgeTempPath 'SmtRankTail\smt-rank-tail-composed-v15'
 $ArtifactRoot = Join-Path $ProducerRoot 'artifacts\processor-20261114'
 $StudioRoot = Join-Path $ArtifactRoot 'smt-rank-collected-composition-v8'
 $Output = Join-Path $ArtifactRoot 'smt-rank-rtl-v15'

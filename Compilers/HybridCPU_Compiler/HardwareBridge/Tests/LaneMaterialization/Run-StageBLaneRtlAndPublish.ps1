@@ -1,7 +1,8 @@
 param([string]$ProducerRoot='C:\Users\Yuriy\Desktop\CircuitWeave-main',[string]$Distro='Ubuntu')
 $ErrorActionPreference='Stop'
 $bridge=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$intermediate=Join-Path $bridge '.artifacts\stage-b-lane-v1'
+. (Join-Path $bridge 'HardwareBridge.HWEnvPaths.ps1')
+$intermediate=Get-CwHardwareBridgeTempPath 'LaneMaterialization\v1'
 $artifactRoot=Join-Path $ProducerRoot 'artifacts\processor-20261114'
 $output=Join-Path $artifactRoot 'stage-b-lane-rtl-v1'
 $studio=Join-Path $artifactRoot 'stage-b-lane-v1'

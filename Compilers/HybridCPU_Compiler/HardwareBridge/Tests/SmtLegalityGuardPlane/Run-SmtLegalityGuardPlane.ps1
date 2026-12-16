@@ -4,8 +4,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $BridgeRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+. (Join-Path $BridgeRoot 'HardwareBridge.HWEnvPaths.ps1')
 $RunnerProject = Join-Path $PSScriptRoot 'SmtLegalityGuardPlane.csproj'
-$Intermediate = Join-Path $BridgeRoot '.artifacts\smt-legality-guard-plane'
+$Intermediate = Get-CwHardwareBridgeTempPath 'SmtLegalityGuardPlane'
 $ArtifactRoot = Join-Path $ProducerRoot 'artifacts\processor-20261114\smt-legality-guard-plane-v1'
 $FirtoolWindows = Join-Path $ProducerRoot 'artifacts\processor-20261114\power-control-candidate\tool\firtool-1.160.0\bin\circt-opt'
 $FirtoolSha = '187c0c0f0f1464a58997a3e99ca96560cc002b97276cc38c12c28addf0112c4e'
