@@ -455,6 +455,12 @@ internal static class CoreCSharpHlsRequestV2Tests
         ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
             CreateCscBindingEvidence(response, invocationResponseSha: new string('f', 64)), response,
             "target-receipt response SHA mutation");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, analyzerPathOverride: "invalid\0path"), response,
+            "invalid analyzer path");
+        ExpectCaptureEngineRefusal(context, captureBytes, captureSha,
+            CreateCscBindingEvidence(response, analyzerPathOverride: "relative/analyzer.dll"), response,
+            "relative analyzer path");
         bool legacyMetadataOnlyRefused = false;
         try
         {
@@ -595,7 +601,7 @@ internal static class CoreCSharpHlsRequestV2Tests
 
     private static (byte[] Log, byte[] Receipt) CreateCscBindingEvidence(byte[] response,
         string? responseRunId = null, string? receiptRunId = null, string? receiptNodeKey = null,
-        int receiptPid = 54321, string? invocationResponseSha = null, string? captureRunId = null)
+        int receiptPid = 54321, string? invocationResponseSha = null, string? captureRunId = null, string? analyzerPathOverride = null)
     {
         string runId = captureRunId ?? "0123456789abcdef0123456789abcdef";
         const string buildRunId = "build-run-fixture";
@@ -609,6 +615,7 @@ internal static class CoreCSharpHlsRequestV2Tests
         string assetsPath = "C:/fixture/project/obj/project.assets.json";
         string producerPath = "C:/fixture/HardwareBridge.CscLaunchProbe.exe";
         string analyzerPath = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "cw-hb-fixture-analyzer.dll"));
+        if (analyzerPathOverride is not null) analyzerPath = analyzerPathOverride;
         byte[] projectBytes = "fixture project"u8.ToArray();
         byte[] assetsBytes = "fixture project assets"u8.ToArray();
         byte[] producerBytes = "fixture producer"u8.ToArray();

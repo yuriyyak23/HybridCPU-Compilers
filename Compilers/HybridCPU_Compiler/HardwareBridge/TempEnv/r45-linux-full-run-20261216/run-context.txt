@@ -1,0 +1,5 @@
+SDK=11.0.101
+Distro=Ubuntu
+CopySource=working tree at HardwareBridge HEAD 539766ff5d37e1dfe6291208fc929c2013f5d01a
+Restore=locked-mode
+WindowsOnlyPinnedCsc=NotRun in Linux

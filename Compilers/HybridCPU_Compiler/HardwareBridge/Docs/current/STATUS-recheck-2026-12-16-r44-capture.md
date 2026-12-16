@@ -53,3 +53,15 @@ The regression reproduced with runner exit 1 before the fix. Release builds and 
 ## Packed identity validation
 
 Core limits module names to ASCII identifiers and semantic IDs to 1–128 ASCII letters, digits, underscore, hyphen or dot. HB previously accepted matching but invalid intent/companion identities. Public Write tests reproduced the discrepancy and now refuse these inputs. Arity, timing, reset widths, return ports and null mutations are covered by the focused suite. Release build and --capture-contracts passed after correction.
+
+## Cross-process replay boundary
+
+No durable fresh-run authority was found in the HB capture, snapshot, evaluated-project graph or task-observer production sources. CoreHlsCaptureRunIdentityV1 generates random IDs and CoreHlsSnapshotStoreV1 retains accepted IDs in memory. CscCaptureHost and TargetInputCapture create new files at caller-selected paths and flush receipts. These files prevent overwriting those paths while present. A second process can use a different output directory and a fresh store, so the files do not establish global single-use acceptance. SegmentedCscCaptureV2 similarly writes a new output directory and exclusive files.
+
+HardwareBridge capture integration owns the remaining design decision. A deployment owner must identify an authoritative shared durable identity store and its ownership, access control, atomic claim and retention semantics. Once supplied, test independent-process races, restart/replay, altered payload under an existing ID and cancellation at claim/commit. Cross-process replay protection remains NotEstablished.
+
+## Analyzer path validation
+
+A malformed analyzer fullPath containing a NUL escaped the evidence reader as ArgumentException. The reader now requires absolute paths without control characters and reports malformed paths as InvalidDataException. Tests reproduce NUL and relative path refusals. Release build and --capture-contracts passed after the fix.
+
+A diagnostic using the same serialized synthetic binding in two independent processes confirmed the boundary. Both accepted run 0123456789abcdef0123456789abcdef with snapshot e0c48b72b256790ba90074a35bf7e9ee82e3a6fb83f50ff18dbdaad436d101ed (PIDs 13828 and 32636, exit 0 each). Temporary diagnostic hooks were removed after the check. The per-store replay refusal remains active. A durable shared authority is still required for cross-process refusal.

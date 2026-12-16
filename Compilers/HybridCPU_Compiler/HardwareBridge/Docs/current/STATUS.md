@@ -1,6 +1,14 @@
+## Fresh-run replay boundary recheck · 2026-12-16
+
+Two independent processes accepted the same synthetic bound run. Per-store replay refusal passes after release. Cross-process replay protection remains NotEstablished pending a shared durable authority. See [R44 receipt](STATUS-recheck-2026-12-16-r44-capture.md).
+
 ## R44 · universal capture and fresh-run recheck · 2026-12-16
 
 Locked restore, Release build and complete request runner passed (0/0/0), SDK 11.0.101, zero build warnings/errors. Graph mutation, replay, cancellation, lease rollback and two pinned real Csc fixture runs passed. CscInputConsumption=NotEstablished; production capture NotAdmitted, M0-Q Blocked, M6-Q/M8-Q NotRun, qualification NotEstablished. CW-AUD-45 removes 17 indexed cache entries and ignores .dotnet/.nuget caches. See [R44 receipt](STATUS-recheck-2026-12-16-r44-capture.md).
+
+## CW-AUD-45 index and ignore recheck · 2026-12-16
+
+At repository commit 539766ff5d37e1dfe6291208fc929c2013f5d01a, Git reports zero indexed TempEnv paths containing .dotnet, .nuget, sdk, telemetry, or cache. The existing r40-dotnet-home .dotnet and .nuget directories are ignored by root .gitignore rules at lines 369 and 371 and do not appear in scoped Git status. Historical r37 probe source and R44 receipts remain in the index. The earlier removal of 17 cache entries is preserved.
 
 ## R43 · locked test graph and fresh-run binding recheck · 2026-12-15
 
@@ -26,6 +34,11 @@ The leaf-locked `CoreHlsRequestV2.ContractTests` graph was rechecked with locked
 Locked restore/build/runner for `CoreHlsRequestV2.ContractTests` passed (`0/0/0`) on SDK `11.0.101`; build had 0 warnings/errors. The complete fixture suite rechecked evaluated capture graph refusals, response-byte/replay/cancellation/transition handling, snapshot-store lifecycle, and two pinned real Csc runs. Snapshot reuse remains stable across distinct fresh-run bindings, with request/response bytes rechecked. This remains diagnostic fixture evidence: `CscInputConsumption=NotEstablished`, production capture `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`, qualification `NotEstablished`. See [R42 receipt](STATUS-recheck-2026-12-15-r42-corehls-request-contract.md).
 
 ## R41 · Core/HB NodeBuildEvidenceV2 shared-fixture parity · 2026-12-15
+
+
+## R45 · current packed contract and capture recheck · 2026-12-16
+
+On SDK 11.0.101, `dotnet build Tests/HardwareBridge.V2.ContractTests.csproj -c Release -m:1 -nr:false --no-restore -p:RunAnalyzers=false` passed with zero warnings and errors. The `--capture-contracts` runner exited 0: packed v1/v2/v3 positive fixtures and reset/return/generic-arity refusal mutations passed; capture binding checks covered duplicate run, capacity, lease and companion substitution, cancellation, release/disposal, replay and response-byte changes. The real Csc fixture ran twice and pinned the compiler/response bytes; `CscInputConsumption=NotEstablished` and production admission remains `NotAdmitted`. See [R45 receipt](STATUS-recheck-2026-12-16-r45-packed-contract.md).
 
 The paired Core `NodeBuildEvidenceV2.Tests` runner passed the same linked shared fixture corpus used by HB R40: three positive analyzer-config shapes, 38 shared refusal cases, and duplicate response-operand refusal. Restore/build/runner exited `0/0/0`; Core build reported 3,429 warnings and 0 errors. Core logs are retained in `CircuitWeave-main/TempEnv/r41-nodebuild-v2-reader-parity-20261215`; HB R40 logs remain in their separate checkout. Logs are not hash-pinned. This establishes parity only for shared positive fixtures/refusal cases, not byte-identical result serialization or production capture. Csc consumption `NotEstablished`, admission `NotAdmitted`, M0-Q `Blocked`, M6-Q/M8-Q `NotRun`; ADR-0028 gates remain open. See [R41 receipt](STATUS-recheck-2026-12-15-r41-nodebuild-v2-reader-parity.md).
 
@@ -381,3 +394,13 @@ Locked restore, Release build and complete runner for NodeBuildEvidenceV2.Tests 
 
 Core's paired reader test passed against the common fixture corpus on SDK 11.0.101 ( /0/0); the shared three positive analyzerconfig fixture shapes and 38 shared refusal matrix cases passed, plus its duplicate response-operand refusal. This corresponds to the shared corpus also exercised by HB R40 (HB reports 41 total local+shared refusal mutations). Core build had 3,429 warnings and 0 errors. This verifies reader acceptance/refusal parity for shared fixture cases, not byte-identical result serialization or production capture. Csc consumption NotEstablished, admission NotAdmitted, writer/host NotRun, M0-Q Blocked, M6-Q/M8-Q NotRun; ADR-0028 owner review and through-exit stability remain prerequisites. See [R41 receipt](STATUS-recheck-2026-12-15-r41-nodebuild-v2-reader-parity.md).
 
+
+## Current default runner limitation
+
+On HardwareBridge HEAD `539766ff5d37e1dfe6291208fc929c2013f5d01a`, SDK `11.0.101`, focused `--capture-contracts` passed, but the default runner exited 1 when `BridgeV2OwnedWorkspaceTests.Run` attempted `File.CreateSymbolicLink` (Windows denied privilege). The output before that failure includes packed contracts, request validations, capture binding, two diagnostic Csc runs and replay/cancel mutations. Full-gate acceptance awaits a Windows host with symlink privilege or a supported Linux runner. Csc consumption remains `NotEstablished`, admission `NotAdmitted`.
+
+### R45 follow-up · locked test restore and full runner
+
+The reported missing `CoreHlsCaptureEngineV1` / `CSharpCapture` test symbols were traced to the test dependency lock, not a missing project reference: the test csproj already references the production capture project and includes the helper sources. Added the missing `Microsoft.CodeAnalysis` 5.12.0 dependency graph to `Tests/packages.lock.json`; current Windows locked restore, Release build (0 warnings/errors), and `--capture-contracts` all pass. The full default runner passes on an isolated WSL copy of the exact current capture/test sources with verified SDK 11.0.101 (`0/0/0` restore/build/runner); receipts and hashes: [R45 cross-host receipt](STATUS-recheck-2026-12-16-r45-packed-contract.md). The Linux run cannot invoke the Windows Csc fixture; the Windows focused capture gate did invoke it twice. Production Csc consumption stays `NotEstablished` and production admission `NotAdmitted`.
+
+At current HardwareBridge HEAD 539766ff5d37e1dfe6291208fc929c2013f5d01a, rechecked the reported CS0246/CS0234 symbols: Tests/HardwareBridge.V2.ContractTests.csproj contains the production HardwareBridge.CSharpCapture.csproj ProjectReference and explicitly compiles both CoreHlsRealCscCaptureChecks.cs and CoreHlsCaptureProjectGraphChecks.cs. dotnet build Tests/HardwareBridge.V2.ContractTests.csproj -c Release --no-restore -p:EnableSourceLink=false exited 0 with 0 warnings/errors. The IDE errors were not reproducible; no link change was warranted. This confirms compilation only, not the capture runtime gate or production Csc consumption.

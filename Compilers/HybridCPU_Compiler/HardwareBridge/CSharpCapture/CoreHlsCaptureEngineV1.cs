@@ -287,14 +287,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         {
             if (Text(item, "itemKind") != "Analyzer") continue;
             ValidateArtifact(item);
-            string path = Path.GetFullPath(Text(item, "fullPath"));
+            string path = CanonicalAnalyzerPath(Text(item, "fullPath"));
             if (!targetAnalyzers.TryAdd(path, (Integer(item, "byteLength"), Sha(Text(item, "sha256"), "analyzer item SHA-256"))))
                 throw new InvalidDataException("Same-run final analyzer inventory contains duplicate paths.");
         }
         var responseAnalyzers = new HashSet<string>(PathComparer);
         foreach (JsonElement root in analyzerRoots.EnumerateArray())
         {
-            string path = Path.GetFullPath(Text(root, "fullPath"));
+            string path = CanonicalAnalyzerPath(Text(root, "fullPath"));
             if (!responseAnalyzers.Add(path) || !targetAnalyzers.TryGetValue(path, out var item) ||
                 item.Length != Integer(root, "byteLength") ||
                 !StringComparer.Ordinal.Equals(item.Sha, Sha(Text(root, "sha256"), "response analyzer SHA-256")))
@@ -304,6 +304,16 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             throw new InvalidDataException("Same-run final analyzer inventory contains roots absent from the pinned Csc response.");
     }
 
+    private static string CanonicalAnalyzerPath(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || path.Any(char.IsControl) || !Path.IsPathFullyQualified(path))
+            throw new InvalidDataException("Analyzer inventory requires an absolute path without control characters.");
+        try { return Path.GetFullPath(path); }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new InvalidDataException("Analyzer inventory path is malformed.", error);
+        }
+    }
     private static StringComparer PathComparer => OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
