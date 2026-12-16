@@ -204,9 +204,23 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         if (captureBytes.IsEmpty || captureBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
             !IsSha(expectedCaptureSha256))
             throw new InvalidDataException("Invalid capture size or SHA-256 pin.");
-        captureBytes = captureBytes.ToArray();
+        // Hash each owned chunk as it is copied so the digest and parser use
+        // identical bytes and cancellation can interrupt a large import.
+        byte[] frozenCapture = new byte[captureBytes.Length];
+        using var captureHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        const int chunkBytes = 64 * 1024;
+        for (int offset = 0; offset < frozenCapture.Length; offset += chunkBytes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int length = Math.Min(chunkBytes, frozenCapture.Length - offset);
+            Span<byte> frozenChunk = frozenCapture.AsSpan(offset, length);
+            captureBytes.Span.Slice(offset, length).CopyTo(frozenChunk);
+            captureHash.AppendData(frozenChunk);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
+        captureBytes = frozenCapture;
         if (!CryptographicOperations.FixedTimeEquals(
-                SHA256.HashData(captureBytes.Span), Convert.FromHexString(expectedCaptureSha256)))
+                captureHash.GetHashAndReset(), Convert.FromHexString(expectedCaptureSha256)))
             throw new InvalidDataException("Core SDK project capture is empty, oversized or differs from its external SHA-256 pin.");
 
         Capture capture;
