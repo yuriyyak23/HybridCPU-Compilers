@@ -1461,6 +1461,47 @@ public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, str
 public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
     string RequestSha256, CoreHlsRequestArtifactV2 Artifact)
 {
+    /// <summary>
+    /// Exports an envelope for Core's --snapshot-input adapter. The sink stores the
+    /// exact JSON value once by SHA-256. Neither paths nor lease authority cross the wire.
+    /// </summary>
+    public byte[] ExportSnapshotAddressed(Action<string, ReadOnlyMemory<byte>> retain,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(retain);
+        token.ThrowIfCancellationRequested();
+        if (RequestBytes.Length is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
+            throw new InvalidDataException("Invalid request size.");
+        byte[] owned = RequestBytes.ToArray();
+        if (Convert.ToHexStringLower(SHA256.HashData(owned)) != RequestSha256)
+            throw new InvalidDataException("Request changed before export.");
+        var reader = new Utf8JsonReader(owned, new JsonReaderOptions { MaxDepth = 32 });
+        int start = -1, end = -1;
+        while (reader.Read())
+        {
+            token.ThrowIfCancellationRequested();
+            if (reader.CurrentDepth != 1 || reader.TokenType != JsonTokenType.PropertyName ||
+                !reader.ValueTextEquals("snapshot")) continue;
+            if (start >= 0 || !reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                throw new InvalidDataException("Expected a unique compiler input graph.");
+            start = checked((int)reader.TokenStartIndex);
+            reader.Skip();
+            end = checked((int)reader.BytesConsumed);
+        }
+        if (start < 0 || start + owned.Length - end > 3 * 1024 * 1024)
+            throw new InvalidDataException("Missing or oversized snapshot envelope.");
+        ReadOnlyMemory<byte> graph = owned.AsMemory(start, end - start);
+        string digest = Convert.ToHexStringLower(SHA256.HashData(graph.Span));
+        byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "circuitweave.snapshot-addressed-request/v1",
+            requestSha256 = RequestSha256, graphSha256 = digest, graphBytes = graph.Length,
+            prefix = owned.AsMemory(0, start), suffix = owned.AsMemory(end)
+        });
+        token.ThrowIfCancellationRequested();
+        retain(digest, graph);
+        return envelope;
+    }
     public CoreHlsCaptureBindingReceiptV1 CreateCaptureBindingReceipt() =>
         CoreHlsCaptureBindingReceiptV1.Create(this);
 
