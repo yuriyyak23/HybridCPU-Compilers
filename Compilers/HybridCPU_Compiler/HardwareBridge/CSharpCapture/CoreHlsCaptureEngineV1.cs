@@ -33,6 +33,10 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
 
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) => _snapshots.PinProject(projectId, run);
 
+    public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
+        string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
+        _snapshots.ReplaceProjectPin(projectId, expectedSnapshotSha256, expectedCaptureSha256, replacement);
+
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
         _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
 

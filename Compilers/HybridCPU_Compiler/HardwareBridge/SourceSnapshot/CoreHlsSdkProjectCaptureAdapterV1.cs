@@ -1639,6 +1639,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 
+    public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
+        string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ResolveEntry(replacement);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ChangePin(projectId, replacement.SnapshotSha256, replacement.CaptureSha256, replacement,
+                    (expectedSnapshotSha256, expectedCaptureSha256));
+        }
+    }
+
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256)
     {
         lock (_gate)
@@ -2044,7 +2057,8 @@ internal sealed class CaptureWorkspace : IDisposable
         if (changed) Commit(state);
     }
 
-    internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run)
+    internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
+        (string Snapshot, string Capture)? expected = null)
     {
         if (string.IsNullOrWhiteSpace(projectId) || projectId.Length > 128 || projectId.Any(char.IsControl))
             throw new InvalidDataException("Expected a bounded project identity.");
@@ -2064,6 +2078,16 @@ internal sealed class CaptureWorkspace : IDisposable
             if (!state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
                 lease.Capture != capture || run.SnapshotSha256 != snapshot)
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
+            if (expected is { } previous)
+            {
+                if (!pins.TryGetValue(projectId, out var pinnedCapture) || pinnedCapture != previous.Capture ||
+                    !state.Blobs.TryGetValue(pinnedCapture, out var pinned) || pinned.Snapshot != previous.Snapshot)
+                    throw new InvalidDataException("Project retention changed or missing.");
+                if (pinnedCapture == capture) return;
+                pins[projectId] = capture;
+                Commit(state with { Version = 2, ProjectCaptures = pins });
+                return;
+            }
             if (pins.TryGetValue(projectId, out var current))
             {
                 if (current == capture) return;
