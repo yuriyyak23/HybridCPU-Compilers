@@ -83,6 +83,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             void Visit(JsonElement owner)
             {
                 if (!owner.TryGetProperty("projectReferences", out var projects)) return;
+                var boundReferences = new HashSet<string>(OperatingSystem.IsWindows()
+                    ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
                 foreach (var project in projects.EnumerateArray())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -101,7 +103,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                         throw new InvalidDataException("Referenced Csc identity is stale, reused or outside the evaluated build.");
                     var (child, outputs) = ObserveNode(project, evidence, request.Run.CaptureSha256, log,
                         input.ResponseSnapshot.Length, input.Observation, input.Pins, cancellationToken);
-                    BindProjectReferenceOutput(owner, project, outputs);
+                    if (!boundReferences.Add(BindProjectReferenceOutput(owner, project, outputs)))
+                        throw new InvalidDataException("A single leased reference cannot represent multiple child projects.");
                     joined.Add(new(id, evidence, child));
                     Visit(project);
                 }
@@ -243,7 +246,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return (observation, compilerOutputs);
     }
 
-    private static void BindProjectReferenceOutput(JsonElement parent, JsonElement child,
+    private static string BindProjectReferenceOutput(JsonElement parent, JsonElement child,
         CompilerOutputIdentity[] outputs)
     {
         if (outputs.Length == 0)
@@ -255,7 +258,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             references.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("Parent metadata-reference inventory is missing.");
 
-        int matches = 0;
+        string? match = null;
         foreach (var reference in references.EnumerateArray())
         {
             string referencePath = Text(reference, "path").Replace('\\', '/');
@@ -278,11 +281,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 // /out and /refout commonly have identical leaf names but different contents.
                 if (string.Equals(referenceSha, output.Sha256, StringComparison.OrdinalIgnoreCase) &&
                     referenceBytes == output.Bytes)
-                    matches++;
+                {
+                    if (match is not null)
+                        throw new InvalidDataException("Ambiguous child compiler output binding.");
+                    match = referencePath;
+                }
             }
         }
-        if (matches != 1)
-            throw new InvalidDataException("Child Csc output is not bound to exactly one parent project-reference input.");
+        return match ?? throw new InvalidDataException("Child Csc output is not bound to a parent project-reference input.");
     }
 
     private static long? GetOptionalFileTime(JsonElement element, string property) =>
