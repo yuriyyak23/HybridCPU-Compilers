@@ -142,11 +142,17 @@ internal static class Program
                 DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never
             });
             cancellationToken.ThrowIfCancellationRequested();
-            PublishPair(options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes, cancellationToken);
+            CoreHlsProjectRetentionV1? committed = null;
+            if (persistent)
+            {
+                committed = engine.PublishProjectBinding(options["--project-id"], run,
+                    options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes,
+                    expectedPin, cancellationToken);
+                pinCommitted = true;
+            }
+            else
+                PublishPair(options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes, cancellationToken);
             published = true;
-            // A fresh binding and a workspace pin have separate commit points. Never
-            // displace an existing project pin when staging the binding fails.
-            var committed = persistent ? CommitPin() : null;
             var report = new
             {
                 status = "Bound", runId = run.RunId, requestSha256,
@@ -184,7 +190,9 @@ internal static class Program
             JsonException or ArgumentException or KeyNotFoundException or OperationCanceledException or
             NotSupportedException or OverflowException or InvalidOperationException or FormatException)
         {
-            string status = (published, pinCommitted) switch
+            string status = ex is CoreHlsPublicationInterruptedException
+                ? "PublicationInterrupted"
+                : (published, pinCommitted) switch
             {
                 (true, true) => "PublishedAndRetainedWithError",
                 (true, false) => "PublishedWithError",

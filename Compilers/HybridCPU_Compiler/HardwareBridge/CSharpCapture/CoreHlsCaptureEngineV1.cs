@@ -55,6 +55,13 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         (string Snapshot, string Capture)? expected = null, CancellationToken token = default) =>
         _snapshots.RetainProject(projectId, run, expected, token);
 
+    /// <summary>Publish a fresh binding and retain its project through the workspace journal.</summary>
+    public CoreHlsProjectRetentionV1 PublishProjectBinding(string projectId, CoreHlsCaptureRunV1 run,
+        string requestPath, byte[] request, string receiptPath, byte[] receipt,
+        (string Snapshot, string Capture)? expected = null, CancellationToken token = default) =>
+        _snapshots.RetainProject(projectId, run, expected, token,
+            new CapturePublication(requestPath, request, receiptPath, receipt));
+
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
         _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
 

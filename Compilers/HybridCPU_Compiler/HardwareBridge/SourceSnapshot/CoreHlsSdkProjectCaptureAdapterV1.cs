@@ -1677,7 +1677,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     internal CoreHlsProjectRetentionV1 RetainProject(string projectId, CoreHlsCaptureRunV1 run,
-        (string Snapshot, string Capture)? expected, CancellationToken token)
+        (string Snapshot, string Capture)? expected, CancellationToken token, CapturePublication? publication = null)
     {
         lock (_gate)
         {
@@ -1686,7 +1686,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             var retention = new CoreHlsProjectRetentionV1(projectId, run.SnapshotSha256,
                 run.CaptureSha256, entry.Snapshot.CompilerGraphSha256);
             (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ChangePin(projectId, run.SnapshotSha256, run.CaptureSha256, run, expected, token);
+                .ChangePin(projectId, run.SnapshotSha256, run.CaptureSha256, run, expected, token, publication);
             return retention;
         }
     }
@@ -1913,13 +1913,29 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
 // A private local directory and an independently retained 256-bit workspace key are required.
 // The authenticated ledger is the sole commit point. Blobs never grant a lease or Csc evidence.
+public sealed class CoreHlsPublicationInterruptedException : IOException
+{
+    internal CoreHlsPublicationInterruptedException(Exception cause)
+        : base("Publication was interrupted after journaling. Reopen the workspace to recover its outcome.", cause) { }
+}
+
+internal sealed class CapturePublication(string requestPath, byte[] request, string receiptPath, byte[] receipt)
+{
+    internal string RequestPath { get; } = Path.GetFullPath(requestPath);
+    internal string ReceiptPath { get; } = Path.GetFullPath(receiptPath);
+    internal byte[] Request { get; } = (byte[])request.Clone();
+    internal byte[] Receipt { get; } = (byte[])receipt.Clone();
+}
+
 internal sealed class CaptureWorkspace : IDisposable
 {
     private sealed record Blob(string Capture, string Snapshot, int Length, string? Graph = null);
     private sealed record Lease(Guid Id, string Capture, long Until);
     private sealed record State(int Version, int Capacity, long Budget, long Clock,
         Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed,
-        Dictionary<string, string>? ProjectCaptures = null);
+        Dictionary<string, string>? ProjectCaptures = null, PublicationIntent? Publication = null);
+    private sealed record OutputPin(string Path, int Length, string Sha256);
+    private sealed record PublicationIntent(string Project, string Capture, OutputPin Request, OutputPin Receipt);
 
     private readonly string root;
     private readonly byte[] key;
@@ -1932,7 +1948,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         if (!Path.IsPathFullyQualified(directory) || authorityKey.Length != 32 || capacity is < 1 or > 4096)
             throw new ArgumentException("Expected a private absolute workspace, bounded capacity and a 256-bit key.");
-        root = Path.GetFullPath(directory);
+        root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         this.capacity = capacity;
         this.budget = budget;
         key = authorityKey.ToArray();
@@ -1984,13 +2000,19 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Invalid workspace authority.");
         var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
         long now = DateTime.UtcNow.Ticks;
-        if (state.Version is not (1 or 2 or 3) || (state.Version >= 2) != (state.ProjectCaptures is not null) ||
+        if (state.Version is not (1 or 2 or 3 or 4) || (state.Version >= 2) != (state.ProjectCaptures is not null) ||
             state.ProjectCaptures is { } pins && (pins.Count > 4096 || pins.Values.Any(id => !state.Blobs.ContainsKey(id))) ||
             state.Blobs.Any(row => row.Key != row.Value.Capture ||
-                row.Value.Graph is { } graph && (state.Version != 3 || graph.Length != 64 ||
+                row.Value.Graph is { } graph && (state.Version < 3 || graph.Length != 64 ||
                     !graph.All(char.IsAsciiHexDigitLower))) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
+        if (state.Publication is { } intent)
+        {
+            if (state.Version != 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(intent.Capture))
+                throw new InvalidDataException("Invalid publication intent.");
+            state = FinishPublication(state, intent);
+        }
         int before = state.Active.Count;
         foreach (var id in state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToArray())
             state.Active.Remove(id);
@@ -2097,7 +2119,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (blob.Graph is not null && blob.Graph != graph)
             throw new InvalidDataException("Compiler graph differs from retained capture.");
         state.Blobs[blob.Capture] = blob with { Graph = graph };
-        state = state with { Version = 3, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal) };
+        state = state with { Version = Math.Max(3, state.Version), ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal) };
         state.Active.Add(id, new(run.LeaseId, blob.Capture, checked(state.Clock + TimeSpan.TicksPerHour)));
         token.ThrowIfCancellationRequested();
         Commit(state);
@@ -2163,7 +2185,8 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
-        (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
+        (string Snapshot, string Capture)? expected = null, CancellationToken token = default,
+        CapturePublication? publication = null)
     {
         ValidateProjectId(projectId);
         using var gate = Lock();
@@ -2185,12 +2208,114 @@ internal sealed class CaptureWorkspace : IDisposable
             _ = ReadBlob(blob);
             token.ThrowIfCancellationRequested();
             CheckProjectUpdate(state, projectId, capture, expected);
+            if (publication is not null)
+            {
+                PublishAndRetain(state, projectId, capture, publication, token);
+                return;
+            }
             if (pins.GetValueOrDefault(projectId) == capture) return;
             pins[projectId] = capture;
         }
         token.ThrowIfCancellationRequested();
         // Earlier collectors must reject the ledger even when the last pin was just removed.
         Commit(state with { Version = Math.Max(2, state.Version), ProjectCaptures = pins });
+    }
+
+    // The ledger lock covers both renames and the authority commit. After an
+    // interruption, only a complete, digest-matching pair can advance the pin.
+    private void PublishAndRetain(State state, string project, string capture,
+        CapturePublication publication, CancellationToken token)
+    {
+        var request = Pin(publication.RequestPath, publication.Request);
+        var receipt = Pin(publication.ReceiptPath, publication.Receipt);
+        if (string.Equals(request.Path, receipt.Path, OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+            throw new InvalidDataException("Expected distinct publication destinations.");
+        foreach (var output in new[] { request, receipt })
+        {
+            string parent = Path.GetDirectoryName(output.Path)!;
+            for (DirectoryInfo? directory = new(parent); directory is not null; directory = directory.Parent)
+                if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                    string.Equals(directory.FullName, root, OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                    throw new InvalidDataException("Expected existing publication directories outside the workspace without redirects.");
+            if (File.Exists(output.Path) || Directory.Exists(output.Path) || new FileInfo(output.Path).LinkTarget is not null)
+                throw new InvalidDataException("Publication requires new output files.");
+        }
+
+        string? stagedRequest = null, stagedReceipt = null;
+        bool journaled = false;
+        try
+        {
+            Stage(request, publication.Request, ref stagedRequest);
+            Stage(receipt, publication.Receipt, ref stagedReceipt);
+            token.ThrowIfCancellationRequested();
+            var intent = new PublicationIntent(project, capture, request, receipt);
+            state = state with { Version = 4, Publication = intent };
+            Commit(state);
+            journaled = true;
+            File.Move(stagedReceipt!, receipt.Path, overwrite: false);
+            stagedReceipt = null;
+            File.Move(stagedRequest!, request.Path, overwrite: false);
+            stagedRequest = null;
+            if (!Matches(request) || !Matches(receipt))
+                throw new InvalidDataException("Publication changed before the workspace commit.");
+            CommitPublication(state, intent);
+        }
+        catch (Exception ex) when (journaled &&
+            ex is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException)
+        {
+            throw new CoreHlsPublicationInterruptedException(ex);
+        }
+        finally
+        {
+            if (stagedRequest is not null) File.Delete(stagedRequest);
+            if (stagedReceipt is not null) File.Delete(stagedReceipt);
+        }
+
+        static OutputPin Pin(string path, byte[] bytes) =>
+            new(path, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+
+        static void Stage(OutputPin pin, byte[] bytes, ref string? staged)
+        {
+            string temp = pin.Path + ".tmp-" + Guid.NewGuid().ToString("N");
+            using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            staged = temp;
+            stream.Write(bytes);
+            stream.Flush(true);
+        }
+    }
+
+    private State FinishPublication(State state, PublicationIntent intent)
+    {
+        if (Matches(intent.Request) && Matches(intent.Receipt))
+        {
+            _ = ReadBlob(state.Blobs[intent.Capture]);
+            return CommitPublication(state, intent);
+        }
+        state = state with { Publication = null };
+        Commit(state);
+        return state;
+    }
+
+    private State CommitPublication(State state, PublicationIntent intent)
+    {
+        state.ProjectCaptures![intent.Project] = intent.Capture;
+        state = state with { Publication = null };
+        Commit(state);
+        return state;
+    }
+
+    private static bool Matches(OutputPin pin)
+    {
+        try
+        {
+            if (new FileInfo(pin.Path).LinkTarget is not null) return false;
+            using var stream = new FileStream(pin.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return stream.Length == pin.Length && Convert.ToHexStringLower(SHA256.HashData(stream)) == pin.Sha256;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     internal HashSet<Guid> ActiveLeases()
