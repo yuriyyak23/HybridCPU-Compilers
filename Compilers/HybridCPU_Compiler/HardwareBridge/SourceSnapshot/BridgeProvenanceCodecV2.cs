@@ -60,7 +60,8 @@ public static class BridgeProvenanceCodecV2
             evidence.CscImage.IsEmpty || evidence.CscImage.Length > 33_554_432 ||
             evidence.CscOptionsUtf8.IsEmpty || evidence.CscOptionsUtf8.Length > 1_048_576)
             throw new ArgumentException("HBINT03_V2_CSC: explicit SDK/compiler/arguments bytes required.");
-        try { _ = StrictUtf8.GetString(evidence.CscOptionsUtf8.Span); }
+        byte[] options = evidence.CscOptionsUtf8.ToArray();
+        try { _ = StrictUtf8.GetCharCount(options); }
         catch (DecoderFallbackException ex) { throw new ArgumentException("HBINT03_V2_CSC_UTF8", ex); }
 
         bool candidate = facts.Status == "Candidate";
@@ -90,23 +91,29 @@ public static class BridgeProvenanceCodecV2
         var sourceRows = transport.Inputs.Where(x => x.Role == "source").ToArray();
         if (sourceRows.Length != source.Documents.Count)
             throw new ArgumentException("HBINT03_V2_SOURCE: source inventory differs from v1 snapshot.");
+        var documents = sourceRows.ToDictionary(row => row.Path, StringComparer.Ordinal);
         foreach (BridgeDocumentDigestV1 document in source.Documents)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!sourceRows.Any(x => x.Path == document.VirtualPath &&
-                x.Sha256 == document.Sha256 && x.Bytes == document.Utf8Bytes))
+            if (!documents.Remove(document.VirtualPath, out var actual) ||
+                actual.Sha256 != document.Sha256 || actual.Bytes != document.Utf8Bytes)
                 throw new ArgumentException("HBINT03_V2_SOURCE: source bytes/path inconsistent.");
         }
         var references = transport.Inputs.Where(x =>
             x.Role is "owned-body" or "metadata-only" or "unselected").ToArray();
         if (references.Length != source.References.Count)
             throw new ArgumentException("HBINT03_V2_REFERENCE: reference count mismatch.");
+        // The v1 reference has no path. Consume each role/hash/length occurrence
+        // exactly once so a duplicate cannot hide an unrelated transport input.
+        var remaining = references.GroupBy(row => (row.Role, row.Sha256, row.Bytes))
+            .ToDictionary(group => group.Key, group => group.Count());
         foreach (BridgeReferenceDigestV1 reference in source.References)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!references.Any(x => x.Role == reference.Role &&
-                x.Sha256 == reference.Sha256 && x.Bytes == reference.Bytes))
+            var key = (reference.Role, reference.Sha256, (long)reference.Bytes);
+            if (!remaining.TryGetValue(key, out int count) || count == 0)
                 throw new ArgumentException("HBINT03_V2_REFERENCE: role/bytes mismatch.");
+            remaining[key] = count - 1;
         }
         if (candidate && facts.Methods.Any(m => m is null ||
             (m.PeSha256 != facts.PeSha256 &&
@@ -134,7 +141,7 @@ public static class BridgeProvenanceCodecV2
         var payload = new BridgeV2ProvenancePayload(
             SchemaId, source.SnapshotDigest, facts.SourceInputDigest, evidence.SdkVersion,
             BridgeSegmentIndexV2.Hash(evidence.CscImage.Span),
-            BridgeSegmentIndexV2.Hash(evidence.CscOptionsUtf8.Span),
+            BridgeSegmentIndexV2.Hash(options),
             candidate ? facts.PeSha256 : null, candidate ? facts.PdbSha256 : null,
             facts.Status, BridgeSegmentIndexV2.Hash(transport.IndexUtf8),
             transport.ClosureSha256, Array.AsReadOnly(roles),
@@ -264,6 +271,10 @@ public static class BridgeProvenanceCodecV2
             throw new BridgeV2RefusalException(BridgeV2Refusal.StaleSource, "Expected live source missing.");
         try
         {
+            // Keep duplicate detection, canonical comparison and reconstruction
+            // on the same owned bytes even when the caller reuses its buffer.
+            bytes = bytes.ToArray();
+            cancellationToken.ThrowIfCancellationRequested();
             using JsonDocument document = JsonDocument.Parse(bytes,
                 new JsonDocumentOptions { MaxDepth = 16, CommentHandling = JsonCommentHandling.Disallow,
                     AllowTrailingCommas = false });
@@ -274,7 +285,7 @@ public static class BridgeProvenanceCodecV2
                 throw new BridgeV2RefusalException(BridgeV2Refusal.UnsupportedSchema,
                     "Unknown v2 envelope schema.");
             BridgeV2ProvenanceEnvelope? parsed =
-                JsonSerializer.Deserialize<BridgeV2ProvenanceEnvelope>(bytes.Span);
+                document.RootElement.Deserialize<BridgeV2ProvenanceEnvelope>();
             if (parsed is null || parsed.Payload is null || parsed.Payload.Schema != SchemaId)
                 throw new BridgeV2RefusalException(BridgeV2Refusal.UnsupportedSchema,
                     "Unknown v2 payload schema.");

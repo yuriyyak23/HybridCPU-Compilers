@@ -651,7 +651,7 @@ public static class CoreCSharpHlsRequestV2
         }
     }
 
-    private static void ValidateProjectGlobalPropertiesToAdd(
+    internal static void ValidateProjectGlobalPropertiesToAdd(
         IReadOnlyList<CoreHlsProjectGlobalPropertyInputV1>? properties, bool required)
     {
         if (properties is null)
@@ -678,8 +678,27 @@ public static class CoreCSharpHlsRequestV2
             "LangVersion" => value is "13.0" or "15.0",
             "Nullable" or "ImplicitUsings" => value is "disable" or "enable",
             "OutputType" => value is "Library" or "Exe",
+            "DefineConstants" => CanonicalDefineConstants(value),
             _ => false
         };
+    }
+
+    // CircuitWeave.Contracts.CSharpHlsProjectGlobalPropertyContractV1. Preserve
+    // the exact incoming edge value, distinct from the resulting evaluated defines.
+    private static bool CanonicalDefineConstants(string value)
+    {
+        string[] symbols = value.Split(';');
+        if (symbols.Length is < 1 or > 32) return false;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? previous = null;
+        foreach (var symbol in symbols)
+        {
+            if (symbol.Length is < 1 or > 128 || !(char.IsAsciiLetter(symbol[0]) || symbol[0] == '_') ||
+                symbol.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_') ||
+                !seen.Add(symbol) || string.CompareOrdinal(previous, symbol) >= 0) return false;
+            previous = symbol;
+        }
+        return true;
     }
 
     private static void ValidateNodeProjectEdgeMetadata(IReadOnlyList<CoreHlsProjectNodeInputV1> rows)

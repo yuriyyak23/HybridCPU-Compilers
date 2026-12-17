@@ -86,6 +86,8 @@ internal sealed class AuthorityStore : IDisposable
                     throw new InvalidDataException("Existing generation records prevent initialization.");
                 WriteHead(new AuthorityHead(0, slot), false);
             }
+            if (recoveryFile is not null && HasJournalRecords())
+                throw new InvalidDataException("Offline restore cannot overwrite an existing journal history.");
             if (recoveryFile is not null)
             {
                 var backup = Verify<Backup>(ReadRecord(recoveryFile), stateKey);

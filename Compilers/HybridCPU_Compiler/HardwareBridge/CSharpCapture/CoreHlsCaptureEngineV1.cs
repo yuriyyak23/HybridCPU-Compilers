@@ -9,10 +9,14 @@ public sealed record CoreHlsNodeObservationInputV1(string ProjectId, byte[] Host
     byte[] TargetInputReceipt, byte[] ResponseSnapshot, byte[] Observation,
     HardwareBridgeCscFileIoExpectedPinsV2 Pins);
 
+/// <summary>Configured workspace protection only. No assertion of independent deployment or hardware admission.</summary>
+public enum CoreHlsWorkspaceTrustV1 { InMemory, MachineHead, HttpsAuthority, PinnedHttpsAuthority }
+
 /// <summary>Standalone bounded adapter from a pinned SDK capture to reusable Core HLS requests.</summary>
 public sealed class CoreHlsCaptureEngineV1 : IDisposable
 {
     private readonly CoreHlsSnapshotStoreV1 _snapshots;
+    public CoreHlsWorkspaceTrustV1 WorkspaceTrust => _snapshots.WorkspaceTrust;
 
     public CoreHlsCaptureEngineV1(int maxPinnedSnapshots = 8,
         long maxRetainedBytes = 512L * 1024 * 1024)

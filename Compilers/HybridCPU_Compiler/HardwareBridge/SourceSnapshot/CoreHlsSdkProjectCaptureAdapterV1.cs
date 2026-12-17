@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
 namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
@@ -309,9 +310,10 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         ValidateProjectLanguageVersion(capture.Snapshot.LanguageVersion, requireProjectLanguageVersion, "root");
         bool requireProjectOutputType = capture.SchemaVersion is SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         ValidateProjectOutputType(capture.Snapshot.OutputType, requireProjectOutputType, "root");
+        var projectIds = new HashSet<string>(StringComparer.Ordinal);
         CoreHlsProjectNodeInputV1[] projectReferences = (capture.Snapshot.ProjectReferences ?? [])
             .Select(node => DecodeProjectNode(node, capture.Configuration, capture.TargetFramework, 1, requireCompilerProfile, requireProjectLanguageVersion, requireProjectOutputType, requireNuGetBuildEffects, capture.SchemaVersion is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties, frameworkReferenceSchema, incomingGlobalPropertiesSchema,
-                new HashSet<string>(StringComparer.Ordinal), cancellationToken)).ToArray();
+                projectIds, cancellationToken)).ToArray();
         if (capture.SchemaVersion is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
             ValidateProjectEdgeMetadata(capture.Snapshot.ProjectReferences ?? [], required: true);
         if (frameworkReferenceSchema) ValidateFrameworkReferenceProfiles(capture.Snapshot.ProjectReferences ?? [], required: true);
@@ -362,7 +364,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (node is null || depth > 6 || string.IsNullOrWhiteSpace(node.ProjectId) ||
-            !projectIds.Add(node.ProjectId) || !PortableAbsolutePath(node.SourceRoot) ||
+            projectIds.Count >= 64 || !projectIds.Add(node.ProjectId) || !PortableAbsolutePath(node.SourceRoot) ||
             node.ProjectSha256 is not { Length: 64 } || !node.ProjectSha256.All(Uri.IsHexDigit) ||
             node.Configuration != configuration ||
             (allowProjectEdgeMetadata
@@ -392,7 +394,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         if (allowProjectEdgeMetadata) ValidateProjectEdgeProperties(node.GlobalPropertiesToRemove, required: true);
         else if (node.GlobalPropertiesToRemove is not null)
             throw new InvalidDataException("Project edge metadata fields require capture v9.");
-        ValidateProjectGlobalPropertiesToAdd(node.GlobalPropertiesToAdd, required: allowIncomingGlobalProperties);
+        CoreCSharpHlsRequestV2.ValidateProjectGlobalPropertiesToAdd(node.GlobalPropertiesToAdd, required: allowIncomingGlobalProperties);
         CoreHlsFrameworkReferenceProfileInputV1? frameworkProfile = null;
         if (allowFrameworkReferenceProfile)
         {
@@ -565,37 +567,6 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
                 if (node.TryGetProperty("projectReferences", out JsonElement children)) ValidateNode(children);
             }
         }
-    }
-
-    private static void ValidateProjectGlobalPropertiesToAdd(
-        IReadOnlyList<CoreHlsProjectGlobalPropertyInputV1>? properties, bool required)
-    {
-        if (properties is null)
-        {
-            if (required)
-                throw new InvalidDataException("Core SDK project capture v11 requires globalPropertiesToAdd on every project node.");
-            return;
-        }
-        if (!required)
-            throw new InvalidDataException("globalPropertiesToAdd is accepted only in Core SDK project capture v11.");
-        if (properties.Count > 8 ||
-            !properties.SequenceEqual(properties.OrderBy(property => property?.Name, StringComparer.Ordinal),
-                EqualityComparer<CoreHlsProjectGlobalPropertyInputV1>.Default) ||
-            properties.Select(property => property?.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != properties.Count ||
-            properties.Any(property => property is null || !SupportedProjectGlobalProperty(property.Name, property.Value)))
-            throw new InvalidDataException("globalPropertiesToAdd must be ordinal-sorted, unique and inside the typed v1 allowlist.");
-    }
-
-    private static bool SupportedProjectGlobalProperty(string? name, string? value)
-    {
-        if (name is null || value is null || value.Length > 512 || value.Any(char.IsControl)) return false;
-        return name switch
-        {
-            "LangVersion" => value is "13.0" or "15.0",
-            "Nullable" or "ImplicitUsings" => value is "disable" or "enable",
-            "OutputType" => value is "Library" or "Exe",
-            _ => false
-        };
     }
 
     private static bool HasNuGetBuildEffects(CaptureGeneratorInputs? inputs) => inputs?.NuGetBuildEffects is not null;
@@ -1650,6 +1621,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     private readonly CaptureWorkspace? _workspace;
+    internal CoreHlsWorkspaceTrustV1 WorkspaceTrust => _workspace?.Trust ?? CoreHlsWorkspaceTrustV1.InMemory;
 
     public CoreHlsSnapshotStoreV1(string directory, ReadOnlySpan<byte> authorityKey, bool create,
         int capacity = 8, long maxRetainedBytes = 512L * 1024 * 1024) : this(capacity, maxRetainedBytes)
@@ -2121,6 +2093,14 @@ internal sealed class CaptureWorkspace : IDisposable
     private readonly RemoteWorkspaceAuthority? remote;
     private AuthorityHead? remoteHead;
     private const int MaxLedger = 16 * 1024 * 1024;
+    internal CoreHlsWorkspaceTrustV1 Trust => remote is null ? CoreHlsWorkspaceTrustV1.MachineHead :
+        remote.UsesCertificatePin ? CoreHlsWorkspaceTrustV1.PinnedHttpsAuthority : CoreHlsWorkspaceTrustV1.HttpsAuthority;
+    private static readonly JsonSerializerOptions LedgerJson = new()
+    {
+        AllowDuplicateProperties = false,
+        RespectRequiredConstructorParameters = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
 
     internal CaptureWorkspace(string directory, ReadOnlySpan<byte> authorityKey, int capacity, long budget, bool create)
     {
@@ -2311,7 +2291,13 @@ internal sealed class CaptureWorkspace : IDisposable
         if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
                 HMACSHA256.HashData(key, bytes.AsSpan(32))))
             throw new InvalidDataException("Invalid workspace authority.");
-        var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
+        State state;
+        try
+        {
+            state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32), LedgerJson)
+                ?? throw new InvalidDataException("Empty workspace ledger.");
+        }
+        catch (JsonException error) { throw new InvalidDataException("Malformed workspace ledger.", error); }
         long now = DateTime.UtcNow.Ticks;
         if (state.Version is < 1 or > 10 || machineBound != (state.Version >= 9) ||
             (state.Version == 10) != (remoteHead is not null) || state.Generation != (remoteHead?.Generation ?? 0) ||
@@ -2320,17 +2306,23 @@ internal sealed class CaptureWorkspace : IDisposable
             state.Version >= 8 && (state.RunPages is null || state.RunPages.Length != (state.RunSegments?.Length ?? 0) ||
                 state.RunPages.Any(pages => pages is not { Length: PagesPerSegment } || !ValidPageIndex(pages))) ||
             state.Consumed is not { Count: <= RunsPerSegment } ||
+            state.Blobs is not { Count: <= 4096 } || state.Active is null || state.Active.Count > capacity ||
+            state.Active.Any(row => !IsSha256(row.Key) || row.Value is not { Id: var leaseId } ||
+                leaseId == Guid.Empty || !IsSha256(row.Value.Capture) || !state.Blobs.ContainsKey(row.Value.Capture)) ||
             state.RunSegments is { } segments && (segments.Length is 0 or > MaxRunSegments ||
                 segments.Any(digest => !IsSha256(digest)) || segments.Distinct().Count() != segments.Length) ||
             (state.Version >= 2) != (state.ProjectCaptures is not null) ||
             state.ProjectCaptures is { } pins && (pins.Count > 4096 || pins.Values.Any(id => !state.Blobs.ContainsKey(id))) ||
-            state.Blobs.Any(row => row.Key != row.Value.Capture ||
+            state.Blobs.Any(row => row.Value is null || !IsSha256(row.Key) || row.Key != row.Value.Capture ||
+                !IsSha256(row.Value.Snapshot) || row.Value.Length is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes ||
                 row.Value.Graph is { } graph && (state.Version < 3 || graph.Length != 64 ||
                     !graph.All(char.IsAsciiHexDigitLower))) ||
+            state.Blobs.Values.Sum(blob => (long)blob.Length) > budget ||
             state.StageRoots is { } stageRoots && (state.Version < 5 ||
                 stageRoots.Any(pair => state.ProjectCaptures?.ContainsKey(pair.Key) != true ||
                     pair.Value is not { Length: <= 256 } ||
-                    pair.Value.Any(stage => stage is null || stage.WorkspaceOwned && state.Version < 6))) ||
+                    pair.Value.Any(stage => !ValidStageRoot(stage) || stage.WorkspaceOwned && state.Version < 6) ||
+                    pair.Value.Select(stage => (stage.Stage, stage.StageKeySha256)).Distinct().Count() != pair.Value.Length)) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
         if (remote is not null && remoteHead is null &&
@@ -2673,9 +2665,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
         if (add is null) return Array.AsReadOnly(roots);
 
-        if (add.Stage is not { Length: > 0 and <= 64 } ||
-            !add.Stage.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.') ||
-            !ValidDigest(add.StageKeySha256) || !ValidDigest(add.ArtifactSha256))
+        if (!ValidStageRoot(add))
             throw new InvalidDataException("Invalid compiler stage root.");
         if (add.WorkspaceOwned != (artifacts is not null))
             throw new InvalidDataException("Workspace roots require the stage graph publication operation.");
@@ -2696,8 +2686,12 @@ internal sealed class CaptureWorkspace : IDisposable
         Commit(state with { Version = Math.Max(add.WorkspaceOwned ? 6 : 5, state.Version), StageRoots = projects });
         return Array.AsReadOnly(updated);
 
-        static bool ValidDigest(string? digest) => digest is { Length: 64 } && digest.All(char.IsAsciiHexDigitLower);
     }
+
+    private static bool ValidStageRoot(CoreHlsCompilerStageRootV1? root) =>
+        root?.Stage is { Length: > 0 and <= 64 } &&
+        root.Stage.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.') &&
+        IsSha256(root.StageKeySha256) && IsSha256(root.ArtifactSha256);
 
     internal void CheckProjectUpdate(string projectId, string capture,
         (string Snapshot, string Capture)? expected)

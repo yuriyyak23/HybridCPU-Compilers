@@ -16,6 +16,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
     private readonly string slot;
     private readonly string secretFile;
     internal string? EnrollmentSha256 { get; }
+    internal bool UsesCertificatePin { get; }
 
     private RemoteWorkspaceAuthority(Uri endpoint, string slot, string secretFile, string? certificate, string? enrollment, string? nextCertificate = null)
     {
@@ -23,6 +24,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         this.slot = slot;
         this.secretFile = secretFile;
         EnrollmentSha256 = enrollment;
+        UsesCertificatePin = certificate is not null;
         var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false };
         if (certificate is not null)
             handler.ServerCertificateCustomValidationCallback = (_, leaf, _, errors) =>
@@ -102,7 +104,8 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
             uri.IsLoopback || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 ||
-            !Digest(id) || string.IsNullOrEmpty(file) || !Path.IsPathFullyQualified(file))
+            !Digest(id) || enrollment is not null && !Digest(enrollment) ||
+            string.IsNullOrEmpty(file) || !Path.IsPathFullyQualified(file))
             throw new InvalidDataException("Expected an external HTTPS authority URL, slot digest and absolute secret file.");
         return new(uri, id!, file, certificate, enrollment, nextCertificate);
     }
