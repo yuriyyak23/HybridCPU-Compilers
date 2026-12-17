@@ -18,22 +18,21 @@ internal static class Program
         Console.CancelKeyPress += cancelHandler;
         try
         {
-            return args.Length > 0 && args[0] == "--bind-hls-request"
-                ? BindHlsRequest(args[1..], cancellation.Token)
+            return args.Length > 0 && args[0] is "--bind-hls-request" or "--retain-hls-project" or "--reopen-hls-project"
+                ? BindHlsRequest(args[0], args[1..], cancellation.Token)
                 : CoreHlsCaptureEngineV1.RunCscCapture(args, cancellation.Token);
         }
         finally { Console.CancelKeyPress -= cancelHandler; }
     }
 
-    private static int BindHlsRequest(string[] args, CancellationToken cancellationToken)
+    private static int BindHlsRequest(string mode, string[] args, CancellationToken cancellationToken)
     {
         try
         {
-            var options = ParseOptions(args);
-            byte[] cscLog = ReadBounded(options["--csc-log"], 4 * 1024 * 1024);
-            byte[] targetReceipt = ReadBounded(options["--target-input-receipt"], 2 * 1024 * 1024);
-            byte[] response = ReadBounded(options["--response-snapshot"], 2 * 1024 * 1024);
-            byte[] capture = ReadBounded(options["--evaluated-project-capture"], CoreCSharpHlsRequestV2.MaxRequestBytes);
+            bool reopen = mode == "--reopen-hls-project";
+            bool retain = mode == "--retain-hls-project";
+            var options = ParseOptions(args, retain, reopen);
+
             byte[] semanticBytes = ReadBounded(options["--semantic-context"], 32 * 1024 * 1024);
             var json = new JsonSerializerOptions
             {
@@ -44,7 +43,34 @@ internal static class Program
             };
             CoreHlsRequestInputV2 semantic = JsonSerializer.Deserialize<CoreHlsRequestInputV2>(semanticBytes, json)
                 ?? throw new InvalidDataException("Semantic context is empty.");
-            using var engine = new CoreHlsCaptureEngineV1();
+            using var engine = retain || reopen ? OpenWorkspace(options) : new CoreHlsCaptureEngineV1();
+            if (reopen)
+            {
+                var expected = new CoreHlsProjectRetentionV1(options["--project-id"],
+                    options["--snapshot-sha256"], options["--capture-sha256"], options["--compiler-graph-sha256"]);
+                var restored = engine.ReopenProject(expected, semantic, cancellationToken);
+                try
+                {
+                    var restoredTransition = ReadTransition(options, json);
+                    var stateful = restoredTransition is null ? null : restored.WithTransition(restoredTransition);
+                    var bytes = stateful?.RequestBytes ?? restored.RequestBytes;
+                    var manifest = JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        status = "Reopened", restored.Run.RunId, retention = expected,
+                        requestSha256 = stateful?.RequestSha256 ?? restored.RequestSha256,
+                        hasFreshCscEvidence = false
+                    }, json);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PublishPair(options["--request-output"], bytes, options["--retention-manifest"], manifest, cancellationToken);
+                    Console.WriteLine(System.Text.Encoding.UTF8.GetString(manifest));
+                    return 0;
+                }
+                finally { engine.Release(restored.Run); }
+            }
+            byte[] cscLog = ReadBounded(options["--csc-log"], 4 * 1024 * 1024);
+            byte[] targetReceipt = ReadBounded(options["--target-input-receipt"], 2 * 1024 * 1024);
+            byte[] response = ReadBounded(options["--response-snapshot"], 2 * 1024 * 1024);
+            byte[] capture = ReadBounded(options["--evaluated-project-capture"], CoreCSharpHlsRequestV2.MaxRequestBytes);
             CoreHlsCaptureBindingReceiptV1 receipt;
             byte[] requestBytes;
             string requestSha256;
@@ -69,12 +95,21 @@ internal static class Program
                     targetReceipt, response, capture, options["--capture-sha256"], semantic, cancellationToken);
 
             run = scalar.Run;
-            var observation = run.FileObservation;
-            if (options.TryGetValue("--transition", out string? transitionPath))
+            if (retain)
             {
-                var transition = JsonSerializer.Deserialize<CoreHlsTransitionV1>(
-                    ReadBounded(transitionPath, 256 * 1024), json)
-                    ?? throw new InvalidDataException("Transition contract is empty.");
+                try
+                {
+                    var retention = engine.RetainProject(options["--project-id"], run,
+                        options.TryGetValue("--previous-snapshot-sha256", out var previous)
+                            ? (previous, options["--previous-capture-sha256"]) : null, cancellationToken);
+                    Console.WriteLine(JsonSerializer.Serialize(new { status = "Retained", retention }, json));
+                    return 0;
+                }
+                finally { engine.Release(run); }
+            }
+            var observation = run.FileObservation;
+            if (ReadTransition(options, json) is { } transition)
+            {
                 var bound = scalar.WithTransition(transition);
                 receipt = bound.CreateCaptureBindingReceipt();
                 requestBytes = bound.RequestBytes;
@@ -93,7 +128,7 @@ internal static class Program
                 DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never
             });
             cancellationToken.ThrowIfCancellationRequested();
-            PublishPair(options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes);
+            PublishPair(options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes, cancellationToken);
             Console.WriteLine(JsonSerializer.Serialize(new
             {
                 status = "Bound", runId = run.RunId, requestSha256,
@@ -129,11 +164,34 @@ internal static class Program
         }
     }
 
-    private static Dictionary<string, string> ParseOptions(string[] args)
+    private static CoreHlsTransitionV1? ReadTransition(Dictionary<string, string> options, JsonSerializerOptions json) =>
+        options.TryGetValue("--transition", out string? path)
+            ? JsonSerializer.Deserialize<CoreHlsTransitionV1>(ReadBounded(path, 256 * 1024), json)
+                ?? throw new InvalidDataException("Transition contract is empty.")
+            : null;
+
+    private static CoreHlsCaptureEngineV1 OpenWorkspace(Dictionary<string, string> options)
     {
-        string[] required = ["--csc-log", "--csc-log-sha256", "--target-input-receipt",
-            "--response-snapshot", "--evaluated-project-capture", "--capture-sha256",
-            "--semantic-context", "--request-output", "--capture-receipt"];
+        byte[] key = ReadBounded(options["--authority-key-file"], 32);
+        try { return new(options["--workspace"], key, options.ContainsKey("--initialize")); }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
+    private static Dictionary<string, string> ParseOptions(string[] args, bool retain, bool reopen)
+    {
+        var required = new HashSet<string>(StringComparer.Ordinal) { "--semantic-context", "--capture-sha256" };
+        if (retain || reopen) required.UnionWith(["--workspace", "--authority-key-file", "--project-id"]);
+        if (reopen)
+            required.UnionWith(["--snapshot-sha256", "--compiler-graph-sha256", "--retention-manifest"]);
+        else
+            required.UnionWith(["--csc-log", "--csc-log-sha256", "--target-input-receipt",
+                "--response-snapshot", "--evaluated-project-capture"]);
+        if (!retain) required.Add("--request-output");
+        if (!retain && !reopen) required.Add("--capture-receipt");
+        var allowed = new HashSet<string>(required, StringComparer.Ordinal);
+        if (!retain) allowed.Add("--transition");
+        if (!reopen) allowed.UnionWith(["--observation", "--observation-pins", "--node-observations"]);
+        if (retain) allowed.UnionWith(["--initialize", "--previous-snapshot-sha256", "--previous-capture-sha256"]);
         var parsed = new Dictionary<string, string>(StringComparer.Ordinal);
         for (int i = 0; i < args.Length; i += 2)
         {
@@ -144,8 +202,9 @@ internal static class Program
         if (required.Any(key => !parsed.ContainsKey(key)) ||
             parsed.ContainsKey("--observation") != parsed.ContainsKey("--observation-pins") ||
             parsed.ContainsKey("--node-observations") && !parsed.ContainsKey("--observation") ||
-            parsed.Keys.Any(key => !required.Contains(key, StringComparer.Ordinal) &&
-                key is not ("--transition" or "--observation" or "--observation-pins" or "--node-observations")))
+            parsed.ContainsKey("--previous-snapshot-sha256") != parsed.ContainsKey("--previous-capture-sha256") ||
+            parsed.TryGetValue("--initialize", out var init) && (init != "true" || parsed.ContainsKey("--previous-snapshot-sha256")) ||
+            parsed.Keys.Any(key => !allowed.Contains(key)))
             throw new InvalidDataException("Required bind options are missing or an unknown option was supplied.");
         return parsed;
     }
@@ -161,7 +220,7 @@ internal static class Program
         return bytes;
     }
 
-    private static void PublishPair(string requestPath, byte[] request, string receiptPath, byte[] receipt)
+    private static void PublishPair(string requestPath, byte[] request, string receiptPath, byte[] receipt, CancellationToken token)
     {
         requestPath = Path.GetFullPath(requestPath);
         receiptPath = Path.GetFullPath(receiptPath);
@@ -175,6 +234,7 @@ internal static class Program
         {
             Stage(requestPath, request, ref stagedRequest);
             Stage(receiptPath, receipt, ref stagedReceipt);
+            token.ThrowIfCancellationRequested();
             File.Move(stagedReceipt!, receiptPath, overwrite: false);
             stagedReceipt = null;
             File.Move(stagedRequest!, requestPath, overwrite: false);

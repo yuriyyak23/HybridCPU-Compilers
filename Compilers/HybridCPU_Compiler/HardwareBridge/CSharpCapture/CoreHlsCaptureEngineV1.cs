@@ -45,6 +45,11 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         _snapshots.ReplaceProjectPin(projectId, expectedSnapshotSha256, expectedCaptureSha256, replacement);
 
+    /// <summary>Return the committed identities without rereading a concurrently replaceable project pin.</summary>
+    public CoreHlsProjectRetentionV1 RetainProject(string projectId, CoreHlsCaptureRunV1 run,
+        (string Snapshot, string Capture)? expected = null, CancellationToken token = default) =>
+        _snapshots.RetainProject(projectId, run, expected, token);
+
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
         _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
 

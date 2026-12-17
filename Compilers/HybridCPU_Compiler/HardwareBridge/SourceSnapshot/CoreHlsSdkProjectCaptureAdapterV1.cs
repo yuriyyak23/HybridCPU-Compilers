@@ -1658,27 +1658,25 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             reopen: true, project: expected);
     }
 
-    public void PinProject(string projectId, CoreHlsCaptureRunV1 run)
-    {
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            ResolveEntry(run);
-            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ChangePin(projectId, run.SnapshotSha256, run.CaptureSha256, run);
-        }
-    }
+    public void PinProject(string projectId, CoreHlsCaptureRunV1 run) =>
+        RetainProject(projectId, run, null, default);
 
     public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
-        string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement)
+        string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
+        RetainProject(projectId, replacement, (expectedSnapshotSha256, expectedCaptureSha256), default);
+
+    internal CoreHlsProjectRetentionV1 RetainProject(string projectId, CoreHlsCaptureRunV1 run,
+        (string Snapshot, string Capture)? expected, CancellationToken token)
     {
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            ResolveEntry(replacement);
+            token.ThrowIfCancellationRequested();
+            var entry = ResolveEntry(run);
+            var retention = new CoreHlsProjectRetentionV1(projectId, run.SnapshotSha256,
+                run.CaptureSha256, entry.Snapshot.CompilerGraphSha256);
             (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ChangePin(projectId, replacement.SnapshotSha256, replacement.CaptureSha256, replacement,
-                    (expectedSnapshotSha256, expectedCaptureSha256));
+                .ChangePin(projectId, run.SnapshotSha256, run.CaptureSha256, run, expected, token);
+            return retention;
         }
     }
 
@@ -2129,7 +2127,7 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
-        (string Snapshot, string Capture)? expected = null)
+        (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
     {
         ValidateProjectId(projectId);
         using var gate = Lock();
@@ -2149,6 +2147,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 lease.Capture != capture || run.SnapshotSha256 != snapshot)
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
             _ = ReadBlob(blob);
+            token.ThrowIfCancellationRequested();
             if (expected is { } previous)
             {
                 if (!pins.TryGetValue(projectId, out var pinnedCapture) || pinnedCapture != previous.Capture ||
@@ -2167,6 +2166,7 @@ internal sealed class CaptureWorkspace : IDisposable
             if (pins.Count >= 4096) throw new InvalidOperationException("Project retention budget exhausted.");
             pins.Add(projectId, capture);
         }
+        token.ThrowIfCancellationRequested();
         // Earlier collectors must reject the ledger even when the last pin was just removed.
         Commit(state with { Version = Math.Max(2, state.Version), ProjectCaptures = pins });
     }
