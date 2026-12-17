@@ -140,7 +140,6 @@ internal static class GeneratedOutputCapture
         ValidateNoReparseComponents(publish);
         if (IsWithin(root, publish) || IsWithin(publish, root))
             throw new InvalidDataException("Generated output root and capture directory must be disjoint.");
-        TargetInputCapture.RejectReparsePath(root);
         // FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT. Omit delete
         // sharing so the compiler's output directory cannot be renamed while leased.
         var handle = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);

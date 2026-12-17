@@ -293,6 +293,7 @@ public static class CscCaptureHost
                     catch (AbandonedMutexException) { ownsGeneratedRootGate = true; throw; }
                     if (!ownsGeneratedRootGate)
                         throw new IOException("Generated output directory belongs to another Csc invocation.");
+                    TargetInputCapture.RejectReparsePath(root);
                     pinnedGeneratedRoot = GeneratedOutputCapture.PinFreshRoot(root, generatedCaptureDirectory);
                     generatedRoot = root;
                 }

@@ -65,6 +65,9 @@ internal sealed class AuthorityStore : IDisposable
                 CryptographicOperations.FixedTimeEquals(stateKey, previous) ||
                 CryptographicOperations.FixedTimeEquals(stateKey, secret)))
                 throw new InvalidDataException("Credential overlap requires three distinct keys.");
+            if (journal is null && (serving || initialize || recoveryFile is not null || journalBaseline is not null) &&
+                File.Exists(path + ".advance"))
+                throw new InvalidDataException("A prepared primary advance requires its independent journal.");
             if (journalBaseline is { } baseline)
             {
                 if (!journalMode || baseline.Generation <= 0 || !Digest(baseline.Digest) || File.Exists(path))
@@ -96,9 +99,6 @@ internal sealed class AuthorityStore : IDisposable
                     throw new InvalidDataException("Recovery requires the independently confirmed latest head for this slot.");
                 WriteHead(expected, false);
             }
-            if (journal is null && (serving || initialize || recoveryFile is not null || journalBaseline is not null) &&
-                File.Exists(path + ".advance"))
-                throw new InvalidDataException("A prepared primary advance requires its independent journal.");
             if ((serving || recoverFromJournal) && !journalMode && HasJournalRecords())
                 throw new InvalidDataException("Journal history cannot be served as a primary or standalone authority.");
             if (serving || recoverFromJournal || journalBaseline is not null)
