@@ -1459,6 +1459,9 @@ public sealed record CoreHlsCaptureRunEvidenceV1
     public string BuildRunId { get; }
     public string NodeKey { get; }
     public bool ResponseBytesRechecked { get; }
+    // Derived only from the hashed target receipt. No additional receipt wire fields.
+    internal string? AssetsSha256 { get; init; }
+    internal IReadOnlyList<(string Sha256, long ByteLength)> AnalyzerPins { get; init; } = [];
 }
 
 /// <summary>Content identities only. Does not confer lease or Csc evidence.</summary>

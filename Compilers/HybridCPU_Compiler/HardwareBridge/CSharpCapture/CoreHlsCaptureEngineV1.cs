@@ -201,8 +201,25 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     {
         if (responseSnapshot.Length is < 1 or > 2 * 1024 * 1024)
             throw new InvalidDataException("A bounded response snapshot is required.");
-        return Bind(cscHostLog, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
+        if (cscHostLog.Length is < 1 or > 4 * 1024 * 1024)
+            throw new InvalidDataException("A bounded Csc launch log is required.");
+        var log = cscHostLog.ToArray();
+        var request = Bind(log, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
             captureSha256, semanticContext, responseSnapshot.ToArray(), cancellationToken);
+        try
+        {
+            var snapshot = _snapshots.GetCompilerInputs(request.Run);
+            if (snapshot.TryGetProperty("projectReferences", out var references) && references.GetArrayLength() != 0)
+                throw new InvalidDataException("Referenced projects require separate same-run compiler observations.");
+            ValidateCompilerInventory(snapshot, ReadJsonLines(log, 3, "Csc host log")[2],
+                request.Run.Evidence!, [], cancellationToken);
+            return request;
+        }
+        catch
+        {
+            _snapshots.Release(request.Run);
+            throw;
+        }
     }
 
     /// <summary>Bind diagnostic file observations to the exact successful Csc launch.</summary>
@@ -316,6 +333,38 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             capturePin != expected.ProjectCaptureSha256)
             throw new InvalidDataException("Observation compiler or project capture differs from the pinned launch.");
 
+        ValidateCompilerInventory(snapshot, result, evidence, staged, cancellationToken);
+        if (!CoreHlsCscObservationBindingV1.TryBindNode(evidence, observationBytes.Span, expected, staged,
+                out var observation, out string error) || observation is null)
+            throw new InvalidDataException(error);
+        cancellationToken.ThrowIfCancellationRequested();
+        CompilerOutputIdentity[] compilerOutputs = [];
+        if (result.TryGetProperty("compilerOutputCaptureStatus", out var outputStatus) &&
+            outputStatus.ValueKind == JsonValueKind.String && outputStatus.GetString() == "Captured" &&
+            result.TryGetProperty("compilerOutputPins", out var outputPins) &&
+            outputPins.ValueKind == JsonValueKind.Array)
+        {
+            compilerOutputs = outputPins.EnumerateArray().Select(pin =>
+            {
+                string path = Text(pin, "path").Replace('\\', '/');
+                string sha = Text(pin, "sha256");
+                long bytes = Integer(pin, "bytes");
+                if (path.Length is 0 or > 4096 || Path.IsPathRooted(path) || path.Split('/').Any(part => part is ".." or ".") ||
+                    sha.Length != 64 || sha.Any(c => !Uri.IsHexDigit(c)) || bytes is < 1 or > 128L * 1024 * 1024)
+                    throw new InvalidDataException("Captured Csc output identity is malformed.");
+                return new CompilerOutputIdentity(path, bytes, sha.ToLowerInvariant());
+            }).ToArray();
+            if (compilerOutputs.Length is < 1 or > 2 ||
+                compilerOutputs.Select(output => output.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != compilerOutputs.Length)
+                throw new InvalidDataException("Captured Csc output identity is incomplete or ambiguous.");
+        }
+        return (observation, compilerOutputs);
+    }
+
+    private static void ValidateCompilerInventory(JsonElement snapshot, JsonElement result,
+        CoreHlsCaptureRunEvidenceV1 evidence, List<HardwareBridgeCscFileIoExpectedInputV2> staged,
+        CancellationToken cancellationToken)
+    {
         var generated = new Dictionary<string, string>(StringComparer.Ordinal);
         var physicalOutputs = new Dictionary<string, string>(StringComparer.Ordinal);
         if (snapshot.TryGetProperty("generatedSources", out var outputs))
@@ -410,31 +459,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 Integer(lease, "Bytes") != input.ByteLength)
                 throw new InvalidDataException("The Csc response lease differs from the frozen compiler input.");
         }
-        if (!CoreHlsCscObservationBindingV1.TryBindNode(evidence, observationBytes.Span, expected, staged,
-                out var observation, out string error) || observation is null)
-            throw new InvalidDataException(error);
-        cancellationToken.ThrowIfCancellationRequested();
-        CompilerOutputIdentity[] compilerOutputs = [];
-        if (result.TryGetProperty("compilerOutputCaptureStatus", out var outputStatus) &&
-            outputStatus.ValueKind == JsonValueKind.String && outputStatus.GetString() == "Captured" &&
-            result.TryGetProperty("compilerOutputPins", out var outputPins) &&
-            outputPins.ValueKind == JsonValueKind.Array)
-        {
-            compilerOutputs = outputPins.EnumerateArray().Select(pin =>
-            {
-                string path = Text(pin, "path").Replace('\\', '/');
-                string sha = Text(pin, "sha256");
-                long bytes = Integer(pin, "bytes");
-                if (path.Length is 0 or > 4096 || Path.IsPathRooted(path) || path.Split('/').Any(part => part is ".." or ".") ||
-                    sha.Length != 64 || sha.Any(c => !Uri.IsHexDigit(c)) || bytes is < 1 or > 128L * 1024 * 1024)
-                    throw new InvalidDataException("Captured Csc output identity is malformed.");
-                return new CompilerOutputIdentity(path, bytes, sha.ToLowerInvariant());
-            }).ToArray();
-            if (compilerOutputs.Length is < 1 or > 2 ||
-                compilerOutputs.Select(output => output.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != compilerOutputs.Length)
-                throw new InvalidDataException("Captured Csc output identity is incomplete or ambiguous.");
-        }
-        return (observation, compilerOutputs);
+        var analyzers = staged.Where(input => input.Kind == "analyzer")
+            .Select(input => (input.Sha256, input.ByteLength))
+            .OrderBy(pin => pin.Sha256, StringComparer.Ordinal).ThenBy(pin => pin.ByteLength);
+        if (!analyzers.SequenceEqual(evidence.AnalyzerPins))
+            throw new InvalidDataException("Final task analyzer bytes differ from the pinned project node.");
+        if (snapshot.TryGetProperty("frameworkReferenceProfile", out var profile) &&
+            Text(profile, "assetsSha256") != evidence.AssetsSha256)
+            throw new InvalidDataException("Framework reference assets differ from the same-run project.assets.json.");
     }
 
     private static string BindProjectReferenceOutput(JsonElement parent, JsonElement child,
@@ -690,7 +722,13 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return new(runId, logSha, compilerSha, responseSha, receiptSha,
             Sha(Text(receipt.GetProperty("project"), "sha256"), "project pin"),
             Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
-            responseSnapshot is not null);
+            responseSnapshot is not null)
+        {
+            AssetsSha256 = Sha(Text(receipt.GetProperty("projectAssets"), "sha256"), "assets pin"),
+            AnalyzerPins = Array.AsReadOnly(analyzerRoots.EnumerateArray()
+                .Select(row => (Sha256: Sha(Text(row, "sha256"), "analyzer pin"), ByteLength: (long)Integer(row, "byteLength")))
+                .OrderBy(pin => pin.Sha256, StringComparer.Ordinal).ThenBy(pin => pin.ByteLength).ToArray())
+        };
     }
 
     private static void ValidateSameRunAnalyzerInventory(JsonElement receipt, JsonElement analyzerRoots)
