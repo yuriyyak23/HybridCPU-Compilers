@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <None Update="CscTargetInputCapture.targets" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="..\..\..\..\CSharpCapture\HardwareBridge.CSharpCapture.csproj" />
   </ItemGroup>
 </Project>

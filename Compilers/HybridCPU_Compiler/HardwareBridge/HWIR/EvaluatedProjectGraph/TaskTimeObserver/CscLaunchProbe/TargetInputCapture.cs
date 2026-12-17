@@ -362,6 +362,10 @@ internal sealed class TargetInputCapture
         try { text = new UTF8Encoding(false, true).GetString(response); }
         catch (DecoderFallbackException) { throw new InvalidDataException("Csc response file is not valid UTF-8."); }
         if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
+        // CommandLineToArgvW truncates at NUL and does not apply Roslyn's
+        // response-file comment rules. Refuse ambiguous input before flattening.
+        if (text.Contains('\0') || text.Split(['\r', '\n']).Any(line => line.TrimStart().StartsWith('#')))
+            throw new InvalidDataException("Ambiguous Csc response content.");
         string[] arguments = CommandLineToArgv("csc.exe " + text.Replace("\r\n", " ", StringComparison.Ordinal)
             .Replace('\r', ' ').Replace('\n', ' '));
         if (arguments.Length > MaximumArguments) throw new InvalidDataException("Csc response argument count exceeds 8194.");
@@ -390,10 +394,11 @@ internal sealed class TargetInputCapture
     private static string[] CommandLineToArgv(string commandLine)
     {
         nint pointer = NativeCommandLineToArgv(commandLine, out int count);
-        if (pointer == 0 || count < 1 || count > MaximumArguments)
-            throw new InvalidDataException("Windows command-line parsing failed or exceeded its bound.");
+        if (pointer == 0) throw new InvalidDataException("Windows command-line parsing failed.");
         try
         {
+            if (count < 1 || count > MaximumArguments)
+                throw new InvalidDataException("Windows command-line argument budget exceeded.");
             var arguments = new string[count];
             for (int index = 0; index < count; index++)
                 arguments[index] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(pointer, index * IntPtr.Size))

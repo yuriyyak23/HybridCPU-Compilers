@@ -53,6 +53,8 @@
           Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' != ''">
     <Error Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY)' == '' or '$(UseSharedCompilation)' != 'false'"
            Text="Fresh generated output requires a capture directory and a dedicated Csc process." />
+    <Error Condition="'$(CwCscTargetInputManifestPath)' == '' or '$(CwCscTargetInputCaptureVersion)' != '2' or '$(CscToolExe)' == ''"
+           Text="Fresh generated output requires a dedicated Csc probe and a node-specific v2 task manifest." />
     <Error Condition="'$(CompilerGeneratedFilesOutputPath)' != ''"
            Text="A preconfigured compiler generated files path conflicts with fresh capture." />
     <PropertyGroup>

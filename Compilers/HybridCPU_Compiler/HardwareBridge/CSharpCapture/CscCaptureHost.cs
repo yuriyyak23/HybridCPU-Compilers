@@ -264,8 +264,8 @@ public static class CscCaptureHost
             string? generatedCaptureDirectory = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY");
             string? generatedRoot = null;
             string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
-            if (launchParent is not null && string.IsNullOrWhiteSpace(generatedCaptureDirectory))
-                throw new InvalidDataException("Generated output parent requires a publication directory.");
+            if (launchParent is not null && (string.IsNullOrWhiteSpace(generatedCaptureDirectory) || capturedArguments is null))
+                throw new InvalidDataException("Generated output parent requires a publication directory and same-run task inputs.");
             if (!string.IsNullOrWhiteSpace(generatedCaptureDirectory))
             {
                 try
@@ -445,7 +445,7 @@ public static class CscCaptureHost
             });
             log.Flush(flushToDisk: true);
             logFinalized = true;
-            if (childExitCode == 0 && generatedRoot is not null && generatedOutputCaptureStatus != "Captured")
+            if (childExitCode == 0 && launchParent is not null && generatedOutputCaptureStatus != "Captured")
                 return ProbeFailureExitCode;
             return childExitCode.Value;
         }

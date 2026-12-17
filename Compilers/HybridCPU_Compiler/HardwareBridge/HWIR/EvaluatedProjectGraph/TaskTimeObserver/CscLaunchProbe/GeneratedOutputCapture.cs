@@ -233,12 +233,8 @@ internal static class GeneratedOutputCapture
     internal static void ValidateFreshRoot(string root)
     {
         ValidateNoReparseComponents(root);
-        try
-        {
-            if (Directory.EnumerateFileSystemEntries(root).Any())
-                throw new InvalidDataException("Generated output capture requires an empty per-launch directory.");
-        }
-        catch (DirectoryNotFoundException) { /* Csc may create the output directory. */ }
+        if (Directory.EnumerateFileSystemEntries(root).Any())
+            throw new InvalidDataException("Generated output capture requires an empty per-launch directory.");
     }
 
     internal static string? FindGeneratedRoot(string[] arguments, string? responseBytesText)
@@ -264,8 +260,9 @@ internal static class GeneratedOutputCapture
         const string prefix = "/generatedfilesout:";
         if (!arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
             !arg.StartsWith("-generatedfilesout:", StringComparison.OrdinalIgnoreCase)) return;
-        string value = arg[prefix.Length..].Trim().Trim('"');
-        if (value.Length == 0) throw new InvalidDataException("Empty /generatedfilesout path.");
+        string value = arg[prefix.Length..];
+        if (value.Length == 0 || value != value.Trim() || value.Contains('"') || value.Any(char.IsControl))
+            throw new InvalidDataException("Ambiguous /generatedfilesout path.");
         found.Add(value);
     }
 
