@@ -54,7 +54,7 @@ internal static class Program
             if (persistent && !reopen)
             {
                 engine.CheckProjectUpdate(options["--project-id"], options["--capture-sha256"], expectedPin);
-                if (options.ContainsKey("--collect-unleased")) engine.CollectUnleasedCaptures();
+                if (options.ContainsKey("--collect-unleased")) engine.CollectUnleasedCaptures(cancellationToken);
             }
             if (reopen)
             {

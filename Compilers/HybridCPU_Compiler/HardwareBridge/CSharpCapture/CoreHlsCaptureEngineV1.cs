@@ -105,10 +105,19 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     public CoreHlsCompilerStageArtifactV1 ReadCompilerStageArtifact(string digest) =>
         _snapshots.ReadStageArtifact(digest);
 
+    /// <summary>Read only artifacts reachable from this exact project version while holding its authority lock.</summary>
+    public CoreHlsCompilerStageArtifactV1 ReadCompilerStageArtifact(CoreHlsProjectRetentionV1 expected,
+        string digest, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        return _snapshots.ReadStageArtifact(digest, expected, token);
+    }
+
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
         _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
 
     public void CollectUnleasedCaptures() => _snapshots.CollectUnleasedCaptures();
+    public void CollectUnleasedCaptures(CancellationToken token) => _snapshots.CollectUnleasedCaptures(token);
 
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();
 

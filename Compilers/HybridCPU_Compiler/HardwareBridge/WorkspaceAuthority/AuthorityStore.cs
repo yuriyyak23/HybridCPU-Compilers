@@ -104,7 +104,7 @@ internal sealed class AuthorityStore : IDisposable
                 WriteHead(confirmed, false);
             }
             last = ReadHead();
-            if (journalMode) RecoverJournal();
+            if (journalMode) RecoverJournal(checkArchive: true);
             if (journal is not null) ReconcileJournal();
         }
         catch
@@ -224,9 +224,18 @@ internal sealed class AuthorityStore : IDisposable
             }
             // Seeded journals can start above generation one. Only the seed
             // (or the first normal commit) has no predecessor.
-            if (highest < current || count != 0 &&
-                (highest - first + 1 != count || ReadJournalRecord(first).Previous is not null))
+            if (highest < current || count != 0 && highest - first + 1 != count)
                 throw new InvalidDataException("Journal history is incomplete.");
+            // Contiguous file names alone cannot establish ancestry. Authenticate the
+            // complete chain once at startup, including cold records and a pending tail.
+            AuthorityHead? previousHead = null;
+            for (long offset = 0; offset < count; offset++)
+            {
+                var record = ReadJournalRecord(first + offset);
+                if (record.Previous != previousHead)
+                    throw new InvalidDataException("Journal record has a stale or foreign predecessor.");
+                previousHead = record.Head;
+            }
         }
         if (last is { } local && ReadJournalRecord(local.Generation).Head != local)
             throw new InvalidDataException("Journal head differs from its committed record.");
