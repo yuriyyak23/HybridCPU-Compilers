@@ -138,6 +138,15 @@ internal static class CoreCSharpHlsRequestV2Tests
             TargetFramework = "net11.0", CompileItemMode = "SdkDefaults", ProjectSha256 = Sha(generated),
             MetadataReferences = refs, Defines = ["RELEASE"], ProjectReferences = [child] };
         _ = CoreCSharpHlsRequestV2.Write(project);
+        var extraFiles = new CoreHlsGeneratorInputsInputV1([], [new("additional/empty.txt", Array.Empty<byte>())], [], []);
+        _ = CoreCSharpHlsRequestV2.Write(project with { GeneratorInputs = extraFiles });
+        Reject(project with { GeneratorInputs = extraFiles with
+            { AdditionalFiles = [new("additional/z", analyzer), new("additional/a", analyzer)] } });
+        var profile = project with { ProjectReferences = [], CaptureSha256 = Sha(analyzer),
+            NullableMode = "enable", ImplicitUsingsMode = "enable" };
+        Reject(profile);
+        _ = CoreCSharpHlsRequestV2.Write(profile with
+            { Sources = [.. profile.Sources, new("sdk-generated/App.GlobalUsings.g.cs", "global using System;"u8.ToArray())] });
         Reject(project with { ProjectReferences = [child with { GeneratorAttestation =
             result with { RequestDigest = Sha(generated) } }] });
         var cycle = new List<CoreHlsProjectNodeInputV1>();
@@ -545,7 +554,15 @@ internal static class CoreCSharpHlsRequestV2Tests
         try
         {
             CoreHlsProjectRetentionV1 pins;
-            using (var engine = new CoreHlsCaptureEngineV1(workspace, key, true))
+            // A signed local legacy ledger at the rotation boundary avoids 65,535 full SDK imports.
+            byte[] legacy = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                Version = 6, Capacity = 8, Budget = 512L * 1024 * 1024, Clock = DateTime.UtcNow.Ticks,
+                Blobs = new { }, Active = new { }, ProjectCaptures = new { },
+                Consumed = Enumerable.Range(0, 65535).Select(i => Sha(Encoding.UTF8.GetBytes("prior-" + i)))
+            });
+            File.WriteAllBytes(Path.Combine(workspace, "authority.v1"), [.. HMACSHA256.HashData(key, legacy), .. legacy]);
+            using (var engine = new CoreHlsCaptureEngineV1(workspace, key, false))
             {
                 var bound = Bind(engine);
                 byte[] wire = JsonSerializer.SerializeToUtf8Bytes(bound.CreateCaptureBindingReceipt(),
@@ -583,11 +600,26 @@ internal static class CoreCSharpHlsRequestV2Tests
                     if (!bytes.SequenceEqual(a.Payload)) throw new InvalidOperationException("Checkpoint changed.");
                 }) || !reopened.ReadCompilerStageArtifact(shared.ComputeSha256()).Payload.SequenceEqual(shared.Payload))
                 throw new InvalidOperationException("Reopen did not preserve the shared DAG or isolate evidence.");
-            reopened.UnpinProject("project", pins.SnapshotSha256, pins.CaptureSha256);
+            string archive = Directory.GetFiles(workspace, "*.run-keys").Single();
+            if (new FileInfo(archive).Length != 65536 * 32) throw new InvalidOperationException("Segment not rotated.");
+            ExpectStoreRefusal(() => Bind(reopened), "archived run replay");
+            var (nextLog, nextReceipt) = CreateCscBindingEvidence(response, captureRunId: new string('d', 32));
+            byte[] nextCapture = [.. capture, (byte)'\n'];
+            var next = reopened.CaptureAndBindWithResponse(nextLog, Sha(nextLog), nextReceipt, response,
+                nextCapture, Sha(nextCapture), context);
+            reopened.CheckProjectUpdate("project", next.Run.CaptureSha256, (pins.SnapshotSha256, pins.CaptureSha256));
+            var replacement = reopened.RetainProject("project", next.Run, (pins.SnapshotSha256, pins.CaptureSha256));
+            ExpectStoreRefusal(() => reopened.RetainProject("project", lease.Run,
+                (pins.SnapshotSha256, pins.CaptureSha256)), "stale replacement");
+            ExpectStoreRefusal(() => reopened.ReopenProject(pins, context), "superseded project");
+            reopened.Release(next.Run);
             reopened.CollectUnleasedCaptures();
             ExpectStoreRefusal(() => reopened.ReadCompilerStageArtifact(shared.ComputeSha256()), "unreachable stage");
-            reopened.RetainProject("project", lease.Run);
+            reopened.RetainProject("project", lease.Run, (replacement.SnapshotSha256, replacement.CaptureSha256));
             reopened.Release(lease.Run);
+            byte changed = (byte)(File.ReadAllBytes(archive)[0] ^ 1);
+            using (var stream = File.OpenWrite(archive)) stream.WriteByte(changed);
+            ExpectStoreRefusal(reopened.CollectUnleasedCaptures, "archive corruption");
             Console.WriteLine("Synthetic retained project, shared DAG, replay, lease and GC PASS");
         }
         finally

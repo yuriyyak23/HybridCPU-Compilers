@@ -754,7 +754,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
 
     private static CoreHlsGeneratorInputsInputV1 DecodeGeneratorInputs(CaptureGeneratorInputs inputs,
         bool requireNuGetBuildEffects, CancellationToken cancellationToken) => new(
-        DecodeOptionalFiles(inputs.Analyzers, 256, 32 * 1024 * 1024, 64 * 1024 * 1024, cancellationToken),
+        DecodeOptionalFiles(inputs.Analyzers, 256, 32 * 1024 * 1024, 64 * 1024 * 1024, cancellationToken, allowEmpty: false),
         DecodeOptionalFiles(inputs.AdditionalFiles, 2048, 16 * 1024 * 1024, 16 * 1024 * 1024, cancellationToken),
         DecodeOptionalFiles(inputs.AnalyzerConfigs, 256, 4 * 1024 * 1024, 4 * 1024 * 1024, cancellationToken),
         DecodeOptionalFiles(inputs.EmbeddedFiles, 256, 16 * 1024 * 1024, 16 * 1024 * 1024, cancellationToken),
@@ -763,8 +763,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         requireNuGetBuildEffects ? inputs.NuGetBuildEffects : null);
 
     private static CoreHlsFileV1[] DecodeOptionalFiles(IReadOnlyList<CaptureFile> rows, int count,
-        int perFile, long total, CancellationToken token) => rows.Count == 0 ? [] :
-        DecodeFiles(rows, count, perFile, total, false, token);
+        int perFile, long total, CancellationToken token, bool allowEmpty = true) => rows.Count == 0 ? [] :
+        DecodeFiles(rows, count, perFile, total, false, token, allowEmpty);
 
     private static CoreHlsGeneratedSourceInputV1 ConvertGeneratedSource(CaptureGeneratedSource row) =>
         new(row.Path, row.HintName, row.GeneratorTypeIdentity, row.AnalyzerPath, row.AnalyzerSha256,
@@ -782,7 +782,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         nodes?.Any(node => node.GeneratorAttestation is not null || CaptureNodesHaveAttestation(node.ProjectReferences)) == true;
 
     private static CoreHlsFileV1[] DecodeFiles(IReadOnlyList<CaptureFile> rows, int maxCount,
-        int maxFileBytes, long maxTotalBytes, bool requireUtf8, CancellationToken cancellationToken)
+        int maxFileBytes, long maxTotalBytes, bool requireUtf8, CancellationToken cancellationToken, bool allowEmpty = false)
     {
         if (rows.Count is < 1 || rows.Count > maxCount)
             throw new InvalidDataException("Core SDK capture file count is outside bounds.");
@@ -793,13 +793,13 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         {
             cancellationToken.ThrowIfCancellationRequested();
             CaptureFile row = rows[i] ?? throw new InvalidDataException("Core SDK capture contains a null file row.");
-            if (string.IsNullOrEmpty(row.Base64) || row.Base64.Length > ((long)maxFileBytes + 2) / 3 * 4 ||
+            if (row.Base64 is null || row.Base64.Length > ((long)maxFileBytes + 2) / 3 * 4 ||
                 !IsSha(row.Sha256) || !paths.Add(row.Path))
                 throw new InvalidDataException("Core SDK capture file row path, SHA or encoded size is invalid.");
             byte[] bytes;
             try { bytes = Convert.FromBase64String(row.Base64); }
             catch (FormatException error) { throw new InvalidDataException("Core SDK capture file row is not valid Base64.", error); }
-            if (bytes.Length is < 1 || bytes.Length > maxFileBytes ||
+            if ((!allowEmpty && bytes.Length == 0) || bytes.Length > maxFileBytes ||
                 !StringComparer.Ordinal.Equals(Convert.ToBase64String(bytes), row.Base64) ||
                 !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), Convert.FromHexString(row.Sha256)) ||
                 (total += bytes.LongLength) > maxTotalBytes)

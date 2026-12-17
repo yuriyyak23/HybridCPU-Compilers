@@ -132,7 +132,7 @@ public static class CoreCSharpHlsRequestV2
         ArgumentNullException.ThrowIfNull(input.Defines);
         if (input.Sources.Count is < 1 or > MaxSources || input.MetadataReferences.Count is < 1 or > MaxReferences)
             throw new InvalidDataException("Core HLS source/reference count is outside bounds.");
-        List<WireFile> sources = Files(input.Sources, MaxSources, MaxSourceBytes, MaxSourceTotal, cancellationToken, requireUtf8Source: true);
+        List<WireFile> sources = Files(input.Sources, MaxSources, MaxSourceBytes, MaxSourceTotal, cancellationToken, requireUtf8Source: true, requireGlobalUsings: input.ImplicitUsingsMode == "enable");
         List<WireFile> references = Files(input.MetadataReferences, MaxReferences, MaxReferenceBytes, MaxReferenceTotal, cancellationToken);
         var sourcePaths = input.Sources.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (input.MetadataReferences.Any(f => sourcePaths.Contains(f.Path)))
@@ -166,6 +166,7 @@ public static class CoreCSharpHlsRequestV2
             input.Configuration is "Debug" or "Release" && input.TargetFramework is not ("net10.0" or "net11.0"))
             throw new InvalidDataException("Configuration and target framework are outside Core's bounded request contract.");
         if (input.Coverage is not ("ExplicitFilesOnly" or "ProjectEvaluated") ||
+            (input.TargetFramework != "unspecified" && input.ProjectSha256 is null) ||
             (input.Coverage == "ExplicitFilesOnly" && (input.ProjectSha256 is not null || input.CompileItemMode is not null)) ||
             (input.Coverage == "ProjectEvaluated" && (input.TargetFramework == "unspecified" ||
                 input.ProjectSha256 is null || input.CompileItemMode is not ("ExplicitIncludes" or "SdkDefaults"))) ||
@@ -386,29 +387,38 @@ public static class CoreCSharpHlsRequestV2
     private sealed record WireFile(string Path, string Sha256, string Base64);
 
     private static List<WireFile> Files(IReadOnlyList<CoreHlsFileV1> files, int maxCount,
-        int maxFile, long maxTotal, CancellationToken token, bool requireUtf8Source = false)
+        int maxFile, long maxTotal, CancellationToken token, bool requireUtf8Source = false,
+        bool requireGlobalUsings = false, bool allowEmpty = false, bool sorted = false)
     {
         if (files.Count is < 1 || files.Count > maxCount) throw new InvalidDataException("File count outside bounds.");
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasGlobalUsings = false;
         var result = new List<WireFile>(files.Count); long total = 0;
         foreach (CoreHlsFileV1 file in files)
         {
             token.ThrowIfCancellationRequested();
             if (file is null || !SafePath(file.Path) || !seen.Add(file.Path))
                 throw new InvalidDataException("Empty, noncanonical, traversing, or colliding virtual path.");
-            if (file.Bytes.IsEmpty || file.Bytes.Length > maxFile || (total += file.Bytes.Length) > maxTotal)
+            if (sorted && result.Count > 0 && string.CompareOrdinal(result[^1].Path, file.Path) >= 0)
+                throw new InvalidDataException("Generator inputs must be ordinal-sorted within each category.");
+            if ((!allowEmpty && file.Bytes.IsEmpty) || file.Bytes.Length > maxFile || (total += file.Bytes.Length) > maxTotal)
                 throw new InvalidDataException("File bytes exceed per-file or aggregate request budget.");
             byte[] owned = file.Bytes.ToArray();
             if (requireUtf8Source)
             {
                 if (owned.Length >= 3 && owned[0] == 0xef && owned[1] == 0xbb && owned[2] == 0xbf)
                     throw new InvalidDataException("Core HLS source inputs must be BOM-free UTF-8.");
-                try { _ = new UTF8Encoding(false, true).GetString(owned); }
+                if (requireGlobalUsings && file.Path.StartsWith("sdk-generated/", StringComparison.Ordinal) &&
+                    file.Path.EndsWith("GlobalUsings.g.cs", StringComparison.Ordinal) &&
+                    owned.AsSpan().IndexOf("global using "u8) >= 0) hasGlobalUsings = true;
+                try { _ = new UTF8Encoding(false, true).GetCharCount(owned); }
                 catch (DecoderFallbackException error) { throw new InvalidDataException("Core HLS source input is not strict UTF-8.", error); }
             }
             result.Add(new WireFile(file.Path, Convert.ToHexStringLower(SHA256.HashData(owned)),
                 Convert.ToBase64String(owned)));
         }
+        if (requireGlobalUsings && !hasGlobalUsings)
+            throw new InvalidDataException("ImplicitUsings=enable requires the captured SDK GlobalUsings.g.cs for this project.");
         return result;
     }
 
@@ -462,10 +472,10 @@ public static class CoreCSharpHlsRequestV2
             int maxFile, long maxTotal)
         {
             if (rows is null || rows.Count > maxCount || rows.Any(row =>
-                    !row.Path.StartsWith(prefix + "/", StringComparison.Ordinal)))
+                    row?.Path is null || !row.Path.StartsWith(prefix + "/", StringComparison.Ordinal)))
                 throw new InvalidDataException("Generator input category path or count is invalid: " + prefix);
             return rows.Count == 0 ? [] :
-                Files(rows, maxCount, maxFile, maxTotal, token);
+                Files(rows, maxCount, maxFile, maxTotal, token, allowEmpty: prefix != "analyzers", sorted: true);
         }
         var result = new Dictionary<string, object?>
         {
@@ -502,7 +512,7 @@ public static class CoreCSharpHlsRequestV2
     private static void RequireGeneratorEvidence(string assemblyName, CoreHlsGeneratorInputsInputV1? inputs,
         IReadOnlyList<CoreHlsGeneratedSourceInputV1>? sources, CoreHlsGeneratorObservationInputV1? observation)
     {
-        if (inputs is not null && sources is not { Count: > 0 } && observation is null)
+        if (inputs?.Analyzers is { Count: > 0 } && sources is not { Count: > 0 } && observation is null)
             throw new InvalidDataException($"CWHLS1017: project '{assemblyName}' requires its own generator output or zero-output observation. Run Core generator-request, execute the selected host, then attach-generated before produce.");
     }
 
@@ -659,12 +669,14 @@ public static class CoreCSharpHlsRequestV2
             (configuration == "Release" && !node.Defines.Contains("RELEASE")))
             throw new InvalidDataException("Project-reference node identity or evaluated compiler properties are invalid.");
         List<WireFile> sources = Files(node.Sources, MaxSources, MaxSourceBytes, MaxSourceTotal,
-            token, requireUtf8Source: true);
+            token, requireUtf8Source: true, requireGlobalUsings: node.ImplicitUsingsMode == "enable");
         List<WireFile> metadata = Files(node.MetadataReferences, MaxReferences, MaxReferenceBytes,
             MaxReferenceTotal, token);
         graphFileCount += node.Sources.Count + node.MetadataReferences.Count;
         sourceTotal += node.Sources.Sum(file => (long)file.Bytes.Length);
         metadataTotal += node.MetadataReferences.Sum(file => (long)file.Bytes.Length);
+        if (graphFileCount > 2048 || sourceTotal > MaxSourceTotal || metadataTotal > MaxReferenceTotal)
+            throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
         if (node.MetadataReferences.Any(file => !file.Path.StartsWith("refs/" + node.TargetFramework + "/", StringComparison.Ordinal) &&
                 !file.Path.StartsWith("refs/project/", StringComparison.Ordinal) &&
                 !file.Path.StartsWith("refs/packages/", StringComparison.Ordinal)))
