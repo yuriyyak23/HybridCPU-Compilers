@@ -166,7 +166,7 @@ public static class BridgeProvenanceCodecV2
     {
         if (facts.Methods is not { Count: > 0 and <= 256 } ||
             facts.RootIdentities is null || facts.RootIdentities.Count != source.Roots.Count ||
-            facts.Edges is null || facts.Edges.Count > 16384 || facts.SourceMaps is null ||
+            facts.Edges is null || facts.Edges.Count > 16384 || facts.SourceMaps is null or { Count: > 20000 } ||
             facts.RootIdentities.Any(string.IsNullOrWhiteSpace) ||
             facts.RootIdentities.Distinct(StringComparer.Ordinal).Count() != facts.RootIdentities.Count)
             throw new ArgumentException("HBINT03_V2_GRAPH: absent, duplicate or oversized graph identities.");
@@ -240,10 +240,22 @@ public static class BridgeProvenanceCodecV2
                 if (!connected.Contains((method.StableIdentity, callee)))
                     throw new ArgumentException("HBINT03_V2_CLOSURE: direct callee has no graph edge.");
         }
+        var reachable = new HashSet<string>(StringComparer.Ordinal);
+        var pending = new Stack<string>(rootIds);
+        while (pending.TryPop(out string? identity))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!reachable.Add(identity)) continue;
+            foreach (string callee in methods[identity].DirectCallees) pending.Push(callee);
+        }
+        if (reachable.Count != methods.Count)
+            throw new ArgumentException("HBINT03_V2_CLOSURE: imported body is unreachable from all roots.");
+
+        var seenMaps = new HashSet<BridgeMapRowV1>();
         foreach (BridgeMapRowV1 map in facts.SourceMaps)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (map is null ||
+            if (map is null || !seenMaps.Add(map) ||
                 !methods.TryGetValue(map.MethodIdentity, out BridgeMethodFactV1? owner) ||
                 !string.Equals(owner.PeSha256, facts.PeSha256, StringComparison.OrdinalIgnoreCase) ||
                 !string.Equals(map.PeSha256, facts.PeSha256, StringComparison.OrdinalIgnoreCase) ||

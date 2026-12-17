@@ -23,6 +23,7 @@ internal static class GeneratedOutputCapture
         int childPid, int childExitCode, string executablePath, string executableSha256,
         string[] arguments, string? responseSha256, Action? afterInitialInventory)
     {
+        if (childExitCode != 0) throw new InvalidDataException("Cannot capture outputs of a failed Csc invocation.");
         string root = Path.GetFullPath(rootPath);
         string publish = Path.GetFullPath(publicationDirectory);
         ValidatePathText(rootPath);
@@ -54,6 +55,7 @@ internal static class GeneratedOutputCapture
                 string destination = Path.Combine(tempCapture, pin.RelativePath);
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 ValidateNoReparseComponents(destination);
+                ValidateNoReparseComponents(source);
                 using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
                 if (input.Length != pin.Bytes) throw new IOException("Generated output changed after initial inventory.");
                 using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
@@ -65,7 +67,7 @@ internal static class GeneratedOutputCapture
                 while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
                 {
                     copied = checked(copied + read);
-                    if (copied > MaxFileBytes || total > MaxTotalBytes)
+                    if (copied > pin.Bytes)
                         throw new InvalidDataException("Generated output exceeds byte budget while copying.");
                     output.Write(buffer, 0, read);
                     sha.AppendData(buffer, 0, read);
@@ -158,7 +160,8 @@ internal static class GeneratedOutputCapture
     private static void AddIfMatch(string arg, List<string> found)
     {
         const string prefix = "/generatedfilesout:";
-        if (!arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return;
+        if (!arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+            !arg.StartsWith("-generatedfilesout:", StringComparison.OrdinalIgnoreCase)) return;
         string value = arg[prefix.Length..].Trim().Trim('"');
         if (value.Length == 0) throw new InvalidDataException("Empty /generatedfilesout path.");
         found.Add(value);
@@ -178,9 +181,8 @@ internal static class GeneratedOutputCapture
         HashSet<string> paths, ref long total)
     {
         if (depth > MaxDepth) throw new InvalidDataException("Generated output exceeds directory depth budget.");
-        var entries = Directory.EnumerateFileSystemEntries(directory).ToArray();
-        Array.Sort(entries, StringComparer.OrdinalIgnoreCase);
-        foreach (string entry in entries)
+        ValidateNoReparseComponents(directory);
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
         {
             if (paths.Count >= MaxEntries) throw new InvalidDataException("Generated output exceeds directory-entry budget.");
             var attributes = File.GetAttributes(entry);
@@ -201,7 +203,17 @@ internal static class GeneratedOutputCapture
             if (total > MaxTotalBytes) throw new InvalidDataException("Generated output exceeds total byte budget.");
             using var input = new FileStream(entry, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (input.Length != info.Length) throw new IOException("Generated output changed during inventory.");
-            string hash = Convert.ToHexString(SHA256.HashData(input)).ToLowerInvariant();
+            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buffer = new byte[65536];
+            long remaining = info.Length;
+            while (remaining != 0)
+            {
+                int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
+                if (read == 0) throw new EndOfStreamException("Generated output shrank during inventory.");
+                digest.AppendData(buffer, 0, read);
+                remaining -= read;
+            }
+            string hash = Convert.ToHexStringLower(digest.GetHashAndReset());
             if (input.Length != info.Length || File.GetLastWriteTimeUtc(entry).Ticks != info.LastWriteTimeUtc.Ticks)
                 throw new IOException("Generated output changed during inventory.");
             result.Add(new SourcePin(childRelative, info.Length, info.LastWriteTimeUtc.Ticks, hash));

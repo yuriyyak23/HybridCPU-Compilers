@@ -124,6 +124,7 @@ internal sealed class AuthorityStore : IDisposable
         if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid authority file size.");
         byte[] stored = new byte[(int)file.Length];
         file.ReadExactly(stored);
+        if (file.ReadByte() != -1) throw new InvalidDataException("Authority record grew while being read.");
         return stored;
     }
 
@@ -154,17 +155,20 @@ internal sealed class AuthorityStore : IDisposable
     private void WriteRecord(string destination, byte[] bytes, bool replace, bool syncDirectory = false)
     {
         string pending = destination + "." + Guid.NewGuid().ToString("N");
+        bool owned = false;
         try
         {
             using (var file = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                owned = true;
                 file.Write(bytes);
                 file.Flush(true);
             }
             File.Move(pending, destination, replace);
+            owned = false;
             if (syncDirectory) SyncDirectory(destination);
         }
-        finally { File.Delete(pending); }
+        finally { if (owned) File.Delete(pending); }
     }
 
     private void BindStorageRole()
@@ -256,19 +260,38 @@ internal sealed class AuthorityStore : IDisposable
     private void ReconcileJournal()
     {
         var confirmed = journal!.Read();
-        if (confirmed == last) return;
-        if (confirmed is null || last?.Generation == long.MaxValue ||
-            confirmed.Generation != (last?.Generation ?? 0) + 1)
-            throw new InvalidDataException("Local authority differs from the independent journal.");
-        // The journal commit may have survived a lost response or a local failure.
-        WriteHead(confirmed, true);
-        last = confirmed;
+        string intentPath = path + ".advance";
+        JournalRecord intent;
+        try { intent = Verify<JournalRecord>(ReadRecord(intentPath), stateKey); }
+        catch (FileNotFoundException)
+        {
+            if (confirmed != last) throw new InvalidDataException("Journal divergence without a prepared primary advance.");
+            return;
+        }
+        if (intent.Slot != slot || intent.Head is null || !Digest(intent.Head.Digest) ||
+            intent.Head.Generation != checked((intent.Previous?.Generation ?? 0) + 1) ||
+            (last != intent.Previous && last != intent.Head))
+            throw new InvalidDataException("Invalid prepared primary advance.");
+        if (confirmed == intent.Previous && last == intent.Previous)
+            confirmed = journal.Advance(intent.Previous, Convert.FromHexString(intent.Head.Digest));
+        if (confirmed != intent.Head) throw new InvalidDataException("Independent journal differs from the prepared primary advance.");
+        if (last != confirmed)
+        {
+            WriteHead(confirmed, true);
+            last = confirmed;
+        }
+        File.Delete(intentPath);
+        SyncDirectory(intentPath);
     }
 
     private void CommitGeneration(AuthorityHead next)
     {
         if (journal is not null)
-            _ = journal.Advance(last, Convert.FromHexString(next.Digest));
+        {
+            WriteRecord(path + ".advance", Sign(new JournalRecord(slot, last, next), stateKey), false, syncDirectory: true);
+            ReconcileJournal();
+            return;
+        }
         if (journalMode)
             WriteRecord(RecordPath(next.Generation), Sign(new JournalRecord(slot, last, next), stateKey),
                 false, syncDirectory: true);
@@ -313,8 +336,8 @@ internal sealed class AuthorityStore : IDisposable
 
     internal void RekeyState(string newKeyFile)
     {
-        if (HasJournalRecords())
-            throw new InvalidDataException("Journal records require their dedicated archive key.");
+        if (HasJournalRecords() || File.Exists(path + ".advance"))
+            throw new InvalidDataException("Reconcile pending primary advances before rekey. Journal records require their dedicated archive key.");
         byte[] newKey = Secret(newKeyFile);
         try
         {

@@ -71,6 +71,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         string variantProjectId, CancellationToken token = default) =>
         _snapshots.RetainProjectVariant(expected, variantProjectId, token);
 
+    /// <summary>Retain exactly the selected project roots and their reachable dependencies under a separate pin.</summary>
+    public CoreHlsProjectRetentionV1 RetainProjectVariantWithRoots(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, IReadOnlyList<CoreHlsCompilerStageRootV1> selectedRoots, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(selectedRoots);
+        return _snapshots.RetainProjectVariant(expected, variantProjectId, token, selectedRoots);
+    }
+
     /// <summary>Retire one exact root. Content remains until a separate collection of unreachable objects.</summary>
     public void ReleaseCompilerStageRoot(CoreHlsProjectRetentionV1 expected,
         CoreHlsCompilerStageRootV1 root, CancellationToken token = default) =>

@@ -1720,13 +1720,13 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     internal CoreHlsProjectRetentionV1 RetainProjectVariant(CoreHlsProjectRetentionV1 expected,
-        string variantProjectId, CancellationToken token)
+        string variantProjectId, CancellationToken token, IReadOnlyList<CoreHlsCompilerStageRootV1>? selectedRoots = null)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .RetainVariant(expected, variantProjectId, token);
+                .RetainVariant(expected, variantProjectId, selectedRoots, token);
         }
     }
 
@@ -2634,7 +2634,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var state = Load();
         string id = RunKey(run.RunId);
         if (!state.Active.TryGetValue(id, out var lease) || lease.Id != run.LeaseId ||
-            lease.Capture != run.CaptureSha256)
+            lease.Capture != run.CaptureSha256 || state.Blobs[lease.Capture].Snapshot != run.SnapshotSha256)
         {
             if (release && !state.Active.ContainsKey(id)) return;
             throw new InvalidDataException("Expired or foreign workspace lease.");
@@ -2650,7 +2650,8 @@ internal sealed class CaptureWorkspace : IDisposable
         foreach (var run in runs)
         {
             string id = RunKey(run.RunId);
-            if (state.Active.TryGetValue(id, out var lease) && lease.Id == run.LeaseId)
+            if (state.Active.TryGetValue(id, out var lease) && lease.Id == run.LeaseId &&
+                lease.Capture == run.CaptureSha256 && state.Blobs[lease.Capture].Snapshot == run.SnapshotSha256)
                 changed |= state.Active.Remove(id);
         }
         if (changed) Commit(state);
@@ -2730,8 +2731,14 @@ internal sealed class CaptureWorkspace : IDisposable
 
     internal CoreHlsProjectRetentionV1 RetainVariant(CoreHlsProjectRetentionV1 expected,
         string variantProjectId, CancellationToken token)
+        => RetainVariant(expected, variantProjectId, null, token);
+
+    internal CoreHlsProjectRetentionV1 RetainVariant(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, IReadOnlyList<CoreHlsCompilerStageRootV1>? selectedRoots,
+        CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(expected);
+        if (selectedRoots is { Count: > 256 }) throw new InvalidDataException("Variant stage root budget exceeded.");
         ValidateProjectId(variantProjectId);
         if (variantProjectId == expected.ProjectId)
             throw new InvalidDataException("A retained variant requires a distinct project identity.");
@@ -2741,11 +2748,15 @@ internal sealed class CaptureWorkspace : IDisposable
         if (Project(state, expected.ProjectId) != expected)
             throw new InvalidDataException("Variant source project or graph changed.");
         var variant = expected with { ProjectId = variantProjectId };
-        var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+        var sourceRoots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+        var selection = selectedRoots?.Take(257).ToHashSet();
+        var roots = selection is null ? sourceRoots : sourceRoots.Where(selection.Contains).ToArray();
+        if (selection is not null && (selection.Count != selectedRoots!.Count || roots.Length != selection.Count))
+            throw new InvalidDataException("Variant roots must be unique authoritative roots of the source project.");
         var pins = state.ProjectCaptures!;
         bool existing = pins.ContainsKey(variantProjectId);
         if (existing && (Project(state, variantProjectId) != variant ||
-            !roots.SequenceEqual(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
+            !roots.ToHashSet().SetEquals(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
             throw new InvalidDataException("Variant pin already identifies a different capture or stage set.");
         CheckProjectUpdate(state, variantProjectId, expected.CaptureSha256, null);
         VerifyBlob(state.Blobs[expected.CaptureSha256], token);

@@ -264,18 +264,22 @@ public static class CscCaptureHost
             {
                 try
                 {
-                    string? text = null;
+                    string[] generatedArguments = capturedArguments ?? commandArguments;
                     if (capturedArguments is null && pinnedResponse is not null)
                     {
                         pinnedResponse.Position = 0;
-                        using var reader = new StreamReader(pinnedResponse, new System.Text.UTF8Encoding(false, true),
-                            detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-                        text = reader.ReadToEnd();
+                        byte[] response = new byte[checked((int)pinnedResponse.Length)];
+                        pinnedResponse.ReadExactly(response);
+                        var expanded = TargetInputCapture.ResponseArguments(response);
+                        if (expanded.Any(argument => argument.StartsWith('@')))
+                            throw new InvalidDataException("Nested responses cannot identify a generated output root.");
+                        generatedArguments = commandArguments.SelectMany(argument => argument.StartsWith('@')
+                            ? expanded : new[] { argument }).ToArray();
                         pinnedResponse.Position = 0;
                     }
                     else if (capturedArguments is null && commandArguments.Any(argument => argument.StartsWith('@')))
                         throw new InvalidDataException("Generated output capture requires a leased response.");
-                    var root = GeneratedOutputCapture.FindGeneratedRoot(capturedArguments ?? commandArguments, text)
+                    var root = GeneratedOutputCapture.FindGeneratedRoot(generatedArguments, null)
                         ?? throw new InvalidDataException("Exact argv/response has no /generatedfilesout option.");
                     GeneratedOutputCapture.ValidateFreshRoot(root);
                     generatedRoot = root;
