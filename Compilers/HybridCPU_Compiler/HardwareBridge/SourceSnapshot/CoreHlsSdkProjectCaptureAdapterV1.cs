@@ -954,6 +954,7 @@ public sealed class CoreHlsCompilationSnapshotV1
     // The portable snapshot retains its legacy capture pin. Only the exact compiler input
     // JSON is shared between envelopes, never toolchain, source identity, or run evidence.
     public string CompilerGraphSha256 { get; }
+    internal string InitialRequestSha256 => _originalArtifact.RequestSha256;
     internal JsonElement FrozenCompilerInputs => (JsonElement)_originalArtifact.Snapshot;
     public string CaptureSha256 => _captureSha256;
     public string ProjectSha256 => _projectSha256;
@@ -1703,6 +1704,38 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         RetainProject(projectId, replacement, (expectedSnapshotSha256, expectedCaptureSha256), default);
 
+    internal DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            _ = ResolveEntry(run, checkWorkspace: false);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).Renew(run, token);
+        }
+    }
+
+    internal byte[] PublishReopenedProject(CoreHlsProjectRetentionV1 expected, CoreHlsCompilationRequestV1 restored,
+        string requestPath, string manifestPath, CoreHlsTransitionV1? transition, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(restored);
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            var run = restored.Run;
+            var entry = ResolveEntry(run, checkWorkspace: false);
+            if (run.Evidence is not null || run.FileObservation is not null || run.ReferencedNodeObservations.Count != 0 ||
+                entry.Snapshot.InitialRequestSha256 != restored.RequestSha256 ||
+                entry.Snapshot.CompilerGraphSha256 != expected.CompilerGraphSha256 ||
+                expected.CaptureSha256 != run.CaptureSha256 || expected.SnapshotSha256 != run.SnapshotSha256)
+                throw new InvalidDataException("Reopen publication requires the original unobserved request and graph.");
+            var wrapped = transition is null ? null : restored.WithTransition(transition);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .PublishReopened(expected, run, requestPath, manifestPath, wrapped?.RequestBytes ?? restored.RequestBytes,
+                    wrapped?.RequestSha256 ?? restored.RequestSha256, token);
+        }
+    }
+
     internal void PublishStageGraph(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
         IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token)
     {
@@ -1928,13 +1961,13 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     private CoreHlsCompilationSnapshotV1 Resolve(CoreHlsCaptureRunV1 run) => ResolveEntry(run).Snapshot;
 
-    private SnapshotEntry ResolveEntry(CoreHlsCaptureRunV1 run, bool release = false)
+    private SnapshotEntry ResolveEntry(CoreHlsCaptureRunV1 run, bool release = false, bool checkWorkspace = true)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(run);
         if (run.RunId is null || !_runs.TryGetValue(run.RunId, out var entry) || entry.Run != run)
             throw new InvalidDataException("Capture run is missing or its lease or snapshot pins differ.");
-        _workspace?.Check(run, release);
+        if (checkWorkspace) _workspace?.Check(run, release);
         return entry;
     }
 
@@ -2007,7 +2040,7 @@ internal sealed class CapturePublication(string requestPath, byte[] request, str
     internal string ReceiptPath { get; } = Path.GetFullPath(receiptPath);
     internal byte[] Request { get; } = request is { Length: > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes }
         ? (byte[])request.Clone() : throw new InvalidDataException("Invalid publication request size.");
-    internal byte[] Receipt { get; } = receipt is { Length: > 0 and <= 65536 }
+    internal byte[] Receipt { get; } = receipt is { Length: > 0 and <= 1048576 }
         ? (byte[])receipt.Clone() : throw new InvalidDataException("Invalid publication receipt size.");
 
     private static readonly JsonSerializerOptions Wire = new()
@@ -2548,6 +2581,21 @@ internal sealed class CaptureWorkspace : IDisposable
         Commit(state);
     }
 
+    internal DateTimeOffset Renew(CoreHlsCaptureRunV1 run, CancellationToken token)
+    {
+        using var gate = Lock();
+        var state = Load();
+        string id = RunKey(run.RunId);
+        if (!state.Active.TryGetValue(id, out var lease) || lease.Id != run.LeaseId ||
+            lease.Capture != run.CaptureSha256 || state.Blobs[lease.Capture].Snapshot != run.SnapshotSha256)
+            throw new InvalidDataException("Cannot renew an expired or foreign workspace lease.");
+        long until = checked(state.Clock + TimeSpan.TicksPerHour);
+        state.Active[id] = lease with { Until = until };
+        token.ThrowIfCancellationRequested();
+        Commit(state);
+        return new DateTimeOffset(until, TimeSpan.Zero);
+    }
+
     internal void Check(CoreHlsCaptureRunV1 run, bool release)
     {
         using var gate = Lock();
@@ -2685,12 +2733,37 @@ internal sealed class CaptureWorkspace : IDisposable
         Commit(state with { Version = Math.Max(2, state.Version), ProjectCaptures = pins });
     }
 
+    internal byte[] PublishReopened(CoreHlsProjectRetentionV1 expected, CoreHlsCaptureRunV1 run,
+        string requestPath, string manifestPath, byte[] request, string requestSha, CancellationToken token)
+    {
+        using var gate = Lock();
+        var state = Load();
+        token.ThrowIfCancellationRequested();
+        if (Project(state, expected.ProjectId) != expected ||
+            !state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
+            lease.Capture != expected.CaptureSha256)
+            throw new InvalidDataException("Project, compiler graph or lease changed before reopen publication.");
+        VerifyBlob(state.Blobs[expected.CaptureSha256], token);
+        var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+        _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token);
+        byte[] manifest = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            status = "Reopened", run.RunId, retention = expected, requestSha256 = requestSha,
+            compilerStageRoots = roots, hasFreshCscEvidence = false
+        }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        var publication = new CapturePublication(requestPath, request, manifestPath, manifest);
+        PublishAndRetain(state, expected.ProjectId, expected.CaptureSha256, publication, token, requestSha);
+        return manifest;
+    }
+
     // The ledger lock covers both renames and the authority commit. After an
     // interruption, only a complete, digest-matching pair can advance the pin.
     private void PublishAndRetain(State state, string project, string capture,
-        CapturePublication publication, CancellationToken token)
+        CapturePublication publication, CancellationToken token, string? expectedRequestSha = null)
     {
         var request = Pin(publication.RequestPath, publication.Request);
+        if (expectedRequestSha is not null && request.Sha256 != expectedRequestSha)
+            throw new InvalidDataException("Reopened request bytes changed before publication.");
         var receipt = Pin(publication.ReceiptPath, publication.Receipt);
         if (string.Equals(request.Path, receipt.Path, OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))

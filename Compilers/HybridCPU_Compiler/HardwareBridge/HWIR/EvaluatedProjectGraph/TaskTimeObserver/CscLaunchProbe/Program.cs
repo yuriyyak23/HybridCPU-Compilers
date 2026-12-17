@@ -64,17 +64,8 @@ internal static class Program
                 try
                 {
                     var restoredTransition = ReadTransition(options, json);
-                    var stateful = restoredTransition is null ? null : restored.WithTransition(restoredTransition);
-                    var bytes = stateful?.RequestBytes ?? restored.RequestBytes;
-                    var manifest = JsonSerializer.SerializeToUtf8Bytes(new
-                    {
-                        status = "Reopened", restored.Run.RunId, retention = expected,
-                        requestSha256 = stateful?.RequestSha256 ?? restored.RequestSha256,
-                        compilerStageRoots = engine.GetCompilerStageRoots(expected, cancellationToken),
-                        hasFreshCscEvidence = false
-                    }, json);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    PublishPair(options["--request-output"], bytes, options["--retention-manifest"], manifest, cancellationToken);
+                    byte[] manifest = engine.PublishReopenedProject(expected, restored, options["--request-output"],
+                        options["--retention-manifest"], restoredTransition, cancellationToken);
                     published = true;
                     Console.WriteLine(System.Text.Encoding.UTF8.GetString(manifest));
                     return 0;

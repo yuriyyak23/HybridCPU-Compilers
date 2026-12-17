@@ -39,6 +39,15 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         CoreHlsRequestInputV2 context, CancellationToken token = default) =>
         _snapshots.ReopenProject(CreateRunId(), expected, context, token);
 
+    /// <summary>Commit the exact reopened request and its Core retention manifest under the project lock.</summary>
+    public byte[] PublishReopenedProject(CoreHlsProjectRetentionV1 expected, CoreHlsCompilationRequestV1 restored,
+        string requestPath, string manifestPath, CoreHlsTransitionV1? transition = null, CancellationToken token = default) =>
+        _snapshots.PublishReopenedProject(expected, restored, requestPath, manifestPath, transition, token);
+
+    /// <summary>Extend a live persistent lease by one hour from the authority clock.</summary>
+    public DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token = default) =>
+        _snapshots.RenewLease(run, token);
+
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) => _snapshots.PinProject(projectId, run);
 
     public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,

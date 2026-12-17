@@ -104,7 +104,7 @@ internal sealed class AuthorityStore : IDisposable
                 WriteHead(confirmed, false);
             }
             last = ReadHead();
-            if (journalMode) RecoverJournal(checkArchive: true);
+            if (journalMode) RecoverJournal();
             if (journal is not null) ReconcileJournal();
         }
         catch
