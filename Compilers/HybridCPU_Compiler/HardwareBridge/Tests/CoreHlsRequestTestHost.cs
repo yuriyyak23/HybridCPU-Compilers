@@ -10,7 +10,12 @@ internal static class CoreHlsRequestTestHost
                 Console.WriteLine("Snapshot store and concurrent lease revocation PASS");
                 return 0;
             }
-            if (args.Length != 0) throw new ArgumentException("Expected --snapshot-store or no arguments.");
+            if (args is ["--retained-workspace"])
+            {
+                CoreCSharpHlsRequestV2Tests.Run(workspaceOnly: true);
+                return 0;
+            }
+            if (args.Length != 0) throw new ArgumentException("Expected --snapshot-store, --retained-workspace or no arguments.");
             CoreHlsCaptureProjectGraphChecks.Run();
             CoreCSharpHlsRequestV2Tests.Run();
             return 0;

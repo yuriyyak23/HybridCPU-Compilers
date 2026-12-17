@@ -146,7 +146,7 @@ internal static class CoreCSharpHlsRequestV2Tests
         Console.WriteLine("Root and ProjectReference generator wire checks PASS");
     }
 
-    public static void Run(bool snapshotOnly = false)
+    public static void Run(bool snapshotOnly = false, bool workspaceOnly = false)
     {
         byte[] source = "namespace GoldenShape { public static class Words { public static uint AddWord(uint a, uint b) => unchecked(a + b); } }"u8.ToArray();
         byte[] companionSource = "namespace GoldenShape { internal static class Supplement { internal const int Marker = 0; } }"u8.ToArray();
@@ -181,9 +181,9 @@ internal static class CoreCSharpHlsRequestV2Tests
             new("test_AddWord", "test-only-AddWord", 32, "unsigned"),
             new("test-target", "generic"), toolchain,
             new("fixture/repo", "0123456789abcdef0123456789abcdef01234567"), companion);
-        if (snapshotOnly)
+        if (snapshotOnly || workspaceOnly)
         {
-            RunSnapshotStoreChecks(input, source, reference, companion, snapshotOnly: true);
+            RunSnapshotStoreChecks(input, source, reference, companion, snapshotOnly: true, workspaceOnly: workspaceOnly);
             return;
         }
         CheckPackedContracts(input);
@@ -290,7 +290,7 @@ internal static class CoreCSharpHlsRequestV2Tests
     }
 
     private static void RunSnapshotStoreChecks(CoreHlsRequestInputV2 semanticContext,
-        byte[] source, byte[] reference, byte[] originalCompanion, bool snapshotOnly = false)
+        byte[] source, byte[] reference, byte[] originalCompanion, bool snapshotOnly = false, bool workspaceOnly = false)
     {
         CoreHlsFileV1[] capturedSources = semanticContext.Sources.ToArray();
         CoreHlsFileV1[] capturedReferences =
@@ -342,6 +342,11 @@ internal static class CoreCSharpHlsRequestV2Tests
         string captureSha = Convert.ToHexString(SHA256.HashData(captureBytes)).ToLowerInvariant();
         CoreHlsRequestInputV2 context = semanticContext with { CanonicalCompanionJson = companion };
 
+        if (workspaceOnly)
+        {
+            CheckWorkspace(context, captureBytes, captureSha);
+            return;
+        }
         using var store = new CoreHlsSnapshotStoreV1(capacity: 1);
         CoreHlsCompilationRequestV1 imported = store.Import("capture-run-a", captureBytes, captureSha, context);
         if (imported.Run.RunId != "capture-run-a" || imported.Run.CaptureSha256 != captureSha ||
@@ -520,6 +525,75 @@ internal static class CoreCSharpHlsRequestV2Tests
             if (!disposing) return;
             _entered.Dispose();
             Resume.Dispose();
+        }
+    }
+
+    private static void CheckWorkspace(CoreHlsRequestInputV2 context, byte[] capture, string captureSha)
+    {
+        static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+        byte[] key = RandomNumberGenerator.GetBytes(32);
+        string temp = Directory.CreateTempSubdirectory("hb-retention-").FullName;
+        string workspace = Directory.CreateDirectory(Path.Combine(temp, "store")).FullName;
+        byte[] response = "fixture Csc response bytes\n"u8.ToArray();
+        var (log, receipt) = CreateCscBindingEvidence(response);
+        CoreHlsCompilationRequestV1 Bind(CoreHlsCaptureEngineV1 engine) =>
+            engine.CaptureAndBindWithResponse(log, Sha(log), receipt, response, capture, captureSha, context);
+        var shared = new CoreHlsCompilerStageArtifactV1("shared"u8.ToArray(), []);
+        var a = new CoreHlsCompilerStageArtifactV1("variant-a"u8.ToArray(), [shared.ComputeSha256()]);
+        var b = new CoreHlsCompilerStageArtifactV1("variant-b"u8.ToArray(), [shared.ComputeSha256()]);
+        var root = new CoreHlsCompilerStageRootV1("checkpoint", Sha(a.Payload), a.ComputeSha256());
+        try
+        {
+            CoreHlsProjectRetentionV1 pins;
+            using (var engine = new CoreHlsCaptureEngineV1(workspace, key, true))
+            {
+                var bound = Bind(engine);
+                byte[] wire = JsonSerializer.SerializeToUtf8Bytes(bound.CreateCaptureBindingReceipt(),
+                    new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                CoreHlsProjectRetentionV1 Publish(byte[] bytes) => engine.PublishProjectBinding("project", bound.Run,
+                    Path.Combine(temp, "request"), bytes, Path.Combine(temp, "receipt"), wire);
+                ExpectStoreRefusal(() => Publish([1]), "substituted publication bytes");
+                pins = Publish(bound.RequestBytes);
+                engine.PublishCompilerStageGraph(pins, root, [shared, a]);
+                engine.PublishCompilerStageGraph(pins, root, [a]);
+                ExpectStoreRefusal(() => engine.PublishCompilerStageGraph(pins, root, [b]), "unreachable retry");
+                ExpectStoreRefusal(() => engine.PublishCompilerStageGraph(pins, root with
+                    { StageKeySha256 = Sha(b.Payload) }, [a]), "incorrect checkpoint key");
+                var other = root with { StageKeySha256 = Sha(b.Payload), ArtifactSha256 = b.ComputeSha256() };
+                try
+                {
+                    engine.PublishCompilerStageGraph(pins, other, [b], new CancellationToken(true));
+                    throw new InvalidOperationException("Cancelled stage publication succeeded.");
+                }
+                catch (OperationCanceledException) { }
+                if (engine.GetCompilerStageRoots(pins).Count != 1) throw new InvalidOperationException("Partial publication.");
+                engine.PublishCompilerStageGraph(pins, other, [b]);
+                engine.Release(bound.Run);
+                engine.CollectUnleasedCaptures();
+            }
+            using var reopened = new CoreHlsCaptureEngineV1(workspace, key, false);
+            ExpectStoreRefusal(() => Bind(reopened), "consumed run after restart");
+            ExpectStoreRefusal(() => reopened.GetCompilerStageRoots(pins with
+                { CompilerGraphSha256 = Sha(a.Payload) }), "stale graph");
+            var lease = reopened.ReopenProject(pins, context);
+            if (lease.Run.Evidence is not null || lease.Run.FileObservation is not null ||
+                lease.Run.ReferencedNodeObservations.Count != 0 || reopened.GetCompilerStageRoots(pins).Count != 2 ||
+                !reopened.WithRetainedCompilerCheckpoint(pins, root.StageKeySha256, bytes =>
+                {
+                    if (!bytes.SequenceEqual(a.Payload)) throw new InvalidOperationException("Checkpoint changed.");
+                }) || !reopened.ReadCompilerStageArtifact(shared.ComputeSha256()).Payload.SequenceEqual(shared.Payload))
+                throw new InvalidOperationException("Reopen did not preserve the shared DAG or isolate evidence.");
+            reopened.UnpinProject("project", pins.SnapshotSha256, pins.CaptureSha256);
+            reopened.CollectUnleasedCaptures();
+            ExpectStoreRefusal(() => reopened.ReadCompilerStageArtifact(shared.ComputeSha256()), "unreachable stage");
+            reopened.RetainProject("project", lease.Run);
+            reopened.Release(lease.Run);
+            Console.WriteLine("Synthetic retained project, shared DAG, replay, lease and GC PASS");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+            Directory.Delete(temp, true);
         }
     }
 

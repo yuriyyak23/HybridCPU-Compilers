@@ -231,12 +231,27 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             capturePin != expected.ProjectCaptureSha256)
             throw new InvalidDataException("Observation compiler or project capture differs from the pinned launch.");
 
-        var generated = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var generated = new Dictionary<string, string>(StringComparer.Ordinal);
+        var physicalOutputs = new Dictionary<string, string>(StringComparer.Ordinal);
         if (snapshot.TryGetProperty("generatedSources", out var outputs))
             foreach (var output in outputs.EnumerateArray())
-                generated.Add(Text(output, "path").Replace('\\', '/'), Text(output, "sha256"));
+            {
+                string path = Text(output, "path");
+                if (!generated.TryAdd(path, Text(output, "sha256")))
+                    throw new InvalidDataException("Duplicate generated source identity.");
+                // The Core manifest uses a virtual digest path. Roslyn writes
+                // AssemblyName/GeneratorFullName/HintName under /generatedfilesout.
+                string identity = Text(output, "generatorTypeIdentity");
+                int split = identity.IndexOf("::", StringComparison.Ordinal);
+                if (split > 0 && split + 2 < identity.Length && identity.IndexOfAny(['/', '\\']) < 0)
+                {
+                    string relative = identity[..split] + "/" + identity[(split + 2)..] + "/" + Text(output, "hintName");
+                    if (!physicalOutputs.TryAdd(relative, path))
+                        throw new InvalidDataException("Ambiguous generated output identity.");
+                }
+            }
 
-        var retainedOutputs = new Dictionary<string, (string Sha, long Length)>(StringComparer.OrdinalIgnoreCase);
+        var retainedOutputs = new Dictionary<string, (string Sha, long Length)>(StringComparer.Ordinal);
         void AddFiles(string kind, JsonElement files)
         {
             foreach (var file in files.EnumerateArray())
@@ -271,16 +286,26 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         }
         if (generated.Count != retainedOutputs.Count)
             throw new InvalidDataException("Generated sources are missing from the frozen source inventory.");
-        if (generated.Count != 0 || result.TryGetProperty("generatedOutputCaptureStatus", out var status) &&
+        if (generated.Count != 0 || snapshot.TryGetProperty("generatorObservation", out _) ||
+            result.TryGetProperty("generatedOutputPins", out var supplied) && supplied.ValueKind != JsonValueKind.Null ||
+            result.TryGetProperty("generatedOutputCaptureStatus", out var status) &&
             status.ValueKind != JsonValueKind.Null)
         {
             if (Text(result, "generatedOutputCaptureStatus") != "Captured" ||
-                !result.TryGetProperty("generatedOutputPins", out var pins) || pins.GetArrayLength() != generated.Count)
+                !result.TryGetProperty("generatedOutputPins", out var pins) || pins.ValueKind != JsonValueKind.Array ||
+                pins.GetArrayLength() != generated.Count)
                 throw new InvalidDataException("Generated outputs lack a complete same-run compiler inventory.");
             foreach (var pin in pins.EnumerateArray())
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!retainedOutputs.Remove(Text(pin, "path").Replace('\\', '/'), out var retained) ||
+                string path = Text(pin, "path").Replace('\\', '/');
+                if (physicalOutputs.TryGetValue(path, out string? logical))
+                {
+                    if (generated.ContainsKey(path) && logical != path)
+                        throw new InvalidDataException("Ambiguous physical and logical generated output path.");
+                    path = logical;
+                }
+                if (!retainedOutputs.Remove(path, out var retained) ||
                     retained.Sha != Text(pin, "sha256") || retained.Length != Integer(pin, "bytes"))
                     throw new InvalidDataException("Generated output differs from the same-run compiler output.");
             }

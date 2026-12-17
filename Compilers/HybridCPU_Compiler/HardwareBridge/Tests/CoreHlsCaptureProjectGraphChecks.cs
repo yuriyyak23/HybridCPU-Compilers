@@ -152,7 +152,7 @@ internal static class CoreHlsCaptureProjectGraphChecks
                 Path.Combine(repositoryRoot, path.Replace('/', Path.DirectorySeparatorChar))))
             .Order(StringComparer.OrdinalIgnoreCase).ToArray();
         if (!actualCompile.SequenceEqual(expectedCompile, StringComparer.OrdinalIgnoreCase))
-            return "Evaluated Compile item set differs from the nine-source allowlist.";
+            return "Evaluated Compile item set differs from the pinned source allowlist.";
 
         string sdkPath = properties.GetProperty("MSBuildSDKsPath").GetString()!;
         string analyzerRoot = Path.GetFullPath(Path.Combine(sdkPath, "Microsoft.NET.Sdk", "analyzers"));
@@ -235,12 +235,15 @@ internal static class CoreHlsCaptureProjectGraphChecks
         return JsonSerializer.Serialize(canonical);
     }
 
-    private static string FindRepositoryRoot()
+    internal static string FindRepositoryRoot([System.Runtime.CompilerServices.CallerFilePath] string source = "")
     {
-        foreach (string startingPath in new[] { Environment.CurrentDirectory, AppContext.BaseDirectory })
+        foreach (string startingPath in new[] { Path.GetDirectoryName(source), AppContext.BaseDirectory, Environment.CurrentDirectory })
+        {
+            if (string.IsNullOrEmpty(startingPath) || !Path.IsPathFullyQualified(startingPath)) continue;
             for (DirectoryInfo? directory = new(startingPath); directory is not null; directory = directory.Parent)
                 if (File.Exists(Path.Combine(directory.FullName, "CSharpCapture", "HardwareBridge.CSharpCapture.csproj")))
                     return directory.FullName;
+        }
         throw new DirectoryNotFoundException("Could not locate the HardwareBridge project root for graph evaluation.");
     }
 }

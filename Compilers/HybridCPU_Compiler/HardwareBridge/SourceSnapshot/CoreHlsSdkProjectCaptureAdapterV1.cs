@@ -55,6 +55,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         PropertyNameCaseInsensitive = false,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         RespectRequiredConstructorParameters = true,
+        AllowDuplicateProperties = false,
         MaxDepth = 16
     };
 
@@ -87,7 +88,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         if (Convert.ToHexStringLower(SHA256.HashData(scalar)) != request.RequestSha256)
             throw new InvalidDataException("The original scalar request changed.");
         transition = transition with { Results = Array.AsReadOnly(transition.Results.ToArray()) };
-        using var doc = JsonDocument.Parse(scalar, new JsonDocumentOptions { MaxDepth = 16 });
+        using var doc = JsonDocument.Parse(scalar, new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
         var root = doc.RootElement;
         if (root.GetProperty("captureSha256").GetString() != request.Run.CaptureSha256 ||
             root.GetProperty("profileId").GetString() != CoreCSharpHlsRequestV2.Profile)
@@ -1135,6 +1136,34 @@ public sealed class CoreHlsCompilationSnapshotV1
         }, CaptureSha256, cancellationToken);
     }
 
+    internal void ValidatePublication(CoreHlsCaptureRunV1 run, byte[] bytes,
+        CoreHlsCaptureBindingReceiptV1 receipt, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        // The original request hash was pinned during import. For another root,
+        // reproduce the envelope from the retained graph before publishing it.
+        if (receipt.ScalarRequestSha256 is null && receipt.RequestSha256 == _originalArtifact.RequestSha256) return;
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 32 });
+        var envelope = document.RootElement;
+        var scalar = receipt.ScalarRequestSha256 is null ? envelope : envelope.GetProperty("request");
+        var companion = Deserialize<CoreHlsCompanionPayloadV1>(scalar.GetProperty("companion"));
+        if (companion.Base64 is not { Length: > 0 and <= 1398104 })
+            throw new InvalidDataException("Invalid publication companion size.");
+        var rebound = CreateRequest(Deserialize<CoreHlsRootV1>(scalar.GetProperty("root")),
+            Deserialize<CoreHlsIntentV1>(scalar.GetProperty("intent")),
+            Deserialize<CoreHlsTargetV1>(scalar.GetProperty("target")),
+            Convert.FromBase64String(companion.Base64), token);
+        if (rebound.Sha256 != (receipt.ScalarRequestSha256 ?? receipt.RequestSha256))
+            throw new InvalidDataException("Publication differs from the pinned compiler context.");
+        if (receipt.ScalarRequestSha256 is not null)
+        {
+            var request = new CoreHlsCompilationRequestV1(run, rebound.RequestBytes, rebound.Sha256, rebound.Artifact);
+            var transition = request.WithTransition(Deserialize<CoreHlsTransitionV1>(envelope.GetProperty("transition")));
+            if (transition.RequestSha256 != receipt.RequestSha256)
+                throw new InvalidDataException("Publication transition differs from its bound scalar request.");
+        }
+    }
+
     // Check continuity with the initial selection. Core remains responsible for recomputing
     // the compiler-input digest, canonical Companion validation and symbol resolution.
     private static string CheckCompanion(byte[] bytes, CoreHlsRootV1 root, CoreHlsIntentV1 intent,
@@ -1548,7 +1577,7 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
     public bool Verify(CoreHlsTransitionRequestV1 request) =>
         request is not null && Equals(Create(request));
 
-    private static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCaptureRunV1 run,
+    internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCaptureRunV1 run,
         byte[] requestBytes, string requestSha256, string? scalarRequestSha256)
     {
         ArgumentNullException.ThrowIfNull(run);
@@ -1735,6 +1764,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             token.ThrowIfCancellationRequested();
             var entry = ResolveEntry(run);
+            publication?.Validate(run, entry.Snapshot, token);
             var retention = new CoreHlsProjectRetentionV1(projectId, run.SnapshotSha256,
                 run.CaptureSha256, entry.Snapshot.CompilerGraphSha256);
             (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
@@ -1975,8 +2005,36 @@ internal sealed class CapturePublication(string requestPath, byte[] request, str
 {
     internal string RequestPath { get; } = Path.GetFullPath(requestPath);
     internal string ReceiptPath { get; } = Path.GetFullPath(receiptPath);
-    internal byte[] Request { get; } = (byte[])request.Clone();
-    internal byte[] Receipt { get; } = (byte[])receipt.Clone();
+    internal byte[] Request { get; } = request is { Length: > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes }
+        ? (byte[])request.Clone() : throw new InvalidDataException("Invalid publication request size.");
+    internal byte[] Receipt { get; } = receipt is { Length: > 0 and <= 65536 }
+        ? (byte[])receipt.Clone() : throw new InvalidDataException("Invalid publication receipt size.");
+
+    private static readonly JsonSerializerOptions Wire = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        AllowDuplicateProperties = false,
+        RespectRequiredConstructorParameters = true,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
+
+    internal void Validate(CoreHlsCaptureRunV1 run, CoreHlsCompilationSnapshotV1 snapshot, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<CoreHlsCaptureBindingReceiptV1>(Receipt, Wire)
+                ?? throw new InvalidDataException("Missing publication receipt.");
+            var expected = CoreHlsCaptureBindingReceiptV1.Create(run, Request, parsed.RequestSha256, parsed.ScalarRequestSha256);
+            if (expected != parsed || !Receipt.AsSpan().SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(expected, Wire)))
+                throw new InvalidDataException("Publication receipt does not identify this run.");
+            snapshot.ValidatePublication(run, Request, expected, token);
+        }
+        catch (Exception ex) when (ex is JsonException or KeyNotFoundException or FormatException or InvalidOperationException)
+        {
+            throw new InvalidDataException("Invalid publication request or receipt.", ex);
+        }
+    }
 }
 
 internal sealed class CaptureWorkspace : IDisposable
@@ -2197,7 +2255,7 @@ internal sealed class CaptureWorkspace : IDisposable
             legacyBound != (state.Version == 8) ||
             state.Version == 7 && state.RunSegments is null || state.Version < 7 && state.RunSegments is not null ||
             state.Version >= 8 && (state.RunPages is null || state.RunPages.Length != (state.RunSegments?.Length ?? 0) ||
-                state.RunPages.Any(pages => pages.Length != PagesPerSegment)) ||
+                state.RunPages.Any(pages => pages is not { Length: PagesPerSegment } || !ValidPageIndex(pages))) ||
             state.Consumed is not { Count: <= RunsPerSegment } ||
             state.RunSegments is { } segments && (segments.Length is 0 or > MaxRunSegments ||
                 segments.Any(digest => !IsSha256(digest)) || segments.Distinct().Count() != segments.Length) ||
@@ -2218,7 +2276,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
-                RunPages = (state.RunSegments ?? []).Select(IndexLegacySegment).ToArray() };
+                RunPages = (state.RunSegments ?? []).Select(ReadSegmentIndex).ToArray() };
             Commit(state);
         }
         if (state.Publication is { } intent)
@@ -2284,6 +2342,25 @@ internal sealed class CaptureWorkspace : IDisposable
     private static string RunKey(string id) =>
         Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
 
+    // Verification-only callers do not need a second full capture in memory.
+    private void VerifyBlob(Blob blob, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        using var stream = File.OpenRead(Local(blob.Capture + ".capture"));
+        if (stream.Length != blob.Length)
+            throw new InvalidDataException("Workspace capture length mismatch.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[16384];
+        int count;
+        while ((count = stream.Read(buffer)) != 0)
+        {
+            token.ThrowIfCancellationRequested();
+            hash.AppendData(buffer[..count]);
+        }
+        if (Convert.ToHexStringLower(hash.GetHashAndReset()) != blob.Capture)
+            throw new InvalidDataException("Workspace capture digest mismatch.");
+    }
+
     private byte[] ReadBlob(Blob blob)
     {
         var bytes = Read(blob.Capture + ".capture", blob.Length);
@@ -2330,16 +2407,31 @@ internal sealed class CaptureWorkspace : IDisposable
     private const int PagesPerSegment = 128;
     private const int PageBytes = RunSegmentBytes / PagesPerSegment;
 
-    private RunPage[] IndexLegacySegment(string digest)
+    private RunPage[] ReadSegmentIndex(string digest)
     {
         var bytes = Read(digest + ".run-keys", RunSegmentBytes);
         if (bytes.Length != RunSegmentBytes || Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
-            throw new InvalidDataException("Run identity segment failed migration validation.");
+            throw new InvalidDataException("Run identity segment failed integrity validation.");
         return IndexSegment(bytes);
+    }
+
+    private static bool ValidPageIndex(RunPage[] pages)
+    {
+        string? previous = null;
+        foreach (var page in pages)
+        {
+            if (page is null || !IsSha256(page.First) || !IsSha256(page.Digest) ||
+                string.CompareOrdinal(previous, page.First) >= 0) return false;
+            previous = page.First;
+        }
+        return true;
     }
 
     private static RunPage[] IndexSegment(byte[] bytes)
     {
+        for (int offset = RunKeyBytes; offset < bytes.Length; offset += RunKeyBytes)
+            if (bytes.AsSpan(offset - RunKeyBytes, RunKeyBytes).SequenceCompareTo(bytes.AsSpan(offset, RunKeyBytes)) >= 0)
+                throw new InvalidDataException("Run archive keys must be unique and strictly ordered.");
         var pages = new RunPage[PagesPerSegment];
         for (int index = 0; index < pages.Length; index++)
         {
@@ -2373,7 +2465,8 @@ internal sealed class CaptureWorkspace : IDisposable
             if (input.Length != RunSegmentBytes) throw new InvalidDataException("Invalid run segment length.");
             input.Position = page * PageBytes;
             input.ReadExactly(segment);
-            if (Convert.ToHexStringLower(SHA256.HashData(segment)) != pages[page].Digest)
+            if (Convert.ToHexStringLower(segment.AsSpan(0, RunKeyBytes)) != pages[page].First ||
+                Convert.ToHexStringLower(SHA256.HashData(segment)) != pages[page].Digest)
                 throw new InvalidDataException("Run identity page failed integrity validation.");
             int start = 0, end = PageBytes / RunKeyBytes;
             while (start < end)
@@ -2444,7 +2537,7 @@ internal sealed class CaptureWorkspace : IDisposable
         else
         {
             if (blob.Snapshot != run.SnapshotSha256) throw new InvalidDataException("Snapshot identity mismatch.");
-            _ = ReadBlob(blob);
+            VerifyBlob(blob, token);
         }
         if (blob.Graph is not null && blob.Graph != graph)
             throw new InvalidDataException("Compiler graph differs from retained capture.");
@@ -2575,7 +2668,7 @@ internal sealed class CaptureWorkspace : IDisposable
             if (!state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
                 lease.Capture != capture || run.SnapshotSha256 != snapshot)
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
-            _ = ReadBlob(blob);
+            VerifyBlob(blob, token);
             token.ThrowIfCancellationRequested();
             CheckProjectUpdate(state, projectId, capture, expected);
             if (publication is not null)
@@ -2661,7 +2754,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         if (Matches(intent.Request) && Matches(intent.Receipt))
         {
-            _ = ReadBlob(state.Blobs[intent.Capture]);
+            VerifyBlob(state.Blobs[intent.Capture]);
             return CommitPublication(state, intent);
         }
         state = state with { Publication = null };
@@ -2703,16 +2796,14 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         var state = Load();
         // Admission reads only the selected page. Collection also scrubs cold pages.
-        foreach (string digest in state.RunSegments ?? [])
-        {
-            using var stream = File.OpenRead(Local(digest + ".run-keys"));
-            if (stream.Length != RunSegmentBytes || Convert.ToHexStringLower(SHA256.HashData(stream)) != digest)
-                throw new InvalidDataException("Run identity archive failed collection integrity validation.");
-        }
+        var segments = state.RunSegments ?? [];
+        for (int i = 0; i < segments.Length; i++)
+            if (!ReadSegmentIndex(segments[i]).SequenceEqual(state.RunPages![i]))
+                throw new InvalidDataException("Run archive page index does not match its segment.");
         var liveStages = MarkStages(OwnedRoots(state), default);
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
-        foreach (string id in pinned) _ = ReadBlob(state.Blobs[id]);
+        foreach (string id in pinned) VerifyBlob(state.Blobs[id]);
         foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
         Commit(state);
         RemoveOrphans(state);

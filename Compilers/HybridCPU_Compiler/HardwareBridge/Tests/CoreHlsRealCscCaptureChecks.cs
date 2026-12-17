@@ -19,7 +19,7 @@ internal static class CoreHlsRealCscCaptureChecks
             return;
         }
 
-        string bridgeRoot = FindHardwareBridgeRoot();
+        string bridgeRoot = CoreHlsCaptureProjectGraphChecks.FindRepositoryRoot();
         string probeProject = Path.Combine(bridgeRoot, "HWIR", "EvaluatedProjectGraph", "TaskTimeObserver",
             "CscLaunchProbe", "CscLaunchProbe.csproj");
         string captureTargets = Path.Combine(bridgeRoot, "HWIR", "EvaluatedProjectGraph", "TaskTimeObserver",
@@ -34,13 +34,6 @@ internal static class CoreHlsRealCscCaptureChecks
         Require(cscSha == CompilerSha256,
             $"The SDK Csc pin changed; expected={CompilerSha256}; observed={cscSha}; path={cscPath}");
 
-        ProcessResult probeBuild = RunProcess("dotnet", ["build", probeProject, "-c", "Release", "-v:q"], bridgeRoot);
-        Require(probeBuild.ExitCode == 0,
-            $"Pinned CscLaunchProbe build failed with exit {probeBuild.ExitCode}.\n{probeBuild.StandardOutput}\n{probeBuild.StandardError}");
-        string probeOutput = Path.Combine(bridgeRoot, ".artifacts", "bin", "CscLaunchProbe", "net11.0");
-        string probeExe = Path.Combine(probeOutput, Path.GetFileNameWithoutExtension(probeProject) + ".exe");
-        Require(File.Exists(probeExe), "The built CscLaunchProbe apphost is unavailable: " + probeExe);
-
         string temporaryRoot = Path.Combine(Path.GetTempPath(), "cw-hb-real-csc-" + Guid.NewGuid().ToString("N"));
         string projectRoot = Path.Combine(temporaryRoot, "fixture project");
         string logDirectory = Path.Combine(temporaryRoot, "logs");
@@ -52,6 +45,13 @@ internal static class CoreHlsRealCscCaptureChecks
         Directory.CreateDirectory(captureDirectory);
         try
         {
+            string probeOutput = Path.Combine(temporaryRoot, "probe");
+            ProcessResult probeBuild = RunProcess("dotnet", ["build", probeProject, "-c", "Release", "-v:q",
+                "--output", probeOutput, "-p:ArtifactsPath=" + Path.Combine(temporaryRoot, "build")], bridgeRoot);
+            Require(probeBuild.ExitCode == 0,
+                $"Pinned CscLaunchProbe build failed with exit {probeBuild.ExitCode}.\n{probeBuild.StandardOutput}\n{probeBuild.StandardError}");
+            string probeExe = Path.Combine(probeOutput, Path.GetFileNameWithoutExtension(probeProject) + ".exe");
+            Require(File.Exists(probeExe), "The built CscLaunchProbe apphost is unavailable: " + probeExe);
             string projectPath = Path.Combine(projectRoot, "Fixture.csproj");
             string assetsPath = Path.Combine(projectRoot, "obj", "project.assets.json");
             WriteProject(projectPath, captureTargets, probeOutput, probeExe);
@@ -382,14 +382,6 @@ internal static class CoreHlsRealCscCaptureChecks
             if (File.Exists(csc) && HashFile(csc) == CompilerSha256) return sdkRoot;
         }
         throw new FileNotFoundException("The exact SDK Csc executable pin is not installed on this host.");
-    }
-
-    private static string FindHardwareBridgeRoot()
-    {
-        for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
-            if (File.Exists(Path.Combine(directory.FullName, "CSharpCapture", "HardwareBridge.CSharpCapture.csproj")))
-                return directory.FullName;
-        throw new DirectoryNotFoundException("Could not locate the HardwareBridge root from the contract test output.");
     }
 
     private static ProcessResult RunProcess(string executable, IReadOnlyList<string> arguments,
