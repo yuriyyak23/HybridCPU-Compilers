@@ -48,6 +48,17 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     public DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token = default) =>
         _snapshots.RenewLease(run, token);
 
+    /// <summary>Preserve an accepted variant and all its stage roots under a separate caller-owned pin.
+    /// Use the returned identity for reopen and UnpinProject when the variant is retired.</summary>
+    public CoreHlsProjectRetentionV1 RetainProjectVariant(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, CancellationToken token = default) =>
+        _snapshots.RetainProjectVariant(expected, variantProjectId, token);
+
+    /// <summary>Retire one exact root. Content remains until a separate collection of unreachable objects.</summary>
+    public void ReleaseCompilerStageRoot(CoreHlsProjectRetentionV1 expected,
+        CoreHlsCompilerStageRootV1 root, CancellationToken token = default) =>
+        _snapshots.ReleaseStageRoot(expected, root, token);
+
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) => _snapshots.PinProject(projectId, run);
 
     public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,

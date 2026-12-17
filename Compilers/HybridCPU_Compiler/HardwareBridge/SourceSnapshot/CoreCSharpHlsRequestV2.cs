@@ -257,18 +257,20 @@ public static class CoreCSharpHlsRequestV2
             throw new InvalidDataException("Project outputType fields require request v13.");
         if (hasNuGetBuildEffects && (!hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion || !hasProjectOutputType))
             throw new InvalidDataException("NuGet build-effect profiles require the pinned capture, compiler, language and output-type profiles.");
-        if (hasProjectEdgeMetadata && (!hasProjectGraph || !hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion || !hasProjectOutputType || !hasNuGetBuildEffects))
-            throw new InvalidDataException("Project edge metadata requires a v9 capture graph with the complete v14 compiler and NuGet build-effect profile.");
+        if (hasProjectEdgeMetadata && (!hasProjectGraph || !hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion || !hasProjectOutputType))
+            throw new InvalidDataException("Project edge metadata requires a pinned graph with compiler, language and output profiles.");
         if (hasProjectEdgeMetadata)
             ValidateNodeProjectEdgeMetadata(projectReferences);
         if (hasIncomingGlobalProperties)
         {
             if (!hasProjectGraph || !hasCaptureIdentity || !hasCompilerProfile || !hasProjectLanguageVersion ||
-                !hasProjectOutputType || !hasNuGetBuildEffects || !hasProjectEdgeMetadata)
+                !hasProjectOutputType || !hasProjectEdgeMetadata)
                 throw new InvalidDataException("Incoming ProjectReference properties require the pinned v11 capture graph and complete v15 edge/compiler profiles.");
             ValidateNodeGlobalPropertiesToAdd(projectReferences);
         }
         bool hasFrameworkReferenceProfile = HasNodeFrameworkReferenceProfile(projectReferences);
+        if (hasFrameworkReferenceProfile && !hasProjectEdgeMetadata)
+            throw new InvalidDataException("Framework reference profiles require explicit ProjectReference edge metadata.");
         string schema = hasIncomingGlobalProperties ? SchemaWithIncomingGlobalProperties : hasFrameworkReferenceProfile ? SchemaWithFrameworkReferenceProfile : hasProjectEdgeMetadata ? SchemaWithProjectEdgeMetadata : hasNuGetBuildEffects ? SchemaWithNuGetBuildEffects : hasProjectOutputType ? SchemaWithProjectOutputType : hasProjectLanguageVersion ? SchemaWithProjectLanguageVersion : hasCompilerProfile ? SchemaWithCompilerProfile : hasCaptureIdentity ? SchemaWithCaptureIdentity : hasAttestations ? SchemaWithGeneratorAttestations :
             hasObservations ? SchemaWithGeneratorObservations :
             hasProjectGraph && (graphGeneratorInputs || graphGenerated) ? SchemaWithProjectNodeGeneratorInputs :
@@ -545,15 +547,17 @@ public static class CoreCSharpHlsRequestV2
             !Digest(observation.InputSnapshotSha256) || !Digest(observation.SandboxRequestSha256) ||
             observation.Evidence != "StructuralOnly" || observation.Execution != "NotEstablished"))
             throw new InvalidDataException("Generator observation is reserved for a zero-output execution.");
-        if (pinnedCapture && (outputs.Length != 0 || observation is not null) &&
-            !fields.ContainsKey("generatorInputs"))
+        var inputs = fields.GetValueOrDefault("generatorInputs") as Dictionary<string, object?>;
+        var analyzerRows = inputs?.GetValueOrDefault("analyzers") as List<WireFile>;
+        if (pinnedCapture && (outputs.Length != 0 || observation is not null) && analyzerRows is not { Count: > 0 })
             throw new InvalidDataException("CWHLS1017: generator execution has no captured inputs on this project node.");
+        if (analyzerRows is { Count: > 0 } && outputs.Length == 0 && (observation is null || attestation is null))
+            throw new InvalidDataException($"CWHLS1017: {fields["assemblyName"]} requires a signed zero-output observation for its analyzers.");
         string? snapshot = observation?.InputSnapshotSha256, request = observation?.SandboxRequestSha256;
         if (outputs.Length != 0)
         {
             var hashes = sources.ToDictionary(file => file.Path, file => file.Sha256, StringComparer.Ordinal);
-            var inputs = fields.GetValueOrDefault("generatorInputs") as Dictionary<string, object?>;
-            var analyzers = (inputs?["analyzers"] as List<WireFile>)?.ToDictionary(
+            var analyzers = analyzerRows?.ToDictionary(
                 file => file.Path, file => file.Sha256, StringComparer.Ordinal);
             string? previous = null;
             foreach (var row in outputs)

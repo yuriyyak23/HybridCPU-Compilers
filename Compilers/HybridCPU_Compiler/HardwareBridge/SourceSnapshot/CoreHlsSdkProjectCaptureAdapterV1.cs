@@ -278,8 +278,11 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         bool requireNuGetBuildEffects = capture.SchemaVersion is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         bool hasNuGetBuildEffects = HasNuGetBuildEffects(capture.Snapshot.GeneratorInputs) ||
             HasNodeNuGetBuildEffects(capture.Snapshot.ProjectReferences);
-        if (capture.SchemaVersion is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties && !hasNuGetBuildEffects)
-            throw new InvalidDataException("Core SDK project capture v9 requires the v8 NuGet build-effect profile.");
+        if (capture.SchemaVersion == SchemaWithNuGetBuildEffects && !hasNuGetBuildEffects)
+            throw new InvalidDataException("Core SDK project capture v8 requires an exact NuGet build-effect profile.");
+        if ((capture.SchemaVersion == SchemaWithProjectEdgeMetadata || frameworkReferenceSchema) &&
+            capture.Snapshot.ProjectReferences is not { Count: > 0 })
+            throw new InvalidDataException("Core SDK capture v9-v11 requires a non-empty ProjectReference graph.");
         if (hasNuGetBuildEffects && !requireNuGetBuildEffects)
             throw new InvalidDataException("Core SDK project capture v1-v7 cannot carry nuGetBuildEffects.");
         ValidateNuGetBuildEffects(capture.Snapshot.GeneratorInputs, requireNuGetBuildEffects);
@@ -1734,6 +1737,28 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 
+    internal CoreHlsProjectRetentionV1 RetainProjectVariant(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .RetainVariant(expected, variantProjectId, token);
+        }
+    }
+
+    internal void ReleaseStageRoot(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
+        CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReleaseStageRoot(expected, root, token);
+        }
+    }
+
     internal void PublishStageGraph(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
         IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token)
     {
@@ -2697,6 +2722,56 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidOperationException("Replacement requires the previous snapshot and capture pins.");
         else if (current is null && pins?.Count >= 4096)
             throw new InvalidOperationException("Project retention budget exhausted.");
+    }
+
+    internal CoreHlsProjectRetentionV1 RetainVariant(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ValidateProjectId(variantProjectId);
+        if (variantProjectId == expected.ProjectId)
+            throw new InvalidDataException("A retained variant requires a distinct project identity.");
+        token.ThrowIfCancellationRequested();
+        using var gate = Lock();
+        var state = Load();
+        if (Project(state, expected.ProjectId) != expected)
+            throw new InvalidDataException("Variant source project or graph changed.");
+        var variant = expected with { ProjectId = variantProjectId };
+        var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+        var pins = state.ProjectCaptures!;
+        bool existing = pins.ContainsKey(variantProjectId);
+        if (existing && (Project(state, variantProjectId) != variant ||
+            !roots.SequenceEqual(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
+            throw new InvalidDataException("Variant pin already identifies a different capture or stage set.");
+        CheckProjectUpdate(state, variantProjectId, expected.CaptureSha256, null);
+        VerifyBlob(state.Blobs[expected.CaptureSha256], token);
+        _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token);
+        token.ThrowIfCancellationRequested();
+        if (existing) return variant;
+        pins.Add(variantProjectId, expected.CaptureSha256);
+        if (roots.Length != 0) state.StageRoots!.Add(variantProjectId, roots);
+        Commit(state);
+        return variant;
+    }
+
+    internal void ReleaseStageRoot(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
+        CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(root);
+        token.ThrowIfCancellationRequested();
+        using var gate = Lock();
+        var state = Load();
+        if (Project(state, expected.ProjectId) != expected)
+            throw new InvalidDataException("Project changed before stage retirement.");
+        var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+        var current = Array.Find(roots, item => item.Stage == root.Stage && item.StageKeySha256 == root.StageKeySha256);
+        if (current is null) return;
+        if (current != root) throw new InvalidDataException("Stage content or ownership changed before retirement.");
+        if (roots.Length == 1) state.StageRoots!.Remove(expected.ProjectId);
+        else state.StageRoots![expected.ProjectId] = roots.Where(item => item != root).ToArray();
+        token.ThrowIfCancellationRequested();
+        Commit(state);
     }
 
     internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
