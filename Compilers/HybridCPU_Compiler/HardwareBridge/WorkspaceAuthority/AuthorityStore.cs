@@ -106,14 +106,11 @@ internal sealed class AuthorityStore : IDisposable
             if (recoverFromJournal)
             {
                 // Never install a recovery head before authenticating a pending advance.
-                var confirmed = journal!.Read();
+                var confirmed = journal!.Read() ?? throw new InvalidDataException("The journal has no confirmed generation.");
                 var intent = ReadAdvance();
-                if (intent is null && confirmed is null)
-                    throw new InvalidDataException("The journal has no confirmed generation.");
                 if (intent is not null && confirmed != intent.Previous && confirmed != intent.Head)
                     throw new InvalidDataException("Journal recovery conflicts with the prepared advance.");
-                // Only an authenticated first advance can recover an empty journal.
-                WriteHead(confirmed ?? new AuthorityHead(0, slot), false);
+                WriteHead(confirmed, false);
             }
             last = ReadHead();
             if (journalMode) RecoverJournal(checkArchive: true);
