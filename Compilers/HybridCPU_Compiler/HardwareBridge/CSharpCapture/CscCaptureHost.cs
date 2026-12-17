@@ -62,10 +62,11 @@ public static class CscCaptureHost
             var expectedPathRaw = RequiredEnvironment("CW_CSC_PROBE_EXPECTED_PATH");
             var expectedSha = NormalizeSha256(RequiredEnvironment("CW_CSC_PROBE_EXPECTED_SHA256"));
             string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
+            string outputRoot = launchParent is null ? cwd : RequiredEnvironment("CW_CSC_PROBE_BUILD_OUTPUT_ROOT");
             if (launchParent is not null)
             {
                 GeneratedOutputCapture.ValidateLaunchDirectories(RequiredEnvironment("CW_CSC_PROBE_SOURCE_ROOT"),
-                    cwd, launchParent, RequiredEnvironment("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY"),
+                    cwd, launchParent, outputRoot, RequiredEnvironment("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY"),
                     RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"), RequiredEnvironment("CW_CSC_PROBE_RSP_DIRECTORY"),
                     RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY"),
                     Path.GetDirectoryName(RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST")) ??
@@ -168,11 +169,13 @@ public static class CscCaptureHost
 
             if (responsePath is not null)
             {
+                TargetInputCapture.RejectReparsePath(responsePath);
                 var attributes = File.GetAttributes(responsePath);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Response input is a reparse point.");
                 pinnedResponse = new FileStream(responsePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (pinnedResponse.Length > 2 * 1024 * 1024)
+                GeneratedOutputCapture.CheckSingleLink(pinnedResponse);
+                if (pinnedResponse.Length is < 1 or > 2 * 1024 * 1024)
                     throw new IOException("Response file exceeds the 2 MiB capture limit.");
                 responseLength = pinnedResponse.Length;
                 responseSha256 = Convert.ToHexString(SHA256.HashData(pinnedResponse)).ToLowerInvariant();
@@ -230,17 +233,14 @@ public static class CscCaptureHost
                     configuredRun, nodeKey, Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."),
                     probeSha!,
                     responseCopyPath!, responseSha256,
-                    cwd, ownPid);
+                    cwd, ownPid, cancellationToken);
+                targetInputCapture.HoldProjectInputs(compilerLeases, cancellationToken);
                 targetInputCaptureStatus = "Prepared";
                 if (pinnedResponse is null) throw new InvalidDataException("Missing Csc response lease.");
                 byte[] responseBytes = new byte[checked((int)pinnedResponse.Length)];
                 pinnedResponse.ReadExactly(responseBytes);
                 pinnedResponse.Position = 0;
-                var expanded = TargetInputCapture.ResponseArguments(responseBytes);
-                if (expanded.Any(argument => argument.StartsWith('@')))
-                    throw new InvalidDataException("Nested compiler response files are outside the captured input closure.");
-                capturedArguments = commandArguments.SelectMany(argument => argument.StartsWith('@')
-                    ? expanded : new[] { argument }).ToArray();
+                capturedArguments = ExpandResponse(cwd, commandArguments, responsePath, responseBytes);
                 HoldCompilerInputs(cwd, capturedArguments, compilerLeases, compilerInputs, cancellationToken);
             }
             else if (new[] { "CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY", "CW_CSC_PROBE_RUN_ID",
@@ -287,11 +287,7 @@ public static class CscCaptureHost
                         pinnedResponse.Position = 0;
                         byte[] response = new byte[checked((int)pinnedResponse.Length)];
                         pinnedResponse.ReadExactly(response);
-                        var expanded = TargetInputCapture.ResponseArguments(response);
-                        if (expanded.Any(argument => argument.StartsWith('@')))
-                            throw new InvalidDataException("Nested responses cannot identify a generated output root.");
-                        generatedArguments = commandArguments.SelectMany(argument => argument.StartsWith('@')
-                            ? expanded : new[] { argument }).ToArray();
+                        generatedArguments = ExpandResponse(cwd, commandArguments, responsePath!, response);
                         pinnedResponse.Position = 0;
                     }
                     else if (capturedArguments is null && commandArguments.Any(argument => argument.StartsWith('@')))
@@ -309,7 +305,7 @@ public static class CscCaptureHost
                         throw new IOException("Generated output directory belongs to another Csc invocation.");
                     if (launchParent is not null)
                         GeneratedOutputCapture.ReserveLaunchRoot(launchParent, root, generatedCaptureDirectory, cwd,
-                            logDirectory, responseDirectoryRaw,
+                            outputRoot, logDirectory, responseDirectoryRaw,
                             Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY"),
                             Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP"));
                     TargetInputCapture.RejectReparsePath(root);
@@ -324,6 +320,8 @@ public static class CscCaptureHost
                 }
             }
 
+            if (launchParent is not null)
+                _ = CompilerOutputPaths(cwd, capturedArguments!, outputRoot, reserve: true);
             using var child = new Process { StartInfo = startInfo };
             cancellationToken.ThrowIfCancellationRequested();
             if (!child.Start())
@@ -371,7 +369,7 @@ public static class CscCaptureHost
             {
                 try
                 {
-                    compilerOutputPins = CaptureCompilerOutputs(cwd, capturedArguments ??
+                    compilerOutputPins = CaptureCompilerOutputs(cwd, outputRoot, capturedArguments ??
                         throw new InvalidDataException("Leased compiler arguments are unavailable."));
                     compilerOutputCaptureStatus = "Captured";
                 }
@@ -456,7 +454,8 @@ public static class CscCaptureHost
             });
             log.Flush(flushToDisk: true);
             logFinalized = true;
-            if (childExitCode == 0 && launchParent is not null && generatedOutputCaptureStatus != "Captured")
+            if (childExitCode == 0 && (launchParent is not null && generatedOutputCaptureStatus != "Captured" ||
+                targetInputCapture is not null && (targetInputCaptureStatus != "Captured" || compilerOutputCaptureStatus != "Captured")))
                 return ProbeFailureExitCode;
             return childExitCode.Value;
         }
@@ -494,6 +493,7 @@ public static class CscCaptureHost
         }
         finally
         {
+            targetInputCapture?.Dispose();
             log?.Dispose();
             pinnedGeneratedRoot?.Dispose();
             if (generatedRootGate is not null)
@@ -527,42 +527,65 @@ public static class CscCaptureHost
 
     // Pin the actual output artifacts named by the exact response file after the
     // compiler exits. Parent project-reference bindings consume these identities.
-    private static CompilerOutputPin[] CaptureCompilerOutputs(string cwd, string[] arguments)
+    private static List<string> CompilerOutputPaths(string cwd, string[] arguments, string outputRoot, bool reserve)
     {
-        var outputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var outputs = new List<string>();
         var switches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? assembly = null;
+        void RequireFresh(string path)
+        {
+            string local = Path.GetRelativePath(outputRoot, path);
+            if (Path.IsPathRooted(local) || local is "." or ".." || local.StartsWith("../", StringComparison.Ordinal) ||
+                local.StartsWith(@"..\", StringComparison.Ordinal) || local.Contains(':') ||
+                local.Split(['/', '\\']).Any(part => part.EndsWith(' ') || part.EndsWith('.')) || !seen.Add(path))
+                throw new InvalidDataException("Csc output must have a unique path inside its private output directory.");
+            TargetInputCapture.RejectReparsePath(Path.GetDirectoryName(path)!);
+            if (File.Exists(path) || Directory.Exists(path) || new FileInfo(path).LinkTarget is not null)
+                throw new IOException("Csc output destination is not fresh.");
+        }
         foreach (string argument in arguments)
         {
-            if (!(argument.StartsWith("/out:", StringComparison.OrdinalIgnoreCase) ||
-                  argument.StartsWith("-out:", StringComparison.OrdinalIgnoreCase) ||
-                  argument.StartsWith("/refout:", StringComparison.OrdinalIgnoreCase) ||
-                  argument.StartsWith("-refout:", StringComparison.OrdinalIgnoreCase)))
-                continue;
+            if (argument.Length < 2 || argument[0] is not ('/' or '-')) continue;
             int colon = argument.IndexOf(':');
-            if (!switches.Add(argument[1..colon]))
-                throw new InvalidDataException("Csc output switch is duplicated.");
-            string value = argument[(colon + 1)..].Trim().Trim('"');
-            if (value.Length == 0) throw new InvalidDataException("Csc output switch is empty.");
+            string name = argument[1..(colon < 0 ? argument.Length : colon)].ToLowerInvariant();
+            if (name is not ("out" or "refout" or "pdb" or "doc" or "errorlog" or "touchedfiles")) continue;
+            if (!reserve && name is not ("out" or "refout")) continue;
+            if (colon < 2 || !switches.Add(name) || name is "touchedfiles" or "errorlog")
+                throw new InvalidDataException("Ambiguous or unsupported Csc output switch.");
+            string value = argument[(colon + 1)..];
+            if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Contains('"'))
+                throw new InvalidDataException("Ambiguous Csc output path.");
             string path = Path.GetFullPath(value, cwd);
-            if (!outputs.Add(path)) throw new InvalidDataException("Csc output path is duplicated.");
+            if (reserve) RequireFresh(path);
+            if (name == "out") assembly = path;
+            if (name is "out" or "refout") outputs.Add(path);
         }
-        if (!switches.Contains("out") || outputs.Count is < 1 or > 2)
-            throw new InvalidDataException("Csc response must identify one output and at most one reference output.");
+        if (assembly is null || outputs.Distinct(StringComparer.OrdinalIgnoreCase).Count() != outputs.Count)
+            throw new InvalidDataException("Csc must identify one output and at most one distinct reference output.");
+        if (reserve && !switches.Contains("pdb")) RequireFresh(Path.ChangeExtension(assembly, ".pdb"));
+        return outputs;
+    }
+
+    private static CompilerOutputPin[] CaptureCompilerOutputs(string cwd, string outputRoot, string[] arguments)
+    {
+        var outputs = CompilerOutputPaths(cwd, arguments, outputRoot, reserve: false);
         var pins = new List<CompilerOutputPin>(outputs.Count);
         long total = 0;
         foreach (string path in outputs)
         {
-            string local = Path.GetRelativePath(cwd, path);
+            string local = Path.GetRelativePath(outputRoot, path);
             if (Path.IsPathRooted(local) || local == ".." || local.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 throw new InvalidDataException("Csc output is outside the captured working directory.");
             TargetInputCapture.RejectReparsePath(path);
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            GeneratedOutputCapture.CheckSingleLink(stream);
             if (stream.Length is < 1 or > 128L * 1024 * 1024)
                 throw new InvalidDataException("Csc output length is outside its capture bound.");
             total = checked(total + stream.Length);
             if (total > 256L * 1024 * 1024)
                 throw new InvalidDataException("Csc outputs exceed their aggregate capture bound.");
-            string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
+            string relative = local.Replace('\\', '/');
             pins.Add(new(relative, stream.Length,
                 Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant()));
         }
@@ -574,8 +597,49 @@ public static class CscCaptureHost
     private static void HoldCompilerInputs(string cwd, string[] arguments, List<FileStream> leases,
         List<CompilerInput> inputs, CancellationToken token)
     {
-        var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
+        foreach (var (kind, relative) in CompilerInputPaths(cwd, arguments, token))
+        {
+            string path = Path.GetFullPath(relative, cwd);
+
+            TargetInputCapture.RejectReparsePath(path);
+            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            leases.Add(stream);
+            GeneratedOutputCapture.CheckSingleLink(stream);
+            long length = stream.Length;
+            total = checked(total + length);
+            if (length > 64L * 1024 * 1024 || total > 256L * 1024 * 1024)
+                throw new InvalidDataException("Local Csc input leases exceed the capture budget.");
+            string hash = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
+            inputs.Add(new(kind, relative, length, hash));
+        }
+    }
+
+    internal static string[] ExpandResponse(string cwd, string[] arguments, string responsePath, byte[] response)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new InvalidDataException("Windows Csc response evidence requires Windows argument parsing.");
+        if (arguments.Length is < 1 or > 8192 || arguments.Any(arg => string.IsNullOrEmpty(arg) || arg.Contains('\0')))
+            throw new InvalidDataException("Invalid compiler argv.");
+        // Roslyn consumes /noconfig from the outer argv before loading its default response.
+        if (!arguments.Any(arg => arg.Equals("/noconfig", StringComparison.OrdinalIgnoreCase) ||
+                                  arg.Equals("-noconfig", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("An explicit outer /noconfig is required to exclude implicit compiler response inputs.");
+        int index = Array.FindIndex(arguments, arg => arg.StartsWith('@'));
+        if (index < 0 || arguments[index].Length < 2 ||
+            Array.FindLastIndex(arguments, arg => arg.StartsWith('@')) != index ||
+            !string.Equals(Path.GetFullPath(arguments[index][1..], cwd), responsePath, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Expected exactly one response argument matching the pinned path.");
+        var expanded = TargetInputCapture.ResponseArguments(response);
+        if (expanded.Length + arguments.Length - 1 > 8192 || expanded.Any(arg => arg.StartsWith('@')))
+            throw new InvalidDataException("Nested or excessive compiler response arguments.");
+        return [.. arguments[..index], .. expanded, .. arguments[(index + 1)..]];
+    }
+
+    internal static IEnumerable<(string Kind, string RelativePath)> CompilerInputPaths(
+        string cwd, string[] arguments, CancellationToken token)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string argument in arguments)
         {
             token.ThrowIfCancellationRequested();
@@ -584,50 +648,38 @@ public static class CscCaptureHost
             if (argument.StartsWith('/') || argument.StartsWith('-'))
             {
                 int colon = argument.IndexOf(':');
-                if (colon < 2) continue;
-                kind = argument[1..colon].ToLowerInvariant() switch
+                string option = argument[1..(colon < 0 ? argument.Length : colon)].ToLowerInvariant();
+                kind = option switch
                 {
-                    "r" or "reference" or "link" => "metadataReference",
+                    "r" or "reference" => "metadataReference",
                     "a" or "analyzer" => "analyzer",
                     "additionalfile" => "additionalFile",
                     "analyzerconfig" => "analyzerConfig",
                     "embed" => "embeddedFile",
+                    "link" or "addmodule" or "recurse" or "lib" or "resource" or "res" or "linkresource" or
+                    "linkres" or "keyfile" or "keycontainer" or "ruleset" or "win32icon" or "win32manifest" or
+                    "win32res" or "sourcelink" or "appconfig" or "vbruntime" =>
+                        throw new InvalidDataException($"Unsupported file-bearing compiler option /{option}."),
                     _ => ""
                 };
                 if (kind.Length == 0) continue;
+                if (colon < 0) throw new InvalidDataException("Implicit compiler file inputs cannot be captured.");
                 value = argument[(colon + 1)..];
-                if (kind == "metadataReference" && value.IndexOf('=') is > 0 and var equal &&
-                    !value[..equal].Contains('\\') && !value[..equal].Contains('/'))
-                    value = value[(equal + 1)..];
+                if (kind == "metadataReference" && value.Contains('='))
+                    throw new InvalidDataException("Aliased references require an explicit alias contract.");
             }
-            else if (!argument.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)) continue;
-            foreach (string part in value.Split(';'))
-            {
-                token.ThrowIfCancellationRequested();
-                if (string.IsNullOrWhiteSpace(part)) throw new InvalidDataException("Empty Csc input path.");
-                string path = Path.GetFullPath(part, cwd);
-                string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
-                // External framework files are not local staged inputs. An observation
-                // requiring one of these paths must fail the inventory join.
-                if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith("../", StringComparison.Ordinal))
-                    continue;
-                if (!paths.TryAdd(path, kind))
-                {
-                    if (paths[path] != kind)
-                        throw new InvalidDataException("One Csc input path has conflicting compiler roles.");
-                    continue;
-                }
-                if (leases.Count >= 512) throw new InvalidDataException("Too many local Csc input leases.");
-                TargetInputCapture.RejectReparsePath(path);
-                var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                leases.Add(stream);
-                long length = stream.Length;
-                total = checked(total + length);
-                if (length > 64L * 1024 * 1024 || total > 256L * 1024 * 1024)
-                    throw new InvalidDataException("Local Csc input leases exceed the capture budget.");
-                string hash = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
-                inputs.Add(new(kind, relative, length, hash));
-            }
+            else if (!argument.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unsupported positional Csc input.");
+            if (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', ',', '*', '?', '"', '\0']) >= 0)
+                throw new InvalidDataException("Expected one unambiguous compiler input per argument.");
+            string path = Path.GetFullPath(value, cwd);
+            string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
+            if (Path.IsPathRooted(relative) || relative is "." or ".." || relative.StartsWith("../", StringComparison.Ordinal) ||
+                relative.Contains(':') || relative.Any(char.IsControl))
+                throw new InvalidDataException("Csc input is outside the staged inventory.");
+            if (!paths.Add(path) || paths.Count > 512)
+                throw new InvalidDataException("Duplicate, conflicting or excessive Csc input paths.");
+            yield return (kind, relative);
         }
     }
 

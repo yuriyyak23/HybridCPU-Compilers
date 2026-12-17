@@ -201,7 +201,7 @@ public static class CoreCSharpHlsRequestV2
         HashSet<string> graphIds = new(StringComparer.Ordinal);
         // An execution receipt belongs to one node even when two compilations
         // emit the same sources (including the empty manifest).
-        var executionReceipts = new HashSet<string>(StringComparer.Ordinal);
+        var executionReceipts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (input.CaptureSha256 is not null && input.GeneratorAttestation is { } rootAttestation)
             executionReceipts.Add(rootAttestation.IsolationReceiptSha256);
         // Bound the graph before recursive schema selection, including cyclic caller-owned lists.

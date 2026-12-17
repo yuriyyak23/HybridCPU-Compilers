@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 namespace HardwareBridge.CscLaunchProbe;
 
 /// <summary>Captures same-invocation target-resolved compiler inputs as diagnostic evidence.</summary>
-internal sealed class TargetInputCapture
+internal sealed class TargetInputCapture : IDisposable
 {
     private static StringComparer PathComparer => OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -72,7 +72,7 @@ internal sealed class TargetInputCapture
     public static TargetInputCapture Prepare(string manifestPath, string captureDirectory,
         string expectedRunId, string expectedNodeKey,
         string producerPath, string producerSha256, string responsePath, string responseSha256,
-        string cwd, int probePid)
+        string cwd, int probePid, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(expectedRunId) || expectedRunId.Length > 128 ||
             string.IsNullOrWhiteSpace(expectedNodeKey) || expectedNodeKey.Length > 256)
@@ -179,15 +179,17 @@ internal sealed class TargetInputCapture
         string id = Guid.NewGuid().ToString("N");
         string stage = Path.Combine(captureDirectory, ".stage-target-inputs-" + probePid + "-" + id);
         string final = Path.Combine(captureDirectory, "csc-target-inputs-" + probePid + "-" + id);
-        Directory.CreateDirectory(stage);
+        RejectReparsePath(captureDirectory);
+        if (!GeneratedOutputCapture.CreateLeaf(stage, IntPtr.Zero))
+            throw new IOException("Cannot exclusively reserve the target-input staging directory.");
         try
         {
             string inputDirectory = Path.Combine(stage, "inputs");
             Directory.CreateDirectory(inputDirectory);
             long totalBytes = 0;
-            var project = CaptureArtifact(projectPath, "inputs/project", inputDirectory, ref totalBytes, 32L * 1024 * 1024);
-            var assets = CaptureArtifact(assetsPath, "inputs/project.assets.json", inputDirectory, ref totalBytes, 32L * 1024 * 1024);
-            var producer = CaptureArtifact(Path.GetFullPath(producerPath), "inputs/csc-launch-probe.exe", inputDirectory, ref totalBytes);
+            var project = CaptureArtifact(projectPath, "inputs/project", inputDirectory, ref totalBytes, 32L * 1024 * 1024, token: cancellationToken);
+            var assets = CaptureArtifact(assetsPath, "inputs/project.assets.json", inputDirectory, ref totalBytes, 32L * 1024 * 1024, token: cancellationToken);
+            var producer = CaptureArtifact(Path.GetFullPath(producerPath), "inputs/csc-launch-probe.exe", inputDirectory, ref totalBytes, token: cancellationToken);
             if (producer.ByteLength != new FileInfo(producerPath).Length || producer.Sha256 != expectedProducerSha)
                 throw new InvalidDataException("Probe executable differs from its pinned launch image.");
 
@@ -201,19 +203,19 @@ internal sealed class TargetInputCapture
                 {
                     ItemRow item = state.Items[itemIndex];
                     string relative = $"inputs/target-{targetIndex:D2}-item-{itemIndex:D4}.bin";
-                    Artifact captured = CaptureArtifact(item.FullPath, relative, inputDirectory, ref totalBytes);
+                    Artifact captured = CaptureArtifact(item.FullPath, relative, inputDirectory, ref totalBytes, token: cancellationToken);
                     itemArtifacts.Add(new(item.ItemKind, item.ItemIdentity, item.FullPath, captured.CapturedPath,
                         captured.ByteLength, captured.Sha256, item.NuGetPackageId, item.NuGetPackageVersion));
                 }
                 targets.Add(new(name, state.Start!.Value, state.End!.Value, "Success", 0, true, itemArtifacts.ToArray()));
             }
 
-            Artifact[] roots = [];
+            var roots = new Artifact[analyzerPaths.Length];
             for (int rootIndex = 0; rootIndex < analyzerPaths.Length; rootIndex++)
             {
                 string relative = $"inputs/csc-analyzer-root-{rootIndex:D4}.bin";
-                Artifact captured = CaptureArtifact(analyzerPaths[rootIndex], relative, inputDirectory, ref totalBytes);
-                roots = [.. roots, captured with { FullPath = analyzerPaths[rootIndex] }];
+                Artifact captured = CaptureArtifact(analyzerPaths[rootIndex], relative, inputDirectory, ref totalBytes, token: cancellationToken);
+                roots[rootIndex] = captured with { FullPath = analyzerPaths[rootIndex] };
             }
             return new TargetInputCapture(stage, final, Path.Combine(stage, "csc-target-input-capture.receipt.json"),
                 runId, nodeKey, projectPath, assetsPath, targetFramework, configuration, sdkVersion,
@@ -222,7 +224,7 @@ internal sealed class TargetInputCapture
         }
         catch
         {
-            try { Directory.Delete(stage, recursive: true); } catch { }
+            DiscardStage(stage);
             throw;
         }
     }
@@ -276,8 +278,40 @@ internal sealed class TargetInputCapture
         return Path.Combine(_finalDirectory, Path.GetFileName(_receiptPath));
     }
 
+    private static void DiscardStage(string stage)
+    {
+        try
+        {
+            RejectReparsePath(stage);
+            Directory.Delete(stage, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    public void Dispose()
+    {
+        if (_completed) return;
+        _completed = true;
+        DiscardStage(_stagingDirectory);
+    }
+
+    internal void HoldProjectInputs(List<FileStream> leases, CancellationToken token)
+    {
+        foreach (var pin in new[] { _project, _assets, _producer })
+        {
+            token.ThrowIfCancellationRequested();
+            RejectReparsePath(pin.FullPath);
+            var input = new FileStream(pin.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            leases.Add(input);
+            GeneratedOutputCapture.CheckSingleLink(input);
+            if (input.Length != pin.ByteLength ||
+                Convert.ToHexStringLower(SHA256.HashDataAsync(input, token).GetAwaiter().GetResult()) != pin.Sha256)
+                throw new InvalidDataException("Project, assets or producer changed before compiler launch.");
+        }
+    }
+
     private static Artifact CaptureArtifact(string path, string relative, string inputDirectory, ref long totalBytes,
-        long maximumFileBytes = MaximumFileBytes)
+        long maximumFileBytes = MaximumFileBytes, CancellationToken token = default)
     {
         RejectReparsePath(path);
         string canonical = Path.GetFullPath(path);
@@ -297,6 +331,7 @@ internal sealed class TargetInputCapture
         long copied = 0;
         while (true)
         {
+            token.ThrowIfCancellationRequested();
             int read = source.Read(buffer, 0, buffer.Length);
             if (read == 0) break;
             copied = checked(copied + read);

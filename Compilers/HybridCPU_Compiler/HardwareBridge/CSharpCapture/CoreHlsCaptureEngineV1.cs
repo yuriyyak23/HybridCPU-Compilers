@@ -91,8 +91,21 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (selection.Length > 256 || selection.Length != selectedRoots.Count ||
             selection.Any(root => root is not { WorkspaceOwned: true }))
             throw new InvalidDataException("Expected at most 256 workspace-owned variant roots.");
-        var variant = _snapshots.RetainProjectVariant(expected, variantProjectId, token, selection);
-        return new(_variantScope, expected, variant, selection);
+        return _snapshots.BindPhysicalVariant(_variantScope, expected, variantProjectId, selection, null, token);
+    }
+
+    /// <summary>Reacquire an existing physical retention after restart. Does not create a project or a lease.</summary>
+    public CoreHlsVariantRetentionV1 ReacquirePhysicalVariant(CoreHlsProjectRetentionV1 originalSource,
+        string variantProjectId, Guid retentionId, IReadOnlyList<CoreHlsCompilerStageRootV1> expectedRoots,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expectedRoots);
+        token.ThrowIfCancellationRequested();
+        var roots = expectedRoots.Take(257).ToArray();
+        if (retentionId == Guid.Empty || roots.Length > 256 || roots.Length != expectedRoots.Count ||
+            roots.Any(root => root is not { WorkspaceOwned: true }) || roots.Distinct().Count() != roots.Length)
+            throw new InvalidDataException("Expected a retention identity and an exact physical root set.");
+        return _snapshots.BindPhysicalVariant(_variantScope, originalSource, variantProjectId, roots, retentionId, token);
     }
 
     /// <summary>Refuse retirement if any stage was added, replaced or removed since retention.</summary>
@@ -204,14 +217,16 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (cscHostLog.Length is < 1 or > 4 * 1024 * 1024)
             throw new InvalidDataException("A bounded Csc launch log is required.");
         var log = cscHostLog.ToArray();
+        var response = responseSnapshot.ToArray();
         var request = Bind(log, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
-            captureSha256, semanticContext, responseSnapshot.ToArray(), cancellationToken);
+            captureSha256, semanticContext, response, cancellationToken);
         try
         {
             var snapshot = _snapshots.GetCompilerInputs(request.Run);
             if (snapshot.TryGetProperty("projectReferences", out var references) && references.GetArrayLength() != 0)
                 throw new InvalidDataException("Referenced projects require separate same-run compiler observations.");
-            ValidateCompilerInventory(snapshot, ReadJsonLines(log, 3, "Csc host log")[2],
+            var records = ReadJsonLines(log, 3, "Csc host log");
+            ValidateCompilerInventory(snapshot, records[0], records[2], response,
                 request.Run.Evidence!, [], cancellationToken);
             return request;
         }
@@ -245,7 +260,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             var snapshot = _snapshots.GetCompilerInputs(request.Run);
             var root = request.Run.Evidence!;
             var (observation, _) = ObserveNode(snapshot, root, request.Run.CaptureSha256, frozenLog,
-                frozenResponse.Length, observationBytes, expected, cancellationToken);
+                frozenResponse, observationBytes, expected, cancellationToken);
             if (referencedNodes is { Count: > 64 })
                 throw new InvalidDataException("Too many referenced compiler nodes.");
             var pending = new Dictionary<string, CoreHlsNodeObservationInputV1>(StringComparer.Ordinal);
@@ -275,8 +290,9 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                     if (!pending.Remove(id, out var input))
                         throw new InvalidDataException("Missing separate compiler observation for project " + id);
                     byte[] log = input.HostLog.ToArray();
+                    var childResponse = input.ResponseSnapshot.ToArray();
                     var evidence = ReadCscEvidence(log, input.HostLogSha256, input.TargetInputReceipt,
-                        root.SdkVersion, input.ResponseSnapshot.ToArray());
+                        root.SdkVersion, childResponse);
                     if (evidence.BuildRunId != root.BuildRunId || evidence.ProjectSha256 != Text(project, "projectSha256") ||
                         evidence.Configuration != Text(project, "configuration") ||
                         evidence.TargetFramework != Text(project, "targetFramework") ||
@@ -285,7 +301,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                         !processes.Add(input.Pins.ChildProcessKey))
                         throw new InvalidDataException("Referenced Csc identity is stale, reused or outside the evaluated build.");
                     var (child, outputs) = ObserveNode(project, evidence, request.Run.CaptureSha256, log,
-                        input.ResponseSnapshot.Length, input.Observation, input.Pins, cancellationToken);
+                        childResponse, input.Observation, input.Pins, cancellationToken);
                     if (!boundReferences.Add(BindProjectReferenceOutput(owner, project, outputs)))
                         throw new InvalidDataException("A single leased reference cannot represent multiple child projects.");
                     joined.Add(new(id, evidence, child));
@@ -307,7 +323,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
 
     private static (HardwareBridgeCscFileIoObservationResultV2 Observation, CompilerOutputIdentity[] Outputs)
         ObserveNode(JsonElement snapshot,
-        CoreHlsCaptureRunEvidenceV1 evidence, string capturePin, byte[] frozenLog, int responseLength,
+        CoreHlsCaptureRunEvidenceV1 evidence, string capturePin, byte[] frozenLog, byte[] responseBytes,
         ReadOnlyMemory<byte> observationBytes, HardwareBridgeCscFileIoExpectedPinsV2 expected,
         CancellationToken cancellationToken)
     {
@@ -326,14 +342,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (Path.IsPathRooted(responsePath) || responsePath == ".." ||
             responsePath.StartsWith("../", StringComparison.Ordinal))
             throw new InvalidDataException("Csc response is outside the captured working directory.");
-        staged.Add(new("responseFile", responsePath, evidence.ResponseSha256, responseLength));
+        staged.Add(new("responseFile", responsePath, evidence.ResponseSha256, responseBytes.Length));
         if (!string.Equals(Text(launch, "targetExecutablePath"), expected.ChildImagePath,
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
             evidence.CompilerSha256 != expected.ChildImageSha256 ||
             capturePin != expected.ProjectCaptureSha256)
             throw new InvalidDataException("Observation compiler or project capture differs from the pinned launch.");
 
-        ValidateCompilerInventory(snapshot, result, evidence, staged, cancellationToken);
+        ValidateCompilerInventory(snapshot, launch, result, responseBytes, evidence, staged, cancellationToken);
         if (!CoreHlsCscObservationBindingV1.TryBindNode(evidence, observationBytes.Span, expected, staged,
                 out var observation, out string error) || observation is null)
             throw new InvalidDataException(error);
@@ -361,10 +377,21 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return (observation, compilerOutputs);
     }
 
-    private static void ValidateCompilerInventory(JsonElement snapshot, JsonElement result,
+    private static void ValidateCompilerInventory(JsonElement snapshot, JsonElement launch, JsonElement result, byte[] response,
         CoreHlsCaptureRunEvidenceV1 evidence, List<HardwareBridgeCscFileIoExpectedInputV2> staged,
         CancellationToken cancellationToken)
     {
+        var cwd = Text(launch, "workingDirectory");
+        var argv = launch.GetProperty("arguments");
+        if (argv.ValueKind != JsonValueKind.Array || argv.GetArrayLength() is < 1 or > 8192 ||
+            argv.GetArrayLength() != Integer(launch, "argumentCount") ||
+            !Path.IsPathFullyQualified(cwd) || !PathComparer.Equals(cwd, Text(launch, "childWorkingDirectory")) ||
+            !PathComparer.Equals(Text(launch, "expectedExecutablePath"), Text(launch, "targetExecutablePath")))
+            throw new InvalidDataException("Invalid Csc argument count, working directory or compiler path.");
+        var args = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.ExpandResponse(cwd,
+            argv.EnumerateArray().Select(arg => arg.GetString() ?? throw new InvalidDataException("Null Csc argument.")).ToArray(),
+            Text(launch, "responseFilePath"), response);
+        ValidateTaskOptions(snapshot, args);
         var generated = new Dictionary<string, string>(StringComparer.Ordinal);
         var physicalOutputs = new Dictionary<string, string>(StringComparer.Ordinal);
         if (snapshot.TryGetProperty("generatedSources", out var outputs))
@@ -448,6 +475,11 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         // loaded analyzer dependencies. They are not direct response switches.
         var direct = staged.Where(input => input.Kind is not ("responseFile" or "analyzerDependency"))
             .ToDictionary(input => input.RelativePath, StringComparer.OrdinalIgnoreCase);
+        var actual = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.CompilerInputPaths(cwd, args, cancellationToken)
+            .ToDictionary(row => row.RelativePath, row => row.Kind, StringComparer.Ordinal);
+        if (actual.Count != direct.Count || direct.Values.Any(file =>
+            actual.GetValueOrDefault(file.RelativePath) != file.Kind))
+            throw new InvalidDataException("Csc argv and frozen project inventory differ in path, role or multiplicity.");
         if (!result.TryGetProperty("leasedResponseInputs", out var leases) ||
             leases.ValueKind != JsonValueKind.Array || leases.GetArrayLength() != direct.Count)
             throw new InvalidDataException("A complete same-run local Csc input lease inventory is required.");
@@ -467,6 +499,48 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (snapshot.TryGetProperty("frameworkReferenceProfile", out var profile) &&
             Text(profile, "assetsSha256") != evidence.AssetsSha256)
             throw new InvalidDataException("Framework reference assets differ from the same-run project.assets.json.");
+    }
+
+    private static void ValidateTaskOptions(JsonElement snapshot, string[] arguments)
+    {
+        var symbols = new HashSet<string>(StringComparer.Ordinal);
+        var settings = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string argument in arguments)
+        {
+            if (argument.Length == 0 || argument[0] is not ('/' or '-')) continue;
+            int colon = argument.IndexOf(':');
+            string name = argument[1..(colon < 0 ? argument.Length : colon)].ToLowerInvariant();
+            string value = colon < 0 ? "" : argument[(colon + 1)..];
+            switch (name)
+            {
+                case "define": case "d":
+                    foreach (string symbol in value.Split([';', ',']))
+                        if (symbol.Length is 0 or > 256 || !symbols.Add(symbol) || symbols.Count > 32)
+                            throw new InvalidDataException("Duplicate or invalid compiler define.");
+                    continue;
+                case "target": case "t": name = "outputType"; break;
+                case "langversion": name = "languageVersion"; break;
+                case "nullable": name = "nullableMode"; if (colon < 0) value = "enable"; break;
+                case "nullable+": case "nullable-":
+                    value = name.EndsWith('+') ? "enable" : "disable";
+                    name = "nullableMode"; break;
+                case "out": name = "assemblyName"; value = Path.GetFileNameWithoutExtension(value); break;
+                default: continue;
+            }
+            if (string.IsNullOrWhiteSpace(value) || !settings.TryAdd(name, value))
+                throw new InvalidDataException("Ambiguous compiler setting for " + name);
+        }
+        if (!symbols.SetEquals(snapshot.GetProperty("defines").EnumerateArray().Select(item => item.GetString()!)))
+            throw new InvalidDataException("Csc defines differ from the frozen node.");
+        foreach (string name in new[] { "assemblyName", "outputType", "languageVersion", "nullableMode" })
+        {
+            if (!snapshot.TryGetProperty(name, out _)) continue;
+            string? value = settings.GetValueOrDefault(name);
+            if (name == "nullableMode") value ??= "disable";
+            if (!string.Equals(Text(snapshot, name), value,
+                name == "assemblyName" ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Csc " + name + " differs from the frozen node.");
+        }
     }
 
     private static string BindProjectReferenceOutput(JsonElement parent, JsonElement child,

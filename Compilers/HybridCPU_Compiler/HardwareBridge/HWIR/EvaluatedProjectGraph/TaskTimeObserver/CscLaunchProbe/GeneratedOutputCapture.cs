@@ -152,7 +152,7 @@ internal static class GeneratedOutputCapture
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW",
         CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
-    private static extern bool CreateLeaf(string path, IntPtr security);
+    internal static extern bool CreateLeaf(string path, IntPtr security);
 
     internal static void ValidateLaunchDirectories(string sourceRoot, string workingDirectory, params string[] directories)
     {
@@ -228,7 +228,7 @@ internal static class GeneratedOutputCapture
     private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
         out HandleInfo info);
 
-    private static void CheckSingleLink(FileStream input)
+    internal static void CheckSingleLink(FileStream input)
     {
         if (OperatingSystem.IsWindows() &&
             (!GetFileInformationByHandle(input.SafeFileHandle, out var info) || info.Links != 1 ||

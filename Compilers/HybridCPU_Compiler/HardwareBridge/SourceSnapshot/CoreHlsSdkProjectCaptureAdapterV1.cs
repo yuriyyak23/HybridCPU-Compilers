@@ -1477,10 +1477,13 @@ public sealed class CoreHlsVariantRetentionV1
     public CoreHlsProjectRetentionV1 Variant { get; }
     public IReadOnlyList<CoreHlsCompilerStageRootV1> Roots { get; }
 
+    /// <summary>Identity of this retention, never a bearer credential or a content digest.</summary>
+    public Guid RetentionId { get; }
     internal object Scope { get; }
     internal CoreHlsVariantRetentionV1(object scope, CoreHlsProjectRetentionV1 source, CoreHlsProjectRetentionV1 variant,
-        CoreHlsCompilerStageRootV1[] roots)
+        CoreHlsCompilerStageRootV1[] roots, Guid retentionId)
     {
+        RetentionId = retentionId;
         Scope = scope;
         Source = source;
         Variant = variant;
@@ -1752,6 +1755,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                 .RetainVariant(expected, variantProjectId, selectedRoots, token);
+        }
+    }
+
+    internal CoreHlsVariantRetentionV1 BindPhysicalVariant(object scope, CoreHlsProjectRetentionV1 source,
+        string variantId, CoreHlsCompilerStageRootV1[] roots, Guid? existing, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .BindPhysicalVariant(scope, source, variantId, roots, existing, token);
         }
     }
 
@@ -2128,11 +2142,14 @@ internal sealed class CaptureWorkspace : IDisposable
 {
     private sealed record Blob(string Capture, string Snapshot, int Length, string? Graph = null);
     private sealed record Lease(Guid Id, string Capture, long Until);
+    private sealed record VariantOwner(string SourceProjectId, Guid RetentionId);
     private sealed record State(int Version, int Capacity, long Budget, long Clock,
         Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed,
         Dictionary<string, string>? ProjectCaptures = null, PublicationIntent? Publication = null,
         Dictionary<string, CoreHlsCompilerStageRootV1[]>? StageRoots = null,
-        string[]? RunSegments = null, RunPage[][]? RunPages = null, long Generation = 0);
+        string[]? RunSegments = null, RunPage[][]? RunPages = null, long Generation = 0,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        Dictionary<string, VariantOwner>? PhysicalVariants = null);
     private sealed record RunPage(string First, string Digest);
     private sealed record OutputPin(string Path, int Length, string Sha256);
     private sealed record PublicationIntent(string Project, string Capture, OutputPin Request, OutputPin Receipt);
@@ -2360,8 +2377,8 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         catch (JsonException error) { throw new InvalidDataException("Malformed workspace ledger.", error); }
         long now = DateTime.UtcNow.Ticks;
-        if (state.Version is < 1 or > 10 || machineBound != (state.Version >= 9) ||
-            (state.Version == 10) != (remoteHead is not null) || state.Generation != (remoteHead?.Generation ?? 0) ||
+        if (state.Version is < 1 or > 12 || machineBound != (state.Version >= 9) ||
+            (state.Version is 10 or 12) != (remoteHead is not null) || (state.Version >= 11) != (state.PhysicalVariants is not null) || state.Generation != (remoteHead?.Generation ?? 0) ||
             legacyBound != (state.Version == 8) ||
             state.Version == 7 && state.RunSegments is null || state.Version < 7 && state.RunSegments is not null ||
             state.Version >= 8 && (state.RunPages is null || state.RunPages.Length != (state.RunSegments?.Length ?? 0) ||
@@ -2389,6 +2406,20 @@ internal sealed class CaptureWorkspace : IDisposable
                     pair.Value.Select(stage => (stage.Stage, stage.StageKeySha256)).Distinct().Count() != pair.Value.Length)) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
+        if (state.PhysicalVariants is { } owners)
+        {
+            var identities = new HashSet<Guid>();
+            if (owners.Count > 4096) throw new InvalidDataException("Variant ledger exceeds capacity.");
+            foreach (var (id, owner) in owners)
+            {
+                if (owner is null || owner.RetentionId == Guid.Empty || !identities.Add(owner.RetentionId) ||
+                    owner.SourceProjectId == id || state.ProjectCaptures?.ContainsKey(id) != true ||
+                    state.StageRoots?.GetValueOrDefault(id)?.Any(root => !root.WorkspaceOwned) == true)
+                    throw new InvalidDataException("Invalid physical variant ownership.");
+                ValidateProjectId(owner.SourceProjectId);
+                _ = Project(state, id);
+            }
+        }
         if (remote is not null && remoteHead is null &&
             remote.EnrollmentSha256 != Convert.ToHexStringLower(SHA256.HashData(bytes)))
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
@@ -2442,7 +2473,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private void Commit(State state)
     {
-        state = state with { Version = remote is null ? 9 : 10,
+        state = state with { Version = (remote is null ? 9 : 10) + (state.PhysicalVariants is null ? 0 : 2),
             Generation = remote is null ? 0 : checked((remoteHead?.Generation ?? 0) + 1),
             ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal), RunPages = state.RunPages ?? [] };
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(state);
@@ -2748,6 +2779,8 @@ internal sealed class CaptureWorkspace : IDisposable
 
         if (!ValidStageRoot(add))
             throw new InvalidDataException("Invalid compiler stage root.");
+        if (!add.WorkspaceOwned && state.PhysicalVariants?.ContainsKey(expected.ProjectId) == true)
+            throw new InvalidDataException("Physical variants require workspace-owned stage graphs.");
         if (add.WorkspaceOwned != (artifacts is not null))
             throw new InvalidDataException("Workspace roots require the stage graph publication operation.");
         var existing = Array.Find(roots, root => root.Stage == add.Stage && root.StageKeySha256 == add.StageKeySha256);
@@ -2787,6 +2820,8 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         var pins = state.ProjectCaptures;
         string? current = pins?.GetValueOrDefault(projectId);
+        if (current != capture && state.PhysicalVariants?.ContainsKey(projectId) == true)
+            throw new InvalidDataException("Release the exact physical retention before rebinding this identity.");
         if (expected is { } previous)
         {
             if (current is null || current != previous.Capture ||
@@ -2805,8 +2840,13 @@ internal sealed class CaptureWorkspace : IDisposable
 
     internal CoreHlsProjectRetentionV1 RetainVariant(CoreHlsProjectRetentionV1 expected,
         string variantProjectId, IReadOnlyList<CoreHlsCompilerStageRootV1>? selectedRoots,
-        CancellationToken token)
+        CancellationToken token) => RetainVariantCore(expected, variantProjectId, selectedRoots, false, token, out _);
+
+    private CoreHlsProjectRetentionV1 RetainVariantCore(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, IReadOnlyList<CoreHlsCompilerStageRootV1>? selectedRoots,
+        bool physical, CancellationToken token, out Guid retentionId)
     {
+        retentionId = Guid.Empty;
         ArgumentNullException.ThrowIfNull(expected);
         if (selectedRoots is { Count: > 256 }) throw new InvalidDataException("Variant stage root budget exceeded.");
         ValidateProjectId(variantProjectId);
@@ -2825,6 +2865,21 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Variant roots must be unique authoritative roots of the source project.");
         var pins = state.ProjectCaptures!;
         bool existing = pins.ContainsKey(variantProjectId);
+        var owner = state.PhysicalVariants?.GetValueOrDefault(variantProjectId);
+        if (existing && (physical != (owner is not null) ||
+            owner is not null && owner.SourceProjectId != expected.ProjectId))
+            throw new InvalidDataException("Variant identity already belongs to another retention.");
+        if (physical)
+        {
+            if (roots.Any(root => !root.WorkspaceOwned))
+                throw new InvalidDataException("Physical variants require workspace-owned roots.");
+            retentionId = owner?.RetentionId ?? Guid.NewGuid();
+            if (!existing)
+            {
+                state = state with { PhysicalVariants = state.PhysicalVariants ?? new(StringComparer.Ordinal) };
+                state.PhysicalVariants.Add(variantProjectId, new(expected.ProjectId, retentionId));
+            }
+        }
         if (existing && (Project(state, variantProjectId) != variant ||
             !roots.ToHashSet().SetEquals(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
             throw new InvalidDataException("Variant pin already identifies a different capture or stage set.");
@@ -2839,14 +2894,32 @@ internal sealed class CaptureWorkspace : IDisposable
         return variant;
     }
 
-    internal void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token)
+    internal CoreHlsVariantRetentionV1 BindPhysicalVariant(object scope, CoreHlsProjectRetentionV1 source,
+        string variantId, CoreHlsCompilerStageRootV1[] roots, Guid? existing, CancellationToken token)
     {
+        ArgumentNullException.ThrowIfNull(source);
+        ValidateProjectId(variantId);
+        if (existing is null)
+        {
+            var retained = RetainVariantCore(source, variantId, roots, true, token, out var id);
+            return new(scope, source, retained, roots, id);
+        }
+        // Reacquisition never creates or adopts a pin. The source may already
+        // have moved on to a different capture since this variant was retained.
+        var receipt = new CoreHlsVariantRetentionV1(scope, source, source with { ProjectId = variantId }, roots, existing.Value);
         token.ThrowIfCancellationRequested();
         using var gate = Lock();
-        var state = Load();
+        VerifyVariant(Load(), receipt, token);
+        return receipt;
+    }
+
+    private void VerifyVariant(State state, CoreHlsVariantRetentionV1 receipt, CancellationToken token)
+    {
         var variant = receipt.Variant;
         string id = variant.ProjectId;
-        if (id == receipt.Source.ProjectId || variant != (receipt.Source with { ProjectId = id }) ||
+        if (state.PhysicalVariants?.GetValueOrDefault(id) is not { } owner ||
+            owner.RetentionId != receipt.RetentionId || owner.SourceProjectId != receipt.Source.ProjectId ||
+            id == receipt.Source.ProjectId || variant != (receipt.Source with { ProjectId = id }) ||
             Project(state, id) != variant)
             throw new InvalidDataException("Variant project binding changed before retirement.");
         var roots = state.StageRoots?.GetValueOrDefault(id) ?? [];
@@ -2855,6 +2928,16 @@ internal sealed class CaptureWorkspace : IDisposable
         VerifyBlob(state.Blobs[variant.CaptureSha256], token);
         _ = MarkStages(roots.Select(root => root.ArtifactSha256), token);
         token.ThrowIfCancellationRequested();
+    }
+
+    internal void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var gate = Lock();
+        var state = Load();
+        VerifyVariant(state, receipt, token);
+        string id = receipt.Variant.ProjectId;
+        state.PhysicalVariants!.Remove(id);
         state.ProjectCaptures!.Remove(id);
         state.StageRoots?.Remove(id);
         Commit(state);
@@ -2892,6 +2975,8 @@ internal sealed class CaptureWorkspace : IDisposable
         var pins = state.ProjectCaptures ?? new Dictionary<string, string>(StringComparer.Ordinal);
         if (run is null)
         {
+            if (state.PhysicalVariants?.ContainsKey(projectId) == true)
+                throw new InvalidDataException("Physical retention requires ReleasePhysicalVariant.");
             if (!pins.TryGetValue(projectId, out var bound) || bound != capture)
                 throw new InvalidDataException("Project retention changed or missing.");
             pins.Remove(projectId);
@@ -3024,6 +3109,9 @@ internal sealed class CaptureWorkspace : IDisposable
     private State CommitPublication(State state, PublicationIntent intent)
     {
         var pins = state.ProjectCaptures ?? throw new InvalidDataException("Missing project pins.");
+        if (state.PhysicalVariants?.ContainsKey(intent.Project) == true &&
+            pins.GetValueOrDefault(intent.Project) != intent.Capture)
+            throw new InvalidDataException("Pending publication cannot replace a physical variant.");
         if (pins.GetValueOrDefault(intent.Project) != intent.Capture)
             state.StageRoots?.Remove(intent.Project);
         pins[intent.Project] = intent.Capture;
@@ -3170,7 +3258,8 @@ internal sealed class CaptureWorkspace : IDisposable
         foreach (var root in roots)
         {
             if (!fresh.TryGetValue(root.ArtifactSha256, out var edges)) continue;
-            if (checkpointEdges.Count >= 256) checkpointEdges.Clear();
+            if (checkpointEdges.Count >= 256 && !checkpointEdges.ContainsKey(root.ArtifactSha256))
+                checkpointEdges.Remove(checkpointEdges.Keys.First());
             checkpointEdges[root.ArtifactSha256] = edges;
         }
         token.ThrowIfCancellationRequested();
