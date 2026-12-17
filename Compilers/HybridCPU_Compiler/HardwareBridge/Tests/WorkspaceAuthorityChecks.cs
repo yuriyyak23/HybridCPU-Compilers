@@ -45,6 +45,11 @@ internal static class WorkspaceAuthorityChecks
             File.WriteAllBytes(path, second);
             using (var recovered = Open())
                 if (Read(recovered) != latest) throw new InvalidOperationException("Interrupted commit was lost.");
+            string middle = path + ".0000000000000000002.generation";
+            byte[] archived = File.ReadAllBytes(middle);
+            File.Delete(middle);
+            Refuse(() => Open().Dispose());
+            File.WriteAllBytes(middle, archived);
             File.WriteAllBytes(path, first);
             Refuse(() => Open().Dispose());
             File.WriteAllBytes(path, second);

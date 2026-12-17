@@ -94,6 +94,8 @@ internal sealed class AuthorityStore : IDisposable
                     throw new InvalidDataException("Recovery requires the independently confirmed latest head for this slot.");
                 WriteHead(expected, false);
             }
+            if ((serving || recoverFromJournal) && !journalMode && HasJournalRecords())
+                throw new InvalidDataException("Journal history cannot be served as a primary or standalone authority.");
             if (serving || recoverFromJournal || journalBaseline is not null)
                 BindStorageRole();
             if (recoverFromJournal)
@@ -208,6 +210,7 @@ internal sealed class AuthorityStore : IDisposable
         {
             long current = last?.Generation ?? 0;
             long limit = current == long.MaxValue ? current : current + 1;
+            long first = long.MaxValue, highest = 0, count = 0;
             foreach (string file in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, slot + ".head.*.generation"))
             {
                 string suffix = Path.GetFileNameWithoutExtension(file)[(slot.Length + ".head.".Length)..];
@@ -215,7 +218,15 @@ internal sealed class AuthorityStore : IDisposable
                         System.Globalization.CultureInfo.InvariantCulture, out long number) ||
                     number <= 0 || number > limit || !StringComparer.Ordinal.Equals(file, RecordPath(number)))
                     throw new InvalidDataException("Journal history exceeds the recoverable head or has an invalid record name.");
+                first = Math.Min(first, number);
+                highest = Math.Max(highest, number);
+                count++;
             }
+            // Seeded journals can start above generation one. Only the seed
+            // (or the first normal commit) has no predecessor.
+            if (highest < current || count != 0 &&
+                (highest - first + 1 != count || ReadJournalRecord(first).Previous is not null))
+                throw new InvalidDataException("Journal history is incomplete.");
         }
         if (last is { } local && ReadJournalRecord(local.Generation).Head != local)
             throw new InvalidDataException("Journal head differs from its committed record.");
