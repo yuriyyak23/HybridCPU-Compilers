@@ -1,0 +1,16 @@
+{
+  "Slot": "<shared-slot-sha256>",
+  "StateDirectory": "/var/lib/circuitweave-authority-primary",
+  "SecretFile": "/etc/circuitweave-authority/host-transport.key",
+  "StateKeyFile": "/etc/circuitweave-authority/primary-state.key",
+  "ListenAddress": "<primary-service-ip>",
+  "Port": 8443,
+  "CertificateFile": "/etc/circuitweave-authority/primary.pem",
+  "PrivateKeyFile": "/etc/circuitweave-authority/primary.key",
+  "RequireJournal": true,
+  "Journal": {
+    "Endpoint": "https://journal.example.org:8443/authority/",
+    "SecretFile": "/etc/circuitweave-authority/journal-transport.key",
+    "CertificateSha256": "<journal-leaf-der-sha256>"
+  }
+}

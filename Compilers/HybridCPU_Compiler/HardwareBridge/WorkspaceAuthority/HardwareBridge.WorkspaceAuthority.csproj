@@ -11,7 +11,7 @@
     <Compile Include="Program.cs" />
     <Compile Include="AuthorityStore.cs" />
     <Compile Include="..\CSharpCapture\RemoteWorkspaceAuthority.cs" />
-    <None Update="circuitweave-authority.service" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="circuitweave-authority*.service;*.example.json" CopyToPublishDirectory="PreserveNewest" />
     <None Update="DEPLOYMENT.md" CopyToPublishDirectory="PreserveNewest" />
     <Compile Include="..\CSharpCapture\WorkspaceAuthorityProtocol.cs" />
   </ItemGroup>

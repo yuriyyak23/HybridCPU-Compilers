@@ -1,0 +1,11 @@
+{
+  "Slot": "<shared-slot-sha256>",
+  "StateDirectory": "/var/lib/circuitweave-authority-journal",
+  "SecretFile": "/etc/circuitweave-authority/journal-transport.key",
+  "StateKeyFile": "/etc/circuitweave-authority/journal-state.key",
+  "ListenAddress": "<journal-service-ip>",
+  "Port": 8443,
+  "CertificateFile": "/etc/circuitweave-authority/journal.pem",
+  "PrivateKeyFile": "/etc/circuitweave-authority/journal.key",
+  "JournalMode": true
+}

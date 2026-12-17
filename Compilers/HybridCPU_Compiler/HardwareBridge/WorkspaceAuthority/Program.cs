@@ -47,6 +47,10 @@ if (args is ["seed-journal", var journalSlot, var journalDir, var journalStateKe
 }
 
 bool proxy = args.Length == 4;
+string? command = args.FirstOrDefault();
+bool primaryRole = command is "serve-primary" or "check-primary";
+bool journalRole = command is "serve-journal" or "check-journal";
+bool check = command is "check-primary" or "check-journal";
 bool recover = args.Length == 2 && args[0] == "recover-journal";
 Settings settings;
 if (proxy)
@@ -55,8 +59,8 @@ if (proxy)
 }
 else
 {
-    if (args.Length != 2 || (args[0] != "serve" && !recover) || !Path.IsPathFullyQualified(args[1]))
-        throw new ArgumentException("Use serve or recover-journal with an absolute settings file.");
+    if (args.Length != 2 || (command != "serve" && !recover && !primaryRole && !journalRole) || !Path.IsPathFullyQualified(args[1]))
+        throw new ArgumentException("Use serve-primary, serve-journal, check-primary, check-journal or recover-journal with an absolute settings file.");
     using var file = File.OpenRead(args[1]);
     if (file.Length is < 1 or > 16384) throw new InvalidDataException("Invalid service configuration size.");
     settings = JsonSerializer.Deserialize<Settings>(file, new JsonSerializerOptions
@@ -77,17 +81,56 @@ if (settings.JournalMode && settings.Journal is not null ||
 if (settings.JournalMode && settings.StateKeyFile is null)
     throw new InvalidDataException("The journal requires a dedicated state key.");
 
+if (primaryRole && (!settings.RequireJournal || settings.JournalMode || settings.Journal is null) ||
+    journalRole && (!settings.JournalMode || settings.RequireJournal || settings.Journal is not null))
+    throw new InvalidDataException("The settings do not match the requested deployment role.");
+
 using var journal = settings.Journal is { } link
     ? RemoteWorkspaceAuthority.FromDeployment(link.Endpoint, settings.Slot, link.SecretFile,
         link.CertificateSha256, link.NextCertificateSha256)
     : null;
+using var certificate = proxy || recover ? null :
+    X509Certificate2.CreateFromPemFile(settings.CertificateFile, settings.PrivateKeyFile);
+if (primaryRole || journalRole)
+{
+    if (!WorkspaceAuthorityProtocol.Digest(settings.Slot) || !Path.IsPathFullyQualified(settings.StateDirectory) ||
+        !Directory.Exists(settings.StateDirectory) || settings.StateKeyFile is null ||
+        IPAddress.IsLoopback(IPAddress.Parse(settings.ListenAddress)))
+        throw new InvalidDataException("A two-node deployment requires an existing state directory, dedicated key and routable bind address.");
+
+    var keyPaths = new[] { settings.SecretFile, settings.StateKeyFile, settings.PreviousSecretFile, settings.Journal?.SecretFile };
+    var keys = new List<byte[]>();
+    try
+    {
+        foreach (string? path in keyPaths)
+        {
+            if (path is null) continue;
+            if (!Path.IsPathFullyQualified(path))
+                throw new InvalidDataException("Deployment key paths must be absolute.");
+            byte[] key = WorkspaceAuthorityProtocol.Secret(path);
+            bool distinct = keys.All(prior => !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(prior, key));
+            keys.Add(key);
+            if (!distinct) throw new InvalidDataException("Deployment keys must be distinct.");
+        }
+    }
+    finally
+    {
+        foreach (byte[] key in keys) System.Security.Cryptography.CryptographicOperations.ZeroMemory(key);
+    }
+}
+if (check)
+{
+    Console.WriteLine(primaryRole ? "Primary deployment configuration accepted." : "Journal deployment configuration accepted.");
+    return;
+}
+
 using var store = new AuthorityStore(settings.Slot, settings.StateDirectory, settings.SecretFile, false,
     settings.PreviousSecretFile, settings.StateKeyFile, journal: journal,
     journalMode: settings.JournalMode, recoverFromJournal: recover, serving: !recover);
 if (recover) return;
 
 var address = IPAddress.Parse(settings.ListenAddress);
-using var certificate = proxy ? null : X509Certificate2.CreateFromPemFile(settings.CertificateFile, settings.PrivateKeyFile);
+
 var builder = WebApplication.CreateSlimBuilder();
 builder.Configuration.Sources.Clear();
 builder.WebHost.ConfigureKestrel(server =>
