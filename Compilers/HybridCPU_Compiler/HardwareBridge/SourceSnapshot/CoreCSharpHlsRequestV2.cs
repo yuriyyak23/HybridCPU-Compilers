@@ -205,7 +205,6 @@ public static class CoreCSharpHlsRequestV2
         bool graphObservations = HasNodeObservations(projectReferences);
         bool hasAttestations = input.GeneratorAttestation is not null || HasNodeAttestations(projectReferences);
         bool rootGenerated = input.GeneratedSources is { Count: > 0 };
-        bool hasGeneratorData = input.GeneratorInputs is not null || graphGeneratorInputs;
         bool hasGenerated = rootGenerated || graphGenerated;
         bool hasObservations = input.GeneratorObservation is not null || graphObservations;
         bool hasProjectGraph = projectReferences.Count > 0;
@@ -263,8 +262,7 @@ public static class CoreCSharpHlsRequestV2
             input.GeneratorInputs?.AnalyzerDependencies is { Count: > 0 } ? SchemaWithAnalyzerDependencies :
             input.GeneratorInputs is not null ? SchemaWithGeneratorInputs :
             hasGenerated ? SchemaWithGeneratedSources : hasProjectGraph ? SchemaWithProjectGraph : Schema;
-        if (hasGeneratorData && !hasGenerated && !hasObservations)
-            throw new InvalidDataException("CWHLS1017: captured generator inputs require attached generated-source rows or a zero-output observation; run Core generator-request, execute the selected host, then attach-generated before produce.");
+        RequireGeneratorEvidence(input.AssemblyName, input.GeneratorInputs, input.GeneratedSources, input.GeneratorObservation);
         bool generatedSchema = schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or
             SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
         foreach (CoreHlsProjectNodeInputV1 node in projectReferences)
@@ -486,6 +484,13 @@ public static class CoreCSharpHlsRequestV2
         row.InputSnapshotSha256, row.SandboxRequestSha256, row.GeneratedSourceCount, row.Evidence, row.Execution
     };
 
+    private static void RequireGeneratorEvidence(string assemblyName, CoreHlsGeneratorInputsInputV1? inputs,
+        IReadOnlyList<CoreHlsGeneratedSourceInputV1>? sources, CoreHlsGeneratorObservationInputV1? observation)
+    {
+        if (inputs is not null && sources is not { Count: > 0 } && observation is null)
+            throw new InvalidDataException($"CWHLS1017: project '{assemblyName}' requires its own generator output or zero-output observation. Run Core generator-request, execute the selected host, then attach-generated before produce.");
+    }
+
     private static void ValidateGeneratorAttestation(CoreHlsGeneratorObservationInputV1? observation,
         CoreHlsGeneratorAttestationInputV1? attestation)
     {
@@ -670,6 +675,7 @@ public static class CoreCSharpHlsRequestV2
         if (generatedSchema) row["generatedSources"] = (node.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
             includeGeneratorV2, includeNuGetBuildEffects);
+        RequireGeneratorEvidence(node.AssemblyName, node.GeneratorInputs, node.GeneratedSources, node.GeneratorObservation);
         ValidateGeneratorAttestation(node.GeneratorObservation, node.GeneratorAttestation);
         if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
         if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);
