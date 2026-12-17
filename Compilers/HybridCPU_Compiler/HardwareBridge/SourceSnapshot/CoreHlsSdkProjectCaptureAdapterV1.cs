@@ -1685,6 +1685,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 
+    internal bool WithRetainedCheckpoint(CoreHlsProjectRetentionV1 expected, string manifest,
+        Action<byte[]> use, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .WithRetainedCheckpoint(expected, manifest, use, token);
+        }
+    }
+
     internal CoreHlsCompilerStageArtifactV1 ReadStageArtifact(string sha256)
     {
         lock (_gate)
@@ -2455,6 +2466,24 @@ internal sealed class CaptureWorkspace : IDisposable
             artifact.Dependencies is not { Length: <= 256 } ||
             artifact.Dependencies.Any(dependency => !IsStageDigest(dependency)))
             throw new InvalidDataException("Invalid stage artifact or dependency edges.");
+    }
+
+    internal bool WithRetainedCheckpoint(CoreHlsProjectRetentionV1 expected, string manifest,
+        Action<byte[]> use, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var gate = Lock();
+        var state = Load();
+        if (Project(state, expected.ProjectId) != expected)
+            throw new InvalidDataException("Project or compiler graph changed.");
+        var root = state.StageRoots?.GetValueOrDefault(expected.ProjectId)?.SingleOrDefault(item =>
+            item.WorkspaceOwned && item.Stage == "checkpoint" && item.StageKeySha256 == manifest);
+        if (root is null) return false;
+        _ = MarkStages([root.ArtifactSha256], token);
+        var payload = LoadStage(root.ArtifactSha256).Payload;
+        token.ThrowIfCancellationRequested();
+        use(payload);
+        return true;
     }
 
     internal CoreHlsCompilerStageArtifactV1 ReadStageArtifact(string digest)

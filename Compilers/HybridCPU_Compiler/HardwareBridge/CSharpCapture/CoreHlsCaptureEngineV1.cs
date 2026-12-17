@@ -83,6 +83,16 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         _snapshots.PublishStageGraph(expected, root, artifacts, token);
     }
 
+    /// <summary>Use a checkpoint while its project pin and dependency closure are protected from collection.
+    /// The callback must not call back into the workspace.</summary>
+    public bool WithRetainedCompilerCheckpoint(CoreHlsProjectRetentionV1 expected, string manifest,
+        Action<byte[]> use, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(use);
+        return _snapshots.WithRetainedCheckpoint(expected, manifest, use, token);
+    }
+
     public CoreHlsCompilerStageArtifactV1 ReadCompilerStageArtifact(string digest) =>
         _snapshots.ReadStageArtifact(digest);
 
