@@ -1467,6 +1467,28 @@ public sealed record CoreHlsProjectRetentionV1(string ProjectId, string Snapshot
 /// <summary>A root in the Host stage store, keyed by its stage and normalized stage key.</summary>
 public sealed record CoreHlsCompilerStageRootV1(string Stage, string StageKeySha256, string ArtifactSha256, bool WorkspaceOwned = false);
 
+/// <summary>In-process record of one retention operation. No signer, lease or publication rights.</summary>
+public sealed class CoreHlsVariantRetentionV1
+{
+    public CoreHlsProjectRetentionV1 Source { get; }
+    public CoreHlsProjectRetentionV1 Variant { get; }
+    public IReadOnlyList<CoreHlsCompilerStageRootV1> Roots { get; }
+
+    internal object Scope { get; }
+    internal CoreHlsVariantRetentionV1(object scope, CoreHlsProjectRetentionV1 source, CoreHlsProjectRetentionV1 variant,
+        CoreHlsCompilerStageRootV1[] roots)
+    {
+        Scope = scope;
+        Source = source;
+        Variant = variant;
+        Roots = Array.AsReadOnly(roots);
+    }
+}
+
+/// <summary>Discovery counters exclude subsequent Core manifest opens and payload decoding.</summary>
+public sealed record CoreHlsCheckpointSelectionV1(IReadOnlyList<CoreHlsCompilerStageRootV1> Roots,
+    int RootLookups, int CachedRootEdges, int EnvelopesRead, long EnvelopeBytes, int SharedEdges);
+
 /// <summary>Immutable on disk. The address covers both payload and dependency edges.</summary>
 public sealed record CoreHlsCompilerStageArtifactV1(byte[] Payload, string[] Dependencies)
 {
@@ -1730,6 +1752,16 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 
+    internal void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReleasePhysicalVariant(receipt, token);
+        }
+    }
+
     internal void ReleaseStageRoot(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
         CancellationToken token)
     {
@@ -1760,6 +1792,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                 .WithRetainedCheckpoint(expected, manifest, use, token);
+        }
+    }
+
+    internal CoreHlsCheckpointSelectionV1 FindCompilerCheckpoints(CoreHlsProjectRetentionV1 expected,
+        IReadOnlyList<string> required, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .FindCompilerCheckpoints(expected, required, token);
         }
     }
 
@@ -2271,7 +2314,7 @@ internal sealed class CaptureWorkspace : IDisposable
             trustedHead = machineBound ? ReadHead(anchor) : null;
             if (trustedHead is null || !CryptographicOperations.FixedTimeEquals(trustedHead, authoritative))
                 InstallMachineHead(authoritative);
-            if (recover) File.Move(Local(Prepared), Local(Ledger), true);
+            if (recover) InstallFile(Local(Prepared), Local(Ledger), true);
             machineBound = true;
         }
         else
@@ -2287,7 +2330,12 @@ internal sealed class CaptureWorkspace : IDisposable
                 {
                     byte[] candidate = Read(Prepared, MaxLedger);
                     if (CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(candidate)))
-                        File.Move(Local(Prepared), Local(Ledger), true);
+                    {
+                        if (candidate.Length <= 32 || !CryptographicOperations.FixedTimeEquals(candidate.AsSpan(0, 32),
+                            HMACSHA256.HashData(key, candidate.AsSpan(32))))
+                            throw new InvalidDataException("Cannot promote unauthenticated prepared workspace data.");
+                        InstallFile(Local(Prepared), Local(Ledger), true);
+                    }
                 }
                 bytes = Read(Ledger, MaxLedger);
                 if (!CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
@@ -2316,9 +2364,12 @@ internal sealed class CaptureWorkspace : IDisposable
             state.Version >= 8 && (state.RunPages is null || state.RunPages.Length != (state.RunSegments?.Length ?? 0) ||
                 state.RunPages.Any(pages => pages is not { Length: PagesPerSegment } || !ValidPageIndex(pages))) ||
             state.Consumed is not { Count: <= RunsPerSegment } ||
-            state.Blobs is not { Count: <= 4096 } || state.Active is null || state.Active.Count > capacity ||
+            state.Clock <= 0 || state.Blobs is not { Count: <= 4096 } || state.Active is null || state.Active.Count > capacity ||
             state.Active.Any(row => !IsSha256(row.Key) || row.Value is not { Id: var leaseId } ||
+                row.Value.Until <= 0 || row.Value.Until > DateTime.MaxValue.Ticks ||
+                row.Value.Until - state.Clock > TimeSpan.TicksPerHour ||
                 leaseId == Guid.Empty || !IsSha256(row.Value.Capture) || !state.Blobs.ContainsKey(row.Value.Capture)) ||
+            state.Active.Values.Select(lease => lease.Id).Distinct().Count() != state.Active.Count ||
             state.RunSegments is { } segments && (segments.Length is 0 or > MaxRunSegments ||
                 segments.Any(digest => !IsSha256(digest)) || segments.Distinct().Count() != segments.Length) ||
             (state.Version >= 2) != (state.ProjectCaptures is not null) ||
@@ -2359,6 +2410,22 @@ internal sealed class CaptureWorkspace : IDisposable
         return state;
     }
 
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int OpenParent([System.Runtime.InteropServices.MarshalAs(
+        System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    // All callers rename within one directory. Flush file contents before rename
+    // and the directory entry before advancing the next independent authority.
+    private static void InstallFile(string source, string destination, bool overwrite)
+    {
+        File.Move(source, destination, overwrite);
+        if (!OperatingSystem.IsLinux()) return;
+        using var parent = new Microsoft.Win32.SafeHandles.SafeFileHandle(
+            (IntPtr)OpenParent(Path.GetDirectoryName(destination)!, 0), ownsHandle: true);
+        if (parent.IsInvalid) throw new IOException("Cannot synchronize workspace directory.");
+        RandomAccess.FlushToDisk(parent);
+    }
+
     private void Write(string name, ReadOnlySpan<byte> bytes, bool replace)
     {
         string temp = Local("pending.v1");
@@ -2367,7 +2434,7 @@ internal sealed class CaptureWorkspace : IDisposable
             output.Write(bytes);
             output.Flush(true);
         }
-        File.Move(temp, Local(name), replace);
+        InstallFile(temp, Local(name), replace);
     }
 
     private void Commit(State state)
@@ -2385,7 +2452,7 @@ internal sealed class CaptureWorkspace : IDisposable
         byte[] nextHead = SHA256.HashData(bytes);
         if (remote is not null) remoteHead = remote.Advance(remoteHead, nextHead);
         InstallMachineHead(nextHead);
-        File.Move(Local(Prepared), Local(Ledger), true);
+        InstallFile(Local(Prepared), Local(Ledger), true);
     }
 
     private void InstallMachineHead(byte[] nextHead)
@@ -2398,7 +2465,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 output.Write(nextHead);
                 output.Flush(true);
             }
-            File.Move(temp, anchor, overwrite: trustedHead is not null);
+            InstallFile(temp, anchor, overwrite: trustedHead is not null);
             trustedHead = nextHead;
         }
         finally { File.Delete(temp); }
@@ -2769,6 +2836,27 @@ internal sealed class CaptureWorkspace : IDisposable
         return variant;
     }
 
+    internal void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var gate = Lock();
+        var state = Load();
+        var variant = receipt.Variant;
+        string id = variant.ProjectId;
+        if (id == receipt.Source.ProjectId || variant != (receipt.Source with { ProjectId = id }) ||
+            Project(state, id) != variant)
+            throw new InvalidDataException("Variant project binding changed before retirement.");
+        var roots = state.StageRoots?.GetValueOrDefault(id) ?? [];
+        if (roots.Length != receipt.Roots.Count || !roots.ToHashSet().SetEquals(receipt.Roots))
+            throw new InvalidDataException("Variant root ownership changed before retirement.");
+        VerifyBlob(state.Blobs[variant.CaptureSha256], token);
+        _ = MarkStages(roots.Select(root => root.ArtifactSha256), token);
+        token.ThrowIfCancellationRequested();
+        state.ProjectCaptures!.Remove(id);
+        state.StageRoots?.Remove(id);
+        Commit(state);
+    }
+
     internal void ReleaseStageRoot(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
         CancellationToken token)
     {
@@ -2886,9 +2974,9 @@ internal sealed class CaptureWorkspace : IDisposable
             state = state with { Version = Math.Max(4, state.Version), Publication = intent };
             Commit(state);
             journaled = true;
-            File.Move(stagedReceipt!, receipt.Path, overwrite: false);
+            InstallFile(stagedReceipt!, receipt.Path, overwrite: false);
             stagedReceipt = null;
-            File.Move(stagedRequest!, request.Path, overwrite: false);
+            InstallFile(stagedRequest!, request.Path, overwrite: false);
             stagedRequest = null;
             if (!Matches(request) || !Matches(receipt))
                 throw new InvalidDataException("Publication changed before the workspace commit.");
@@ -2976,6 +3064,15 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Run archive page index does not match its segment.");
         }
         var liveStages = MarkStages(OwnedRoots(state), token);
+        // Validate candidates before removing any pin. A digest-shaped name
+        // alone is not sufficient permission to delete a file.
+        var files = StageFiles().Take(MaxStageObjects + 1).ToArray();
+        if (files.Length > MaxStageObjects || files.Sum(f => f.Length) > budget)
+            throw new InvalidDataException("Stage inventory exceeds workspace limits.");
+        var retire = new Stack<string>();
+        _ = WalkStages(files.Select(file => file.Digest),
+            digest => liveStages.Contains(digest) ? [] : ReadStageEdges(LoadStageBytes(digest, token), null),
+            token, out _, digest => { if (!liveStages.Contains(digest)) retire.Push(digest); });
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
         foreach (string id in pinned) VerifyBlob(state.Blobs[id], token);
@@ -2984,8 +3081,12 @@ internal sealed class CaptureWorkspace : IDisposable
         // Once the live set is committed, finish reclaiming only unreferenced files.
         Commit(state);
         RemoveOrphans(state);
-        foreach (var file in StageFiles())
-            if (!liveStages.Contains(file.Digest)) File.Delete(Local(file.Digest + ".stage"));
+        // Delete dependents first. An interrupted sweep leaves complete closures.
+        foreach (var digest in retire)
+        {
+            File.Delete(Local(digest + ".stage"));
+            checkpointEdges.Remove(digest);
+        }
         return state.Active.Values.Select(lease => lease.Id).ToHashSet();
     }
 
@@ -3005,6 +3106,72 @@ internal sealed class CaptureWorkspace : IDisposable
             if (IsSha256(digest))
                 yield return (digest, new FileInfo(Local(digest + ".stage")).Length);
         }
+    }
+
+    // Core CommitRetained places every stage address directly in the checkpoint
+    // envelope. Cache only those immutable edges, never payloads or ownership.
+    private readonly Dictionary<string, string[]> checkpointEdges = new(StringComparer.Ordinal);
+
+    internal CoreHlsCheckpointSelectionV1 FindCompilerCheckpoints(CoreHlsProjectRetentionV1 expected,
+        IReadOnlyList<string> required, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(required);
+        token.ThrowIfCancellationRequested();
+        var pins = required.Take(257).ToArray();
+        if (pins.Length > 256 || pins.Length != required.Count || pins.Any(pin => !IsSha256(pin)) ||
+            pins.Distinct(StringComparer.Ordinal).Count() != pins.Length)
+            throw new InvalidDataException("Invalid or duplicate required stage addresses.");
+        using var gate = Lock();
+        var state = Load();
+        if (Project(state, expected.ProjectId) != expected)
+            throw new InvalidDataException("Project changed before checkpoint discovery.");
+        var roots = (state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [])
+            .Where(r => r.WorkspaceOwned && r.Stage == "checkpoint").ToArray();
+        var reverse = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var fresh = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        int hits = 0, reads = 0, shared = 0;
+        long bytes = 0;
+        string[] Edges(string digest)
+        {
+            if (fresh.TryGetValue(digest, out var known)) return known;
+            token.ThrowIfCancellationRequested();
+            if (fresh.Count >= MaxStageObjects) throw new InvalidDataException("Stage discovery exceeds capacity.");
+            var envelope = LoadStageBytes(digest, token);
+            bytes = checked(bytes + envelope.Length);
+            if (bytes > budget) throw new InvalidDataException("Stage discovery exceeds byte budget.");
+            reads++;
+            return fresh[digest] = ReadStageEdges(envelope, null);
+        }
+        foreach (var root in roots)
+        {
+            token.ThrowIfCancellationRequested();
+            if (checkpointEdges.TryGetValue(root.ArtifactSha256, out var edges)) hits++;
+            else edges = Edges(root.ArtifactSha256);
+            foreach (string parent in edges)
+            {
+                if (!reverse.TryGetValue(parent, out var children))
+                    reverse.Add(parent, children = new(StringComparer.Ordinal));
+                children.Add(root.ArtifactSha256);
+            }
+        }
+        var matches = roots.Where(root => pins.All(pin =>
+            reverse.TryGetValue(pin, out var children) && children.Contains(root.ArtifactSha256)))
+            .OrderBy(root => root.StageKeySha256, StringComparer.Ordinal).ToArray();
+        // A cached edge is only a hint. Re-read every selected envelope and its
+        // closure by address under the same ledger lock, once per shared node.
+        _ = WalkStages(matches.Select(root => root.ArtifactSha256), Edges, token, out shared);
+        foreach (var root in matches)
+            if (!pins.All(Edges(root.ArtifactSha256).Contains))
+                throw new InvalidDataException("Checkpoint index disagrees with its addressed dependencies.");
+        foreach (var root in roots)
+        {
+            if (!fresh.TryGetValue(root.ArtifactSha256, out var edges)) continue;
+            if (checkpointEdges.Count >= 256) checkpointEdges.Clear();
+            checkpointEdges[root.ArtifactSha256] = edges;
+        }
+        token.ThrowIfCancellationRequested();
+        return new(Array.AsReadOnly(matches), roots.Length, hits, reads, bytes, shared);
     }
 
     private static IEnumerable<string> OwnedRoots(State state) =>
@@ -3129,22 +3296,55 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private HashSet<string> MarkStages(IEnumerable<string> roots, CancellationToken token,
         IReadOnlyDictionary<string, byte[]>? pending = null, string? select = null,
-        Action<CoreHlsCompilerStageArtifactV1>? found = null)
+        Action<CoreHlsCompilerStageArtifactV1>? found = null, Action<string>? completed = null)
     {
-        var live = roots.Distinct(StringComparer.Ordinal).Take(MaxStageObjects + 1).ToHashSet(StringComparer.Ordinal);
-        if (live.Count > MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
-        var work = new Stack<string>(live);
-        while (work.TryPop(out var digest))
+        long remaining = budget;
+        return WalkStages(roots, digest =>
         {
-            token.ThrowIfCancellationRequested();
             byte[] envelope = pending?.TryGetValue(digest, out var bytes) == true
                 ? bytes : LoadStageBytes(digest, token);
+            if (envelope.Length > remaining) throw new InvalidDataException("Stage closure exceeds workspace budget.");
+            remaining -= envelope.Length;
             token.ThrowIfCancellationRequested();
-            foreach (var dependency in ReadStageEdges(envelope, digest == select ? found : null))
+            return ReadStageEdges(envelope, digest == select ? found : null);
+        }, token, out _, completed);
+    }
+
+    // One frame per active node. A back edge is corruption, while a completed
+    // dependency can be shared by any number of projects and physical variants.
+    private static HashSet<string> WalkStages(IEnumerable<string> roots, Func<string, string[]> read,
+        CancellationToken token, out int shared, Action<string>? completed = null)
+    {
+        shared = 0;
+        var live = new HashSet<string>(StringComparer.Ordinal);
+        var active = new HashSet<string>(StringComparer.Ordinal);
+        var stack = new Stack<(string Digest, string[] Edges, int Next)>();
+        void Enter(string digest)
+        {
+            if (live.Count >= MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
+            live.Add(digest);
+            active.Add(digest);
+            stack.Push((digest, read(digest), 0));
+        }
+        foreach (string root in roots)
+        {
+            token.ThrowIfCancellationRequested();
+            if (live.Contains(root)) { shared++; continue; }
+            Enter(root);
+            while (stack.TryPop(out var frame))
             {
-                if (!live.Add(dependency)) continue;
-                if (live.Count > MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
-                work.Push(dependency);
+                token.ThrowIfCancellationRequested();
+                if (frame.Next == frame.Edges.Length)
+                {
+                    active.Remove(frame.Digest);
+                    completed?.Invoke(frame.Digest);
+                    continue;
+                }
+                string dependency = frame.Edges[frame.Next];
+                stack.Push((frame.Digest, frame.Edges, frame.Next + 1));
+                if (active.Contains(dependency)) throw new InvalidDataException("Stage graph contains a cycle.");
+                if (live.Contains(dependency)) { shared++; continue; }
+                Enter(dependency);
             }
         }
         token.ThrowIfCancellationRequested();
@@ -3171,14 +3371,17 @@ internal sealed class CaptureWorkspace : IDisposable
         }
 
         // Idempotent publication must validate both the retained closure and the supplied batch.
+        var dependencyOrder = new List<string>();
         var closure = MarkStages([root.ArtifactSha256], token, verifyOnly ? null : pending,
-            root.ArtifactSha256, artifact => CheckCheckpointAddress(root, artifact.Payload));
+            root.ArtifactSha256, artifact => CheckCheckpointAddress(root, artifact.Payload), dependencyOrder.Add);
         if (pending.Keys.Any(digest => !closure.Contains(digest)))
             throw new InvalidDataException("Stage batch contains an unreachable artifact.");
 
         if (verifyOnly) return;
         var files = StageFiles().Take(MaxStageObjects + 1).ToDictionary(file => file.Digest, file => file.Length, StringComparer.Ordinal);
-        var missing = pending.Where(pair => !files.ContainsKey(pair.Key)).ToArray();
+        // Persist dependencies before their users even for an unordered input batch.
+        var missing = dependencyOrder.Where(id => pending.ContainsKey(id) && !files.ContainsKey(id))
+            .Select(id => new KeyValuePair<string, byte[]>(id, pending[id])).ToArray();
         foreach (string digest in pending.Keys.Where(files.ContainsKey))
         {
             token.ThrowIfCancellationRequested();

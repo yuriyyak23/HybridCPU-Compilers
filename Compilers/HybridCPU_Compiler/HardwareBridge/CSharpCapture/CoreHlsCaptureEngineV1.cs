@@ -22,6 +22,7 @@ public sealed record CoreHlsCaptureCapabilitiesV1(string SchemaVersion, string M
 public sealed class CoreHlsCaptureEngineV1 : IDisposable
 {
     private readonly CoreHlsSnapshotStoreV1 _snapshots;
+    private readonly object _variantScope = new();
     public CoreHlsWorkspaceTrustV1 WorkspaceTrust => _snapshots.WorkspaceTrust;
     public static CoreHlsCaptureCapabilitiesV1 Capabilities { get; } = new(
         "hardwarebridge/csharp-hls-capture-capabilities/v1",
@@ -79,6 +80,30 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return _snapshots.RetainProjectVariant(expected, variantProjectId, token, selectedRoots);
     }
 
+    /// <summary>Snapshot the exact workspace-owned selection for compare-and-release.
+    /// The returned receipt is local to this SDK operation and is not publication evidence.</summary>
+    public CoreHlsVariantRetentionV1 RetainPhysicalVariant(CoreHlsProjectRetentionV1 expected,
+        string variantProjectId, IReadOnlyList<CoreHlsCompilerStageRootV1> selectedRoots, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(selectedRoots);
+        token.ThrowIfCancellationRequested();
+        var selection = selectedRoots.Take(257).ToArray();
+        if (selection.Length > 256 || selection.Length != selectedRoots.Count ||
+            selection.Any(root => root is not { WorkspaceOwned: true }))
+            throw new InvalidDataException("Expected at most 256 workspace-owned variant roots.");
+        var variant = _snapshots.RetainProjectVariant(expected, variantProjectId, token, selection);
+        return new(_variantScope, expected, variant, selection);
+    }
+
+    /// <summary>Refuse retirement if any stage was added, replaced or removed since retention.</summary>
+    public void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        if (!ReferenceEquals(receipt.Scope, _variantScope))
+            throw new InvalidDataException("Reacquire the exact variant selection on this workspace handle.");
+        _snapshots.ReleasePhysicalVariant(receipt, token);
+    }
+
     /// <summary>Retire one exact root. Content remains until a separate collection of unreachable objects.</summary>
     public void ReleaseCompilerStageRoot(CoreHlsProjectRetentionV1 expected,
         CoreHlsCompilerStageRootV1 root, CancellationToken token = default) =>
@@ -110,6 +135,12 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     /// <summary>Read Host stage roots for the exact retained capture and compiler graph.</summary>
     public IReadOnlyList<CoreHlsCompilerStageRootV1> GetCompilerStageRoots(CoreHlsProjectRetentionV1 expected,
         CancellationToken token = default) => _snapshots.CompilerStageRoots(expected, null, token);
+
+    /// <summary>Intersect exact stage artifact addresses supplied by Core. An empty set
+    /// discovers all checkpoints. Open the chosen manifest with WithRetainedCompilerCheckpoint.</summary>
+    public CoreHlsCheckpointSelectionV1 FindCompilerCheckpoints(CoreHlsProjectRetentionV1 expected,
+        IReadOnlyList<string> requiredStageArtifacts, CancellationToken token = default) =>
+        _snapshots.FindCompilerCheckpoints(expected, requiredStageArtifacts, token);
 
     /// <summary>Attach an already committed Host artifact to the exact retained compiler graph.</summary>
     public void RetainCompilerStageRoot(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
@@ -588,6 +619,13 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Text(result, "status") != "Exited" || !Boolean(result, "childStarted") ||
             Integer(result, "childExitCode") != 0)
             throw new InvalidDataException("Csc run lacks matching executable, response-handle or successful child evidence.");
+        if (result.TryGetProperty("generatedOutputCaptureStatus", out var generatedStatus) &&
+            generatedStatus.ValueKind != JsonValueKind.Null &&
+            (generatedStatus.ValueKind != JsonValueKind.String || generatedStatus.GetString() != "Captured" ||
+             !result.TryGetProperty("generatedOutputPins", out var inventory) ||
+             inventory.ValueKind != JsonValueKind.Array || inventory.GetArrayLength() > 4096 ||
+             string.IsNullOrWhiteSpace(Text(result, "generatedOutputReceipt"))))
+            throw new InvalidDataException("Csc output capture was refused or its receipt is incomplete.");
         string responseSha = Sha(Text(response, "responseSha256"), "Csc response pin");
         if (responseSnapshot is not null && (responseSnapshot.LongLength != Integer(response, "responseBytes") ||
             !CryptographicOperations.FixedTimeEquals(SHA256.HashData(responseSnapshot), Convert.FromHexString(responseSha))))

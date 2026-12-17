@@ -113,11 +113,11 @@ public sealed record BridgeSourceSnapshotV1(
             if (document is null || !SafeVirtualPath(document.VirtualPath) ||
                 !seenPaths.Add(document.VirtualPath) || document.Text is null)
                 throw new ArgumentException("Empty, duplicate, non-canonical or traversing virtual path.");
-            int size = Encoding.UTF8.GetByteCount(document.Text);
+            int size = StrictSourceUtf8.GetByteCount(document.Text);
             if (size > MaxDocumentUtf8Bytes || (totalBytes += size) > MaxTotalBytes)
                 throw new ArgumentException("Source byte budget exceeded.");
             // Strings are immutable; hash only the entry snapshot, never a later mutable list.
-            documents.Add(new(document.VirtualPath, Hash(Encoding.UTF8.GetBytes(document.Text)), size));
+            documents.Add(new(document.VirtualPath, Hash(StrictSourceUtf8.GetBytes(document.Text)), size));
         }
 
         int[] body = CopyIndices(input.BodyReferenceIndices, input.ReferenceImages.Count, "body");
@@ -205,5 +205,6 @@ public sealed record BridgeSourceSnapshotV1(
             throw new ArgumentException("Missing or invalid identity: " + name);
     }
 
+    private static readonly UTF8Encoding StrictSourceUtf8 = new(false, true);
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 }

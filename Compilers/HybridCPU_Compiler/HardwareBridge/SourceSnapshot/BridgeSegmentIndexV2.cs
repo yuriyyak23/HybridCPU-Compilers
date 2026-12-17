@@ -23,6 +23,7 @@ public sealed record BridgeV2Transport(byte[] IndexUtf8, IReadOnlyList<BridgeV2C
 public static class BridgeSegmentIndexV2
 {
     public const string SchemaId = "circuitweave.bridge-source-closure-index/v2";
+    private static readonly UTF8Encoding StrictSourceUtf8 = new(false, true);
     public const int MaxIndexBytes = 1_048_576;
     public const int MaxChunkBytes = 4_194_304;
     public const int MaxChunks = 256;
@@ -82,7 +83,15 @@ public static class BridgeSegmentIndexV2
                 size > (input.Role == "source" ? 2_097_152 : 33_554_432) ||
                 (total = checked(total + size)) > MaxWorkspaceBytes)
                 throw new ArgumentException("HBINT03_V2_SIZE: file or aggregate budget.");
-            if (input.Role == "source") sources++;
+            if (input.Role == "source")
+            {
+                // Hash the same bytes that passed UTF-8 validation.
+                byte[] source = input.Bytes.ToArray();
+                _ = StrictSourceUtf8.GetCharCount(source);
+                rows.Add(new(input.Path, input.Role, Hash(source), size));
+                sources++;
+                continue;
+            }
             rows.Add(new(input.Path, input.Role, Hash(input.Bytes.Span), size));
         }
         if (sources == 0)
@@ -144,6 +153,7 @@ public static class BridgeSegmentIndexV2
             throw new BridgeV2RefusalException(BridgeV2Refusal.Oversized, "Missing or oversized index.");
         try
         {
+            indexUtf8 = indexUtf8.ToArray();
             using JsonDocument parsed = JsonDocument.Parse(indexUtf8, new JsonDocumentOptions {
                 MaxDepth = 16, CommentHandling = JsonCommentHandling.Disallow,
                 AllowTrailingCommas = false

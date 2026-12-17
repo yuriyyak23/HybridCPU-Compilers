@@ -115,10 +115,23 @@ public static class BridgeProvenanceCodecV2
                 throw new ArgumentException("HBINT03_V2_REFERENCE: role/bytes mismatch.");
             remaining[key] = count - 1;
         }
-        if (candidate && facts.Methods.Any(m => m is null ||
-            (m.PeSha256 != facts.PeSha256 &&
-                !source.References.Any(r => r.Role == "owned-body" && r.Sha256 == m.PeSha256))))
-            throw new ArgumentException("HBINT03_V2_OWNER: metadata-only cannot supply method body.");
+        if (candidate)
+        {
+            // CIL provenance emits lower-case SHA-256, while the source snapshot,
+            // artifact identity and v2 wire use upper-case. Compare exact digest
+            // values here only. Never normalize a supplied wire field.
+            var owners = source.References.Where(r => r.Role == "owned-body")
+                .Select(r => r.Sha256).ToHashSet(StringComparer.Ordinal);
+            owners.Add(facts.PeSha256!);
+            foreach (var method in facts.Methods)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (method.PeSha256 is not { Length: 64 } hash ||
+                    !(hash.All(char.IsAsciiHexDigitLower) || hash.All(char.IsAsciiHexDigitUpper)) ||
+                    !owners.Contains(hash.ToUpperInvariant()))
+                    throw new ArgumentException("HBINT03_V2_OWNER: method body has no exact PE owner.");
+            }
+        }
         var pe = transport.Inputs.Where(x => x.Role == "compiler-pe").ToArray();
         var pdb = transport.Inputs.Where(x => x.Role == "compiler-pdb").ToArray();
         if (pe.Length != (candidate ? 1 : 0) || pdb.Length != (candidate ? 1 : 0) ||
@@ -182,7 +195,8 @@ public static class BridgeProvenanceCodecV2
                 string.IsNullOrWhiteSpace(method.DeclaringType) ||
                 string.IsNullOrWhiteSpace(method.MethodName) ||
                 string.IsNullOrWhiteSpace(method.CanonicalSignature) ||
-                method.MetadataToken <= 0 ||
+                (method.MetadataToken & unchecked((int)0xff000000)) != 0x06000000 ||
+                (method.MetadataToken & 0x00ffffff) == 0 ||
                 method.IdentityDigest is not { Length: 64 } ||
                 !method.IdentityDigest.All(Uri.IsHexDigit) ||
                 method.ImportStatus != "Success" ||
@@ -225,7 +239,7 @@ public static class BridgeProvenanceCodecV2
         foreach (BridgeEdgeFactV1 edge in facts.Edges)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (edge is null || string.IsNullOrWhiteSpace(edge.StableId) ||
+            if (edge is null || edge.IlOffset < 0 || edge.MetadataToken <= 0 || string.IsNullOrWhiteSpace(edge.StableId) ||
                 !edges.Add(edge.StableId) ||
                 !methods.TryGetValue(edge.Caller, out BridgeMethodFactV1? caller) ||
                 !methods.ContainsKey(edge.Callee) ||

@@ -47,4 +47,18 @@
     <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="@(AnalyzerDependency->'ITEM|BeforeCoreCompile|AnalyzerDependency|%(Identity)|%(FullPath)|%(NuGetPackageId)|%(NuGetPackageVersion)')" Overwrite="false" Encoding="UTF-8" />
     <WriteLinesToFile File="$(CwCscTargetInputManifestPath)" Lines="TARGET|BeforeCoreCompile|End|Success|0|true" Overwrite="false" Encoding="UTF-8" />
   </Target>
+  <!-- Opt in before the SDK Csc task expands its response. The probe exclusively
+       creates this leaf under the launcher-owned parent before starting Csc. -->
+  <Target Name="_CwReserveGeneratedOutput" BeforeTargets="CoreCompile"
+          Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' != ''">
+    <Error Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY)' == '' or '$(UseSharedCompilation)' != 'false'"
+           Text="Fresh generated output requires a capture directory and a dedicated Csc process." />
+    <Error Condition="'$(CompilerGeneratedFilesOutputPath)' != ''"
+           Text="A preconfigured compiler generated files path conflicts with fresh capture." />
+    <PropertyGroup>
+      <_CwGeneratedLeaf>cw-$([System.Guid]::NewGuid().ToString('N'))</_CwGeneratedLeaf>
+      <CompilerGeneratedFilesOutputPath>$([System.IO.Path]::Combine('$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)', '$(_CwGeneratedLeaf)'))</CompilerGeneratedFilesOutputPath>
+    </PropertyGroup>
+    <Error Condition="'$(CompilerGeneratedFilesOutputPath)' == ''" Text="Cannot bind generated output path." />
+  </Target>
 </Project>

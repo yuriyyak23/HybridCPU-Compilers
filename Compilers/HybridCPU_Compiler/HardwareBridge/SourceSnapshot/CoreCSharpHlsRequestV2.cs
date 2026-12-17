@@ -199,6 +199,11 @@ public static class CoreCSharpHlsRequestV2
         long graphSourceBytes = input.Sources.Sum(file => (long)file.Bytes.Length);
         long graphMetadataBytes = input.MetadataReferences.Sum(file => (long)file.Bytes.Length);
         HashSet<string> graphIds = new(StringComparer.Ordinal);
+        // An execution receipt belongs to one node even when two compilations
+        // emit the same sources (including the empty manifest).
+        var executionReceipts = new HashSet<string>(StringComparer.Ordinal);
+        if (input.CaptureSha256 is not null && input.GeneratorAttestation is { } rootAttestation)
+            executionReceipts.Add(rootAttestation.IsolationReceiptSha256);
         // Bound the graph before recursive schema selection, including cyclic caller-owned lists.
         int remainingNodes = 64;
         void CheckShape(IReadOnlyList<CoreHlsProjectNodeInputV1> children, int depth)
@@ -283,7 +288,7 @@ public static class CoreCSharpHlsRequestV2
             input.GeneratorInputs is not null || graphGeneratorInputs;
         foreach (CoreHlsProjectNodeInputV1 node in projectReferences)
             projectRows.Add(SerializeProjectNode(node, input.Configuration, input.TargetFramework, 1,
-                ref graphCount, ref graphFileCount, ref graphSourceBytes, ref graphMetadataBytes, graphIds, generatedSchema,
+                ref graphCount, ref graphFileCount, ref graphSourceBytes, ref graphMetadataBytes, graphIds, executionReceipts, generatedSchema,
                 schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
                 schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
                 schema is SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
@@ -717,7 +722,7 @@ public static class CoreCSharpHlsRequestV2
 
     private static object SerializeProjectNode(CoreHlsProjectNodeInputV1 node, string configuration,
         string targetFramework, int depth, ref int graphCount, ref int graphFileCount,
-        ref long sourceTotal, ref long metadataTotal, HashSet<string> graphIds,
+        ref long sourceTotal, ref long metadataTotal, HashSet<string> graphIds, HashSet<string> executionReceipts,
         bool generatedSchema, bool includeGeneratorV2, bool includeCompilerProfile, bool includeLanguageVersion,
         bool includeOutputType, bool includeNuGetBuildEffects, bool includeProjectEdgeMetadata,
         bool includeFrameworkReferenceProfile, bool includeIncomingGlobalProperties, bool pinnedCapture,
@@ -760,7 +765,7 @@ public static class CoreCSharpHlsRequestV2
         foreach (CoreHlsProjectNodeInputV1 child in node.ProjectReferences)
             children.Add(SerializeProjectNode(child, configuration,
                 includeProjectEdgeMetadata ? node.TargetFramework : targetFramework, depth + 1,
-                ref graphCount, ref graphFileCount, ref sourceTotal, ref metadataTotal, graphIds,
+                ref graphCount, ref graphFileCount, ref sourceTotal, ref metadataTotal, graphIds, executionReceipts,
                 generatedSchema, includeGeneratorV2, includeCompilerProfile, includeLanguageVersion, includeOutputType,
                 includeNuGetBuildEffects, includeProjectEdgeMetadata, includeFrameworkReferenceProfile,
                 includeIncomingGlobalProperties, pinnedCapture, token));
@@ -816,7 +821,12 @@ public static class CoreCSharpHlsRequestV2
             includeGeneratorV2, includeNuGetBuildEffects, token);
         ValidateGeneratorEvidence(row, sources, node.GeneratorObservation, node.GeneratorAttestation, pinnedCapture, token);
         if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
-        if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);
+        if (node.GeneratorAttestation is { } attestation)
+        {
+            if (pinnedCapture && !executionReceipts.Add(attestation.IsolationReceiptSha256))
+                throw new InvalidDataException("CWHLS1017: generator execution receipt reused across project nodes.");
+            row["generatorAttestation"] = SerializeAttestation(attestation);
+        }
         return row;
     }
 

@@ -18,10 +18,11 @@ internal static class GeneratedOutputCapture
         string[] arguments, string? responseSha256) => Capture(rootPath, publicationDirectory, probePid,
         childPid, childExitCode, executablePath, executableSha256, arguments, responseSha256, null);
 
-    // The hook exists only for deterministic mutation testing; production calls the overload above.
+    // The production host supplies its live directory lease for identity checks.
     internal static Published Capture(string rootPath, string publicationDirectory, int probePid,
         int childPid, int childExitCode, string executablePath, string executableSha256,
-        string[] arguments, string? responseSha256, Action? afterInitialInventory)
+        string[] arguments, string? responseSha256, Action? afterInitialInventory,
+        Microsoft.Win32.SafeHandles.SafeFileHandle? rootLease = null)
     {
         if (childExitCode != 0) throw new InvalidDataException("Cannot capture outputs of a failed Csc invocation.");
         string root = Path.GetFullPath(rootPath);
@@ -35,6 +36,7 @@ internal static class GeneratedOutputCapture
         Directory.CreateDirectory(publish);
         ValidateNoReparseComponents(publish);
 
+        if (rootLease is not null) VerifyRoot(root, rootLease);
         var sourcePins = Inventory(root);
         afterInitialInventory?.Invoke();
         string token = $"generated-output-{probePid}-{childPid}-{Guid.NewGuid():N}";
@@ -42,7 +44,13 @@ internal static class GeneratedOutputCapture
         string finalCapture = Path.Combine(publish, token);
         string tempReceipt = Path.Combine(publish, "." + token + ".receipt.tmp");
         string receipt = Path.Combine(publish, token + ".receipt.json");
-        Directory.CreateDirectory(tempCapture);
+        bool moved = false, createdReceipt = false;
+        if (OperatingSystem.IsWindows())
+        {
+            if (!CreateLeaf(tempCapture, IntPtr.Zero))
+                throw new IOException("Cannot reserve a private generated output staging directory.");
+        }
+        else Directory.CreateDirectory(tempCapture);
         try
         {
             var files = new List<FilePin>(sourcePins.Count);
@@ -57,6 +65,7 @@ internal static class GeneratedOutputCapture
                 ValidateNoReparseComponents(destination);
                 ValidateNoReparseComponents(source);
                 using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+                CheckSingleLink(input);
                 if (input.Length != pin.Bytes) throw new IOException("Generated output changed after initial inventory.");
                 using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                     65536, FileOptions.WriteThrough);
@@ -85,7 +94,9 @@ internal static class GeneratedOutputCapture
             if (!SameInventory(sourcePins, finalPins))
                 throw new IOException("Generated output tree changed during capture.");
 
+            if (rootLease is not null) VerifyRoot(root, rootLease);
             Directory.Move(tempCapture, finalCapture);
+            moved = true;
             var receiptModel = new
             {
                 schema = "hybridcpu.csc-generated-output-capture/v1",
@@ -112,6 +123,7 @@ internal static class GeneratedOutputCapture
             using (var stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                        65536, FileOptions.WriteThrough))
             {
+                createdReceipt = true;
                 JsonSerializer.Serialize(stream, receiptModel, new JsonSerializerOptions { WriteIndented = true });
                 stream.Flush(flushToDisk: true);
             }
@@ -120,10 +132,15 @@ internal static class GeneratedOutputCapture
         }
         catch
         {
-            try { if (Directory.Exists(tempCapture)) Directory.Delete(tempCapture, true); } catch { }
-            try { if (Directory.Exists(finalCapture)) Directory.Delete(finalCapture, true); } catch { }
-            try { if (File.Exists(tempReceipt)) File.Delete(tempReceipt); } catch { }
-            try { if (File.Exists(receipt)) File.Delete(receipt); } catch { }
+            // A collision on either rename does not confer ownership of the destination.
+            try
+            {
+                string owned = moved ? finalCapture : tempCapture;
+                ValidateNoReparseComponents(owned);
+                if (Directory.Exists(owned)) Directory.Delete(owned, true);
+            }
+            catch { }
+            try { if (createdReceipt) File.Delete(tempReceipt); } catch { }
             throw;
         }
     }
@@ -132,6 +149,35 @@ internal static class GeneratedOutputCapture
         CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectory(
         string name, uint access, FileShare share, IntPtr security, FileMode mode, uint flags, IntPtr template);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern bool CreateLeaf(string path, IntPtr security);
+
+    internal static void ReserveLaunchRoot(string parent, string root, string publication, string workingDirectory,
+        params string?[] otherDirectories)
+    {
+        ValidatePathText(parent);
+        if (!Path.IsPathFullyQualified(parent) || parent.StartsWith(@"\\", StringComparison.Ordinal))
+            throw new InvalidDataException("Expected a local absolute generated output parent.");
+        parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent));
+        string leaf = Path.GetFileName(root);
+        if (!string.Equals(Path.GetDirectoryName(root), parent, StringComparison.OrdinalIgnoreCase) ||
+            leaf.Length != 35 || !leaf.StartsWith("cw-", StringComparison.Ordinal) ||
+            !Guid.TryParseExact(leaf[3..], "N", out _))
+            throw new InvalidDataException("Generated output is not a launch leaf in the reserved parent.");
+        HardwareBridge.CscLaunchProbe.TargetInputCapture.RejectReparsePath(parent);
+        ValidateNoReparseComponents(parent);
+        foreach (var path in otherDirectories.Append(publication).Append(workingDirectory))
+        {
+            if (string.IsNullOrWhiteSpace(path)) continue;
+            if (IsWithin(root, path) || IsWithin(path, root))
+                throw new InvalidDataException("Generated output overlaps a source or capture directory.");
+        }
+        if (!CreateLeaf(root, IntPtr.Zero))
+            throw new IOException("Cannot exclusively reserve a new generated output directory.",
+                new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()));
+    }
 
     internal static Microsoft.Win32.SafeHandles.SafeFileHandle PinFreshRoot(string root, string publicationDirectory)
     {
@@ -147,10 +193,41 @@ internal static class GeneratedOutputCapture
         {
             if (handle.IsInvalid) throw new IOException("Cannot lease the pre-created generated output directory.",
                 new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()));
+            VerifyRoot(root, handle);
             ValidateFreshRoot(root);
             return handle;
         }
         catch { handle.Dispose(); throw; }
+    }
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct HandleInfo
+    {
+        public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        out HandleInfo info);
+
+    private static void CheckSingleLink(FileStream input)
+    {
+        if (OperatingSystem.IsWindows() &&
+            (!GetFileInformationByHandle(input.SafeFileHandle, out var info) || info.Links != 1 ||
+             (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0))
+            throw new IOException("Expected a single-link generated file.");
+    }
+
+    private static void VerifyRoot(string root, Microsoft.Win32.SafeHandles.SafeFileHandle lease)
+    {
+        ValidateNoReparseComponents(root);
+        using var current = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
+        if (current.IsInvalid || !GetFileInformationByHandle(current, out var actual) ||
+            !GetFileInformationByHandle(lease, out var pinned) ||
+            (actual.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != (uint)FileAttributes.Directory ||
+            (actual.Volume, actual.IndexHigh, actual.IndexLow) != (pinned.Volume, pinned.IndexHigh, pinned.IndexLow))
+            throw new IOException("Generated output directory identity changed.");
     }
 
     internal static void ValidateFreshRoot(string root)
@@ -227,6 +304,7 @@ internal static class GeneratedOutputCapture
             total = checked(total + info.Length);
             if (total > MaxTotalBytes) throw new InvalidDataException("Generated output exceeds total byte budget.");
             using var input = new FileStream(entry, FileMode.Open, FileAccess.Read, FileShare.Read);
+            CheckSingleLink(input);
             if (input.Length != info.Length) throw new IOException("Generated output changed during inventory.");
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] buffer = new byte[65536];

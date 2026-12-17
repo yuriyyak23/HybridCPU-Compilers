@@ -105,8 +105,15 @@ internal sealed class AuthorityStore : IDisposable
                 BindStorageRole();
             if (recoverFromJournal)
             {
-                var confirmed = journal!.Read() ?? throw new InvalidDataException("The journal has no confirmed generation.");
-                WriteHead(confirmed, false);
+                // Never install a recovery head before authenticating a pending advance.
+                var confirmed = journal!.Read();
+                var intent = ReadAdvance();
+                if (intent is null && confirmed is null)
+                    throw new InvalidDataException("The journal has no confirmed generation.");
+                if (intent is not null && confirmed != intent.Previous && confirmed != intent.Head)
+                    throw new InvalidDataException("Journal recovery conflicts with the prepared advance.");
+                // Only an authenticated first advance can recover an empty journal.
+                WriteHead(confirmed ?? new AuthorityHead(0, slot), false);
             }
             last = ReadHead();
             if (journalMode) RecoverJournal(checkArchive: true);
@@ -260,20 +267,29 @@ internal sealed class AuthorityStore : IDisposable
         last = pending.Head;
     }
 
+    private JournalRecord? ReadAdvance()
+    {
+        JournalRecord intent;
+        try { intent = Verify<JournalRecord>(ReadRecord(path + ".advance"), stateKey); }
+        catch (FileNotFoundException) { return null; }
+        if (intent.Slot != slot || intent.Head is null || !Digest(intent.Head.Digest) ||
+            intent.Previous is { } prior && (prior.Generation <= 0 || !Digest(prior.Digest)) ||
+            intent.Head.Generation != checked((intent.Previous?.Generation ?? 0) + 1))
+            throw new InvalidDataException("Invalid prepared primary advance.");
+        return intent;
+    }
+
     private void ReconcileJournal()
     {
         var confirmed = journal!.Read();
         string intentPath = path + ".advance";
-        JournalRecord intent;
-        try { intent = Verify<JournalRecord>(ReadRecord(intentPath), stateKey); }
-        catch (FileNotFoundException)
+        var intent = ReadAdvance();
+        if (intent is null)
         {
             if (confirmed != last) throw new InvalidDataException("Journal divergence without a prepared primary advance.");
             return;
         }
-        if (intent.Slot != slot || intent.Head is null || !Digest(intent.Head.Digest) ||
-            intent.Head.Generation != checked((intent.Previous?.Generation ?? 0) + 1) ||
-            (last != intent.Previous && last != intent.Head))
+        if (last != intent.Previous && last != intent.Head)
             throw new InvalidDataException("Invalid prepared primary advance.");
         if (confirmed == intent.Previous && last == intent.Previous)
             confirmed = journal.Advance(intent.Previous, Convert.FromHexString(intent.Head.Digest));

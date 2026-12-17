@@ -263,6 +263,9 @@ public static class CscCaptureHost
             // cannot demonstrate either fresh output or a zero-output execution.
             string? generatedCaptureDirectory = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY");
             string? generatedRoot = null;
+            string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
+            if (launchParent is not null && string.IsNullOrWhiteSpace(generatedCaptureDirectory))
+                throw new InvalidDataException("Generated output parent requires a publication directory.");
             if (!string.IsNullOrWhiteSpace(generatedCaptureDirectory))
             {
                 try
@@ -293,6 +296,11 @@ public static class CscCaptureHost
                     catch (AbandonedMutexException) { ownsGeneratedRootGate = true; throw; }
                     if (!ownsGeneratedRootGate)
                         throw new IOException("Generated output directory belongs to another Csc invocation.");
+                    if (launchParent is not null)
+                        GeneratedOutputCapture.ReserveLaunchRoot(launchParent, root, generatedCaptureDirectory, cwd,
+                            logDirectory, responseDirectoryRaw,
+                            Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY"),
+                            Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP"));
                     TargetInputCapture.RejectReparsePath(root);
                     pinnedGeneratedRoot = GeneratedOutputCapture.PinFreshRoot(root, generatedCaptureDirectory);
                     generatedRoot = root;
@@ -386,7 +394,8 @@ public static class CscCaptureHost
                     if (childExitCode != 0)
                         throw new InvalidDataException("Failed Csc execution cannot publish generated output evidence.");
                     var published = GeneratedOutputCapture.Capture(generatedRoot, generatedCaptureDirectory,
-                        ownPid, child.Id, childExitCode.Value, targetPath, observedSha!, commandArguments, responseSha256);
+                        ownPid, child.Id, childExitCode.Value, targetPath, observedSha!, commandArguments, responseSha256,
+                        null, pinnedGeneratedRoot ?? throw new IOException("Generated directory lease is missing."));
                     generatedOutputReceipt = published.ReceiptPath;
                     generatedOutputPins = published.Files;
                     generatedOutputCaptureStatus = "Captured";
@@ -436,6 +445,8 @@ public static class CscCaptureHost
             });
             log.Flush(flushToDisk: true);
             logFinalized = true;
+            if (childExitCode == 0 && generatedRoot is not null && generatedOutputCaptureStatus != "Captured")
+                return ProbeFailureExitCode;
             return childExitCode.Value;
         }
         catch (Exception ex)
