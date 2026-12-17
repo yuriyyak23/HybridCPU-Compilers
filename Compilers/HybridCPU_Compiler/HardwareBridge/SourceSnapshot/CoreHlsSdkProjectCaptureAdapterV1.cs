@@ -1665,6 +1665,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         RetainProject(projectId, replacement, (expectedSnapshotSha256, expectedCaptureSha256), default);
 
+    internal void CheckProjectUpdate(string projectId, string capture,
+        (string Snapshot, string Capture)? expected)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .CheckProjectUpdate(projectId, capture, expected);
+        }
+    }
+
     internal CoreHlsProjectRetentionV1 RetainProject(string projectId, CoreHlsCaptureRunV1 run,
         (string Snapshot, string Capture)? expected, CancellationToken token)
     {
@@ -2126,6 +2137,31 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Expected a bounded project identity.");
     }
 
+    internal void CheckProjectUpdate(string projectId, string capture,
+        (string Snapshot, string Capture)? expected)
+    {
+        ValidateProjectId(projectId);
+        using var gate = Lock();
+        CheckProjectUpdate(Load(), projectId, capture, expected);
+    }
+
+    private static void CheckProjectUpdate(State state, string projectId, string capture,
+        (string Snapshot, string Capture)? expected)
+    {
+        var pins = state.ProjectCaptures;
+        string? current = pins?.GetValueOrDefault(projectId);
+        if (expected is { } previous)
+        {
+            if (current is null || current != previous.Capture ||
+                !state.Blobs.TryGetValue(current, out var pinned) || pinned.Snapshot != previous.Snapshot)
+                throw new InvalidDataException("Project retention changed or missing.");
+        }
+        else if (current is not null && current != capture)
+            throw new InvalidOperationException("Replacement requires the previous snapshot and capture pins.");
+        else if (current is null && pins?.Count >= 4096)
+            throw new InvalidOperationException("Project retention budget exhausted.");
+    }
+
     internal void ChangePin(string projectId, string snapshot, string capture, CoreHlsCaptureRunV1? run,
         (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
     {
@@ -2148,23 +2184,9 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
             _ = ReadBlob(blob);
             token.ThrowIfCancellationRequested();
-            if (expected is { } previous)
-            {
-                if (!pins.TryGetValue(projectId, out var pinnedCapture) || pinnedCapture != previous.Capture ||
-                    !state.Blobs.TryGetValue(pinnedCapture, out var pinned) || pinned.Snapshot != previous.Snapshot)
-                    throw new InvalidDataException("Project retention changed or missing.");
-                if (pinnedCapture == capture) return;
-                pins[projectId] = capture;
-                Commit(state with { Version = Math.Max(2, state.Version), ProjectCaptures = pins });
-                return;
-            }
-            if (pins.TryGetValue(projectId, out var current))
-            {
-                if (current == capture) return;
-                throw new InvalidOperationException("Release the previous project pin explicitly.");
-            }
-            if (pins.Count >= 4096) throw new InvalidOperationException("Project retention budget exhausted.");
-            pins.Add(projectId, capture);
+            CheckProjectUpdate(state, projectId, capture, expected);
+            if (pins.GetValueOrDefault(projectId) == capture) return;
+            pins[projectId] = capture;
         }
         token.ThrowIfCancellationRequested();
         // Earlier collectors must reject the ledger even when the last pin was just removed.

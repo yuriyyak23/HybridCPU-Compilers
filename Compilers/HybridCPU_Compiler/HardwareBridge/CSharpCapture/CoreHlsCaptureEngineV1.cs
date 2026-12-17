@@ -45,6 +45,11 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         _snapshots.ReplaceProjectPin(projectId, expectedSnapshotSha256, expectedCaptureSha256, replacement);
 
+    /// <summary>Reject an already stale update before consuming a Csc run. RetainProject repeats the check at commit.</summary>
+    public void CheckProjectUpdate(string projectId, string captureSha256,
+        (string Snapshot, string Capture)? expected = null) =>
+        _snapshots.CheckProjectUpdate(projectId, captureSha256, expected);
+
     /// <summary>Return the committed identities without rereading a concurrently replaceable project pin.</summary>
     public CoreHlsProjectRetentionV1 RetainProject(string projectId, CoreHlsCaptureRunV1 run,
         (string Snapshot, string Capture)? expected = null, CancellationToken token = default) =>

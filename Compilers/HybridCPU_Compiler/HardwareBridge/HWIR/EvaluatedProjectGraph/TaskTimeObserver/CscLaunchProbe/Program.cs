@@ -27,11 +27,14 @@ internal static class Program
 
     private static int BindHlsRequest(string mode, string[] args, CancellationToken cancellationToken)
     {
+        bool published = false;
+        bool pinCommitted = false;
         try
         {
             bool reopen = mode == "--reopen-hls-project";
             bool retain = mode == "--retain-hls-project";
-            var options = ParseOptions(args, retain, reopen);
+            var options = ParseOptions(args, retain, ref reopen);
+            bool persistent = options.ContainsKey("--workspace");
 
             byte[] semanticBytes = ReadBounded(options["--semantic-context"], 32 * 1024 * 1024);
             var json = new JsonSerializerOptions
@@ -43,7 +46,16 @@ internal static class Program
             };
             CoreHlsRequestInputV2 semantic = JsonSerializer.Deserialize<CoreHlsRequestInputV2>(semanticBytes, json)
                 ?? throw new InvalidDataException("Semantic context is empty.");
-            using var engine = retain || reopen ? OpenWorkspace(options) : new CoreHlsCaptureEngineV1();
+            using var engine = persistent ? OpenWorkspace(options) : new CoreHlsCaptureEngineV1();
+            cancellationToken.ThrowIfCancellationRequested();
+            (string Snapshot, string Capture)? expectedPin =
+                options.TryGetValue("--previous-snapshot-sha256", out var previous)
+                    ? (previous, options["--previous-capture-sha256"]) : null;
+            if (persistent && !reopen)
+            {
+                engine.CheckProjectUpdate(options["--project-id"], options["--capture-sha256"], expectedPin);
+                if (options.ContainsKey("--collect-unleased")) engine.CollectUnleasedCaptures();
+            }
             if (reopen)
             {
                 var expected = new CoreHlsProjectRetentionV1(options["--project-id"],
@@ -62,6 +74,7 @@ internal static class Program
                     }, json);
                     cancellationToken.ThrowIfCancellationRequested();
                     PublishPair(options["--request-output"], bytes, options["--retention-manifest"], manifest, cancellationToken);
+                    published = true;
                     Console.WriteLine(System.Text.Encoding.UTF8.GetString(manifest));
                     return 0;
                 }
@@ -95,17 +108,18 @@ internal static class Program
                     targetReceipt, response, capture, options["--capture-sha256"], semantic, cancellationToken);
 
             run = scalar.Run;
+            CoreHlsProjectRetentionV1 CommitPin()
+            {
+                var result = engine.RetainProject(options["--project-id"], run, expectedPin, cancellationToken);
+                pinCommitted = true;
+                return result;
+            }
+
             if (retain)
             {
-                try
-                {
-                    var retention = engine.RetainProject(options["--project-id"], run,
-                        options.TryGetValue("--previous-snapshot-sha256", out var previous)
-                            ? (previous, options["--previous-capture-sha256"]) : null, cancellationToken);
-                    Console.WriteLine(JsonSerializer.Serialize(new { status = "Retained", retention }, json));
-                    return 0;
-                }
-                finally { engine.Release(run); }
+                var retention = CommitPin();
+                Console.WriteLine(JsonSerializer.Serialize(new { status = "Retained", retention }, json));
+                return 0;
             }
             var observation = run.FileObservation;
             if (ReadTransition(options, json) is { } transition)
@@ -129,7 +143,11 @@ internal static class Program
             });
             cancellationToken.ThrowIfCancellationRequested();
             PublishPair(options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes, cancellationToken);
-            Console.WriteLine(JsonSerializer.Serialize(new
+            published = true;
+            // A fresh binding and a workspace pin have separate commit points. Never
+            // displace an existing project pin when staging the binding fails.
+            var committed = persistent ? CommitPin() : null;
+            var report = new
             {
                 status = "Bound", runId = run.RunId, requestSha256,
                 diagnosticObservation = observation is null ? null : new
@@ -151,15 +169,29 @@ internal static class Program
                 captureReceiptSha256 = Convert.ToHexStringLower(SHA256.HashData(receiptBytes)),
                 captureReceipt = Path.GetFullPath(options["--capture-receipt"]),
                 request = Path.GetFullPath(options["--request-output"])
-            }, json));
-            engine.Release(run);
+            };
+            if (committed is null)
+                Console.WriteLine(JsonSerializer.Serialize(report, json));
+            else
+            {
+                var output = JsonSerializer.SerializeToNode(report, json)!.AsObject();
+                output["retention"] = JsonSerializer.SerializeToNode(committed, json);
+                Console.WriteLine(output.ToJsonString(json));
+            }
             return 0;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
             JsonException or ArgumentException or KeyNotFoundException or OperationCanceledException or
             NotSupportedException or OverflowException or InvalidOperationException or FormatException)
         {
-            Console.Error.WriteLine(JsonSerializer.Serialize(new { status = "Refused", message = ex.Message }));
+            string status = (published, pinCommitted) switch
+            {
+                (true, true) => "PublishedAndRetainedWithError",
+                (true, false) => "PublishedWithError",
+                (false, true) => "RetainedWithError",
+                _ => "Refused"
+            };
+            Console.Error.WriteLine(JsonSerializer.Serialize(new { status, message = ex.Message }));
             return ex is OperationCanceledException ? 130 : 2;
         }
     }
@@ -177,10 +209,21 @@ internal static class Program
         finally { CryptographicOperations.ZeroMemory(key); }
     }
 
-    private static Dictionary<string, string> ParseOptions(string[] args, bool retain, bool reopen)
+    private static Dictionary<string, string> ParseOptions(string[] args, bool retain, ref bool reopen)
     {
+        var parsed = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i < args.Length; i += 2)
+        {
+            if (i + 1 >= args.Length || !args[i].StartsWith("--", StringComparison.Ordinal) ||
+                !parsed.TryAdd(args[i], args[i + 1]))
+                throw new InvalidDataException("Malformed or repeated bind option.");
+        }
+        // The ordinary bind entry accepts an explicitly unqualified retained request.
+        // Its output contract excludes Csc receipts and all fresh observation inputs.
+        reopen |= !retain && parsed.ContainsKey("--retention-manifest");
+        bool persistent = retain || reopen || parsed.ContainsKey("--workspace");
         var required = new HashSet<string>(StringComparer.Ordinal) { "--semantic-context", "--capture-sha256" };
-        if (retain || reopen) required.UnionWith(["--workspace", "--authority-key-file", "--project-id"]);
+        if (persistent) required.UnionWith(["--workspace", "--authority-key-file", "--project-id"]);
         if (reopen)
             required.UnionWith(["--snapshot-sha256", "--compiler-graph-sha256", "--retention-manifest"]);
         else
@@ -191,18 +234,14 @@ internal static class Program
         var allowed = new HashSet<string>(required, StringComparer.Ordinal);
         if (!retain) allowed.Add("--transition");
         if (!reopen) allowed.UnionWith(["--observation", "--observation-pins", "--node-observations"]);
-        if (retain) allowed.UnionWith(["--initialize", "--previous-snapshot-sha256", "--previous-capture-sha256"]);
-        var parsed = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (int i = 0; i < args.Length; i += 2)
-        {
-            if (i + 1 >= args.Length || !args[i].StartsWith("--", StringComparison.Ordinal) ||
-                !parsed.TryAdd(args[i], args[i + 1]))
-                throw new InvalidDataException("Malformed or repeated bind option.");
-        }
+        if (persistent && !reopen) allowed.UnionWith(["--collect-unleased", "--initialize", "--previous-snapshot-sha256", "--previous-capture-sha256"]);
         if (required.Any(key => !parsed.ContainsKey(key)) ||
             parsed.ContainsKey("--observation") != parsed.ContainsKey("--observation-pins") ||
             parsed.ContainsKey("--node-observations") && !parsed.ContainsKey("--observation") ||
             parsed.ContainsKey("--previous-snapshot-sha256") != parsed.ContainsKey("--previous-capture-sha256") ||
+            persistent && parsed.TryGetValue("--project-id", out var project) &&
+                (string.IsNullOrWhiteSpace(project) || project.Length > 128 || project.Any(char.IsControl)) ||
+            parsed.TryGetValue("--collect-unleased", out var collect) && collect != "true" ||
             parsed.TryGetValue("--initialize", out var init) && (init != "true" || parsed.ContainsKey("--previous-snapshot-sha256")) ||
             parsed.Keys.Any(key => !allowed.Contains(key)))
             throw new InvalidDataException("Required bind options are missing or an unknown option was supplied.");
