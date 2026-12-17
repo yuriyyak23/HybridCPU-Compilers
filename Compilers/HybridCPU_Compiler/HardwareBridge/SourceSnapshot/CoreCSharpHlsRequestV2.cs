@@ -211,8 +211,7 @@ public static class CoreCSharpHlsRequestV2
         bool hasProjectGraph = projectReferences.Count > 0;
         bool hasProjectEdgeMetadata = HasNodeProjectEdgeMetadata(projectReferences);
         bool hasIncomingGlobalProperties = HasNodeGlobalPropertiesToAdd(projectReferences);
-        if (hasAttestations && !hasObservations)
-            throw new InvalidDataException("Signed generator attestations require explicit root or ProjectReference observation records.");
+        ValidateGeneratorAttestation(input.GeneratorObservation, input.GeneratorAttestation);
         bool hasCaptureIdentity = input.CaptureSha256 is not null;
         if (hasCaptureIdentity && (!Digest(input.CaptureSha256!) || input.Coverage != "ProjectEvaluated"))
             throw new InvalidDataException("Capture identity requires a valid SHA-256 and project-evaluated request.");
@@ -417,7 +416,7 @@ public static class CoreCSharpHlsRequestV2
             SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
             fields["generatedSources"] = (input.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (input.GeneratorInputs is not null) fields["generatorInputs"] = SerializeGeneratorInputs(input.GeneratorInputs,
-            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties,
+            schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
             schema is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties);
         if (input.GeneratorObservation is not null) fields["generatorObservation"] = SerializeObservation(input.GeneratorObservation);
         if (input.GeneratorAttestation is not null) fields["generatorAttestation"] = SerializeAttestation(input.GeneratorAttestation);
@@ -486,6 +485,16 @@ public static class CoreCSharpHlsRequestV2
     {
         row.InputSnapshotSha256, row.SandboxRequestSha256, row.GeneratedSourceCount, row.Evidence, row.Execution
     };
+
+    private static void ValidateGeneratorAttestation(CoreHlsGeneratorObservationInputV1? observation,
+        CoreHlsGeneratorAttestationInputV1? attestation)
+    {
+        if (attestation is null) return;
+        if (observation is null || observation.GeneratedSourceCount != attestation.GeneratedSourceCount ||
+            !StringComparer.OrdinalIgnoreCase.Equals(observation.InputSnapshotSha256, attestation.InputSnapshotSha256) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(observation.SandboxRequestSha256, attestation.RequestDigest))
+            throw new InvalidDataException("Signed generator attestation must match the observation on the same project node.");
+    }
 
     private static object SerializeAttestation(CoreHlsGeneratorAttestationInputV1 row) => new
     {
@@ -661,6 +670,7 @@ public static class CoreCSharpHlsRequestV2
         if (generatedSchema) row["generatedSources"] = (node.GeneratedSources ?? []).Select(SerializeGeneratedSource).ToArray();
         if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
             includeGeneratorV2, includeNuGetBuildEffects);
+        ValidateGeneratorAttestation(node.GeneratorObservation, node.GeneratorAttestation);
         if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
         if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);
         return row;
