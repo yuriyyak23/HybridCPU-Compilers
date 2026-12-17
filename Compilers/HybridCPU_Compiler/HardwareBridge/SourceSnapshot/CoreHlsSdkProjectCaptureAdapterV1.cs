@@ -1778,7 +1778,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         lock (_gate)
         {
             EnsureAvailable(runId, reservation);
-            if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
+            if (_workspace is null && evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                 throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
             ReserveBytes(reservation);
             _pendingImports.Add(runId);
@@ -1801,7 +1801,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 _pendingImports.Remove(runId);
                 reserved = false;
                 EnsureAvailable(runId, retained);
-                if (evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
+                if (_workspace is null && evidence is not null && (_acceptedBoundRuns.Contains(runId) || _acceptedBoundRuns.Count >= MaxBoundRunIdentities))
                     throw new InvalidOperationException("Bound capture run was already accepted or the identity budget is exhausted.");
                 bool hasCachedGraph = _contentSnapshots.TryGetValue(importedSnapshot.CompilerGraphSha256, out JsonElement cachedGraph);
                 snapshot = hasCachedGraph
@@ -1814,7 +1814,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
                     _contentSnapshots.Add(snapshot.CompilerGraphSha256, snapshot.FrozenCompilerInputs);
-                if (evidence is not null) _acceptedBoundRuns.Add(runId);
+                if (_workspace is null && evidence is not null) _acceptedBoundRuns.Add(runId);
             }
             return new(run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
         }
@@ -1964,7 +1964,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
 
 // A private local directory and an independently retained 256-bit workspace key are required.
-// The authenticated ledger is the sole commit point. Blobs never grant a lease or Csc evidence.
+// The machine head selects the committed ledger independently of user-profile backups.
 public sealed class CoreHlsPublicationInterruptedException : IOException
 {
     internal CoreHlsPublicationInterruptedException(Exception cause)
@@ -1986,7 +1986,9 @@ internal sealed class CaptureWorkspace : IDisposable
     private sealed record State(int Version, int Capacity, long Budget, long Clock,
         Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed,
         Dictionary<string, string>? ProjectCaptures = null, PublicationIntent? Publication = null,
-        Dictionary<string, CoreHlsCompilerStageRootV1[]>? StageRoots = null);
+        Dictionary<string, CoreHlsCompilerStageRootV1[]>? StageRoots = null,
+        string[]? RunSegments = null, RunPage[][]? RunPages = null, long Generation = 0);
+    private sealed record RunPage(string First, string Digest);
     private sealed record OutputPin(string Path, int Length, string Sha256);
     private sealed record PublicationIntent(string Project, string Capture, OutputPin Request, OutputPin Receipt);
 
@@ -1995,6 +1997,12 @@ internal sealed class CaptureWorkspace : IDisposable
     private readonly int capacity;
     private readonly long budget;
     private const string Ledger = "authority.v1";
+    private const string Prepared = "authority.prepared";
+    private readonly string anchor;
+    private readonly string legacyAnchor;
+    private byte[]? trustedHead;
+    private readonly RemoteWorkspaceAuthority? remote = RemoteWorkspaceAuthority.FromHost();
+    private AuthorityHead? remoteHead;
     private const int MaxLedger = 16 * 1024 * 1024;
 
     internal CaptureWorkspace(string directory, ReadOnlySpan<byte> authorityKey, int capacity, long budget, bool create)
@@ -2002,19 +2010,44 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!Path.IsPathFullyQualified(directory) || authorityKey.Length != 32 || capacity is < 1 or > 4096)
             throw new ArgumentException("Expected a private absolute workspace, bounded capacity and a 256-bit key.");
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        string profile = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!Path.IsPathFullyQualified(profile))
+            throw new InvalidOperationException("Workspace authority requires a private local user profile.");
+        string identity = OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root;
+        string name = RunKey(identity) + ".head";
+        legacyAnchor = Path.Combine(profile, "CircuitWeave", "HardwareBridge", "Authority", name);
+        string machine = OperatingSystem.IsWindows()
+            ? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            : "/var/lib";
+        if (!Path.IsPathFullyQualified(machine))
+            throw new InvalidOperationException("A machine authority directory is required.");
+        string anchors = Path.Combine(machine, "CircuitWeave", "HardwareBridge", "Authority");
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (string path in new[] { profile, Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), root })
+        {
+            if (string.IsNullOrEmpty(path)) continue;
+            string parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            if (anchors.Equals(parent, comparison) || anchors.StartsWith(parent + Path.DirectorySeparatorChar, comparison) ||
+                root.Equals(anchors, comparison) || root.StartsWith(anchors + Path.DirectorySeparatorChar, comparison))
+                throw new InvalidDataException("Machine authority must be independent of the workspace and user profile.");
+        }
+        anchor = Path.Combine(anchors, name);
         this.capacity = capacity;
         this.budget = budget;
         key = authorityKey.ToArray();
         using var gate = Lock();
         if (create)
         {
+            if (HeadExists(anchor) || HeadExists(legacyAnchor)) throw new InvalidOperationException("Workspace path already has a trusted head.");
             if (Directory.EnumerateFileSystemEntries(root).Any(p => Path.GetFileName(p) != "authority.lock"))
                 throw new InvalidOperationException("Workspace initialization requires an empty private directory.");
+            if (remote?.Read() is not null)
+                throw new InvalidOperationException("External workspace slot already enrolled.");
             Commit(new(1, capacity, budget, DateTime.UtcNow.Ticks, new(), new(), new()));
         }
         else
         {
-            var state = Load();
+            var state = Load(enrollLegacy: true);
             RemoveOrphans(state);
         }
     }
@@ -2027,12 +2060,48 @@ internal sealed class CaptureWorkspace : IDisposable
         return path;
     }
 
-    private FileStream Lock()
+    private sealed class AuthorityLock(FileStream machine, FileStream local) : IDisposable
+    {
+        public void Dispose()
+        {
+            try { local.Dispose(); }
+            finally { machine.Dispose(); }
+        }
+    }
+
+    private AuthorityLock Lock()
     {
         for (DirectoryInfo? d = new(root); d is not null; d = d.Parent)
             if (!d.Exists || (d.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Expected an existing private workspace without redirects.");
-        return new(Local("authority.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        for (DirectoryInfo? parent = new(Path.GetDirectoryName(anchor)!); parent is not null; parent = parent.Parent)
+        {
+            if (parent.LinkTarget is not null || parent.Exists && (parent.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                string.Equals(parent.FullName, root, OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new InvalidDataException("Authority must reside outside the workspace without redirects.");
+        }
+        string machineDirectory = Path.GetDirectoryName(anchor)!;
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(machineDirectory);
+        else Directory.CreateDirectory(machineDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if (new FileInfo(anchor).LinkTarget is not null)
+            throw new InvalidDataException("Linked authority head.");
+        // Restoring the directory may replace its lock file. Keep the independent
+        // machine lock through recovery, all workspace writes and the head swap.
+        string lockPath = anchor + ".lock";
+        if (new FileInfo(lockPath).LinkTarget is not null)
+            throw new InvalidDataException("Linked machine authority lock.");
+        var machine = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            return new(machine, new FileStream(Local("authority.lock"), FileMode.OpenOrCreate,
+                FileAccess.ReadWrite, FileShare.None));
+        }
+        catch
+        {
+            machine.Dispose();
+            throw;
+        }
     }
 
     private byte[] Read(string name, int max)
@@ -2045,15 +2114,87 @@ internal sealed class CaptureWorkspace : IDisposable
         return bytes;
     }
 
-    private State Load()
+    // File.Exists also returns false for access failures. Enrollment is permitted
+    // only when the authority file is positively absent.
+    private static bool HeadExists(string path)
     {
-        byte[] bytes = Read(Ledger, MaxLedger);
+        try
+        {
+            if ((File.GetAttributes(path) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new InvalidDataException("Invalid authority head.");
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    private static byte[] ReadHead(string path)
+    {
+        using var input = File.OpenRead(path);
+        var head = new byte[32];
+        input.ReadExactly(head);
+        if (input.ReadByte() != -1) throw new InvalidDataException("Invalid authority head.");
+        return head;
+    }
+
+    private State Load(bool enrollLegacy = false)
+    {
+        byte[] bytes;
+        remoteHead = remote?.Read();
+        if (remoteHead is { } external)
+        {
+            byte[] authoritative = Convert.FromHexString(external.Digest);
+            // The service may have committed before the response or local head swap.
+            // Recover only from bytes already authorized by the external service.
+            string source = File.Exists(Local(Prepared)) &&
+                CryptographicOperations.FixedTimeEquals(SHA256.HashData(Read(Prepared, MaxLedger)), authoritative)
+                ? Prepared : Ledger;
+            byte[] selected = Read(source, MaxLedger);
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(selected), authoritative) ||
+                selected.Length <= 32 || !CryptographicOperations.FixedTimeEquals(selected.AsSpan(0, 32),
+                    HMACSHA256.HashData(key, selected.AsSpan(32))))
+                throw new InvalidDataException("External authority rejected stale or foreign workspace data.");
+            trustedHead = HeadExists(anchor) ? ReadHead(anchor) : null;
+            if (trustedHead is null || !CryptographicOperations.FixedTimeEquals(trustedHead, authoritative))
+                InstallMachineHead(authoritative);
+        }
+        bool machineBound = HeadExists(anchor);
+        if (!machineBound && (!enrollLegacy || trustedHead is not null))
+            throw new InvalidDataException("Missing machine authority head.");
+        bool legacyBound = !machineBound && HeadExists(legacyAnchor);
+        if (machineBound || legacyBound)
+        {
+            byte[] head = ReadHead(machineBound ? anchor : legacyAnchor);
+            if (machineBound) trustedHead = head;
+            if (File.Exists(Local(Prepared)))
+            {
+                byte[] candidate = Read(Prepared, MaxLedger);
+                if (CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(candidate)))
+                    File.Move(Local(Prepared), Local(Ledger), true);
+            }
+            bytes = Read(Ledger, MaxLedger);
+            if (!CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
+                throw new InvalidDataException("Workspace authority rollback or unexpected ledger replacement.");
+        }
+        else
+        {
+            bytes = Read(Ledger, MaxLedger);
+        }
         if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
                 HMACSHA256.HashData(key, bytes.AsSpan(32))))
             throw new InvalidDataException("Invalid workspace authority.");
         var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
         long now = DateTime.UtcNow.Ticks;
-        if (state.Version is not (1 or 2 or 3 or 4 or 5 or 6) || (state.Version >= 2) != (state.ProjectCaptures is not null) ||
+        if (state.Version is < 1 or > 10 || machineBound != (state.Version >= 9) ||
+            (state.Version == 10) != (remoteHead is not null) || state.Generation != (remoteHead?.Generation ?? 0) ||
+            legacyBound != (state.Version == 8) ||
+            state.Version == 7 && state.RunSegments is null || state.Version < 7 && state.RunSegments is not null ||
+            state.Version >= 8 && (state.RunPages is null || state.RunPages.Length != (state.RunSegments?.Length ?? 0) ||
+                state.RunPages.Any(pages => pages.Length != PagesPerSegment)) ||
+            state.Consumed is not { Count: <= RunsPerSegment } ||
+            state.RunSegments is { } segments && (segments.Length is 0 or > MaxRunSegments ||
+                segments.Any(digest => !IsSha256(digest)) || segments.Distinct().Count() != segments.Length) ||
+            (state.Version >= 2) != (state.ProjectCaptures is not null) ||
             state.ProjectCaptures is { } pins && (pins.Count > 4096 || pins.Values.Any(id => !state.Blobs.ContainsKey(id))) ||
             state.Blobs.Any(row => row.Key != row.Value.Capture ||
                 row.Value.Graph is { } graph && (state.Version < 3 || graph.Length != 64 ||
@@ -2064,6 +2205,15 @@ internal sealed class CaptureWorkspace : IDisposable
                     pair.Value.Any(stage => stage is null || stage.WorkspaceOwned && state.Version < 6))) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
+        if (remote is not null && remoteHead is null &&
+            Environment.GetEnvironmentVariable("CW_AUTHORITY_ENROLL_SHA256") != Convert.ToHexStringLower(SHA256.HashData(bytes)))
+            throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
+        if (!machineBound || remote is not null && remoteHead is null)
+        {
+            state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
+                RunPages = (state.RunSegments ?? []).Select(IndexLegacySegment).ToArray() };
+            Commit(state);
+        }
         if (state.Publication is { } intent)
         {
             if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(intent.Capture))
@@ -2092,10 +2242,36 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private void Commit(State state)
     {
+        state = state with { Version = remote is null ? 9 : 10,
+            Generation = remote is null ? 0 : checked((remoteHead?.Generation ?? 0) + 1),
+            ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal), RunPages = state.RunPages ?? [] };
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(state);
         if (data.Length > MaxLedger - 32) throw new InvalidOperationException("Authority budget exhausted.");
         File.Delete(Local("pending.v1"));
-        Write(Ledger, [.. HMACSHA256.HashData(key, data), .. data], true);
+        byte[] bytes = [.. HMACSHA256.HashData(key, data), .. data];
+        Write(Prepared, bytes, true);
+        if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
+            throw new InvalidDataException("Machine authority changed during workspace commit.");
+        byte[] nextHead = SHA256.HashData(bytes);
+        if (remote is not null) remoteHead = remote.Advance(remoteHead, nextHead);
+        InstallMachineHead(nextHead);
+        File.Move(Local(Prepared), Local(Ledger), true);
+    }
+
+    private void InstallMachineHead(byte[] nextHead)
+    {
+        string temp = anchor + "." + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                output.Write(nextHead);
+                output.Flush(true);
+            }
+            File.Move(temp, anchor, overwrite: trustedHead is not null);
+            trustedHead = nextHead;
+        }
+        finally { File.Delete(temp); }
     }
 
     private static string RunKey(string id) =>
@@ -2137,6 +2313,95 @@ internal sealed class CaptureWorkspace : IDisposable
         return ReadBlob(blob);
     }
 
+    // The authority ledger authenticates the segment addresses. A segment contains
+    // sorted binary SHA-256 run keys, independent of lease and capture lifetimes.
+    private const int RunsPerSegment = 65536;
+    private const int RunKeyBytes = 32;
+    private const int MaxRunSegments = 32;
+    private const int RunSegmentBytes = RunsPerSegment * RunKeyBytes;
+
+    private const int PagesPerSegment = 128;
+    private const int PageBytes = RunSegmentBytes / PagesPerSegment;
+
+    private RunPage[] IndexLegacySegment(string digest)
+    {
+        var bytes = Read(digest + ".run-keys", RunSegmentBytes);
+        if (bytes.Length != RunSegmentBytes || Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
+            throw new InvalidDataException("Run identity segment failed migration validation.");
+        return IndexSegment(bytes);
+    }
+
+    private static RunPage[] IndexSegment(byte[] bytes)
+    {
+        var pages = new RunPage[PagesPerSegment];
+        for (int index = 0; index < pages.Length; index++)
+        {
+            var page = bytes.AsSpan(index * PageBytes, PageBytes);
+            pages[index] = new(Convert.ToHexStringLower(page[..RunKeyBytes]),
+                Convert.ToHexStringLower(SHA256.HashData(page)));
+        }
+        return pages;
+    }
+
+    private State ConsumeRun(State state, string id, CancellationToken token)
+    {
+        if (state.Consumed.Contains(id))
+            throw new InvalidOperationException("Capture run was already consumed.");
+        byte[] keyBytes = Convert.FromHexString(id);
+        var segments = state.RunSegments ?? [];
+        byte[] segment = segments.Length == 0 ? [] : new byte[PageBytes];
+        for (int number = 0; number < segments.Length; number++)
+        {
+            token.ThrowIfCancellationRequested();
+            var pages = state.RunPages![number];
+            int page = 0;
+            int upper = pages.Length;
+            while (page + 1 < upper)
+            {
+                int middle = (page + upper) / 2;
+                if (string.CompareOrdinal(pages[middle].First, id) <= 0) page = middle;
+                else upper = middle;
+            }
+            using var input = File.OpenRead(Local(segments[number] + ".run-keys"));
+            if (input.Length != RunSegmentBytes) throw new InvalidDataException("Invalid run segment length.");
+            input.Position = page * PageBytes;
+            input.ReadExactly(segment);
+            if (Convert.ToHexStringLower(SHA256.HashData(segment)) != pages[page].Digest)
+                throw new InvalidDataException("Run identity page failed integrity validation.");
+            int start = 0, end = PageBytes / RunKeyBytes;
+            while (start < end)
+            {
+                int index = start + (end - start) / 2;
+                int order = segment.AsSpan(index * RunKeyBytes, RunKeyBytes).SequenceCompareTo(keyBytes);
+                if (order == 0) throw new InvalidOperationException("Capture run was already consumed.");
+                if (order < 0) start = index + 1;
+                else end = index;
+            }
+        }
+
+        if (state.Consumed.Count == RunsPerSegment)
+        {
+            if (segments.Length >= MaxRunSegments)
+                throw new InvalidOperationException("Workspace run identity archive exhausted.");
+            var bytes = new byte[RunSegmentBytes];
+            int offset = 0;
+            foreach (var prior in state.Consumed.Order(StringComparer.Ordinal))
+            {
+                if (!IsSha256(prior)) throw new InvalidDataException("Invalid run identity in the workspace ledger.");
+                Convert.FromHexString(prior).CopyTo(bytes, offset);
+                offset += RunKeyBytes;
+            }
+            token.ThrowIfCancellationRequested();
+            string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            Write(digest + ".run-keys", bytes, false);
+            // Acquire commits the segment reference, new identity and lease together.
+            state = state with { RunSegments = [.. segments, digest],
+                RunPages = [.. state.RunPages!, IndexSegment(bytes)], Consumed = new(StringComparer.Ordinal) };
+        }
+        state.Consumed.Add(id);
+        return state;
+    }
+
     internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlyMemory<byte> capture, CancellationToken token, bool reopen,
         string graph, CoreHlsProjectRetentionV1? project)
     {
@@ -2151,8 +2416,9 @@ internal sealed class CaptureWorkspace : IDisposable
                 project.CaptureSha256 != run.CaptureSha256 || project.SnapshotSha256 != run.SnapshotSha256 ||
                 project.CompilerGraphSha256 != graph))
             throw new InvalidDataException("Project or compiler graph changed during capture admission.");
-        if (state.Active.Count >= capacity || state.Consumed.Count >= 65536 || !state.Consumed.Add(id))
-            throw new InvalidOperationException("Replayed run or exhausted workspace capacity.");
+        if (state.Active.Count >= capacity)
+            throw new InvalidOperationException("Workspace lease capacity exhausted.");
+        state = ConsumeRun(state, id, token);
         if (!state.Blobs.TryGetValue(run.CaptureSha256, out var blob))
         {
             if (reopen || state.Blobs.Count >= 4096 ||
@@ -2429,6 +2695,13 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         using var gate = Lock();
         var state = Load();
+        // Admission reads only the selected page. Collection also scrubs cold pages.
+        foreach (string digest in state.RunSegments ?? [])
+        {
+            using var stream = File.OpenRead(Local(digest + ".run-keys"));
+            if (stream.Length != RunSegmentBytes || Convert.ToHexStringLower(SHA256.HashData(stream)) != digest)
+                throw new InvalidDataException("Run identity archive failed collection integrity validation.");
+        }
         var liveStages = MarkStages(OwnedRoots(state), default);
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
@@ -2443,7 +2716,7 @@ internal sealed class CaptureWorkspace : IDisposable
     private const int MaxStageBytes = 32 * 1024 * 1024;
     private const int MaxStageObjects = 4096;
 
-    private static bool IsStageDigest(string? digest) =>
+    private static bool IsSha256(string? digest) =>
         digest is { Length: 64 } && digest.All(char.IsAsciiHexDigitLower);
 
     private IEnumerable<(string Digest, long Length)> StageFiles()
@@ -2451,7 +2724,7 @@ internal sealed class CaptureWorkspace : IDisposable
         foreach (string file in Directory.EnumerateFiles(root, "*.stage", SearchOption.TopDirectoryOnly))
         {
             string digest = Path.GetFileNameWithoutExtension(file);
-            if (IsStageDigest(digest))
+            if (IsSha256(digest))
                 yield return (digest, new FileInfo(Local(digest + ".stage")).Length);
         }
     }
@@ -2464,7 +2737,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         if (artifact?.Payload is not { Length: <= MaxStageBytes } ||
             artifact.Dependencies is not { Length: <= 256 } ||
-            artifact.Dependencies.Any(dependency => !IsStageDigest(dependency)))
+            artifact.Dependencies.Any(dependency => !IsSha256(dependency)))
             throw new InvalidDataException("Invalid stage artifact or dependency edges.");
     }
 
@@ -2497,7 +2770,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private CoreHlsCompilerStageArtifactV1 LoadStage(string digest)
     {
-        if (!IsStageDigest(digest)) throw new InvalidDataException("Invalid stage digest.");
+        if (!IsSha256(digest)) throw new InvalidDataException("Invalid stage digest.");
         byte[] bytes = Read(digest + ".stage", MaxStageBytes);
         if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
             throw new InvalidDataException("Stage artifact digest mismatch.");
@@ -2566,6 +2839,12 @@ internal sealed class CaptureWorkspace : IDisposable
     private void RemoveOrphans(State state)
     {
         File.Delete(Local("pending.v1"));
+        foreach (string path in Directory.EnumerateFiles(root, "*.run-keys", SearchOption.TopDirectoryOnly))
+        {
+            string digest = Path.GetFileNameWithoutExtension(path);
+            if (IsSha256(digest) && state.RunSegments?.Contains(digest, StringComparer.Ordinal) != true)
+                File.Delete(Local(digest + ".run-keys"));
+        }
         foreach (string path in Directory.EnumerateFiles(root, "*.capture", SearchOption.TopDirectoryOnly))
         {
             string id = Path.GetFileNameWithoutExtension(path);
