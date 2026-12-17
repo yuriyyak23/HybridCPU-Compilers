@@ -9,6 +9,13 @@ internal sealed record AuthorityReply(AuthorityRequest Request, AuthorityHead? H
 
 internal static class WorkspaceAuthorityProtocol
 {
+    private static readonly JsonSerializerOptions Wire = new()
+    {
+        AllowDuplicateProperties = false,
+        RespectRequiredConstructorParameters = true,
+        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow
+    };
+
     internal static bool Digest(string? value) =>
         value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
 
@@ -32,6 +39,14 @@ internal static class WorkspaceAuthorityProtocol
         if (bytes.Length is <= 32 or > 4096 || !CryptographicOperations.FixedTimeEquals(
             bytes.AsSpan(0, 32), HMACSHA256.HashData(secret, bytes.AsSpan(32))))
             throw new InvalidDataException("Invalid authority authentication.");
-        return JsonSerializer.Deserialize<T>(bytes.AsSpan(32)) ?? throw new InvalidDataException("Missing authority message.");
+        try
+        {
+            return JsonSerializer.Deserialize<T>(bytes.AsSpan(32), Wire)
+                ?? throw new InvalidDataException("Missing authority message.");
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException("Malformed authority message.", error);
+        }
     }
 }

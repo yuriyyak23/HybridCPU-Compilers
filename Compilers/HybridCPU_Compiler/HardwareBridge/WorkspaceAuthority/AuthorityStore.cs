@@ -102,7 +102,7 @@ internal sealed class AuthorityStore : IDisposable
                 WriteHead(confirmed, false);
             }
             last = ReadHead();
-            if (journalMode) RecoverJournal();
+            if (journalMode) RecoverJournal(checkArchive: true);
             if (journal is not null) ReconcileJournal();
         }
         catch
@@ -114,6 +114,8 @@ internal sealed class AuthorityStore : IDisposable
 
     private static byte[] ReadRecord(string filePath)
     {
+        if (new FileInfo(filePath).LinkTarget is not null)
+            throw new InvalidDataException("Linked authority record.");
         using var file = File.OpenRead(filePath);
         if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid authority file size.");
         byte[] stored = new byte[(int)file.Length];
@@ -198,8 +200,23 @@ internal sealed class AuthorityStore : IDisposable
         return record;
     }
 
-    private void RecoverJournal()
+    private void RecoverJournal(bool checkArchive = false)
     {
+        // With the exclusive store lock, only a single generation can have been
+        // flushed without its head. Never serve an intermediate rolled-back head.
+        if (checkArchive)
+        {
+            long current = last?.Generation ?? 0;
+            long limit = current == long.MaxValue ? current : current + 1;
+            foreach (string file in Directory.EnumerateFiles(Path.GetDirectoryName(path)!, slot + ".head.*.generation"))
+            {
+                string suffix = Path.GetFileNameWithoutExtension(file)[(slot.Length + ".head.".Length)..];
+                if (!long.TryParse(suffix, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out long number) ||
+                    number <= 0 || number > limit || !StringComparer.Ordinal.Equals(file, RecordPath(number)))
+                    throw new InvalidDataException("Journal history exceeds the recoverable head or has an invalid record name.");
+            }
+        }
         if (last is { } local && ReadJournalRecord(local.Generation).Head != local)
             throw new InvalidDataException("Journal head differs from its committed record.");
         if (last?.Generation == long.MaxValue) return;

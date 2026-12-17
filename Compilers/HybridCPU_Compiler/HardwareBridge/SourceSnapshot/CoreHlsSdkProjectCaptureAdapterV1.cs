@@ -2389,7 +2389,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (state.Consumed.Count == RunsPerSegment)
         {
             if (segments.Length >= MaxRunSegments)
-                throw new InvalidOperationException("Workspace run identity archive exhausted.");
+                throw new InvalidOperationException($"Workspace run identity archive exhausted at {(MaxRunSegments + 1) * RunsPerSegment} consumed identities. Replay protection requires retaining the complete history.");
             var bytes = new byte[RunSegmentBytes];
             int offset = 0;
             foreach (var prior in state.Consumed.Order(StringComparer.Ordinal))
@@ -2512,12 +2512,12 @@ internal sealed class CaptureWorkspace : IDisposable
         if (existing is not null)
         {
             if (existing != add) throw new InvalidDataException("Compiler stage key already identifies different content.");
-            if (add.WorkspaceOwned) _ = MarkStages([add.ArtifactSha256], token);
+            if (artifacts is not null) WriteStageGraph(add, artifacts, token, verifyOnly: true);
             return Array.AsReadOnly(roots);
         }
         if (roots.Length >= 256) throw new InvalidOperationException("Project compiler stage root budget exhausted.");
         if (artifacts is not null)
-            WriteStageGraph(add.ArtifactSha256, artifacts, token);
+            WriteStageGraph(add, artifacts, token);
         var updated = roots.Append(add).ToArray();
         var projects = state.StageRoots ?? new(StringComparer.Ordinal);
         projects[expected.ProjectId] = updated;
@@ -2712,6 +2712,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var liveStages = MarkStages(OwnedRoots(state), default);
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
+        foreach (string id in pinned) _ = ReadBlob(state.Blobs[id]);
         foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
         Commit(state);
         RemoveOrphans(state);
@@ -2759,8 +2760,8 @@ internal sealed class CaptureWorkspace : IDisposable
         var root = state.StageRoots?.GetValueOrDefault(expected.ProjectId)?.SingleOrDefault(item =>
             item.WorkspaceOwned && item.Stage == "checkpoint" && item.StageKeySha256 == manifest);
         if (root is null) return false;
-        _ = MarkStages([root.ArtifactSha256], token);
-        var payload = LoadStage(root.ArtifactSha256).Payload;
+        var payload = ReadReachableStage([root.ArtifactSha256], root.ArtifactSha256, token).Payload;
+        CheckCheckpointAddress(root, payload);
         token.ThrowIfCancellationRequested();
         use(payload);
         return true;
@@ -2770,9 +2771,22 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         using var gate = Lock();
         var state = Load();
-        if (!MarkStages(OwnedRoots(state), default).Contains(digest))
-            throw new InvalidDataException("Stage artifact is outside the retained workspace graph.");
-        return LoadStage(digest);
+        return ReadReachableStage(OwnedRoots(state), digest, default);
+    }
+
+    private CoreHlsCompilerStageArtifactV1 ReadReachableStage(IEnumerable<string> roots, string digest,
+        CancellationToken token)
+    {
+        if (!IsSha256(digest)) throw new InvalidDataException("Invalid stage digest.");
+        CoreHlsCompilerStageArtifactV1? selected = null;
+        _ = MarkStages(roots, token, select: digest, found: artifact => selected = artifact);
+        return selected ?? throw new InvalidDataException("Stage artifact is outside the retained workspace graph.");
+    }
+
+    private static void CheckCheckpointAddress(CoreHlsCompilerStageRootV1 root, byte[] payload)
+    {
+        if (root.Stage == "checkpoint" && Convert.ToHexStringLower(SHA256.HashData(payload)) != root.StageKeySha256)
+            throw new InvalidDataException("Checkpoint payload does not match its manifest address.");
     }
 
     private CoreHlsCompilerStageArtifactV1 LoadStage(string digest)
@@ -2787,7 +2801,8 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private HashSet<string> MarkStages(IEnumerable<string> roots, CancellationToken token,
-        IReadOnlyDictionary<string, byte[]>? pending = null)
+        IReadOnlyDictionary<string, byte[]>? pending = null, string? select = null,
+        Action<CoreHlsCompilerStageArtifactV1>? found = null)
     {
         var live = new HashSet<string>(StringComparer.Ordinal);
         var work = new Stack<string>(roots.Distinct(StringComparer.Ordinal).Take(MaxStageObjects + 1));
@@ -2799,14 +2814,16 @@ internal sealed class CaptureWorkspace : IDisposable
             var artifact = pending?.TryGetValue(digest, out var bytes) == true
                 ? JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes)!
                 : LoadStage(digest);
+            if (pending?.ContainsKey(digest) == true) ValidateStage(artifact);
+            if (digest == select) found!(artifact);
             foreach (var dependency in artifact.Dependencies)
                 if (!live.Contains(dependency)) work.Push(dependency);
         }
         return live;
     }
 
-    private void WriteStageGraph(string rootDigest,
-        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token)
+    private void WriteStageGraph(CoreHlsCompilerStageRootV1 root,
+        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token, bool verifyOnly = false)
     {
         if (artifacts.Count > MaxStageObjects) throw new InvalidDataException("Stage batch exceeds workspace capacity.");
         var pending = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -2816,17 +2833,18 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             ValidateStage(artifact);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(artifact);
-            var frozen = JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes);
-            ValidateStage(frozen);
             if (bytes.Length > MaxStageBytes || bytes.Length > remaining)
                 throw new InvalidDataException("Stage batch exceeds the byte budget.");
             if (pending.TryAdd(Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes)) remaining -= bytes.Length;
         }
 
-        var closure = MarkStages([rootDigest], token, pending);
+        // Idempotent publication must validate both the retained closure and the supplied batch.
+        var closure = MarkStages([root.ArtifactSha256], token, verifyOnly ? null : pending,
+            root.ArtifactSha256, artifact => CheckCheckpointAddress(root, artifact.Payload));
         if (pending.Keys.Any(digest => !closure.Contains(digest)))
             throw new InvalidDataException("Stage batch contains an unreachable artifact.");
 
+        if (verifyOnly) return;
         var files = StageFiles().ToDictionary(file => file.Digest, file => file.Length, StringComparer.Ordinal);
         var missing = pending.Where(pair => !files.ContainsKey(pair.Key)).ToArray();
         foreach (string digest in pending.Keys.Where(files.ContainsKey)) _ = LoadStage(digest);

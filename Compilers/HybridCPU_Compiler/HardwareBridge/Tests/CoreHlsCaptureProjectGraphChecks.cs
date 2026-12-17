@@ -8,6 +8,8 @@ internal static class CoreHlsCaptureProjectGraphChecks
     private const string SdkVersion = "11.0.101";
     private static readonly string[] ExpectedCompileFiles =
     [
+        "CSharpCapture/WorkspaceAuthorityProtocol.cs",
+        "CSharpCapture/RemoteWorkspaceAuthority.cs",
         "CSharpCapture/CoreHlsCaptureRunIdentityV1.cs",
         "CSharpCapture/CoreHlsCaptureEngineV1.cs",
         "CSharpCapture/CscCaptureHost.cs",

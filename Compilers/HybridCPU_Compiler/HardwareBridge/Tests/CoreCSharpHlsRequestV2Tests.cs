@@ -104,6 +104,48 @@ internal static class CoreCSharpHlsRequestV2Tests
         }
         Console.WriteLine("Packed v1/v2/v3 contract validation PASS; reset/return/arity mutations refused.");
     }
+    private static void CheckGeneratorRows(CoreHlsRequestInputV2 input, CoreHlsGeneratorAttestationInputV1 fixture)
+    {
+        // Codec only. Reuse the shape fixture above, with no signing or admission claim.
+        static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+        byte[] analyzer = "test analyzer"u8.ToArray(), generated = "class Generated {}"u8.ToArray();
+        string path = $"generated/{Sha(analyzer)[..16]}/{Sha("Example.Generator"u8.ToArray())[..16]}/Output.cs";
+        var output = new CoreHlsGeneratedSourceInputV1(path, "Output.cs", "Example.Generator",
+            "analyzers/test.dll", Sha(analyzer), Sha(generated), fixture.InputSnapshotSha256,
+            fixture.RequestDigest, "StructuralOnly", "NotEstablished");
+        var inputs = new CoreHlsGeneratorInputsInputV1([new(output.AnalyzerPath, analyzer)], [], [], []);
+        var result = fixture with { GeneratedSourceCount = 1 };
+        var request = input with { Sources = [.. input.Sources, new(path, generated)], GeneratorInputs = inputs,
+            GeneratedSources = [output], GeneratorAttestation = result };
+        _ = CoreCSharpHlsRequestV2.Write(request);
+        static void Reject(CoreHlsRequestInputV2 candidate)
+        {
+            try { CoreCSharpHlsRequestV2.Write(candidate); }
+            catch (InvalidDataException) { return; }
+            throw new InvalidOperationException("Invalid per-node generator provenance was accepted.");
+        }
+        Reject(request with { GeneratedSources = [output with { Sha256 = Sha(analyzer) }] });
+        Reject(request with { GeneratorAttestation = fixture });
+        Reject(request with { GeneratorAttestation = result with { Schema = "unknown" } });
+        Reject(request with { GeneratorInputs = inputs with { Analyzers = [new(output.AnalyzerPath, generated)] } });
+        Reject(request with { GeneratorObservation = new(fixture.InputSnapshotSha256, fixture.RequestDigest,
+            1, "StructuralOnly", "NotEstablished") });
+        var refs = new[] { new CoreHlsFileV1("refs/net11.0/reference.dll", analyzer) };
+        var child = new CoreHlsProjectNodeInputV1("child", "C:/fixture/child", "Example.Child",
+            Sha(analyzer), "net11.0", "Release", "SdkDefaults", [new(path, generated)], refs,
+            ["RELEASE"], [], inputs, [output], null, result);
+        var project = input with { Coverage = "ProjectEvaluated", Configuration = "Release",
+            TargetFramework = "net11.0", CompileItemMode = "SdkDefaults", ProjectSha256 = Sha(generated),
+            MetadataReferences = refs, Defines = ["RELEASE"], ProjectReferences = [child] };
+        _ = CoreCSharpHlsRequestV2.Write(project);
+        Reject(project with { ProjectReferences = [child with { GeneratorAttestation =
+            result with { RequestDigest = Sha(generated) } }] });
+        var cycle = new List<CoreHlsProjectNodeInputV1>();
+        cycle.Add(child with { ProjectReferences = cycle });
+        Reject(project with { ProjectReferences = cycle });
+        Console.WriteLine("Root and ProjectReference generator wire checks PASS");
+    }
+
     public static void Run(bool snapshotOnly = false)
     {
         byte[] source = "namespace GoldenShape { public static class Words { public static uint AddWord(uint a, uint b) => unchecked(a + b); } }"u8.ToArray();
@@ -181,6 +223,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                 signedJson.RootElement.GetProperty("schemaVersion").GetString() != CoreCSharpHlsRequestV2.SchemaWithGeneratorAttestations ||
                 signedJson.RootElement.GetProperty("snapshot").GetProperty("generatorAttestation").GetProperty("keyId").GetString() != "fixture-key")
                 throw new InvalidOperationException("Signed generator attestation was not preserved in request schema v9.");
+        CheckGeneratorRows(input, signedAttestation);
         using (JsonDocument json = JsonDocument.Parse(written.RequestBytes))
         {
             JsonElement root = json.RootElement;
