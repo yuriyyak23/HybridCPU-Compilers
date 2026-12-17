@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 internal static class CoreCSharpHlsRequestV2Tests

@@ -30,6 +30,9 @@
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/">
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/HardwareBridge.Companion.csproj" />
   </Folder>
+  <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/CSharpCapture/">
+    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/CSharpCapture/HardwareBridge.CSharpCapture.csproj" />
+  </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/CompilerFacts/">
     <File Path="Compilers/HybridCPU_Compiler/HardwareBridge/CompilerFacts/BridgeCompilerFactsV1.cs" />
     <File Path="Compilers/HybridCPU_Compiler/HardwareBridge/CompilerFacts/CompanionBridgeProjectionV1.cs" />

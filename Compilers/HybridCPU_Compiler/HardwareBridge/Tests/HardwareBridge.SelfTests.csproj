@@ -13,6 +13,9 @@
     <Compile Include="GoldenRawTraceTests.cs" />
     <Compile Include="HbInt06ProtocolTests.cs" />
     <Compile Include="BridgeIndexV2Tests.cs" />
+    <ProjectReference Include="..\..\Cil\HybridCPU.Compiler.Cil.csproj" />
+    <ProjectReference Include="..\..\Core\HybridCPU.Compiler.Core.csproj" />
+    <ProjectReference Include="..\..\Roslyn\HybridCPU.Compiler.Roslyn.csproj" />
     <ProjectReference Include="..\HardwareBridge.Companion.csproj" />
   </ItemGroup>
 </Project>
