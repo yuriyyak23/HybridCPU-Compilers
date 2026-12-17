@@ -8,6 +8,7 @@ public static class CscCaptureHost
 {
     private const int ProbeFailureExitCode = 125;
     private const int PinMismatchExitCode = 126;
+    private static readonly TimeSpan ChildExecutionTimeout = TimeSpan.FromMinutes(10);
 
     public static int Run(IReadOnlyList<string> arguments, CancellationToken cancellationToken = default)
     {
@@ -186,6 +187,13 @@ public static class CscCaptureHost
                     pinnedResponse.CopyTo(responseCopy);
                     responseCopy.Flush(flushToDisk: true);
                 }
+                using (var responseCopy = new FileStream(responseCopyPath!, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    if (responseCopy.Length != responseLength ||
+                        !CryptographicOperations.FixedTimeEquals(
+                            SHA256.HashData(responseCopy), Convert.FromHexString(responseSha256)))
+                        throw new IOException("Response snapshot differs from the pinned compiler response bytes.");
+                }
                 pinnedResponse.Position = 0;
                 AppendRecord(log, new Dictionary<string, object?>
                 {
@@ -331,11 +339,13 @@ public static class CscCaptureHost
             var childPid = child.Id;
             long? childCreationFileTimeUtc = TryGetCreationFileTimeUtc(child);
             var childStartedUtc = DateTimeOffset.UtcNow;
+            using var childDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            childDeadline.CancelAfter(ChildExecutionTimeout);
             try
             {
-                child.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+                child.WaitForExitAsync(childDeadline.Token).GetAwaiter().GetResult();
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException) when (childDeadline.IsCancellationRequested)
             {
                 bool terminationRequested = !child.HasExited;
                 try
@@ -354,7 +364,7 @@ public static class CscCaptureHost
                     ["record"] = "result",
                     ["runId"] = runId,
                     ["timestampUtc"] = DateTimeOffset.UtcNow,
-                    ["status"] = "Cancelled",
+                    ["status"] = cancellationToken.IsCancellationRequested ? "Cancelled" : "TimedOut",
                     ["childStarted"] = true,
                     ["childPid"] = child.Id,
                     ["childExitCode"] = childExitCode,
@@ -362,7 +372,7 @@ public static class CscCaptureHost
                 });
                 log.Flush(flushToDisk: true);
                 logFinalized = true;
-                return 130;
+                return cancellationToken.IsCancellationRequested ? 130 : ProbeFailureExitCode;
             }
             childExitCode = child.ExitCode;
             if (childExitCode == 0 && targetInputCapture is not null)

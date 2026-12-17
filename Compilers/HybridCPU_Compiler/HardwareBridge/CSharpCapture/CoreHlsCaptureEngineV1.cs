@@ -302,7 +302,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                         throw new InvalidDataException("Referenced Csc identity is stale, reused or outside the evaluated build.");
                     var (child, outputs) = ObserveNode(project, evidence, request.Run.CaptureSha256, log,
                         childResponse, input.Observation, input.Pins, cancellationToken);
-                    if (!boundReferences.Add(BindProjectReferenceOutput(owner, project, outputs)))
+                    if (!boundReferences.Add(BindProjectReferenceOutput(owner, project, outputs, cancellationToken)))
                         throw new InvalidDataException("A single leased reference cannot represent multiple child projects.");
                     joined.Add(new(id, evidence, child));
                     Visit(project);
@@ -513,6 +513,9 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             string value = colon < 0 ? "" : argument[(colon + 1)..];
             switch (name)
             {
+                case "checked": case "checked+": case "unsafe": case "unsafe+":
+                case "features":
+                    throw new InvalidDataException("Compiler switch is outside the pinned project profile: " + name);
                 case "define": case "d":
                     foreach (string symbol in value.Split([';', ',']))
                         if (symbol.Length is 0 or > 256 || !symbols.Add(symbol) || symbols.Count > 32)
@@ -544,7 +547,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     }
 
     private static string BindProjectReferenceOutput(JsonElement parent, JsonElement child,
-        CompilerOutputIdentity[] outputs)
+        CompilerOutputIdentity[] outputs, CancellationToken token)
     {
         if (outputs.Length == 0)
             throw new InvalidDataException("A successful referenced Csc run has no captured output identity.");
@@ -586,7 +589,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 {
                     if (match is not null)
                         throw new InvalidDataException("Ambiguous child compiler output binding.");
-                    VerifyProjectReferenceBytes(encoded, output.Bytes, output.Sha256);
+                    VerifyProjectReferenceBytes(encoded, output.Bytes, output.Sha256, token);
                     match = referencePath;
                 }
             }
@@ -594,7 +597,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return match ?? throw new InvalidDataException("Child Csc output is not bound to a parent project-reference input.");
     }
 
-    private static void VerifyProjectReferenceBytes(ReadOnlySpan<char> encoded, long expectedBytes, string expectedSha)
+    private static void VerifyProjectReferenceBytes(ReadOnlySpan<char> encoded, long expectedBytes, string expectedSha, CancellationToken token)
     {
         // Hash exactly the retained parent input without allocating another assembly-sized array.
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -602,6 +605,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         long length = 0;
         while (!encoded.IsEmpty)
         {
+            token.ThrowIfCancellationRequested();
             int count = Math.Min(4096, encoded.Length);
             if (!Convert.TryFromBase64Chars(encoded[..count], buffer, out int decoded))
                 throw new InvalidDataException("Invalid captured project-reference bytes.");
@@ -732,6 +736,11 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
              inventory.ValueKind != JsonValueKind.Array || inventory.GetArrayLength() > 4096 ||
              string.IsNullOrWhiteSpace(Text(result, "generatedOutputReceipt"))))
             throw new InvalidDataException("Csc output capture was refused or its receipt is incomplete.");
+        if (result.TryGetProperty("compilerOutputCaptureStatus", out var outputStatus) &&
+            (outputStatus.ValueKind != JsonValueKind.String || outputStatus.GetString() != "Captured" ||
+             !result.TryGetProperty("compilerOutputPins", out var outputPins) ||
+             outputPins.ValueKind != JsonValueKind.Array || outputPins.GetArrayLength() is < 1 or > 2))
+            throw new InvalidDataException("Csc compiler output capture failed or is incomplete.");
         string responseSha = Sha(Text(response, "responseSha256"), "Csc response pin");
         if (responseSnapshot is not null && (responseSnapshot.LongLength != Integer(response, "responseBytes") ||
             !CryptographicOperations.FixedTimeEquals(SHA256.HashData(responseSnapshot), Convert.FromHexString(responseSha))))

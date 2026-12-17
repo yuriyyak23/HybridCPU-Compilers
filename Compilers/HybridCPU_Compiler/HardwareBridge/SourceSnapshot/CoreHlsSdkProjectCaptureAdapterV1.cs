@@ -2869,6 +2869,9 @@ internal sealed class CaptureWorkspace : IDisposable
         if (existing && (physical != (owner is not null) ||
             owner is not null && owner.SourceProjectId != expected.ProjectId))
             throw new InvalidDataException("Variant identity already belongs to another retention.");
+        // Validate the pin transition before adding physical ownership. The
+        // ownership marker itself makes CheckProjectUpdate reject rebinding.
+        CheckProjectUpdate(state, variantProjectId, expected.CaptureSha256, null);
         if (physical)
         {
             if (roots.Any(root => !root.WorkspaceOwned))
@@ -2883,7 +2886,6 @@ internal sealed class CaptureWorkspace : IDisposable
         if (existing && (Project(state, variantProjectId) != variant ||
             !roots.ToHashSet().SetEquals(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
             throw new InvalidDataException("Variant pin already identifies a different capture or stage set.");
-        CheckProjectUpdate(state, variantProjectId, expected.CaptureSha256, null);
         VerifyBlob(state.Blobs[expected.CaptureSha256], token);
         _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token);
         token.ThrowIfCancellationRequested();
@@ -3219,7 +3221,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Project changed before checkpoint discovery.");
         var roots = (state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [])
             .Where(r => r.WorkspaceOwned && r.Stage == "checkpoint").ToArray();
-        var reverse = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var candidates = new List<CoreHlsCompilerStageRootV1>();
         var fresh = new Dictionary<string, string[]>(StringComparer.Ordinal);
         int hits = 0, reads = 0, shared = 0;
         long bytes = 0;
@@ -3239,16 +3241,10 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             if (checkpointEdges.TryGetValue(root.ArtifactSha256, out var edges)) hits++;
             else edges = Edges(root.ArtifactSha256);
-            foreach (string parent in edges)
-            {
-                if (!reverse.TryGetValue(parent, out var children))
-                    reverse.Add(parent, children = new(StringComparer.Ordinal));
-                children.Add(root.ArtifactSha256);
-            }
+            if (pins.All(pin => edges.Contains(pin, StringComparer.Ordinal)))
+                candidates.Add(root);
         }
-        var matches = roots.Where(root => pins.All(pin =>
-            reverse.TryGetValue(pin, out var children) && children.Contains(root.ArtifactSha256)))
-            .OrderBy(root => root.StageKeySha256, StringComparer.Ordinal).ToArray();
+        var matches = candidates.OrderBy(root => root.StageKeySha256, StringComparer.Ordinal).ToArray();
         // A cached edge is only a hint. Re-read every selected envelope and its
         // closure by address under the same ledger lock, once per shared node.
         _ = WalkStages(matches.Select(root => root.ArtifactSha256), Edges, token, out shared);
