@@ -241,7 +241,11 @@
   </Folder>
   <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Backend.Circt/CircuitWeave.Backend.Circt.csproj" />
   <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Frontend.Roslyn/CircuitWeave.Frontend.Roslyn.csproj" />
+  <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Visualization/CircuitWeave.Visualization.csproj" />
   <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Visualization.Publishing/CircuitWeave.Visualization.Publishing.csproj" />
+  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Contracts/CircuitWeave.Studio.Contracts.csproj" />
+  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Model/CircuitWeave.Studio.Model.csproj" />
+  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Traces/CircuitWeave.Studio.Traces.csproj" />
   <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.GraphNavigation/CircuitWeave.Studio.GraphNavigation.csproj" />
   <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Integration/CircuitWeave.Studio.Integration.csproj" />
 </Solution>
