@@ -3102,6 +3102,25 @@ internal sealed class CaptureWorkspace : IDisposable
                 reader.TokenType != JsonTokenType.EndObject || reader.Read())
                 throw new InvalidDataException("Invalid stage envelope.");
             var dependencies = edges.ToArray();
+            // Only the dependency array needs serialization. The large base64 field
+            // stays encoded during reachability scans.
+            ReadOnlySpan<byte> prefix = "{\"Payload\":\""u8;
+            ReadOnlySpan<byte> middle = "\",\"Dependencies\":"u8;
+            int encodedLength = checked(((length + 2) / 3) * 4);
+            int separator = prefix.Length + encodedLength;
+            if (!bytes.AsSpan().StartsWith(prefix) || separator >= bytes.Length ||
+                !bytes.AsSpan(separator).StartsWith(middle) || bytes[^1] != (byte)'}' ||
+                !bytes.AsSpan(separator + middle.Length, bytes.Length - separator - middle.Length - 1)
+                    .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(dependencies)))
+                throw new InvalidDataException("Noncanonical stage envelope.");
+            if (length % 3 != 0)
+            {
+                const string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                int last = separator - (length % 3 == 1 ? 3 : 2);
+                int mask = length % 3 == 1 ? 15 : 3;
+                if ((alphabet.IndexOf((char)bytes[last]) & mask) != 0)
+                    throw new InvalidDataException("Noncanonical stage payload padding.");
+            }
             selected?.Invoke(new(payload!, dependencies));
             return dependencies;
         }

@@ -20,6 +20,7 @@ public static class CscCaptureHost
         FileStream? pinnedExecutable = null;
         FileStream? pinnedResponse = null;
         Mutex? generatedRootGate = null;
+        bool ownsGeneratedRootGate = false;
         Microsoft.Win32.SafeHandles.SafeFileHandle? pinnedGeneratedRoot = null;
         var compilerLeases = new List<FileStream>();
         var compilerInputs = new List<CompilerInput>();
@@ -288,9 +289,11 @@ public static class CscCaptureHost
                     string directoryId = Convert.ToHexStringLower(SHA256.HashData(
                         System.Text.Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(root).ToUpperInvariant())));
                     generatedRootGate = new Mutex(false, @"Global\CircuitWeave.CscGenerated." + directoryId);
-                    if (!generatedRootGate.WaitOne(0))
+                    try { ownsGeneratedRootGate = generatedRootGate.WaitOne(0); }
+                    catch (AbandonedMutexException) { ownsGeneratedRootGate = true; throw; }
+                    if (!ownsGeneratedRootGate)
                         throw new IOException("Generated output directory belongs to another Csc invocation.");
-                    pinnedGeneratedRoot = GeneratedOutputCapture.PinFreshRoot(root);
+                    pinnedGeneratedRoot = GeneratedOutputCapture.PinFreshRoot(root, generatedCaptureDirectory);
                     generatedRoot = root;
                 }
                 catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
@@ -472,8 +475,7 @@ public static class CscCaptureHost
             pinnedGeneratedRoot?.Dispose();
             if (generatedRootGate is not null)
             {
-                try { generatedRootGate.ReleaseMutex(); }
-                catch (ApplicationException) { /* A competing invocation held the mutex. */ }
+                if (ownsGeneratedRootGate) generatedRootGate.ReleaseMutex();
                 generatedRootGate.Dispose();
             }
             foreach (var lease in compilerLeases) lease.Dispose();

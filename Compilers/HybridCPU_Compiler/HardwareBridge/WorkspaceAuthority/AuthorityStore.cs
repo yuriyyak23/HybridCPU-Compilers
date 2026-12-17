@@ -96,6 +96,9 @@ internal sealed class AuthorityStore : IDisposable
                     throw new InvalidDataException("Recovery requires the independently confirmed latest head for this slot.");
                 WriteHead(expected, false);
             }
+            if (journal is null && (serving || initialize || recoveryFile is not null || journalBaseline is not null) &&
+                File.Exists(path + ".advance"))
+                throw new InvalidDataException("A prepared primary advance requires its independent journal.");
             if ((serving || recoverFromJournal) && !journalMode && HasJournalRecords())
                 throw new InvalidDataException("Journal history cannot be served as a primary or standalone authority.");
             if (serving || recoverFromJournal || journalBaseline is not null)
