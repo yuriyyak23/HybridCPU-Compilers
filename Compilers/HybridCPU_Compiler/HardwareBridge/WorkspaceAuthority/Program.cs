@@ -1,70 +1,134 @@
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
 using System.Net;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
-using static HybridCPU.Compiler.HardwareBridge.SourceSnapshot.WorkspaceAuthorityProtocol;
+using System.Text.Json.Serialization;
 
-// One independently provisioned slot and credential per service instance.
-// Bind only to loopback behind the deployment's HTTPS reverse proxy.
-if (args.Length != 4 || !Digest(args[0]) || !Path.IsPathFullyQualified(args[1]) ||
-    !Directory.Exists(args[1]) || !ushort.TryParse(args[3], out var port) || port == 0)
-    throw new ArgumentException("Expected slot-sha256, private state directory, secret file and loopback port.");
-string slot = args[0];
-string path = Path.Combine(args[1], slot + ".head");
-byte[] secret = Secret(args[2]);
-using var gate = new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-using var listener = new HttpListener();
-listener.Prefixes.Add($"http://127.0.0.1:{port}/authority/");
-listener.Start();
-while (true)
+if (args is ["init", var slot, var directory, var secret])
 {
-    var context = await listener.GetContextAsync();
-    using var response = context.Response;
-    response.StatusCode = 400;
+    using var initialized = new AuthorityStore(slot, directory, secret, true);
+    return;
+}
+
+if (args is ["backup", var backupSlot, var backupDir, var stateKey, var destination])
+{
+    using var offline = new AuthorityStore(backupSlot, backupDir, stateKey, false);
+    offline.Export(destination);
+    return;
+}
+if (args is ["restore", var restoreSlot, var restoreDir, var restoreKey, var source, var generation, var digest])
+{
+    if (!long.TryParse(generation, System.Globalization.NumberStyles.None,
+        System.Globalization.CultureInfo.InvariantCulture, out long value) || value <= 0 ||
+        !Path.IsPathFullyQualified(source))
+        throw new InvalidDataException("Expected an absolute backup path and trusted positive generation.");
+    using var offline = new AuthorityStore(restoreSlot, restoreDir, restoreKey, false,
+        recoveryFile: source, expected: new AuthorityHead(value, digest));
+    return;
+}
+if (args is ["rekey-state", var rekeySlot, var rekeyDir, var oldKey, var newKey])
+{
+    if (!Path.IsPathFullyQualified(newKey)) throw new InvalidDataException("Expected an absolute key path.");
+    using var offline = new AuthorityStore(rekeySlot, rekeyDir, oldKey, false);
+    offline.RekeyState(newKey);
+    return;
+}
+
+if (args is ["seed-journal", var journalSlot, var journalDir, var journalStateKey, var baselineGeneration, var baselineDigest])
+{
+    long value = long.Parse(baselineGeneration, System.Globalization.CultureInfo.InvariantCulture);
+    using var seeded = new AuthorityStore(journalSlot, journalDir, journalStateKey, false,
+        journalMode: true, journalBaseline: new AuthorityHead(value, baselineDigest));
+    return;
+}
+
+bool proxy = args.Length == 4;
+bool recover = args.Length == 2 && args[0] == "recover-journal";
+Settings settings;
+if (proxy)
+{
+    settings = new(args[0], args[1], args[2], "127.0.0.1", ushort.Parse(args[3]), "", "");
+}
+else
+{
+    if (args.Length != 2 || (args[0] != "serve" && !recover) || !Path.IsPathFullyQualified(args[1]))
+        throw new ArgumentException("Use serve or recover-journal with an absolute settings file.");
+    using var file = File.OpenRead(args[1]);
+    if (file.Length is < 1 or > 16384) throw new InvalidDataException("Invalid service configuration size.");
+    settings = JsonSerializer.Deserialize<Settings>(file, new JsonSerializerOptions
+    {
+        RespectRequiredConstructorParameters = true,
+        AllowDuplicateProperties = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    }) ?? throw new InvalidDataException("Missing authority configuration.");
+    if (!recover && (!Path.IsPathFullyQualified(settings.CertificateFile) || !Path.IsPathFullyQualified(settings.PrivateKeyFile)))
+        throw new InvalidDataException("Expected absolute certificate and private key paths.");
+}
+
+if (!recover && (settings.Port == 0 || !IPAddress.TryParse(settings.ListenAddress, out _)))
+    throw new InvalidDataException("Invalid authority listen address.");
+if (settings.JournalMode && settings.Journal is not null ||
+    settings.RequireJournal && settings.Journal is null || recover && settings.Journal is null)
+    throw new InvalidDataException("Invalid independent journal configuration.");
+if (settings.JournalMode && settings.StateKeyFile is null)
+    throw new InvalidDataException("The journal requires a dedicated state key.");
+
+using var journal = settings.Journal is { } link
+    ? RemoteWorkspaceAuthority.FromDeployment(link.Endpoint, settings.Slot, link.SecretFile,
+        link.CertificateSha256, link.NextCertificateSha256)
+    : null;
+using var store = new AuthorityStore(settings.Slot, settings.StateDirectory, settings.SecretFile, false,
+    settings.PreviousSecretFile, settings.StateKeyFile, journal: journal,
+    journalMode: settings.JournalMode, recoverFromJournal: recover, serving: !recover);
+if (recover) return;
+
+var address = IPAddress.Parse(settings.ListenAddress);
+using var certificate = proxy ? null : X509Certificate2.CreateFromPemFile(settings.CertificateFile, settings.PrivateKeyFile);
+var builder = WebApplication.CreateSlimBuilder();
+builder.Configuration.Sources.Clear();
+builder.WebHost.ConfigureKestrel(server =>
+{
+    server.Limits.MaxRequestBodySize = 4096;
+    server.Limits.MaxConcurrentConnections = 64;
+    server.Limits.RequestHeadersTimeout = TimeSpan.FromSeconds(5);
+    server.Listen(address, settings.Port, listen =>
+    {
+        if (certificate is not null) listen.UseHttps(certificate);
+    });
+});
+await using var app = builder.Build();
+app.MapPost("/authority/", async (HttpContext context) =>
+{
+    var input = context.Request;
+    if (input.ContentLength is not (> 32 and <= 4096)) return Results.BadRequest();
+    var body = new byte[(int)input.ContentLength.Value];
+    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
+    timeout.CancelAfter(TimeSpan.FromSeconds(5));
     try
     {
-        var input = context.Request;
-        if (input.HttpMethod != "POST" || input.ContentLength64 is <= 32 or > 4096) continue;
-        var body = new byte[(int)input.ContentLength64];
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await input.InputStream.ReadExactlyAsync(body, timeout.Token);
-        var request = Verify<AuthorityRequest>(body, secret);
-        if (request.Slot != slot || !Digest(request.Nonce)) continue;
-        AuthorityHead? current;
-        try
-        {
-            using var file = File.OpenRead(path);
-            if (file.Length is <= 32 or > 4096) throw new InvalidDataException();
-            byte[] stored = new byte[(int)file.Length];
-            file.ReadExactly(stored);
-            current = Verify<AuthorityHead>(stored, secret);
-            if (current.Generation <= 0 || !Digest(current.Digest)) throw new InvalidDataException();
-        }
-        catch (FileNotFoundException) { current = null; }
-        if (request.Next is { } digest)
-        {
-            if (!Digest(digest) || current != request.Expected)
-            {
-                response.StatusCode = 409;
-                continue;
-            }
-            var next = new AuthorityHead(checked((current?.Generation ?? 0) + 1), digest);
-            string pending = path + ".pending";
-            using (var output = new FileStream(pending, FileMode.Create, FileAccess.Write, FileShare.None))
-            {
-                output.Write(Sign(next, secret));
-                output.Flush(true);
-            }
-            File.Move(pending, path, overwrite: current is not null);
-            current = next;
-        }
-        byte[] result = Sign(new AuthorityReply(request, current), secret);
-        response.StatusCode = 200;
-        response.ContentLength64 = result.Length;
-        await response.OutputStream.WriteAsync(result, timeout.Token);
+        await input.Body.ReadExactlyAsync(body, timeout.Token);
+        timeout.Token.ThrowIfCancellationRequested();
+        byte[]? result = store.Exchange(body);
+        return result is null ? Results.Conflict() : Results.Bytes(result, "application/octet-stream");
     }
-    catch (Exception error) when (error is IOException or InvalidDataException or JsonException or
-        UnauthorizedAccessException or HttpListenerException or OperationCanceledException or OverflowException)
+    catch (IOException)
     {
-        response.Abort();
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
     }
-}
+    catch (Exception error) when (error is InvalidDataException or JsonException or OperationCanceledException)
+    {
+        return Results.BadRequest();
+    }
+});
+await app.RunAsync();
+
+internal sealed record Settings(string Slot, string StateDirectory, string SecretFile, string ListenAddress,
+    ushort Port, string CertificateFile, string PrivateKeyFile, string? PreviousSecretFile = null, string? StateKeyFile = null,
+    bool JournalMode = false, bool RequireJournal = false, JournalSettings? Journal = null);
+
+internal sealed record JournalSettings(string Endpoint, string SecretFile, string CertificateSha256,
+    string? NextCertificateSha256 = null);

@@ -7,7 +7,12 @@
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <Compile Include="Program.cs" />
+    <Compile Include="AuthorityStore.cs" />
+    <Compile Include="..\CSharpCapture\RemoteWorkspaceAuthority.cs" />
+    <None Update="circuitweave-authority.service" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="DEPLOYMENT.md" CopyToPublishDirectory="PreserveNewest" />
     <Compile Include="..\CSharpCapture\WorkspaceAuthorityProtocol.cs" />
   </ItemGroup>
 </Project>

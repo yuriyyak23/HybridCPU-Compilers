@@ -1,0 +1,30 @@
+[Unit]
+Description=CircuitWeave HardwareBridge workspace authority
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=cw-authority
+Group=cw-authority
+StateDirectory=circuitweave-authority
+StateDirectoryMode=0700
+WorkingDirectory=/opt/circuitweave-authority
+ExecStart=/usr/bin/dotnet /opt/circuitweave-authority/HardwareBridge.WorkspaceAuthority.dll serve /etc/circuitweave-authority/service.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+Environment=DOTNET_EnableDiagnostics=0
+
+[Install]
+WantedBy=multi-user.target

@@ -2001,7 +2001,7 @@ internal sealed class CaptureWorkspace : IDisposable
     private readonly string anchor;
     private readonly string legacyAnchor;
     private byte[]? trustedHead;
-    private readonly RemoteWorkspaceAuthority? remote = RemoteWorkspaceAuthority.FromHost();
+    private readonly RemoteWorkspaceAuthority? remote;
     private AuthorityHead? remoteHead;
     private const int MaxLedger = 16 * 1024 * 1024;
 
@@ -2032,6 +2032,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Machine authority must be independent of the workspace and user profile.");
         }
         anchor = Path.Combine(anchors, name);
+        remote = RemoteWorkspaceAuthority.FromHost(root);
         this.capacity = capacity;
         this.budget = budget;
         key = authorityKey.ToArray();
@@ -2141,44 +2142,50 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         byte[] bytes;
         remoteHead = remote?.Read();
+        bool machineBound = HeadExists(anchor);
+        bool legacyBound = false;
         if (remoteHead is { } external)
         {
             byte[] authoritative = Convert.FromHexString(external.Digest);
-            // The service may have committed before the response or local head swap.
-            // Recover only from bytes already authorized by the external service.
-            string source = File.Exists(Local(Prepared)) &&
-                CryptographicOperations.FixedTimeEquals(SHA256.HashData(Read(Prepared, MaxLedger)), authoritative)
-                ? Prepared : Ledger;
-            byte[] selected = Read(source, MaxLedger);
-            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(selected), authoritative) ||
-                selected.Length <= 32 || !CryptographicOperations.FixedTimeEquals(selected.AsSpan(0, 32),
-                    HMACSHA256.HashData(key, selected.AsSpan(32))))
+            // A lost response can leave the committed bytes in the prepared file.
+            byte[]? prepared = File.Exists(Local(Prepared)) ? Read(Prepared, MaxLedger) : null;
+            bool recover = prepared is not null &&
+                CryptographicOperations.FixedTimeEquals(SHA256.HashData(prepared), authoritative);
+            bytes = recover ? prepared! : Read(Ledger, MaxLedger);
+            if (!recover && !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), authoritative))
                 throw new InvalidDataException("External authority rejected stale or foreign workspace data.");
-            trustedHead = HeadExists(anchor) ? ReadHead(anchor) : null;
+            if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
+                HMACSHA256.HashData(key, bytes.AsSpan(32))))
+                throw new InvalidDataException("Invalid prepared workspace authority.");
+            trustedHead = machineBound ? ReadHead(anchor) : null;
             if (trustedHead is null || !CryptographicOperations.FixedTimeEquals(trustedHead, authoritative))
                 InstallMachineHead(authoritative);
-        }
-        bool machineBound = HeadExists(anchor);
-        if (!machineBound && (!enrollLegacy || trustedHead is not null))
-            throw new InvalidDataException("Missing machine authority head.");
-        bool legacyBound = !machineBound && HeadExists(legacyAnchor);
-        if (machineBound || legacyBound)
-        {
-            byte[] head = ReadHead(machineBound ? anchor : legacyAnchor);
-            if (machineBound) trustedHead = head;
-            if (File.Exists(Local(Prepared)))
-            {
-                byte[] candidate = Read(Prepared, MaxLedger);
-                if (CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(candidate)))
-                    File.Move(Local(Prepared), Local(Ledger), true);
-            }
-            bytes = Read(Ledger, MaxLedger);
-            if (!CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
-                throw new InvalidDataException("Workspace authority rollback or unexpected ledger replacement.");
+            if (recover) File.Move(Local(Prepared), Local(Ledger), true);
+            machineBound = true;
         }
         else
         {
-            bytes = Read(Ledger, MaxLedger);
+            if (!machineBound && (!enrollLegacy || trustedHead is not null))
+                throw new InvalidDataException("Missing machine authority head.");
+            legacyBound = !machineBound && HeadExists(legacyAnchor);
+            if (machineBound || legacyBound)
+            {
+                byte[] head = ReadHead(machineBound ? anchor : legacyAnchor);
+                if (machineBound) trustedHead = head;
+                if (File.Exists(Local(Prepared)))
+                {
+                    byte[] candidate = Read(Prepared, MaxLedger);
+                    if (CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(candidate)))
+                        File.Move(Local(Prepared), Local(Ledger), true);
+                }
+                bytes = Read(Ledger, MaxLedger);
+                if (!CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
+                    throw new InvalidDataException("Workspace authority rollback or unexpected ledger replacement.");
+            }
+            else
+            {
+                bytes = Read(Ledger, MaxLedger);
+            }
         }
         if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
                 HMACSHA256.HashData(key, bytes.AsSpan(32))))
@@ -2206,7 +2213,7 @@ internal sealed class CaptureWorkspace : IDisposable
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
         if (remote is not null && remoteHead is null &&
-            Environment.GetEnvironmentVariable("CW_AUTHORITY_ENROLL_SHA256") != Convert.ToHexStringLower(SHA256.HashData(bytes)))
+            remote.EnrollmentSha256 != Convert.ToHexStringLower(SHA256.HashData(bytes)))
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
         if (!machineBound || remote is not null && remoteHead is null)
         {
@@ -2853,5 +2860,9 @@ internal sealed class CaptureWorkspace : IDisposable
         }
     }
 
-    public void Dispose() => CryptographicOperations.ZeroMemory(key);
+    public void Dispose()
+    {
+        remote?.Dispose();
+        CryptographicOperations.ZeroMemory(key);
+    }
 }

@@ -1,0 +1,298 @@
+using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+using static HybridCPU.Compiler.HardwareBridge.SourceSnapshot.WorkspaceAuthorityProtocol;
+
+namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
+
+internal sealed class AuthorityStore : IDisposable
+{
+    private readonly FileStream gate;
+    private readonly string path;
+    private readonly byte[] secret;
+    private readonly byte[]? previous;
+    private readonly byte[] stateKey;
+    private sealed record Backup(string Schema, string Slot, AuthorityHead Head);
+    private const string BackupSchema = "circuitweave.workspace-authority.backup/v1";
+    private readonly string slot;
+    private readonly object sync = new();
+    private AuthorityHead? last;
+    private readonly RemoteWorkspaceAuthority? journal;
+    private readonly bool journalMode;
+    private sealed record JournalRecord(string Slot, AuthorityHead? Previous, AuthorityHead Head);
+
+    internal AuthorityStore(string slot, string directory, string secretFile, bool initialize,
+        string? previousSecretFile = null, string? stateKeyFile = null,
+        string? recoveryFile = null, AuthorityHead? expected = null,
+        RemoteWorkspaceAuthority? journal = null, bool journalMode = false, bool recoverFromJournal = false, AuthorityHead? journalBaseline = null,
+        bool serving = false)
+    {
+        if (!Digest(slot) || !Path.IsPathFullyQualified(directory) ||
+            !Path.IsPathFullyQualified(secretFile) || !Directory.Exists(directory))
+            throw new InvalidDataException("Expected a slot digest, private state directory and absolute secret path.");
+        for (DirectoryInfo? d = new(directory); d is not null; d = d.Parent)
+            if (d.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException("Redirected authority directory.");
+        if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(directory) &
+            (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
+            throw new InvalidDataException("Authority directory must be private.");
+        this.slot = slot;
+        this.journal = journal;
+        this.journalMode = journalMode;
+        if (journalMode && journal is not null || recoverFromJournal && journal is null)
+            throw new InvalidDataException("Invalid independent journal configuration.");
+        path = Path.Combine(directory, slot + ".head");
+
+        string lockPath = path + ".lock";
+        if (new FileInfo(lockPath).LinkTarget is not null || new FileInfo(path).LinkTarget is not null)
+            throw new InvalidDataException("Linked authority state.");
+        gate = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            if (previousSecretFile is not null && !Path.IsPathFullyQualified(previousSecretFile) ||
+                stateKeyFile is not null && !Path.IsPathFullyQualified(stateKeyFile))
+                throw new InvalidDataException("Expected absolute rotation key paths.");
+            secret = Secret(secretFile);
+            previous = previousSecretFile is null ? null : Secret(previousSecretFile);
+            stateKey = stateKeyFile is null ? secret : Secret(stateKeyFile);
+            if (journalMode && !initialize && journalBaseline is null &&
+                (stateKeyFile is null || CryptographicOperations.FixedTimeEquals(stateKey, secret)))
+                throw new InvalidDataException("The journal requires a separate state key.");
+            if ((initialize || recoveryFile is not null) && File.Exists(path + ".role"))
+                throw new InvalidDataException("A provisioned authority requires its configured recovery procedure.");
+            if (previous is not null && (stateKeyFile is null ||
+                CryptographicOperations.FixedTimeEquals(previous, secret) ||
+                CryptographicOperations.FixedTimeEquals(stateKey, previous) ||
+                CryptographicOperations.FixedTimeEquals(stateKey, secret)))
+                throw new InvalidDataException("Credential overlap requires three distinct keys.");
+            if (journalBaseline is { } baseline)
+            {
+                if (!journalMode || baseline.Generation <= 0 || !Digest(baseline.Digest) || File.Exists(path))
+                    throw new InvalidDataException("Expected an uninitialized journal and a trusted positive baseline.");
+                string recordPath = RecordPath(baseline.Generation);
+                if (Directory.EnumerateFiles(Path.GetDirectoryName(path)!, slot + ".head.*.generation")
+                    .Any(file => !StringComparer.Ordinal.Equals(Path.GetFileName(file), Path.GetFileName(recordPath))))
+                    throw new InvalidDataException("Journal storage already contains other generations.");
+                if (!File.Exists(recordPath))
+                    WriteRecord(recordPath, Sign(new JournalRecord(slot, null, baseline), stateKey),
+                        false, syncDirectory: true);
+                else if (ReadJournalRecord(baseline.Generation) != new JournalRecord(slot, null, baseline))
+                    throw new InvalidDataException("Prepared journal baseline does not match.");
+                WriteHead(baseline, false);
+            }
+            if (initialize)
+            {
+                if (HasJournalRecords())
+                    throw new InvalidDataException("Existing generation records prevent initialization.");
+                WriteHead(new AuthorityHead(0, slot), false);
+            }
+            if (recoveryFile is not null)
+            {
+                var backup = Verify<Backup>(ReadRecord(recoveryFile), stateKey);
+                if (backup.Schema != BackupSchema || backup.Slot != slot || backup.Head != expected ||
+                    expected is not { Generation: > 0 } || !Digest(expected.Digest))
+                    throw new InvalidDataException("Recovery requires the independently confirmed latest head for this slot.");
+                WriteHead(expected, false);
+            }
+            if (serving || recoverFromJournal || journalBaseline is not null)
+                BindStorageRole();
+            if (recoverFromJournal)
+            {
+                var confirmed = journal!.Read() ?? throw new InvalidDataException("The journal has no confirmed generation.");
+                WriteHead(confirmed, false);
+            }
+            last = ReadHead();
+            if (journalMode) RecoverJournal();
+            if (journal is not null) ReconcileJournal();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    private static byte[] ReadRecord(string filePath)
+    {
+        using var file = File.OpenRead(filePath);
+        if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid authority file size.");
+        byte[] stored = new byte[(int)file.Length];
+        file.ReadExactly(stored);
+        return stored;
+    }
+
+    private AuthorityHead? ReadHead()
+    {
+        var head = Verify<AuthorityHead>(ReadRecord(path), stateKey);
+        if (head.Generation == 0 && head.Digest == slot) return null;
+        if (head.Generation <= 0 || !Digest(head.Digest)) throw new InvalidDataException("Invalid authority head.");
+        return head;
+    }
+
+    // Flush the directory entry as well as the file before acknowledging a Linux commit.
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int OpenDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    private static void SyncDirectory(string destination)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        const int readOnly = 0;
+        using var directory = new SafeFileHandle((IntPtr)OpenDirectory(Path.GetDirectoryName(destination)!, readOnly), true);
+        if (directory.IsInvalid) throw new IOException("Cannot open authority state directory for synchronization.");
+        RandomAccess.FlushToDisk(directory);
+    }
+
+    private void WriteHead(AuthorityHead head, bool replace) =>
+        WriteRecord(path, Sign(head, stateKey), replace, syncDirectory: true);
+
+    private void WriteRecord(string destination, byte[] bytes, bool replace, bool syncDirectory = false)
+    {
+        string pending = destination + "." + Guid.NewGuid().ToString("N");
+        try
+        {
+            using (var file = new FileStream(pending, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                file.Write(bytes);
+                file.Flush(true);
+            }
+            File.Move(pending, destination, replace);
+            if (syncDirectory) SyncDirectory(destination);
+        }
+        finally { File.Delete(pending); }
+    }
+
+    private void BindStorageRole()
+    {
+        string marker = path + ".role";
+        string role = journalMode ? "journal" : journal is not null ? "replicated" : "standalone";
+        if (new FileInfo(marker).LinkTarget is not null)
+            throw new InvalidDataException("Linked authority role.");
+        if (File.Exists(marker))
+        {
+            var info = new FileInfo(marker);
+            if (info.Length is < 1 or > 32) throw new InvalidDataException("Invalid authority role.");
+            string current = File.ReadAllText(marker);
+            if (role == current) return;
+            if (current != "standalone" || role != "replicated")
+                throw new InvalidDataException("Authority requires its provisioned storage role.");
+            WriteRecord(marker, System.Text.Encoding.UTF8.GetBytes(role), true, syncDirectory: true);
+        }
+        else if (role != "standalone")
+        {
+            WriteRecord(marker, System.Text.Encoding.UTF8.GetBytes(role), false, syncDirectory: true);
+        }
+    }
+
+    private bool HasJournalRecords() => Directory.EnumerateFiles(Path.GetDirectoryName(path)!,
+        slot + ".head.*.generation").Any();
+
+    private string RecordPath(long generation) =>
+        path + "." + generation.ToString("D19", System.Globalization.CultureInfo.InvariantCulture) + ".generation";
+
+    private JournalRecord ReadJournalRecord(long generation)
+    {
+        var record = Verify<JournalRecord>(ReadRecord(RecordPath(generation)), stateKey);
+        if (record.Slot != slot || record.Head is null || record.Head.Generation != generation ||
+            !Digest(record.Head.Digest))
+            throw new InvalidDataException("Invalid journal record.");
+        return record;
+    }
+
+    private void RecoverJournal()
+    {
+        if (last is { } local && ReadJournalRecord(local.Generation).Head != local)
+            throw new InvalidDataException("Journal head differs from its committed record.");
+        if (last?.Generation == long.MaxValue) return;
+        long generation = (last?.Generation ?? 0) + 1;
+        JournalRecord? pending = null;
+        try { pending = ReadJournalRecord(generation); }
+        catch (FileNotFoundException) { }
+        if (pending is null) return;
+        if (pending.Previous != last)
+            throw new InvalidDataException("Journal record does not extend the current head.");
+        WriteHead(pending.Head, true);
+        last = pending.Head;
+    }
+
+    private void ReconcileJournal()
+    {
+        var confirmed = journal!.Read();
+        if (confirmed == last) return;
+        if (confirmed is null || last?.Generation == long.MaxValue ||
+            confirmed.Generation != (last?.Generation ?? 0) + 1)
+            throw new InvalidDataException("Local authority differs from the independent journal.");
+        // The journal commit may have survived a lost response or a local failure.
+        WriteHead(confirmed, true);
+        last = confirmed;
+    }
+
+    private void CommitGeneration(AuthorityHead next)
+    {
+        if (journal is not null)
+            _ = journal.Advance(last, Convert.FromHexString(next.Digest));
+        if (journalMode)
+            WriteRecord(RecordPath(next.Generation), Sign(new JournalRecord(slot, last, next), stateKey),
+                false, syncDirectory: true);
+        WriteHead(next, true);
+        last = next;
+    }
+
+    internal byte[]? Exchange(byte[] body)
+    {
+        byte[] signingKey = secret;
+        AuthorityRequest request;
+        try { request = Verify<AuthorityRequest>(body, signingKey); }
+        catch (InvalidDataException) when (previous is not null)
+        {
+            signingKey = previous;
+            request = Verify<AuthorityRequest>(body, signingKey);
+        }
+        if (request.Slot != slot || !Digest(request.Nonce))
+            throw new InvalidDataException("Invalid slot or challenge.");
+        lock (sync)
+        {
+            if (ReadHead() != last) throw new IOException("Authority changed outside this service. Restart to reconcile.");
+            if (journalMode) RecoverJournal();
+            if (journal is not null) ReconcileJournal();
+            if (request.Next is { } digest)
+            {
+                if (!Digest(digest) || request.Expected != last) return null;
+                var next = new AuthorityHead(checked((last?.Generation ?? 0) + 1), digest);
+                CommitGeneration(next);
+            }
+            return Sign(new AuthorityReply(request, last), signingKey);
+        }
+    }
+
+    internal void Export(string destination)
+    {
+        if (last is not { } head || ReadHead() != head || !Path.IsPathFullyQualified(destination))
+            throw new InvalidDataException("Export requires an active head and an absolute destination.");
+        WriteRecord(destination, Sign(new Backup(BackupSchema, slot, head), stateKey), false, syncDirectory: true);
+        Console.WriteLine($"{head.Generation} {head.Digest}");
+    }
+
+    internal void RekeyState(string newKeyFile)
+    {
+        if (HasJournalRecords())
+            throw new InvalidDataException("Journal records require their dedicated archive key.");
+        byte[] newKey = Secret(newKeyFile);
+        try
+        {
+            if (CryptographicOperations.FixedTimeEquals(newKey, stateKey))
+                throw new InvalidDataException("The new state key must differ from the current key.");
+            if (last is not { } head || ReadHead() != head)
+                throw new InvalidDataException("State rekey requires an active head.");
+            WriteRecord(path, Sign(head, newKey), true, syncDirectory: true);
+        }
+        finally { CryptographicOperations.ZeroMemory(newKey); }
+    }
+
+    public void Dispose()
+    {
+        gate.Dispose();
+        if (secret is not null) CryptographicOperations.ZeroMemory(secret);
+        if (previous is not null) CryptographicOperations.ZeroMemory(previous);
+        if (stateKey is not null) CryptographicOperations.ZeroMemory(stateKey);
+    }
+}
