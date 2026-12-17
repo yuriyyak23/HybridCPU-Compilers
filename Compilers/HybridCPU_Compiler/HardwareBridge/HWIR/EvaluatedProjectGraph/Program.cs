@@ -70,10 +70,23 @@ if (args.Length < 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQ
     throw new ArgumentException("Expected absolute project, SDK directory, new output path, optional prior source inventory, --global-property=NAME=VALUE and --compile-source-observations-v1=<new absolute sidecar path> options.");
 string project = Path.GetFullPath(args[0]), sdk = Path.GetFullPath(args[1]), output = Path.GetFullPath(args[2]);
 string? priorInventoryPath = null;
+string? inputPinManifest = null, inputPinManifestSha = null;
 string? compileObservationSidecarPath = null;
 var globalOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 for (int i = 3; i < args.Length; i++)
 {
+    if (args[i].StartsWith("--input-pin-manifest=", StringComparison.Ordinal))
+    {
+        if (inputPinManifest is not null) throw new ArgumentException("Duplicate input pin manifest.");
+        inputPinManifest = args[i]["--input-pin-manifest=".Length..];
+        continue;
+    }
+    if (args[i].StartsWith("--input-pin-manifest-sha256=", StringComparison.Ordinal))
+    {
+        if (inputPinManifestSha is not null) throw new ArgumentException("Duplicate manifest pin.");
+        inputPinManifestSha = args[i]["--input-pin-manifest-sha256=".Length..];
+        continue;
+    }
     const string propertyPrefix = "--global-property=";
     if (args[i].StartsWith(propertyPrefix, StringComparison.Ordinal))
     {
@@ -150,6 +163,10 @@ Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdk, "MSBuil
 var globals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 { ["Configuration"] = "Debug", ["EnableInternalTestHooks"] = "true" };
 foreach (var property in globalOverrides) globals[property.Key] = property.Value;
+if ((inputPinManifest is null) != (inputPinManifestSha is null))
+    throw new ArgumentException("Input pin manifest and independent SHA-256 must be supplied together.");
+using var closure = inputPinManifest is null ? null :
+    SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals);
 using var collection = new ProjectCollection();
 var graph = new ProjectGraph(new ProjectGraphEntryPoint(project, globals), collection);
 if (graph.ProjectNodes.Count > 100) throw new InvalidDataException("Project graph exceeds limit.");
@@ -246,10 +263,16 @@ if (priorInventoryPath is not null)
         changedFiles = changed, projects = projectResults, absentProjects,
         scope = "Current evaluation versus prior independent project evaluations, captured source and import bytes. Property differences are explicit; targets, generator output, resolved references and semantic completeness are not revalidated." };
 }
-var result = new { schema = "hardwarebridge.evaluated-project-graph/v2", disposition = "evaluation-only-unqualified", root = project,
-    rootProjectSha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(project))).ToLowerInvariant(), sdkDirectory = sdk,
-    globalProperties = globals, nodes, inventoryAudit,
-    scope = "MSBuild ProjectGraph evaluated nodes, items and edges; project.assets.json bytes when present. Targets, restore freshness, resolved references, complete source generators and concurrent freshness are not established." };
+object? sdkImportClosure = closure?.Verify(graph);
+var result = new Dictionary<string, object?>
+{
+    ["schema"] = "hardwarebridge.evaluated-project-graph/v2", ["disposition"] = "evaluation-only-unqualified",
+    ["root"] = project,
+    ["rootProjectSha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(project))).ToLowerInvariant(),
+    ["sdkDirectory"] = sdk, ["globalProperties"] = globals, ["nodes"] = nodes, ["inventoryAudit"] = inventoryAudit,
+    ["scope"] = "MSBuild ProjectGraph evaluated nodes, items and edges; project.assets.json bytes when present. Targets, restore freshness, resolved references, complete source generators and concurrent freshness are not established."
+};
+if (sdkImportClosure is not null) result.Add("sdkImportClosure", sdkImportClosure);
 using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
 {
     JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });

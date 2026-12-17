@@ -1,0 +1,242 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.Build.Evaluation;
+using Microsoft.Build.Graph;
+
+// A verifier for independently approved file pins. It does not resolve packages,
+// execute targets, or confer compiler admission on evaluation observations.
+internal sealed class SdkImportClosureV1 : IDisposable
+{
+    private const int MaximumFiles = 20000;
+    private const long MaximumBytes = 4L * 1024 * 1024 * 1024;
+    private static StringComparer Paths => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    private readonly Dictionary<string, (long Length, string Sha, FileStream Lease)> pins = new(Paths);
+    private readonly string project;
+    private readonly string sdk;
+    private readonly Dictionary<string, string> globals;
+    private readonly string manifestSha;
+
+    private SdkImportClosureV1(string project, string sdk, Dictionary<string, string> globals, string sha)
+    {
+        this.project = project;
+        this.sdk = sdk;
+        this.globals = globals;
+        manifestSha = sha;
+    }
+
+    internal static SdkImportClosureV1 Open(string manifestPath, string sha, string project, string sdk,
+        Dictionary<string, string> globals)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("This route requires Windows read/write/delete sharing enforcement.");
+        if (sha.Length != 64 || !sha.All(char.IsAsciiHexDigitLower))
+            throw new InvalidDataException("Expected independent lowercase manifest SHA-256.");
+        using var manifest = OpenFile(manifestPath);
+        if (manifest.Length is < 1 or > 2 * 1024 * 1024)
+            throw new InvalidDataException("Pin manifest exceeds bounds.");
+        byte[] bytes = new byte[(int)manifest.Length];
+        manifest.ReadExactly(bytes);
+        if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha)
+            throw new InvalidDataException("Pin manifest differs from independent SHA-256.");
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+        RejectDuplicates(document.RootElement);
+        var root = document.RootElement;
+        if (root.GetProperty("schema").GetString() != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
+            root.GetProperty("contractVersion").GetString() != "1.0.0-rc.1" ||
+            root.GetProperty("owner").GetString() != "HardwareBridge" ||
+            root.GetProperty("approvalStatus").GetString() != "pending-owner-review" ||
+            !Paths.Equals(Path.GetFullPath(root.GetProperty("rootProject").GetString()!), project) ||
+            !Paths.Equals(Path.GetFullPath(root.GetProperty("sdkDirectory").GetString()!), sdk))
+            throw new InvalidDataException("Incompatible independently pinned evaluation manifest.");
+        var properties = root.GetProperty("globalProperties").EnumerateObject().ToDictionary(p => p.Name,
+            p => p.Value.GetString()!, StringComparer.OrdinalIgnoreCase);
+        if (properties.Count != globals.Count || properties.Any(p => !globals.TryGetValue(p.Key, out var v) || p.Value != v))
+            throw new InvalidDataException("Incoming global properties differ from approved manifest.");
+        var result = new SdkImportClosureV1(project, sdk, globals, sha);
+        try
+        {
+            long total = 0;
+            foreach (var pin in root.GetProperty("pins").EnumerateArray())
+            {
+                if (result.pins.Count >= MaximumFiles) throw new InvalidDataException("Input pin count exceeded.");
+                string path = pin.GetProperty("path").GetString()!;
+                if (!Path.IsPathFullyQualified(path) || !Paths.Equals(Path.GetFullPath(path), path))
+                    throw new InvalidDataException("Pin path must be canonical and absolute.");
+                long length = pin.GetProperty("byteLength").GetInt64();
+                string digest = pin.GetProperty("sha256").GetString()!;
+                if (length is < 0 or > 128L * 1024 * 1024 || digest.Length != 64 ||
+                    !digest.All(char.IsAsciiHexDigitLower) || (total = checked(total + length)) > MaximumBytes)
+                    throw new InvalidDataException("Input pin bounds exceeded.");
+                var file = OpenFile(path);
+                try
+                {
+                    if (!result.pins.TryAdd(path, (length, digest, file)))
+                        throw new InvalidDataException("Duplicate input pin.");
+                }
+                catch { file.Dispose(); throw; }
+                result.Check(path);
+            }
+            result.Check(project);
+            result.Check(root.GetProperty("contractPath").GetString()!);
+            if (result.pins[root.GetProperty("contractPath").GetString()!].Sha != root.GetProperty("contractSha256").GetString())
+                throw new InvalidDataException("Normative contract differs from manifest.");
+            // Validate every installed SDK file before MSBuild can read imports,
+            // resolvers or task declarations. Extra/unapproved files refuse.
+            foreach (string file in result.Files(sdk)) result.Require(file);
+            result.Require(typeof(Project).Assembly.Location);
+            return result;
+        }
+        catch { result.Dispose(); throw; }
+    }
+
+    internal object Verify(ProjectGraph graph)
+    {
+        if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
+        var nodes = new List<object>();
+        foreach (var node in graph.ProjectNodes.OrderBy(n => n.ProjectInstance.FullPath, Paths))
+        {
+            var instance = node.ProjectInstance;
+            Require(instance.FullPath);
+            using var collection = new ProjectCollection(new Dictionary<string, string>(instance.GlobalProperties,
+                StringComparer.OrdinalIgnoreCase));
+            // Recording duplicates preserves actual import order and provenance.
+            var evaluated = new Project(instance.FullPath, instance.GlobalProperties, null, collection,
+                ProjectLoadSettings.RecordDuplicateButNotCircularImports);
+            if (evaluated.GetPropertyValue("TargetFramework") != instance.GetPropertyValue("TargetFramework") ||
+                evaluated.GetPropertyValue("Configuration") != instance.GetPropertyValue("Configuration") ||
+                !evaluated.GetItems("Compile").Select(i => i.EvaluatedInclude)
+                    .SequenceEqual(instance.GetItems("Compile").Select(i => i.EvaluatedInclude), Paths))
+                throw new InvalidDataException("Graph and import evaluation differ.");
+            var imports = evaluated.ImportsIncludingDuplicates.Select((import, order) =>
+            {
+                Require(import.ImportedProject.FullPath);
+                Require(import.ImportingElement.ContainingProject.FullPath);
+                return new { order, path = import.ImportedProject.FullPath,
+                    owner = import.ImportingElement.ContainingProject.FullPath,
+                    condition = import.ImportingElement.Condition, sdk = import.ImportingElement.Sdk };
+            }).ToArray();
+            foreach (var item in instance.GetItems("Compile"))
+                Require(item.GetMetadataValue("FullPath"));
+            string assets = instance.GetPropertyValue("ProjectAssetsFile");
+            if (instance.GetItems("PackageReference").Any() && (string.IsNullOrEmpty(assets) || !Path.IsPathFullyQualified(assets)))
+                throw new InvalidDataException("Restored package assets are required.");
+            object? assetIdentity = null;
+            if (!string.IsNullOrEmpty(assets))
+            {
+                Require(assets);
+                var pin = pins[Path.GetFullPath(assets)];
+                // Authenticate every declared package file, including build
+                // imports, analyzer dependencies and transitive runtime assets.
+                using var document = JsonDocument.Parse(pin.Lease);
+                var root = document.RootElement;
+                RejectDuplicates(root);
+                var folders = root.GetProperty("packageFolders").EnumerateObject().Select(p => p.Name).ToArray();
+                foreach (var library in root.GetProperty("libraries").EnumerateObject())
+                {
+                    if (library.Value.GetProperty("type").GetString() != "package")
+                        throw new InvalidDataException("Unsupported assets library kind.");
+                    string relative = library.Value.GetProperty("path").GetString()!;
+                    var directories = folders.Select(f => SafeChild(f, relative)).Where(Directory.Exists).ToArray();
+                    if (directories.Length != 1) throw new InvalidDataException("Missing or ambiguous package directory.");
+                    foreach (var file in library.Value.GetProperty("files").EnumerateArray())
+                        Require(SafeChild(directories[0], file.GetString()!));
+                }
+                assetIdentity = new { path = assets, byteLength = pin.Length, sha256 = pin.Sha };
+            }
+            nodes.Add(new { path = instance.FullPath, globalProperties = instance.GlobalProperties,
+                imports, projectAssets = assetIdentity });
+        }
+        // Rescan SDK membership and rehash retained handles after evaluation.
+        foreach (string file in Files(sdk)) Require(file);
+        foreach (string file in pins.Keys) Check(file);
+        return new { manifestSha256 = manifestSha, rootProject = project, sdkDirectory = sdk,
+            globalProperties = globals, nodes, verifiedFileCount = pins.Count,
+            files = pins.OrderBy(p => p.Key, Paths).Select(p =>
+                new { path = p.Key, byteLength = p.Value.Length, sha256 = p.Value.Sha }).ToArray(),
+            sdkImportsVerified = true, sdkClosureComplete = false,
+            remainingEvidence = new[] { "evaluation-filesystem-negative-probes", "resolver-runtime-and-environment",
+                "target-time-input-closure", "Core-package-and-Update-verifier" } };
+    }
+
+    private void Require(string path)
+    {
+        path = Path.GetFullPath(path);
+        RejectLinks(path);
+        if (!pins.TryGetValue(path, out var pin))
+            throw new InvalidDataException("Unapproved SDK/import/package input: " + path);
+        pin.Lease.Position = 0;
+    }
+
+    private void Check(string path)
+    {
+        Require(path);
+        var pin = pins[path];
+        if (pin.Lease.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(pin.Lease)) != pin.Sha)
+            throw new InvalidDataException("Approved input changed: " + path);
+        pin.Lease.Position = 0;
+        using var current = OpenFile(path);
+        if (current.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(current)) != pin.Sha)
+            throw new InvalidDataException("Approved input path binding changed: " + path);
+    }
+
+    private IEnumerable<string> Files(string root)
+    {
+        var pending = new Stack<string>();
+        pending.Push(root);
+        int count = 0;
+        while (pending.TryPop(out var directory))
+        {
+            RejectLinks(directory);
+            foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+            {
+                if (++count > MaximumFiles) throw new InvalidDataException("SDK directory inventory exceeds bounds.");
+                RejectLinks(path);
+                if (Directory.Exists(path)) pending.Push(path);
+                else yield return path;
+            }
+        }
+    }
+
+    private static string SafeChild(string root, string relative)
+    {
+        if (!Path.IsPathFullyQualified(root) || Path.IsPathRooted(relative) ||
+            relative.Replace('\\', '/').Split('/').Any(p => p is "" or "." or "..") || relative.Contains(':'))
+            throw new InvalidDataException("Invalid package asset path.");
+        return Path.GetFullPath(Path.Combine(root, relative));
+    }
+
+    private static FileStream OpenFile(string path)
+    {
+        RejectLinks(path);
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    }
+
+    private static void RejectLinks(string path)
+    {
+        for (FileSystemInfo? entry = File.Exists(path) ? new FileInfo(path) : new DirectoryInfo(path);
+             entry is not null; entry = entry is FileInfo f ? f.Directory : ((DirectoryInfo)entry).Parent)
+            if ((entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Linked input path: " + path);
+    }
+
+    private static void RejectDuplicates(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Object)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in value.EnumerateObject())
+            {
+                if (!names.Add(property.Name)) throw new InvalidDataException("Duplicate manifest property.");
+                RejectDuplicates(property.Value);
+            }
+        }
+        else if (value.ValueKind == JsonValueKind.Array)
+            foreach (var item in value.EnumerateArray()) RejectDuplicates(item);
+    }
+
+    public void Dispose()
+    {
+        foreach (var pin in pins.Values) pin.Lease.Dispose();
+        pins.Clear();
+    }
+}

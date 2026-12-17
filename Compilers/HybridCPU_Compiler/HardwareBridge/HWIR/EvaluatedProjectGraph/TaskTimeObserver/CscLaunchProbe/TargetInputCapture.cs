@@ -37,6 +37,7 @@ internal sealed class TargetInputCapture : IDisposable
     private readonly int _targetCompletionSequence;
     private readonly string _inputSchema;
     private bool _completed;
+    private readonly List<FileStream> _publishedLeases = [];
 
     private TargetInputCapture(string stagingDirectory, string finalDirectory, string receiptPath,
         string runId, string nodeKey, string projectPath, string assetsPath, string targetFramework,
@@ -231,7 +232,8 @@ internal sealed class TargetInputCapture : IDisposable
     }
 
     /// <summary>Writes and atomically publishes the receipt after the actual Csc child has exited.</summary>
-    public string Complete(int childPid, int childExitCode, string responseSha256)
+    public string Complete(int childPid, int childExitCode, string responseSha256,
+        CancellationToken token = default)
     {
         if (_completed) throw new InvalidOperationException("Target-input capture is already finalized.");
         string responseSha = NormalizeSha(responseSha256, "response SHA-256");
@@ -274,9 +276,54 @@ internal sealed class TargetInputCapture : IDisposable
             stream.Write(bytes);
             stream.Flush(flushToDisk: true);
         }
+        token.ThrowIfCancellationRequested();
+        RejectReparsePath(_stagingDirectory);
         Directory.Move(_stagingDirectory, _finalDirectory);
         _completed = true;
-        return Path.Combine(_finalDirectory, Path.GetFileName(_receiptPath));
+        // The compiler ran between staging and this rename. Authenticate the
+        // published copies against the original pins before reporting Captured.
+        // Never delete a published directory on failed readback.
+        var items = _targets.SelectMany(target => target.Items)
+            .Select(item => new Artifact(item.FullPath, item.CapturedPath, item.ByteLength, item.Sha256));
+        string leaf = Path.GetFileName(_receiptPath);
+        string receiptDigest = Hash(bytes);
+        foreach (var pin in new[] { _project, _assets, _producer }.Concat(items).Concat(_analyzerRoots)
+                     .Append(new Artifact(_receiptPath, leaf, bytes.Length, receiptDigest)))
+        {
+            token.ThrowIfCancellationRequested();
+            string path = Path.Combine(_finalDirectory, pin.CapturedPath);
+            RejectReparsePath(path);
+            var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            _publishedLeases.Add(file);
+            GeneratedOutputCapture.CheckSingleLink(file);
+            if (file.Length != pin.ByteLength ||
+                Convert.ToHexStringLower(SHA256.HashDataAsync(file, token).GetAwaiter().GetResult()) != pin.Sha256)
+                throw new InvalidDataException($"Published target input changed: {pin.CapturedPath}.");
+        }
+        ReceiptSha256 = receiptDigest;
+        return Path.Combine(_finalDirectory, leaf);
+    }
+
+    internal string? ReceiptSha256 { get; private set; }
+
+    internal void ValidateAnalyzerLeases(IEnumerable<(string Path, long Length, string Sha)> leases)
+    {
+        if (!_inputSchema.EndsWith("/v2", StringComparison.Ordinal)) return;
+        var final = FinalAnalyzers;
+        int index = 0;
+        foreach (var (path, length, sha) in leases)
+        {
+            if (index >= _analyzerRoots.Length)
+                throw new InvalidDataException("Unexpected analyzer outside the captured response.");
+            var root = _analyzerRoots[index++];
+            var items = final[path];
+            if (!PathComparer.Equals(Path.GetFullPath(root.FullPath), path) ||
+                root.ByteLength != length || root.Sha256 != sha || items.Count() != 1 ||
+                items.First().ByteLength != length || items.First().Sha256 != sha)
+                throw new InvalidDataException($"Analyzer changed between final target, response and lease at index {index - 1}.");
+        }
+        if (index != _analyzerRoots.Length || index != final.Count)
+            throw new InvalidDataException("Incomplete final analyzer lease set.");
     }
 
     private static void DiscardStage(string stage)
@@ -291,6 +338,9 @@ internal sealed class TargetInputCapture : IDisposable
 
     public void Dispose()
     {
+        // The host disposes us only after flushing the final log record.
+        foreach (var lease in _publishedLeases) lease.Dispose();
+        _publishedLeases.Clear();
         if (_completed) return;
         _completed = true;
         DiscardStage(_stagingDirectory);
@@ -324,7 +374,7 @@ internal sealed class TargetInputCapture : IDisposable
             throw new InvalidDataException("Target input length is outside its per-file bound.");
         totalBytes = checked(totalBytes + source.Length);
         if (totalBytes > MaximumBundleBytes)
-            throw new InvalidDataException("Target-input capture exceeds the 512 MiB total byte limit.");
+            throw new InvalidDataException("Target-input capture exceeds the 256 MiB total byte limit.");
         string destination = Path.Combine(Directory.GetParent(inputDirectory)!.FullName,
             relative.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
@@ -349,34 +399,39 @@ internal sealed class TargetInputCapture : IDisposable
         return new(canonical, relative.Replace('\\', '/'), copied, digest);
     }
 
+    private ILookup<string, ItemArtifact>? _finalAnalyzers;
+    private ILookup<string, ItemArtifact> FinalAnalyzers => _finalAnalyzers ??=
+        _targets.Single(target => target.Name == "BeforeCoreCompile").Items
+            .Where(item => item.ItemKind == "Analyzer").ToLookup(item => Path.GetFullPath(item.FullPath), PathComparer);
+
     private object BuildAnalyzerRootCrosswalk()
     {
-        TargetRow finalTarget = _targets.Single(target => target.Name == "BeforeCoreCompile");
-        ItemArtifact[] finalAnalyzerItems = finalTarget.Items
-            .Where(item => item.ItemKind == "Analyzer").ToArray();
+        var final = FinalAnalyzers;
+        int itemCount = final.Sum(group => group.Count());
+        int extraItems = itemCount;
         var rows = new List<object>(_analyzerRoots.Length);
         int matched = 0;
         foreach (Artifact root in _analyzerRoots)
         {
-            ItemArtifact[] pathMatches = finalAnalyzerItems.Where(item =>
-                PathComparer.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(root.FullPath)))
-                .ToArray();
-            bool exact = pathMatches.Length == 1 && pathMatches[0].ByteLength == root.ByteLength &&
-                         StringComparer.Ordinal.Equals(pathMatches[0].Sha256, root.Sha256);
+            // ParseAnalyzerPaths requires distinct roots under PathComparer.
+            var matches = final[Path.GetFullPath(root.FullPath)];
+            int count = matches.Count();
+            extraItems -= count;
+            var item = count == 1 ? matches.First() : null;
+            bool exact = item is not null && item.ByteLength == root.ByteLength &&
+                         StringComparer.Ordinal.Equals(item.Sha256, root.Sha256);
             if (exact) matched++;
             rows.Add(new
             {
                 cscRootPath = root.FullPath,
                 cscRootByteLength = root.ByteLength,
                 cscRootSha256 = root.Sha256,
-                finalAnalyzerItemMatchCount = pathMatches.Length,
+                finalAnalyzerItemMatchCount = count,
                 status = exact ? "Complete" : "Incomplete",
-                finalAnalyzerItem = exact ? pathMatches[0] : null
+                finalAnalyzerItem = exact ? item : null
             });
         }
-        int extraItems = finalAnalyzerItems.Count(item => !_analyzerRoots.Any(root =>
-            PathComparer.Equals(Path.GetFullPath(item.FullPath), Path.GetFullPath(root.FullPath))));
-        bool complete = matched == _analyzerRoots.Length && finalAnalyzerItems.Length == _analyzerRoots.Length &&
+        bool complete = matched == _analyzerRoots.Length && itemCount == _analyzerRoots.Length &&
                         extraItems == 0;
         return new
         {
@@ -385,7 +440,7 @@ internal sealed class TargetInputCapture : IDisposable
             admission = "NotAdmitted",
             coverage = complete ? "Complete" : "Incomplete",
             cscAnalyzerRootCount = _analyzerRoots.Length,
-            finalAnalyzerItemCount = finalAnalyzerItems.Length,
+            finalAnalyzerItemCount = itemCount,
             matchedRootCount = matched,
             missingRootCount = _analyzerRoots.Length - matched,
             extraFinalAnalyzerItemCount = extraItems,

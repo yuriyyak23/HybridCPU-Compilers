@@ -271,6 +271,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             long total = 0;
             foreach (var node in referencedNodes ?? [])
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (pending.Count >= 64) throw new InvalidDataException("Too many referenced compiler nodes.");
                 if (node is not { ProjectId.Length: > 0 and <= 256, HostLog.Length: > 0 and <= 4194304,
                     TargetInputReceipt.Length: > 0 and <= 2097152, ResponseSnapshot.Length: > 0 and <= 2097152,
                     Observation.Length: > 0 and <= 2097152, Pins: not null } || !pending.TryAdd(node.ProjectId, node))
@@ -278,6 +280,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                 total += node.HostLog.Length + node.ResponseSnapshot.Length + node.TargetInputReceipt.Length + node.Observation.Length;
                 if (total > 64L * 1024 * 1024) throw new InvalidDataException("Node observation budget exceeded.");
             }
+            if (pending.Count != (referencedNodes?.Count ?? 0))
+                throw new InvalidDataException("Referenced observation count changed during binding.");
             var processes = new HashSet<ulong> { observation.ChildProcessKey };
             var launches = new HashSet<string>(StringComparer.Ordinal) { root.RunId };
             var keys = new HashSet<string>(StringComparer.Ordinal) { root.NodeKey };
@@ -405,9 +409,10 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             !Path.IsPathFullyQualified(cwd) || !PathComparer.Equals(cwd, Text(launch, "childWorkingDirectory")) ||
             !PathComparer.Equals(Text(launch, "expectedExecutablePath"), Text(launch, "targetExecutablePath")))
             throw new InvalidDataException("Invalid Csc argument count, working directory or compiler path.");
+        var original = argv.EnumerateArray()
+            .Select(arg => arg.GetString() ?? throw new InvalidDataException("Null Csc argument.")).ToArray();
         var args = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.ExpandResponse(cwd,
-            argv.EnumerateArray().Select(arg => arg.GetString() ?? throw new InvalidDataException("Null Csc argument.")).ToArray(),
-            Text(launch, "responseFilePath"), response);
+            original, Text(launch, "responseFilePath"), response);
         ValidateTaskOptions(snapshot, args);
         var compilerOutputs = ValidateCompilerOutputs(launch, result, cwd, args);
         var generated = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -510,7 +515,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             {
                 byte[] document = GeneratedOutputCapture.SerializeReceipt(checked((int)Integer(launch, "probePid")),
                     checked((int)Integer(result, "childPid")), Text(launch, "targetExecutablePath"),
-                    evidence.CompilerSha256, argv.EnumerateArray().Select(arg => arg.GetString()!).ToArray(),
+                    evidence.CompilerSha256, original,
                     evidence.ResponseSha256, generatedRoot, directory, files);
                 if (Convert.ToHexStringLower(SHA256.HashData(document)) != Text(result, "generatedOutputReceiptSha256"))
                     throw new InvalidDataException("Generated receipt differs from the pinned launch and output inventory.");

@@ -207,24 +207,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         if (captureBytes.IsEmpty || captureBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
             !IsSha(expectedCaptureSha256))
             throw new InvalidDataException("Invalid capture size or SHA-256 pin.");
-        // Hash each owned chunk as it is copied so the digest and parser use
-        // identical bytes and cancellation can interrupt a large import.
-        byte[] frozenCapture = new byte[captureBytes.Length];
-        using var captureHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        const int chunkBytes = 64 * 1024;
-        for (int offset = 0; offset < frozenCapture.Length; offset += chunkBytes)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            int length = Math.Min(chunkBytes, frozenCapture.Length - offset);
-            Span<byte> frozenChunk = frozenCapture.AsSpan(offset, length);
-            captureBytes.Span.Slice(offset, length).CopyTo(frozenChunk);
-            captureHash.AppendData(frozenChunk);
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        captureBytes = frozenCapture;
-        if (!CryptographicOperations.FixedTimeEquals(
-                captureHash.GetHashAndReset(), Convert.FromHexString(expectedCaptureSha256)))
-            throw new InvalidDataException("Core SDK project capture is empty, oversized or differs from its external SHA-256 pin.");
+        captureBytes = CoreHlsCompilationRequestV1.CopyPinned(captureBytes, expectedCaptureSha256,
+            CoreCSharpHlsRequestV2.MaxRequestBytes, "Core SDK project capture", cancellationToken);
 
         Capture capture;
         bool containsFrameworkReferenceProfile;
@@ -984,20 +968,9 @@ public sealed class CoreHlsCompilationSnapshotV1
         if (requestBytes.IsEmpty || requestBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
             !IsSha(expectedRequestSha256))
             throw new InvalidDataException("Core request bytes do not match the supplied request SHA-256 pin.");
-        byte[] frozenRequest = new byte[requestBytes.Length];
-        using var requestHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        const int copyChunkBytes = 64 * 1024;
-        for (int offset = 0; offset < frozenRequest.Length; offset += copyChunkBytes)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            int count = Math.Min(copyChunkBytes, frozenRequest.Length - offset);
-            requestBytes.Span.Slice(offset, count).CopyTo(frozenRequest.AsSpan(offset, count));
-            requestHash.AppendData(frozenRequest.AsSpan(offset, count));
-        }
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!CryptographicOperations.FixedTimeEquals(requestHash.GetHashAndReset(),
-                Convert.FromHexString(expectedRequestSha256)) ||
-            !StringComparer.OrdinalIgnoreCase.Equals(expectedRequestSha256, artifact.RequestSha256))
+        byte[] frozenRequest = CoreHlsCompilationRequestV1.CopyPinned(requestBytes, expectedRequestSha256,
+            CoreCSharpHlsRequestV2.MaxRequestBytes, "Core request", cancellationToken);
+        if (!StringComparer.OrdinalIgnoreCase.Equals(expectedRequestSha256, artifact.RequestSha256))
             throw new InvalidDataException("Core request bytes do not match the supplied request SHA-256 pin.");
 
         cancellationToken.ThrowIfCancellationRequested();
@@ -1515,6 +1488,109 @@ public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, str
 public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
     string RequestSha256, CoreHlsRequestArtifactV2 Artifact)
 {
+    internal static byte[] CopyPinned(ReadOnlyMemory<byte> source, string pin, int limit, string label,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (source.IsEmpty || source.Length > limit || pin is not { Length: 64 } || !pin.All(char.IsAsciiHexDigit))
+            throw new InvalidDataException($"Invalid {label} size or SHA-256 pin.");
+        byte[] owned = GC.AllocateUninitializedArray<byte>(source.Length);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        const int chunk = 64 * 1024;
+        for (int offset = 0; offset < owned.Length; offset += chunk)
+        {
+            token.ThrowIfCancellationRequested();
+            var block = owned.AsSpan(offset, Math.Min(chunk, owned.Length - offset));
+            source.Span.Slice(offset, block.Length).CopyTo(block);
+            hash.AppendData(block);
+        }
+        token.ThrowIfCancellationRequested();
+        if (!CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(pin)))
+            throw new InvalidDataException($"{label} bytes differ from the supplied SHA-256 pin.");
+        return owned;
+    }
+
+    /// <summary>
+    /// Freeze the independently pinned executor document for Core --root-sandbox-request.
+    /// Core still validates canonical encoding, computed digest, signer, isolation and freshness.
+    /// The stream owns its bytes and cannot expose a writable buffer.
+    /// </summary>
+    public Stream OpenRootSandboxRequest(ReadOnlyMemory<byte> document, string expectedDocumentSha256,
+        CancellationToken token = default)
+    {
+        string digest = RootSandboxDigest(expectedDocumentSha256, token);
+        var bytes = CopyPinned(document, expectedDocumentSha256, 768 * 1024 * 1024,
+            "CWHLS1017: root sandbox document", token);
+        var header = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 16 });
+        if (!header.Read() || header.TokenType != JsonTokenType.StartObject ||
+            !header.Read() || header.TokenType != JsonTokenType.PropertyName || !header.ValueTextEquals("schema"u8) ||
+            !header.Read() || header.TokenType != JsonTokenType.String ||
+            !header.ValueTextEquals("circuitweave.roslyn-generator-sandbox-request-document/v2"u8) ||
+            !header.Read() || header.TokenType != JsonTokenType.PropertyName || !header.ValueTextEquals("requestDigest"u8) ||
+            !header.Read() || header.TokenType != JsonTokenType.String || !header.ValueTextEquals(digest))
+            throw new InvalidDataException("CWHLS1017: incompatible sandbox document or digest.");
+        foreach (string field in new[] { "profile", "sources", "references", "analyzers", "analyzerDependencies",
+                     "additionalFiles", "analyzerConfigs", "embeddedFiles", "roslyn", "runtime", "driver", "limits" })
+        {
+            token.ThrowIfCancellationRequested();
+            var kind = field is "profile" or "roslyn" or "runtime" or "driver" or "limits"
+                ? JsonTokenType.StartObject : JsonTokenType.StartArray;
+            if (!header.Read() || header.TokenType != JsonTokenType.PropertyName || !header.ValueTextEquals(field) ||
+                !header.Read() || header.TokenType != kind)
+                throw new InvalidDataException($"CWHLS1017: missing or incompatible sandbox field {field}.");
+            header.Skip();
+        }
+        if (!header.Read() || header.TokenType != JsonTokenType.EndObject || header.Read())
+            throw new InvalidDataException("CWHLS1017: unexpected sandbox document fields.");
+        token.ThrowIfCancellationRequested();
+        return new MemoryStream(bytes, writable: false);
+    }
+
+    private string RootSandboxDigest(string expectedDocumentSha256, CancellationToken token)
+    {
+        var request = CopyPinned(RequestBytes, RequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
+            "Core request", token);
+        var reader = new Utf8JsonReader(request, new JsonReaderOptions { MaxDepth = 32 });
+        string? digest = null;
+        bool snapshot = false, capture = false;
+        while (reader.Read())
+        {
+            token.ThrowIfCancellationRequested();
+            if (reader.TokenType != JsonTokenType.PropertyName) continue;
+            if (reader.CurrentDepth == 1 && reader.ValueTextEquals("snapshot"u8))
+            {
+                if (snapshot || !reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                    throw new InvalidDataException("CWHLS1017: expected one root snapshot.");
+                snapshot = true;
+            }
+            else if (reader.CurrentDepth == 1 && reader.ValueTextEquals("captureSha256"u8))
+            {
+                if (capture || !reader.Read() || reader.TokenType != JsonTokenType.String ||
+                    !reader.ValueTextEquals(Run.CaptureSha256))
+                    throw new InvalidDataException("CWHLS1017: capture identity differs from the request.");
+                capture = true;
+            }
+            else if (snapshot && reader.CurrentDepth == 2 && reader.ValueTextEquals("generatorAttestation"u8))
+            {
+                if (digest is not null || !reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+                    throw new InvalidDataException("CWHLS1017: ambiguous root attestation.");
+                using var signed = JsonDocument.ParseValue(ref reader);
+                var root = signed.RootElement;
+                if (root.EnumerateObject().Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() !=
+                        root.EnumerateObject().Count() ||
+                    !root.TryGetProperty("requestDocumentSha256", out var pin) ||
+                    !string.Equals(pin.GetString(), expectedDocumentSha256, StringComparison.OrdinalIgnoreCase) ||
+                    !root.TryGetProperty("requestDigest", out var semantic) ||
+                    (digest = semantic.GetString()) is not { Length: 64 } || !digest.All(char.IsAsciiHexDigit))
+                    throw new InvalidDataException("CWHLS1017: root document pin or request digest mismatch.");
+            }
+            else reader.Skip();
+        }
+        if (!snapshot || !capture || digest is null)
+            throw new InvalidDataException("CWHLS1017: missing capture or signed root observation.");
+        return digest;
+    }
+
     /// <summary>
     /// Exports an envelope for Core's --snapshot-input adapter. The sink stores the
     /// exact JSON value once by SHA-256. Neither paths nor lease authority cross the wire.
@@ -1524,11 +1600,10 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
     {
         ArgumentNullException.ThrowIfNull(retain);
         token.ThrowIfCancellationRequested();
-        if (RequestBytes.Length is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
-            throw new InvalidDataException("Invalid request size.");
-        byte[] owned = RequestBytes.ToArray();
-        if (Convert.ToHexStringLower(SHA256.HashData(owned)) != RequestSha256)
-            throw new InvalidDataException("Request changed before export.");
+        if (RequestSha256 is not { Length: 64 } || !RequestSha256.All(char.IsAsciiHexDigitLower))
+            throw new InvalidDataException("Expected a canonical request SHA-256 pin.");
+        byte[] owned = CopyPinned(RequestBytes, RequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
+            "Core request", token);
         var reader = new Utf8JsonReader(owned, new JsonReaderOptions { MaxDepth = 32 });
         int start = -1, end = -1;
         while (reader.Read())
@@ -1678,7 +1753,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             EnsureAvailable(runId);
             bytes = (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .Reopen(snapshotSha256, captureSha256);
+                .Reopen(snapshotSha256, captureSha256, token: token);
         }
         return ImportCore(runId, bytes, captureSha256, context, null, token, reopen: true);
     }
@@ -1703,7 +1778,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             EnsureAvailable(runId);
             bytes = (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .Reopen(expected.SnapshotSha256, expected.CaptureSha256, expected);
+                .Reopen(expected.SnapshotSha256, expected.CaptureSha256, expected, token);
         }
         return ImportCore(runId, bytes, expected.CaptureSha256, context, null, token,
             reopen: true, project: expected);
@@ -2530,10 +2605,11 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Workspace capture digest mismatch.");
     }
 
-    private byte[] ReadBlob(Blob blob)
+    private byte[] ReadBlob(Blob blob, CancellationToken token)
     {
-        var bytes = Read(blob.Capture + ".capture", blob.Length);
-        if (bytes.Length != blob.Length || Convert.ToHexStringLower(SHA256.HashData(bytes)) != blob.Capture)
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var bytes = Read(blob.Capture + ".capture", blob.Length, token, hash);
+        if (bytes.Length != blob.Length || Convert.ToHexStringLower(hash.GetHashAndReset()) != blob.Capture)
             throw new InvalidDataException("Workspace capture digest mismatch.");
         return bytes;
     }
@@ -2555,7 +2631,8 @@ internal sealed class CaptureWorkspace : IDisposable
         return Project(Load(), projectId);
     }
 
-    internal byte[] Reopen(string snapshot, string capture, CoreHlsProjectRetentionV1? project = null)
+    internal byte[] Reopen(string snapshot, string capture, CoreHlsProjectRetentionV1? project = null,
+        CancellationToken token = default)
     {
         using var gate = Lock();
         var state = Load();
@@ -2563,7 +2640,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Unknown snapshot and capture pair.");
         if (project is not null && Project(state, project.ProjectId) != project)
             throw new InvalidDataException("Project retention changed before reopen.");
-        return ReadBlob(blob);
+        return ReadBlob(blob, token);
     }
 
     // The authority ledger authenticates the segment addresses. A segment contains
@@ -2693,9 +2770,8 @@ internal sealed class CaptureWorkspace : IDisposable
             if (reopen || state.Blobs.Count >= 4096 ||
                 capture.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
                 throw new InvalidOperationException("Capture no longer retained or workspace budget exhausted.");
-            byte[] frozen = capture.ToArray();
-            if (Convert.ToHexStringLower(SHA256.HashData(frozen)) != run.CaptureSha256)
-                throw new InvalidDataException("Capture changed during admission.");
+            byte[] frozen = CoreHlsCompilationRequestV1.CopyPinned(capture, run.CaptureSha256,
+                CoreCSharpHlsRequestV2.MaxRequestBytes, "Workspace capture", token);
             blob = new(run.CaptureSha256, run.SnapshotSha256, frozen.Length);
             state.Blobs.Add(blob.Capture, blob);
             token.ThrowIfCancellationRequested();
@@ -2717,6 +2793,14 @@ internal sealed class CaptureWorkspace : IDisposable
         Commit(state);
     }
 
+    private static void RequireLiveLease(State state, Lease lease)
+    {
+        // Verification or staging can outlive a lease even under the ledger lock.
+        long now = DateTime.UtcNow.Ticks;
+        if (now < state.Clock || now >= lease.Until)
+            throw new InvalidDataException("Workspace clock changed or lease expired before commit.");
+    }
+
     internal DateTimeOffset Renew(CoreHlsCaptureRunV1 run, CancellationToken token)
     {
         using var gate = Lock();
@@ -2725,6 +2809,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!state.Active.TryGetValue(id, out var lease) || lease.Id != run.LeaseId ||
             lease.Capture != run.CaptureSha256 || state.Blobs[lease.Capture].Snapshot != run.SnapshotSha256)
             throw new InvalidDataException("Cannot renew an expired or foreign workspace lease.");
+        RequireLiveLease(state, lease);
         long until = checked(state.Clock + TimeSpan.TicksPerHour);
         state.Active[id] = lease with { Until = until };
         token.ThrowIfCancellationRequested();
@@ -2894,7 +2979,7 @@ internal sealed class CaptureWorkspace : IDisposable
             !roots.ToHashSet().SetEquals(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
             throw new InvalidDataException("Variant pin already identifies a different capture or stage set.");
         VerifyBlob(state.Blobs[expected.CaptureSha256], token);
-        _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token);
+        VerifyRetainedStages(roots, token);
         token.ThrowIfCancellationRequested();
         if (existing) return variant;
         pins.Add(variantProjectId, expected.CaptureSha256);
@@ -2935,7 +3020,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (roots.Length != receipt.Roots.Count || !roots.ToHashSet().SetEquals(receipt.Roots))
             throw new InvalidDataException("Variant root ownership changed before retirement.");
         VerifyBlob(state.Blobs[variant.CaptureSha256], token);
-        _ = MarkStages(roots.Select(root => root.ArtifactSha256), token);
+        VerifyRetainedStages(roots, token);
         token.ThrowIfCancellationRequested();
     }
 
@@ -3000,10 +3085,11 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
             VerifyBlob(blob, token);
             token.ThrowIfCancellationRequested();
+            RequireLiveLease(state, lease);
             CheckProjectUpdate(state, projectId, capture, expected);
             if (publication is not null)
             {
-                PublishAndRetain(state, projectId, capture, publication, token);
+                PublishAndRetain(state, projectId, capture, lease, publication, token);
                 return;
             }
             if (pins.GetValueOrDefault(projectId) == capture) return;
@@ -3027,20 +3113,20 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Project, compiler graph or lease changed before reopen publication.");
         VerifyBlob(state.Blobs[expected.CaptureSha256], token);
         var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
-        _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token);
+        VerifyRetainedStages(roots, token);
         byte[] manifest = JsonSerializer.SerializeToUtf8Bytes(new
         {
             status = "Reopened", run.RunId, retention = expected, requestSha256 = requestSha,
             compilerStageRoots = roots, hasFreshCscEvidence = false
         }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
         var publication = new CapturePublication(requestPath, request, manifestPath, manifest);
-        PublishAndRetain(state, expected.ProjectId, expected.CaptureSha256, publication, token, requestSha);
+        PublishAndRetain(state, expected.ProjectId, expected.CaptureSha256, lease, publication, token, requestSha);
         return manifest;
     }
 
     // The ledger lock covers both renames and the authority commit. After an
     // interruption, only a complete, digest-matching pair can advance the pin.
-    private void PublishAndRetain(State state, string project, string capture,
+    private void PublishAndRetain(State state, string project, string capture, Lease lease,
         CapturePublication publication, CancellationToken token, string? expectedRequestSha = null)
     {
         var request = Pin(publication.RequestPath, publication.Request);
@@ -3069,6 +3155,8 @@ internal sealed class CaptureWorkspace : IDisposable
             Stage(request, publication.Request, ref stagedRequest);
             Stage(receipt, publication.Receipt, ref stagedReceipt);
             token.ThrowIfCancellationRequested();
+            // After the durable intent, existing crash recovery owns the pair.
+            RequireLiveLease(state, lease);
             var intent = new PublicationIntent(project, capture, request, receipt);
             state = state with { Version = Math.Max(4, state.Version), Publication = intent };
             Commit(state);
@@ -3223,6 +3311,23 @@ internal sealed class CaptureWorkspace : IDisposable
     // envelope. Cache only those immutable edges, never payloads or ownership.
     private readonly Dictionary<string, string[]> checkpointEdges = new(StringComparer.Ordinal);
 
+    private void RememberCheckpoint(string digest, string[] edges)
+    {
+        if (checkpointEdges.ContainsKey(digest)) return;
+        if (checkpointEdges.Count >= 256) checkpointEdges.Remove(checkpointEdges.Keys.First());
+        checkpointEdges.Add(digest, edges);
+    }
+
+    // Reuse edges already authenticated during reopen, retain or reacquisition.
+    // The ledger still determines membership and selected closures are re-read.
+    private void VerifyRetainedStages(CoreHlsCompilerStageRootV1[] roots, CancellationToken token)
+    {
+        var checkpoints = roots.Where(r => r.WorkspaceOwned && r.Stage == "checkpoint")
+            .Select(r => r.ArtifactSha256).ToHashSet(StringComparer.Ordinal);
+        _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token,
+            checkpoints: checkpoints);
+    }
+
     internal CoreHlsCheckpointSelectionV1 FindCompilerCheckpoints(CoreHlsProjectRetentionV1 expected,
         IReadOnlyList<string> required, CancellationToken token)
     {
@@ -3279,11 +3384,8 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Checkpoint index disagrees with its addressed dependencies.");
         foreach (var root in roots)
         {
-            if (!fresh.TryGetValue(root.ArtifactSha256, out var edges) ||
-                checkpointEdges.ContainsKey(root.ArtifactSha256)) continue;
-            if (checkpointEdges.Count >= 256)
-                checkpointEdges.Remove(checkpointEdges.Keys.First());
-            checkpointEdges[root.ArtifactSha256] = edges;
+            if (fresh.TryGetValue(root.ArtifactSha256, out var edges))
+                RememberCheckpoint(root.ArtifactSha256, edges);
         }
         token.ThrowIfCancellationRequested();
         return new(Array.AsReadOnly(matches), roots.Length, hits, reads, bytes, shared);
@@ -3411,7 +3513,8 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private HashSet<string> MarkStages(IEnumerable<string> roots, CancellationToken token,
         IReadOnlyDictionary<string, byte[]>? pending = null, string? select = null,
-        Action<CoreHlsCompilerStageArtifactV1>? found = null, Action<string>? completed = null)
+        Action<CoreHlsCompilerStageArtifactV1>? found = null, Action<string>? completed = null,
+        HashSet<string>? checkpoints = null)
     {
         long remaining = budget;
         return WalkStages(roots, digest =>
@@ -3421,7 +3524,9 @@ internal sealed class CaptureWorkspace : IDisposable
             if (envelope.Length > remaining) throw new InvalidDataException("Stage closure exceeds workspace budget.");
             remaining -= envelope.Length;
             token.ThrowIfCancellationRequested();
-            return ReadStageEdges(envelope, digest == select ? found : null);
+            var edges = ReadStageEdges(envelope, digest == select ? found : null);
+            if (checkpoints?.Contains(digest) == true) RememberCheckpoint(digest, edges);
+            return edges;
         }, token, out _, completed);
     }
 
@@ -3472,10 +3577,19 @@ internal sealed class CaptureWorkspace : IDisposable
         if (artifacts.Count > MaxStageObjects) throw new InvalidDataException("Stage batch exceeds workspace capacity.");
         var pending = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         long remaining = budget;
+        int supplied = 0;
         foreach (var artifact in artifacts)
         {
             token.ThrowIfCancellationRequested();
+            if (++supplied > MaxStageObjects) throw new InvalidDataException("Stage batch exceeds workspace capacity.");
             ValidateStage(artifact);
+            if (verifyOnly)
+            {
+                // The entire stored closure is read and charged below. Only the
+                // addresses of the caller's batch are needed for reachability.
+                pending.TryAdd(CoreCSharpHlsRequestV2.HashJson(artifact, token, MaxStageBytes), []);
+                continue;
+            }
             var bytes = JsonSerializer.SerializeToUtf8Bytes(artifact);
             string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
             if (pending.ContainsKey(digest)) continue;
@@ -3486,9 +3600,14 @@ internal sealed class CaptureWorkspace : IDisposable
         }
 
         // Idempotent publication must validate both the retained closure and the supplied batch.
+        if (supplied != artifacts.Count) throw new InvalidDataException("Stage batch count changed during publication.");
         var dependencyOrder = new List<string>();
         var closure = MarkStages([root.ArtifactSha256], token, verifyOnly ? null : pending,
-            root.ArtifactSha256, artifact => CheckCheckpointAddress(root, artifact.Payload), dependencyOrder.Add);
+            root.ArtifactSha256, artifact =>
+            {
+                CheckCheckpointAddress(root, artifact.Payload);
+                if (root.Stage == "checkpoint") RememberCheckpoint(root.ArtifactSha256, artifact.Dependencies);
+            }, dependencyOrder.Add);
         if (pending.Keys.Any(digest => !closure.Contains(digest)))
             throw new InvalidDataException("Stage batch contains an unreachable artifact.");
 
