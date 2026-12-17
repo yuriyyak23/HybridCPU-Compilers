@@ -2945,7 +2945,10 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         try
         {
-            if (new FileInfo(pin.Path).LinkTarget is not null) return false;
+            for (DirectoryInfo? parent = new(Path.GetDirectoryName(pin.Path)!); parent is not null; parent = parent.Parent)
+                if (parent.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+            if (new FileInfo(pin.Path).LinkTarget is not null ||
+                File.GetAttributes(pin.Path).HasFlag(FileAttributes.ReparsePoint)) return false;
             using var stream = new FileStream(pin.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
             return stream.Length == pin.Length && Convert.ToHexStringLower(SHA256.HashData(stream)) == pin.Sha256;
         }

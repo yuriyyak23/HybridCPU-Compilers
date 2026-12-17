@@ -19,6 +19,8 @@ public static class CscCaptureHost
         string runId = HybridCPU.Compiler.HardwareBridge.CSharpCapture.CoreHlsCaptureEngineV1.CreateRunId();
         FileStream? pinnedExecutable = null;
         FileStream? pinnedResponse = null;
+        Mutex? generatedRootGate = null;
+        Microsoft.Win32.SafeHandles.SafeFileHandle? pinnedGeneratedRoot = null;
         var compilerLeases = new List<FileStream>();
         var compilerInputs = new List<CompilerInput>();
         string[]? capturedArguments = null;
@@ -281,13 +283,21 @@ public static class CscCaptureHost
                         throw new InvalidDataException("Generated output capture requires a leased response.");
                     var root = GeneratedOutputCapture.FindGeneratedRoot(generatedArguments, null)
                         ?? throw new InvalidDataException("Exact argv/response has no /generatedfilesout option.");
-                    GeneratedOutputCapture.ValidateFreshRoot(root);
+                    if (!OperatingSystem.IsWindows())
+                        throw new InvalidDataException("Generated output directory pinning requires the Windows Csc probe.");
+                    string directoryId = Convert.ToHexStringLower(SHA256.HashData(
+                        System.Text.Encoding.UTF8.GetBytes(Path.TrimEndingDirectorySeparator(root).ToUpperInvariant())));
+                    generatedRootGate = new Mutex(false, @"Global\CircuitWeave.CscGenerated." + directoryId);
+                    if (!generatedRootGate.WaitOne(0))
+                        throw new IOException("Generated output directory belongs to another Csc invocation.");
+                    pinnedGeneratedRoot = GeneratedOutputCapture.PinFreshRoot(root);
                     generatedRoot = root;
                 }
                 catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
                 {
                     generatedOutputCaptureStatus = "Refused";
                     generatedOutputCaptureReason = BoundedCaptureReason(error);
+                    throw;
                 }
             }
 
@@ -459,6 +469,13 @@ public static class CscCaptureHost
         finally
         {
             log?.Dispose();
+            pinnedGeneratedRoot?.Dispose();
+            if (generatedRootGate is not null)
+            {
+                try { generatedRootGate.ReleaseMutex(); }
+                catch (ApplicationException) { /* A competing invocation held the mutex. */ }
+                generatedRootGate.Dispose();
+            }
             foreach (var lease in compilerLeases) lease.Dispose();
             pinnedResponse?.Dispose();
             pinnedExecutable?.Dispose();

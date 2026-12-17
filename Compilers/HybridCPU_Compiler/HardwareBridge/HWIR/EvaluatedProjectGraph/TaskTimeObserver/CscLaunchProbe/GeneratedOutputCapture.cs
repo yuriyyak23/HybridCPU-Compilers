@@ -128,6 +128,27 @@ internal static class GeneratedOutputCapture
         }
     }
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle OpenDirectory(
+        string name, uint access, FileShare share, IntPtr security, FileMode mode, uint flags, IntPtr template);
+
+    internal static Microsoft.Win32.SafeHandles.SafeFileHandle PinFreshRoot(string root)
+    {
+        ValidateNoReparseComponents(root);
+        // FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT. Omit delete
+        // sharing so the compiler's output directory cannot be renamed while leased.
+        var handle = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
+        try
+        {
+            if (handle.IsInvalid) throw new IOException("Cannot lease the pre-created generated output directory.",
+                new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error()));
+            ValidateFreshRoot(root);
+            return handle;
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
     internal static void ValidateFreshRoot(string root)
     {
         ValidateNoReparseComponents(root);
