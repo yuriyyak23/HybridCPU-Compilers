@@ -61,6 +61,17 @@ public static class CscCaptureHost
             var targetPathRaw = RequiredEnvironment("CW_CSC_PROBE_TARGET_PATH");
             var expectedPathRaw = RequiredEnvironment("CW_CSC_PROBE_EXPECTED_PATH");
             var expectedSha = NormalizeSha256(RequiredEnvironment("CW_CSC_PROBE_EXPECTED_SHA256"));
+            string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
+            if (launchParent is not null)
+            {
+                GeneratedOutputCapture.ValidateLaunchDirectories(RequiredEnvironment("CW_CSC_PROBE_SOURCE_ROOT"),
+                    cwd, launchParent, RequiredEnvironment("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY"),
+                    RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"), RequiredEnvironment("CW_CSC_PROBE_RSP_DIRECTORY"),
+                    RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY"),
+                    Path.GetDirectoryName(RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST")) ??
+                        throw new InvalidDataException("Missing manifest parent."),
+                    RequiredEnvironment("CW_CSC_PROBE_CHILD_TEMP"));
+            }
             var logDirectory = Path.GetFullPath(RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"));
             var targetPath = Path.GetFullPath(targetPathRaw);
             var expectedPath = Path.GetFullPath(expectedPathRaw);
@@ -263,7 +274,7 @@ public static class CscCaptureHost
             // cannot demonstrate either fresh output or a zero-output execution.
             string? generatedCaptureDirectory = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY");
             string? generatedRoot = null;
-            string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
+
             if (launchParent is not null && (string.IsNullOrWhiteSpace(generatedCaptureDirectory) || capturedArguments is null))
                 throw new InvalidDataException("Generated output parent requires a publication directory and same-run task inputs.");
             if (!string.IsNullOrWhiteSpace(generatedCaptureDirectory))

@@ -2,6 +2,14 @@
   <!-- Opt-in producer-side input journal. The host must provide a fresh, node-unique path. -->
   <Target Name="_CwCscTargetInputCaptureValidate" BeforeTargets="ResolveTargetingPackAssets;ResolveLockFileAnalyzers"
           Condition="'$(CwCscTargetInputManifestPath)' != ''">
+    <PropertyGroup Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' != ''">
+      <_CwSourcePrefix>$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::GetFullPath('$(CW_CSC_PROBE_SOURCE_ROOT)'))))</_CwSourcePrefix>
+      <_CwManifestFull>$([System.IO.Path]::GetFullPath('$(CwCscTargetInputManifestPath)'))</_CwManifestFull>
+    </PropertyGroup>
+    <Error Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' != '' and
+                      ('$(CW_CSC_PROBE_SOURCE_ROOT)' == '' or '$(_CwManifestFull)' != '$(CW_CSC_PROBE_TARGET_INPUTS_MANIFEST)' or
+                       $(_CwManifestFull.ToUpperInvariant().StartsWith('$(_CwSourcePrefix.ToUpperInvariant())')))"
+           Text="The launch manifest must match the probe path outside the source tree." />
     <Error Condition="Exists('$(CwCscTargetInputManifestPath)')"
            Text="CwCscTargetInputManifestPath must name a new file for this build node." />
     <Error Condition="'$(CwCscRunId)' == '' or '$(CwCscNodeKey)' == ''"

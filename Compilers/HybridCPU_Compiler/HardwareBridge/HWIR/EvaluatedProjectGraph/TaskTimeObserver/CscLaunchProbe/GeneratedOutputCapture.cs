@@ -154,6 +154,23 @@ internal static class GeneratedOutputCapture
         CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern bool CreateLeaf(string path, IntPtr security);
 
+    internal static void ValidateLaunchDirectories(string sourceRoot, string workingDirectory, params string[] directories)
+    {
+        if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(sourceRoot) ||
+            !IsWithin(sourceRoot, workingDirectory))
+            throw new InvalidDataException("Expected a Windows project under the declared source root.");
+        ValidateNoReparseComponents(sourceRoot);
+        foreach (string directory in directories)
+        {
+            ValidatePathText(directory);
+            if (!Path.IsPathFullyQualified(directory) || directory.StartsWith(@"\\", StringComparison.Ordinal) ||
+                !Directory.Exists(directory) || IsWithin(sourceRoot, directory) || IsWithin(directory, sourceRoot))
+                throw new InvalidDataException("A private launch directory outside the source tree is required.");
+            ValidateNoReparseComponents(directory);
+            HardwareBridge.CscLaunchProbe.TargetInputCapture.RejectReparsePath(directory);
+        }
+    }
+
     internal static void ReserveLaunchRoot(string parent, string root, string publication, string workingDirectory,
         params string?[] otherDirectories)
     {
