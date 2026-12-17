@@ -126,6 +126,17 @@ internal static class GeneratedOutputCapture
         }
     }
 
+    internal static void ValidateFreshRoot(string root)
+    {
+        ValidateNoReparseComponents(root);
+        try
+        {
+            if (Directory.EnumerateFileSystemEntries(root).Any())
+                throw new InvalidDataException("Generated output capture requires an empty per-launch directory.");
+        }
+        catch (DirectoryNotFoundException) { /* Csc may create the output directory. */ }
+    }
+
     internal static string? FindGeneratedRoot(string[] arguments, string? responseBytesText)
     {
         var found = new List<string>();
@@ -211,6 +222,8 @@ internal static class GeneratedOutputCapture
                      Path.AltDirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
         {
             current = Path.Combine(current, part);
+            if (new DirectoryInfo(current).LinkTarget is not null)
+                throw new InvalidDataException("Generated output path contains a link.");
             if (!File.Exists(current) && !Directory.Exists(current)) continue;
             if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Path contains a reparse point.");

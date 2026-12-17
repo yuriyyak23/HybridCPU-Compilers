@@ -250,6 +250,38 @@ public static class CscCaptureHost
                 startInfo.Environment["TMP"] = childTemp;
             }
 
+            // Resolve the output root before launch from the leased response, never
+            // from a mutable copy after Csc exits. A previous build's output tree
+            // cannot demonstrate either fresh output or a zero-output execution.
+            string? generatedCaptureDirectory = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY");
+            string? generatedRoot = null;
+            if (!string.IsNullOrWhiteSpace(generatedCaptureDirectory))
+            {
+                try
+                {
+                    string? text = null;
+                    if (pinnedResponse is not null)
+                    {
+                        pinnedResponse.Position = 0;
+                        using var reader = new StreamReader(pinnedResponse, new System.Text.UTF8Encoding(false, true),
+                            detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                        text = reader.ReadToEnd();
+                        pinnedResponse.Position = 0;
+                    }
+                    else if (commandArguments.Any(argument => argument.StartsWith('@')))
+                        throw new InvalidDataException("Generated output capture requires a leased response.");
+                    var root = GeneratedOutputCapture.FindGeneratedRoot(commandArguments, text)
+                        ?? throw new InvalidDataException("Exact argv/response has no /generatedfilesout option.");
+                    GeneratedOutputCapture.ValidateFreshRoot(root);
+                    generatedRoot = root;
+                }
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+                {
+                    generatedOutputCaptureStatus = "Refused";
+                    generatedOutputCaptureReason = BoundedCaptureReason(error);
+                }
+            }
+
             using var child = new Process { StartInfo = startInfo };
             cancellationToken.ThrowIfCancellationRequested();
             if (!child.Start())
@@ -326,15 +358,12 @@ public static class CscCaptureHost
                     targetInputCaptureReceipt = null;
                 }
             }
-            var generatedCaptureDirectory = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY");
-            if (!string.IsNullOrWhiteSpace(generatedCaptureDirectory))
+            if (generatedRoot is not null && !string.IsNullOrWhiteSpace(generatedCaptureDirectory))
             {
                 try
                 {
-                    string? responseText = responseCopyPath is null ? null : File.ReadAllText(responseCopyPath);
-                    string? generatedRoot = GeneratedOutputCapture.FindGeneratedRoot(commandArguments, responseText);
-                    if (generatedRoot is null)
-                        throw new InvalidDataException("Exact argv/response has no /generatedfilesout option.");
+                    if (childExitCode != 0)
+                        throw new InvalidDataException("Failed Csc execution cannot publish generated output evidence.");
                     var published = GeneratedOutputCapture.Capture(generatedRoot, generatedCaptureDirectory,
                         ownPid, child.Id, childExitCode.Value, targetPath, observedSha!, commandArguments, responseSha256);
                     generatedOutputReceipt = published.ReceiptPath;
