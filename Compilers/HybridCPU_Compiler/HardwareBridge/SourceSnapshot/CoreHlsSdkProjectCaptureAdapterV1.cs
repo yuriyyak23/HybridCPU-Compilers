@@ -3092,15 +3092,23 @@ internal sealed class CaptureWorkspace : IDisposable
             if (stagedReceipt is not null) File.Delete(stagedReceipt);
         }
 
-        static OutputPin Pin(string path, byte[] bytes) =>
-            new(path, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)));
+        OutputPin Pin(string path, byte[] bytes)
+        {
+            using var input = new MemoryStream(bytes, writable: false);
+            return new(path, bytes.Length,
+                Convert.ToHexStringLower(SHA256.HashDataAsync(input, token).GetAwaiter().GetResult()));
+        }
 
-        static void Stage(OutputPin pin, byte[] bytes, ref string? staged)
+        void Stage(OutputPin pin, byte[] bytes, ref string? staged)
         {
             string temp = pin.Path + ".tmp-" + Guid.NewGuid().ToString("N");
             using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             staged = temp;
-            stream.Write(bytes);
+            for (int offset = 0; offset < bytes.Length; offset += 65536)
+            {
+                token.ThrowIfCancellationRequested();
+                stream.Write(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
+            }
             stream.Flush(true);
         }
     }

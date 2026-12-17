@@ -41,8 +41,23 @@ internal static class Program
             bool retain = mode == "--retain-hls-project";
             var options = ParseOptions(args, retain, ref reopen);
             bool persistent = options.ContainsKey("--workspace");
+            // The launcher owns the approved checkout. Check all CLI destinations
+            // before opening (and potentially initializing) a persistent workspace.
+            if (Environment.GetEnvironmentVariable("CW_CSC_PROBE_SOURCE_ROOT") is string source)
+            {
+                if (!Path.IsPathFullyQualified(source) || !Directory.Exists(source))
+                    throw new InvalidDataException("Invalid protected source root.");
+                foreach (string name in new[] { "--workspace", "--request-output", "--capture-receipt", "--retention-manifest" })
+                {
+                    if (!options.TryGetValue(name, out string? destination)) continue;
+                    string full = Path.GetFullPath(destination);
+                    if (Within(source, full) || name == "--workspace" && Within(full, source))
+                        throw new InvalidDataException("Binding destination overlaps the protected checkout.");
+                    RejectRedirects(full);
+                }
+            }
 
-            byte[] semanticBytes = ReadBounded(options["--semantic-context"], 32 * 1024 * 1024);
+            byte[] semanticBytes = ReadBounded(options["--semantic-context"], 32 * 1024 * 1024, cancellationToken);
             var json = new JsonSerializerOptions
             {
                 PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -78,10 +93,10 @@ internal static class Program
                 }
                 finally { engine.Release(restored.Run); }
             }
-            byte[] cscLog = ReadBounded(options["--csc-log"], 4 * 1024 * 1024);
-            byte[] targetReceipt = ReadBounded(options["--target-input-receipt"], 2 * 1024 * 1024);
-            byte[] response = ReadBounded(options["--response-snapshot"], 2 * 1024 * 1024);
-            byte[] capture = ReadBounded(options["--evaluated-project-capture"], CoreCSharpHlsRequestV2.MaxRequestBytes);
+            byte[] cscLog = ReadBounded(options["--csc-log"], 4 * 1024 * 1024, cancellationToken);
+            byte[] targetReceipt = ReadBounded(options["--target-input-receipt"], 2 * 1024 * 1024, cancellationToken);
+            byte[] response = ReadBounded(options["--response-snapshot"], 2 * 1024 * 1024, cancellationToken);
+            byte[] capture = ReadBounded(options["--evaluated-project-capture"], CoreCSharpHlsRequestV2.MaxRequestBytes, cancellationToken);
             CoreHlsCaptureBindingReceiptV1 receipt;
             byte[] requestBytes;
             string requestSha256;
@@ -90,15 +105,15 @@ internal static class Program
             if (options.TryGetValue("--observation", out string? observationPath))
             {
                 var pins = JsonSerializer.Deserialize<HardwareBridgeCscFileIoExpectedPinsV2>(
-                    ReadBounded(options["--observation-pins"], 1024 * 1024), json)
+                    ReadBounded(options["--observation-pins"], 1024 * 1024, cancellationToken), json)
                     ?? throw new InvalidDataException("Observation pins are empty.");
                 CoreHlsNodeObservationInputV1[] nodes = options.TryGetValue("--node-observations", out var graph)
-                    ? JsonSerializer.Deserialize<CoreHlsNodeObservationInputV1[]>(ReadBounded(graph, 64 * 1024 * 1024), json)
+                    ? JsonSerializer.Deserialize<CoreHlsNodeObservationInputV1[]>(ReadBounded(graph, 64 * 1024 * 1024, cancellationToken), json)
                         ?? throw new InvalidDataException("Missing referenced compiler observations.")
                     : [];
                 scalar = engine.CaptureAndBindWithObservation(cscLog, options["--csc-log-sha256"],
                     targetReceipt, response, capture, options["--capture-sha256"], semantic,
-                    ReadBounded(observationPath, HardwareBridgeCscFileIoObservationV2Reader.MaximumReceiptBytes),
+                    ReadBounded(observationPath, HardwareBridgeCscFileIoObservationV2Reader.MaximumReceiptBytes, cancellationToken),
                     pins, cancellationToken, nodes).Request;
             }
             else
@@ -195,6 +210,7 @@ internal static class Program
                 (true, true) => "PublishedAndRetainedWithError",
                 (true, false) => "PublishedWithError",
                 (false, true) => "RetainedWithError",
+                _ when ex is OperationCanceledException => "Cancelled",
                 _ => "Refused"
             };
             Console.Error.WriteLine(JsonSerializer.Serialize(new { status, message = ex.Message }));
@@ -254,21 +270,45 @@ internal static class Program
         return parsed;
     }
 
-    private static byte[] ReadBounded(string path, int maximum)
+    private static byte[] ReadBounded(string path, int maximum, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
+        RejectRedirects(Path.GetFullPath(path));
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length is < 1 || stream.Length > maximum)
             throw new InvalidDataException("A bound input file is empty or exceeds its size limit.");
         byte[] bytes = new byte[checked((int)stream.Length)];
-        stream.ReadExactly(bytes);
+        for (int offset = 0; offset < bytes.Length; offset += 65536)
+        {
+            token.ThrowIfCancellationRequested();
+            stream.ReadExactly(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
+        }
         if (stream.ReadByte() != -1) throw new InvalidDataException("Input file changed while being read.");
         return bytes;
+    }
+
+    private static bool Within(string root, string path)
+    {
+        string relative = Path.GetRelativePath(root, path);
+        return !Path.IsPathRooted(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+    }
+
+    private static void RejectRedirects(string path)
+    {
+        if (new FileInfo(path).LinkTarget is not null)
+            throw new InvalidDataException("Linked binding file.");
+        for (var directory = new FileInfo(path).Directory; directory is not null; directory = directory.Parent)
+            if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Binding directories must exist without redirects.");
     }
 
     private static void PublishPair(string requestPath, byte[] request, string receiptPath, byte[] receipt, CancellationToken token)
     {
         requestPath = Path.GetFullPath(requestPath);
         receiptPath = Path.GetFullPath(receiptPath);
+        RejectRedirects(requestPath);
+        RejectRedirects(receiptPath);
         if (string.Equals(requestPath, receiptPath, OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
             File.Exists(requestPath) || File.Exists(receiptPath))
@@ -291,12 +331,16 @@ internal static class Program
             if (stagedReceipt is not null) File.Delete(stagedReceipt);
         }
 
-        static void Stage(string path, byte[] bytes, ref string? owned)
+        void Stage(string path, byte[] bytes, ref string? owned)
         {
             string temp = path + ".tmp-" + Guid.NewGuid().ToString("N");
             using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             owned = temp;
-            stream.Write(bytes);
+            for (int offset = 0; offset < bytes.Length; offset += 65536)
+            {
+                token.ThrowIfCancellationRequested();
+                stream.Write(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
+            }
             stream.Flush(true);
         }
     }

@@ -167,6 +167,7 @@ internal static class GeneratedOutputCapture
             !IsWithin(sourceRoot, workingDirectory))
             throw new InvalidDataException("Expected a Windows project under the declared source root.");
         ValidateNoReparseComponents(sourceRoot);
+        ValidateNoReparseComponents(workingDirectory);
         foreach (string directory in directories)
         {
             ValidatePathText(directory);
@@ -261,7 +262,7 @@ internal static class GeneratedOutputCapture
             throw new InvalidDataException("Generated output capture requires an empty per-launch directory.");
     }
 
-    internal static string? FindGeneratedRoot(string[] arguments, string? responseBytesText)
+    internal static string? FindGeneratedRoot(string[] arguments, string? responseBytesText, string? workingDirectory = null)
     {
         var found = new List<string>();
         foreach (string arg in arguments)
@@ -276,7 +277,7 @@ internal static class GeneratedOutputCapture
         if (found.Count > 1) throw new InvalidDataException("Multiple /generatedfilesout options are refused.");
         if (found.Count == 0) return null;
         ValidatePathText(found[0]);
-        return Path.GetFullPath(found[0]);
+        return Path.GetFullPath(found[0], workingDirectory ?? Environment.CurrentDirectory);
     }
 
     private static void AddIfMatch(string arg, List<string> found)

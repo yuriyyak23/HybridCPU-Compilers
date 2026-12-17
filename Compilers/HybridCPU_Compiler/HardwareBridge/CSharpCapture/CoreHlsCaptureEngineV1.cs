@@ -224,13 +224,12 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         var log = cscHostLog.ToArray();
         var response = responseSnapshot.ToArray();
         var request = Bind(log, expectedCscHostLogSha256, targetInputReceipt, evaluatedProjectCapture,
-            captureSha256, semanticContext, response, cancellationToken);
+            captureSha256, semanticContext, response, cancellationToken, out var records);
         try
         {
             var snapshot = _snapshots.GetCompilerInputs(request.Run);
             if (snapshot.TryGetProperty("projectReferences", out var references) && references.GetArrayLength() != 0)
                 throw new InvalidDataException("Referenced projects require separate same-run compiler observations.");
-            var records = ReadJsonLines(log, 3, "Csc host log");
             ValidateCompilerInventory(snapshot, records[0], records[2], response,
                 request.Run.Evidence!, [], cancellationToken);
             return request;
@@ -258,13 +257,13 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         var frozenLog = cscHostLog.ToArray();
         var frozenResponse = responseSnapshot.ToArray();
         var request = Bind(frozenLog, expectedCscHostLogSha256, targetInputReceipt,
-            evaluatedProjectCapture, captureSha256, semanticContext, frozenResponse, cancellationToken);
+            evaluatedProjectCapture, captureSha256, semanticContext, frozenResponse, cancellationToken, out var records);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             var snapshot = _snapshots.GetCompilerInputs(request.Run);
             var root = request.Run.Evidence!;
-            var (observation, _) = ObserveNode(snapshot, root, request.Run.CaptureSha256, frozenLog,
+            var (observation, _) = ObserveNode(snapshot, root, request.Run.CaptureSha256, records,
                 frozenResponse, observationBytes, expected, cancellationToken);
             if (referencedNodes is { Count: > 64 })
                 throw new InvalidDataException("Too many referenced compiler nodes.");
@@ -297,7 +296,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                     byte[] log = input.HostLog.ToArray();
                     var childResponse = input.ResponseSnapshot.ToArray();
                     var evidence = ReadCscEvidence(log, input.HostLogSha256, input.TargetInputReceipt,
-                        root.SdkVersion, childResponse);
+                        root.SdkVersion, childResponse, out var childRecords);
                     if (evidence.BuildRunId != root.BuildRunId || evidence.ProjectSha256 != Text(project, "projectSha256") ||
                         evidence.Configuration != Text(project, "configuration") ||
                         evidence.TargetFramework != Text(project, "targetFramework") ||
@@ -305,7 +304,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
                         !keys.Add(evidence.NodeKey) || !launches.Add(evidence.RunId) ||
                         !processes.Add(input.Pins.ChildProcessKey))
                         throw new InvalidDataException("Referenced Csc identity is stale, reused or outside the evaluated build.");
-                    var (child, outputs) = ObserveNode(project, evidence, request.Run.CaptureSha256, log,
+                    var (child, outputs) = ObserveNode(project, evidence, request.Run.CaptureSha256, childRecords,
                         childResponse, input.Observation, input.Pins, cancellationToken);
                     if (!boundReferences.Add(BindProjectReferenceOutput(owner, project, outputs, cancellationToken)))
                         throw new InvalidDataException("A single leased reference cannot represent multiple child projects.");
@@ -328,13 +327,12 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
 
     private static (HardwareBridgeCscFileIoObservationResultV2 Observation, CompilerOutputIdentity[] Outputs)
         ObserveNode(JsonElement snapshot,
-        CoreHlsCaptureRunEvidenceV1 evidence, string capturePin, byte[] frozenLog, byte[] responseBytes,
+        CoreHlsCaptureRunEvidenceV1 evidence, string capturePin, JsonElement[] records, byte[] responseBytes,
         ReadOnlyMemory<byte> observationBytes, HardwareBridgeCscFileIoExpectedPinsV2 expected,
         CancellationToken cancellationToken)
     {
-        var records = ReadJsonLines(frozenLog, 3, "Csc host log");
-        var launch = records.Single(r => Text(r, "record") == "launch");
-        var result = records.Single(r => Text(r, "record") == "result");
+        var launch = records[0];
+        var result = records[2];
         if (Integer(launch, "probePid") != expected.ParentProcessId ||
             Integer(result, "childPid") != expected.ChildProcessId ||
             GetOptionalFileTime(launch, "probeCreationFileTimeUtc") is not long parentTime ||
@@ -468,7 +466,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (generated.Count != retainedOutputs.Count)
             throw new InvalidDataException("Generated sources are missing from the frozen source inventory.");
         {
-            string? generatedRoot = GeneratedOutputCapture.FindGeneratedRoot(args, null);
+            string? generatedRoot = GeneratedOutputCapture.FindGeneratedRoot(args, null, cwd);
             var pins = result.GetProperty("generatedOutputPins");
             if (pins.GetArrayLength() != generated.Count)
                 throw new InvalidDataException("Generated outputs lack a complete same-run compiler inventory.");
@@ -731,7 +729,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     private CoreHlsCompilationRequestV1 Bind(ReadOnlyMemory<byte> cscHostLog,
         string expectedCscHostLogSha256, ReadOnlyMemory<byte> targetInputReceipt,
         ReadOnlyMemory<byte> evaluatedProjectCapture, string captureSha256, CoreHlsRequestInputV2 semanticContext,
-        byte[]? responseSnapshot, CancellationToken cancellationToken)
+        byte[] responseSnapshot, CancellationToken cancellationToken, out JsonElement[] records)
     {
         ArgumentNullException.ThrowIfNull(semanticContext);
         cancellationToken.ThrowIfCancellationRequested();
@@ -740,7 +738,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         try
         {
             evidence = ReadCscEvidence(cscHostLog, expectedCscHostLogSha256, targetInputReceipt,
-                semanticContext.Toolchain.SdkVersion, responseSnapshot);
+                semanticContext.Toolchain.SdkVersion, responseSnapshot, out records);
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException)
         {
@@ -760,7 +758,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     public void Dispose() => _snapshots.Dispose();
 
     private static CoreHlsCaptureRunEvidenceV1 ReadCscEvidence(ReadOnlyMemory<byte> logBytes,
-        string expectedLogSha256, ReadOnlyMemory<byte> receiptBytes, string expectedSdk, byte[]? responseSnapshot)
+        string expectedLogSha256, ReadOnlyMemory<byte> receiptBytes, string expectedSdk, byte[] responseSnapshot, out JsonElement[] rows)
     {
         const int maxLogBytes = 4 * 1024 * 1024;
         const int maxReceiptBytes = 2 * 1024 * 1024;
@@ -773,7 +771,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         if (!CryptographicOperations.FixedTimeEquals(logDigest, Convert.FromHexString(expectedLogSha256)))
             throw new InvalidDataException("Csc host log or target-input receipt exceeds its bound or differs from its external SHA-256 pin.");
 
-        JsonElement[] rows = ReadJsonLines(logBytes, 3, "Csc host log");
+        rows = ReadJsonLines(logBytes, 3, "Csc host log");
         if (rows.Any(row => Text(row, "schema") != "hybridcpu.csc-launch-probe/v1") ||
             Text(rows[0], "record") != "launch" || Text(rows[1], "record") != "response-snapshot" ||
             Text(rows[2], "record") != "result")
@@ -788,9 +786,10 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             throw new InvalidDataException("Csc host run identity is malformed or inconsistent.");
         JsonElement launch = rows[0], response = rows[1], result = rows[2];
         string compilerSha = Sha(Text(launch, "targetExecutableSha256"), "Csc executable pin");
-        if (launch.TryGetProperty("compilerOutputRoot", out _) &&
-            (Integer(launch, "childTimeoutTicks") < TimeSpan.TicksPerMillisecond ||
-             Integer(launch, "childTimeoutTicks") > 10 * TimeSpan.TicksPerMinute))
+        bool explicitOutputs = launch.TryGetProperty("compilerOutputRoot", out _);
+        if (launch.TryGetProperty("childTimeoutTicks", out _) != explicitOutputs ||
+            explicitOutputs && (Integer(launch, "childTimeoutTicks") < TimeSpan.TicksPerMillisecond ||
+                Integer(launch, "childTimeoutTicks") > 10 * TimeSpan.TicksPerMinute))
             throw new InvalidDataException("Csc deadline is outside the host contract.");
         if (!Boolean(launch, "targetInputCaptureEnabled") || !Boolean(launch, "targetPathPinMatched") || !Boolean(launch, "targetHashPinMatched") ||
             Text(launch, "expectedExecutableSha256") != compilerSha ||
@@ -803,15 +802,15 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             !result.TryGetProperty("generatedOutputPins", out var inventory) ||
             inventory.ValueKind != JsonValueKind.Array || inventory.GetArrayLength() > GeneratedOutputCapture.MaxFiles ||
             string.IsNullOrWhiteSpace(Text(result, "generatedOutputReceipt")) ||
-            launch.TryGetProperty("compilerOutputRoot", out _) != result.TryGetProperty("generatedOutputReceiptSha256", out _))
+            explicitOutputs != result.TryGetProperty("generatedOutputReceiptSha256", out _))
             throw new InvalidDataException("Csc output capture was refused or its receipt is incomplete.");
         if (Text(result, "compilerOutputCaptureStatus") != "Captured" ||
             !result.TryGetProperty("compilerOutputPins", out var outputPins) ||
             outputPins.ValueKind != JsonValueKind.Array || outputPins.GetArrayLength() is < 1 or > 2)
             throw new InvalidDataException("Csc compiler output capture failed or is incomplete.");
         string responseSha = Sha(Text(response, "responseSha256"), "Csc response pin");
-        if (responseSnapshot is not null && (responseSnapshot.LongLength != Integer(response, "responseBytes") ||
-            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(responseSnapshot), Convert.FromHexString(responseSha))))
+        if (responseSnapshot.LongLength != Integer(response, "responseBytes") ||
+            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(responseSnapshot), Convert.FromHexString(responseSha)))
             throw new InvalidDataException("Retained response bytes differ from the observed Csc run.");
         if (Text(launch, "responseFilePath") != Text(response, "responseFilePath") ||
             Text(launch, "responseCopyPath") != Text(response, "responseCopyPath") ||
@@ -872,7 +871,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             analyzerRoots.GetArrayLength() is < 1 or > 512)
             throw new InvalidDataException("Target-input receipt analyzer root inventory is incomplete.");
         ValidateSameRunAnalyzerInventory(receipt, analyzerRoots);
-        if (!OperatingSystem.IsWindows() || responseSnapshot is null)
+        if (!OperatingSystem.IsWindows())
             throw new InvalidDataException("The Windows task observer requires retained response bytes.");
         var paths = global::HardwareBridge.CscLaunchProbe.TargetInputCapture.ParseAnalyzerPaths(
             responseSnapshot, Text(launch, "workingDirectory"));
@@ -883,7 +882,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         return new(runId, logSha, compilerSha, responseSha, receiptSha,
             Sha(Text(receipt.GetProperty("project"), "sha256"), "project pin"),
             Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
-            responseSnapshot is not null)
+            responseBytesRechecked: true)
         {
             AssetsSha256 = Sha(Text(receipt.GetProperty("projectAssets"), "sha256"), "assets pin"),
             FinalAnalyzerDependencies = Array.AsReadOnly(receipt.GetProperty("targets").EnumerateArray()
@@ -959,7 +958,7 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         string text;
         try { text = new UTF8Encoding(false, true).GetString(bytes.Span); }
         catch (DecoderFallbackException error) { throw new InvalidDataException(label + " is not strict UTF-8.", error); }
-        string[] lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        string[] lines = text.Split('\n', expectedCount + 1, StringSplitOptions.RemoveEmptyEntries);
         if (lines.Length != expectedCount) throw new InvalidDataException(label + " record count differs from the bounded schema.");
         JsonElement[] result = new JsonElement[lines.Length];
         for (int i = 0; i < lines.Length; i++)

@@ -19,11 +19,6 @@ public static class CscCaptureHost
             throw new ArgumentOutOfRangeException(nameof(timeout), "Csc deadline must be between 1 ms and 10 minutes.");
         ArgumentNullException.ThrowIfNull(arguments);
         if (cancellationToken.IsCancellationRequested) return 130;
-        string[] commandArguments = arguments.Take(8193).ToArray();
-        if (commandArguments.Length > 8192 || commandArguments.Length != arguments.Count ||
-            commandArguments.Any(arg => arg is null || arg.Length > 32767) ||
-            commandArguments.Sum(arg => (long)arg.Length) > 32767)
-            throw new InvalidDataException("Csc launch exceeds the Windows command line budget.");
         string? configuredRun = Environment.GetEnvironmentVariable("CW_CSC_PROBE_RUN_ID");
         // One MSBuild run can launch several compiler processes. Keep their identities separate.
         string runId = HybridCPU.Compiler.HardwareBridge.CSharpCapture.CoreHlsCaptureEngineV1.CreateRunId();
@@ -64,16 +59,24 @@ public static class CscCaptureHost
 
         try
         {
+            string[] commandArguments = arguments.Take(8193).ToArray();
+            if (commandArguments.Length > 8192 || commandArguments.Length != arguments.Count ||
+                commandArguments.Any(arg => arg is null || arg.Length > 32767) ||
+                commandArguments.Sum(arg => (long)arg.Length) > 32767)
+                throw new InvalidDataException("Csc launch exceeds the Windows command line budget.");
             if (configuredRun is { Length: > 128 } || configuredRun?.Any(char.IsControl) == true)
                 throw new InvalidDataException("Invalid capture run identity.");
             var cwd = Environment.CurrentDirectory;
             string? targetInputManifest = Environment.GetEnvironmentVariable("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST");
             string? probeSha = string.IsNullOrWhiteSpace(targetInputManifest) ? null :
-                HashFileSha256(Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."));
+                HashFileSha256(Environment.ProcessPath ?? throw new InvalidDataException("Probe process path is unavailable."), cancellationToken);
             var targetPathRaw = RequiredEnvironment("CW_CSC_PROBE_TARGET_PATH");
             var expectedPathRaw = RequiredEnvironment("CW_CSC_PROBE_EXPECTED_PATH");
             var expectedSha = NormalizeSha256(RequiredEnvironment("CW_CSC_PROBE_EXPECTED_SHA256"));
             string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
+            if (launchParent is null && (Environment.GetEnvironmentVariable("CW_CSC_PROBE_SOURCE_ROOT") is not null ||
+                Environment.GetEnvironmentVariable("CW_CSC_PROBE_BUILD_OUTPUT_ROOT") is not null))
+                throw new InvalidDataException("Partial isolated launch configuration cannot use the legacy output location.");
             string outputRoot = launchParent is null ? cwd : RequiredEnvironment("CW_CSC_PROBE_BUILD_OUTPUT_ROOT");
             if (launchParent is not null)
             {
@@ -418,16 +421,16 @@ public static class CscCaptureHost
                     compilerOutputPins = null;
                 }
             }
-            if (childExitCode == 0 && targetInputCapture is not null)
+            if (targetInputCapture is not null)
             {
                 try
                 {
                     targetInputCaptureReceipt = targetInputCapture.Complete(child.Id, childExitCode.Value,
                         responseSha256 ?? throw new InvalidDataException("Pinned Csc response SHA is unavailable."));
-                    targetInputCaptureSha256 = HashFileSha256(targetInputCaptureReceipt);
+                    targetInputCaptureSha256 = HashFileSha256(targetInputCaptureReceipt, cancellationToken);
                     targetInputCaptureStatus = "Captured";
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     targetInputCaptureStatus = "Refused";
                     targetInputCaptureReason = BoundedTargetInputCaptureReason(ex);
@@ -534,8 +537,16 @@ public static class CscCaptureHost
         }
         finally
         {
-            targetInputCapture?.Dispose();
-            log?.Dispose();
+            try { targetInputCapture?.Dispose(); }
+            finally
+            {
+                try { log?.Dispose(); }
+                finally { ReleaseLeases(); }
+            }
+        }
+
+        void ReleaseLeases()
+        {
             pinnedGeneratedRoot?.Dispose();
             if (generatedRootGate is not null)
             {
@@ -575,13 +586,14 @@ public static class CscCaptureHost
         var switches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? assembly = null;
-        void RequireFresh(string path)
+        void CheckDestination(string path)
         {
             string local = Path.GetRelativePath(outputRoot, path);
             if (Path.IsPathRooted(local) || local is "." or ".." || local.StartsWith("../", StringComparison.Ordinal) ||
                 local.StartsWith(@"..\", StringComparison.Ordinal) || local.Contains(':') ||
                 local.Split(['/', '\\']).Any(part => part.EndsWith(' ') || part.EndsWith('.')) || !seen.Add(path))
                 throw new InvalidDataException("Csc output must have a unique path inside its private output directory.");
+            if (!reserve) return;
             TargetInputCapture.RejectReparsePath(Path.GetDirectoryName(path)!);
             if (File.Exists(path) || Directory.Exists(path) || new FileInfo(path).LinkTarget is not null)
                 throw new IOException("Csc output destination is not fresh.");
@@ -592,20 +604,19 @@ public static class CscCaptureHost
             int colon = argument.IndexOf(':');
             string name = argument[1..(colon < 0 ? argument.Length : colon)].ToLowerInvariant();
             if (name is not ("out" or "refout" or "pdb" or "doc" or "errorlog" or "touchedfiles")) continue;
-            if (!reserve && name is not ("out" or "refout")) continue;
             if (colon < 2 || !switches.Add(name) || name is "touchedfiles" or "errorlog")
                 throw new InvalidDataException("Ambiguous or unsupported Csc output switch.");
             string value = argument[(colon + 1)..];
-            if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Contains('"'))
+            if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Contains('"') || value.Any(char.IsControl))
                 throw new InvalidDataException("Ambiguous Csc output path.");
             string path = Path.GetFullPath(value, cwd);
-            if (reserve) RequireFresh(path);
+            CheckDestination(path);
             if (name == "out") assembly = path;
             if (name is "out" or "refout") outputs.Add((name, path));
         }
         if (assembly is null || outputs.Select(output => output.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != outputs.Count)
             throw new InvalidDataException("Csc must identify one output and at most one distinct reference output.");
-        if (reserve && !switches.Contains("pdb")) RequireFresh(Path.ChangeExtension(assembly, ".pdb"));
+        if (!switches.Contains("pdb")) CheckDestination(Path.ChangeExtension(assembly, ".pdb"));
         return outputs;
     }
 
@@ -753,10 +764,10 @@ public static class CscCaptureHost
         return normalized;
     }
 
-    private static string HashFileSha256(string path)
+    private static string HashFileSha256(string path, CancellationToken token)
     {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        return Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
     }
 
     private static string BoundedCaptureReason(Exception ex)
