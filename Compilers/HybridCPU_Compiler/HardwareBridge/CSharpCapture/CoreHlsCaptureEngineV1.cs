@@ -62,6 +62,30 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         _snapshots.RetainProject(projectId, run, expected, token,
             new CapturePublication(requestPath, request, receiptPath, receipt));
 
+    /// <summary>Read Host stage roots for the exact retained capture and compiler graph.</summary>
+    public IReadOnlyList<CoreHlsCompilerStageRootV1> GetCompilerStageRoots(CoreHlsProjectRetentionV1 expected,
+        CancellationToken token = default) => _snapshots.CompilerStageRoots(expected, null, token);
+
+    /// <summary>Attach an already committed Host artifact to the exact retained compiler graph.</summary>
+    public void RetainCompilerStageRoot(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        _snapshots.CompilerStageRoots(expected, root, token);
+    }
+
+    /// <summary>Commit a Host stage root and its dependency closure in the capture workspace.</summary>
+    public void PublishCompilerStageGraph(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
+        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(root);
+        ArgumentNullException.ThrowIfNull(artifacts);
+        _snapshots.PublishStageGraph(expected, root, artifacts, token);
+    }
+
+    public CoreHlsCompilerStageArtifactV1 ReadCompilerStageArtifact(string digest) =>
+        _snapshots.ReadStageArtifact(digest);
+
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
         _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
 

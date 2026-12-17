@@ -1452,6 +1452,15 @@ public sealed record CoreHlsCaptureRunEvidenceV1
 /// <summary>Content identities only. Does not confer lease or Csc evidence.</summary>
 public sealed record CoreHlsProjectRetentionV1(string ProjectId, string SnapshotSha256,
     string CaptureSha256, string CompilerGraphSha256);
+/// <summary>A root in the Host stage store, keyed by its stage and normalized stage key.</summary>
+public sealed record CoreHlsCompilerStageRootV1(string Stage, string StageKeySha256, string ArtifactSha256, bool WorkspaceOwned = false);
+
+/// <summary>Immutable on disk. The address covers both payload and dependency edges.</summary>
+public sealed record CoreHlsCompilerStageArtifactV1(byte[] Payload, string[] Dependencies)
+{
+    public string ComputeSha256() => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
+}
+
 
 public sealed record CoreHlsCaptureRunV1(string RunId, string CaptureSha256, string SnapshotSha256, Guid LeaseId)
 {
@@ -1665,6 +1674,38 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         RetainProject(projectId, replacement, (expectedSnapshotSha256, expectedCaptureSha256), default);
 
+    internal void PublishStageGraph(CoreHlsProjectRetentionV1 expected, CoreHlsCompilerStageRootV1 root,
+        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .CompilerStageRoots(expected, root with { WorkspaceOwned = true }, token, artifacts);
+        }
+    }
+
+    internal CoreHlsCompilerStageArtifactV1 ReadStageArtifact(string sha256)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).ReadStageArtifact(sha256);
+        }
+    }
+
+    internal IReadOnlyList<CoreHlsCompilerStageRootV1> CompilerStageRoots(CoreHlsProjectRetentionV1 expected,
+        CoreHlsCompilerStageRootV1? add, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .CompilerStageRoots(expected, add, token);
+        }
+    }
+
+ 
     internal void CheckProjectUpdate(string projectId, string capture,
         (string Snapshot, string Capture)? expected)
     {
@@ -1933,7 +1974,8 @@ internal sealed class CaptureWorkspace : IDisposable
     private sealed record Lease(Guid Id, string Capture, long Until);
     private sealed record State(int Version, int Capacity, long Budget, long Clock,
         Dictionary<string, Blob> Blobs, Dictionary<string, Lease> Active, HashSet<string> Consumed,
-        Dictionary<string, string>? ProjectCaptures = null, PublicationIntent? Publication = null);
+        Dictionary<string, string>? ProjectCaptures = null, PublicationIntent? Publication = null,
+        Dictionary<string, CoreHlsCompilerStageRootV1[]>? StageRoots = null);
     private sealed record OutputPin(string Path, int Length, string Sha256);
     private sealed record PublicationIntent(string Project, string Capture, OutputPin Request, OutputPin Receipt);
 
@@ -2000,16 +2042,20 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Invalid workspace authority.");
         var state = JsonSerializer.Deserialize<State>(bytes.AsSpan(32))!;
         long now = DateTime.UtcNow.Ticks;
-        if (state.Version is not (1 or 2 or 3 or 4) || (state.Version >= 2) != (state.ProjectCaptures is not null) ||
+        if (state.Version is not (1 or 2 or 3 or 4 or 5 or 6) || (state.Version >= 2) != (state.ProjectCaptures is not null) ||
             state.ProjectCaptures is { } pins && (pins.Count > 4096 || pins.Values.Any(id => !state.Blobs.ContainsKey(id))) ||
             state.Blobs.Any(row => row.Key != row.Value.Capture ||
                 row.Value.Graph is { } graph && (state.Version < 3 || graph.Length != 64 ||
                     !graph.All(char.IsAsciiHexDigitLower))) ||
+            state.StageRoots is { } stageRoots && (state.Version < 5 ||
+                stageRoots.Any(pair => state.ProjectCaptures?.ContainsKey(pair.Key) != true ||
+                    pair.Value is not { Length: <= 256 } ||
+                    pair.Value.Any(stage => stage is null || stage.WorkspaceOwned && state.Version < 6))) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
         if (state.Publication is { } intent)
         {
-            if (state.Version != 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(intent.Capture))
+            if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(intent.Capture))
                 throw new InvalidDataException("Invalid publication intent.");
             state = FinishPublication(state, intent);
         }
@@ -2159,6 +2205,45 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Expected a bounded project identity.");
     }
 
+    internal IReadOnlyList<CoreHlsCompilerStageRootV1> CompilerStageRoots(CoreHlsProjectRetentionV1 expected,
+        CoreHlsCompilerStageRootV1? add, CancellationToken token,
+        IReadOnlyList<CoreHlsCompilerStageArtifactV1>? artifacts = null)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        token.ThrowIfCancellationRequested();
+        using var gate = Lock();
+        var state = Load();
+        if (Project(state, expected.ProjectId) != expected)
+            throw new InvalidDataException("Project or compiler graph changed.");
+        var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+        if (add is null) return Array.AsReadOnly(roots);
+
+        if (add.Stage is not { Length: > 0 and <= 64 } ||
+            !add.Stage.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.') ||
+            !ValidDigest(add.StageKeySha256) || !ValidDigest(add.ArtifactSha256))
+            throw new InvalidDataException("Invalid compiler stage root.");
+        if (add.WorkspaceOwned != (artifacts is not null))
+            throw new InvalidDataException("Workspace roots require the stage graph publication operation.");
+        var existing = Array.Find(roots, root => root.Stage == add.Stage && root.StageKeySha256 == add.StageKeySha256);
+        if (existing is not null)
+        {
+            if (existing != add) throw new InvalidDataException("Compiler stage key already identifies different content.");
+            if (add.WorkspaceOwned) _ = MarkStages([add.ArtifactSha256], token);
+            return Array.AsReadOnly(roots);
+        }
+        if (roots.Length >= 256) throw new InvalidOperationException("Project compiler stage root budget exhausted.");
+        if (artifacts is not null)
+            WriteStageGraph(add.ArtifactSha256, artifacts, token);
+        var updated = roots.Append(add).ToArray();
+        var projects = state.StageRoots ?? new(StringComparer.Ordinal);
+        projects[expected.ProjectId] = updated;
+        token.ThrowIfCancellationRequested();
+        Commit(state with { Version = Math.Max(add.WorkspaceOwned ? 6 : 5, state.Version), StageRoots = projects });
+        return Array.AsReadOnly(updated);
+
+        static bool ValidDigest(string? digest) => digest is { Length: 64 } && digest.All(char.IsAsciiHexDigitLower);
+    }
+
     internal void CheckProjectUpdate(string projectId, string capture,
         (string Snapshot, string Capture)? expected)
     {
@@ -2199,6 +2284,7 @@ internal sealed class CaptureWorkspace : IDisposable
             if (!pins.TryGetValue(projectId, out var bound) || bound != capture)
                 throw new InvalidDataException("Project retention changed or missing.");
             pins.Remove(projectId);
+            state.StageRoots?.Remove(projectId);
         }
         else
         {
@@ -2215,6 +2301,7 @@ internal sealed class CaptureWorkspace : IDisposable
             }
             if (pins.GetValueOrDefault(projectId) == capture) return;
             pins[projectId] = capture;
+            state.StageRoots?.Remove(projectId);
         }
         token.ThrowIfCancellationRequested();
         // Earlier collectors must reject the ledger even when the last pin was just removed.
@@ -2251,7 +2338,7 @@ internal sealed class CaptureWorkspace : IDisposable
             Stage(receipt, publication.Receipt, ref stagedReceipt);
             token.ThrowIfCancellationRequested();
             var intent = new PublicationIntent(project, capture, request, receipt);
-            state = state with { Version = 4, Publication = intent };
+            state = state with { Version = Math.Max(4, state.Version), Publication = intent };
             Commit(state);
             journaled = true;
             File.Move(stagedReceipt!, receipt.Path, overwrite: false);
@@ -2300,7 +2387,10 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private State CommitPublication(State state, PublicationIntent intent)
     {
-        state.ProjectCaptures![intent.Project] = intent.Capture;
+        var pins = state.ProjectCaptures ?? throw new InvalidDataException("Missing project pins.");
+        if (pins.GetValueOrDefault(intent.Project) != intent.Capture)
+            state.StageRoots?.Remove(intent.Project);
+        pins[intent.Project] = intent.Capture;
         state = state with { Publication = null };
         Commit(state);
         return state;
@@ -2328,12 +2418,118 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         using var gate = Lock();
         var state = Load();
+        var liveStages = MarkStages(OwnedRoots(state), default);
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
         foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
         Commit(state);
         RemoveOrphans(state);
+        foreach (var file in StageFiles())
+            if (!liveStages.Contains(file.Digest)) File.Delete(Local(file.Digest + ".stage"));
         return state.Active.Values.Select(lease => lease.Id).ToHashSet();
+    }
+
+    private const int MaxStageBytes = 32 * 1024 * 1024;
+    private const int MaxStageObjects = 4096;
+
+    private static bool IsStageDigest(string? digest) =>
+        digest is { Length: 64 } && digest.All(char.IsAsciiHexDigitLower);
+
+    private IEnumerable<(string Digest, long Length)> StageFiles()
+    {
+        foreach (string file in Directory.EnumerateFiles(root, "*.stage", SearchOption.TopDirectoryOnly))
+        {
+            string digest = Path.GetFileNameWithoutExtension(file);
+            if (IsStageDigest(digest))
+                yield return (digest, new FileInfo(Local(digest + ".stage")).Length);
+        }
+    }
+
+    private static IEnumerable<string> OwnedRoots(State state) =>
+        state.StageRoots?.Values.SelectMany(roots => roots)
+            .Where(root => root.WorkspaceOwned).Select(root => root.ArtifactSha256) ?? [];
+
+    private static void ValidateStage(CoreHlsCompilerStageArtifactV1? artifact)
+    {
+        if (artifact?.Payload is not { Length: <= MaxStageBytes } ||
+            artifact.Dependencies is not { Length: <= 256 } ||
+            artifact.Dependencies.Any(dependency => !IsStageDigest(dependency)))
+            throw new InvalidDataException("Invalid stage artifact or dependency edges.");
+    }
+
+    internal CoreHlsCompilerStageArtifactV1 ReadStageArtifact(string digest)
+    {
+        using var gate = Lock();
+        var state = Load();
+        if (!MarkStages(OwnedRoots(state), default).Contains(digest))
+            throw new InvalidDataException("Stage artifact is outside the retained workspace graph.");
+        return LoadStage(digest);
+    }
+
+    private CoreHlsCompilerStageArtifactV1 LoadStage(string digest)
+    {
+        if (!IsStageDigest(digest)) throw new InvalidDataException("Invalid stage digest.");
+        byte[] bytes = Read(digest + ".stage", MaxStageBytes);
+        if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
+            throw new InvalidDataException("Stage artifact digest mismatch.");
+        var artifact = JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes);
+        ValidateStage(artifact);
+        return artifact!;
+    }
+
+    private HashSet<string> MarkStages(IEnumerable<string> roots, CancellationToken token,
+        IReadOnlyDictionary<string, byte[]>? pending = null)
+    {
+        var live = new HashSet<string>(StringComparer.Ordinal);
+        var work = new Stack<string>(roots.Distinct(StringComparer.Ordinal).Take(MaxStageObjects + 1));
+        while (work.TryPop(out var digest))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!live.Add(digest)) continue;
+            if (live.Count > MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
+            var artifact = pending?.TryGetValue(digest, out var bytes) == true
+                ? JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes)!
+                : LoadStage(digest);
+            foreach (var dependency in artifact.Dependencies)
+                if (!live.Contains(dependency)) work.Push(dependency);
+        }
+        return live;
+    }
+
+    private void WriteStageGraph(string rootDigest,
+        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token)
+    {
+        if (artifacts.Count > MaxStageObjects) throw new InvalidDataException("Stage batch exceeds workspace capacity.");
+        var pending = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        long remaining = budget;
+        foreach (var artifact in artifacts)
+        {
+            token.ThrowIfCancellationRequested();
+            ValidateStage(artifact);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(artifact);
+            var frozen = JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes);
+            ValidateStage(frozen);
+            if (bytes.Length > MaxStageBytes || bytes.Length > remaining)
+                throw new InvalidDataException("Stage batch exceeds the byte budget.");
+            if (pending.TryAdd(Convert.ToHexStringLower(SHA256.HashData(bytes)), bytes)) remaining -= bytes.Length;
+        }
+
+        var closure = MarkStages([rootDigest], token, pending);
+        if (pending.Keys.Any(digest => !closure.Contains(digest)))
+            throw new InvalidDataException("Stage batch contains an unreachable artifact.");
+
+        var files = StageFiles().ToDictionary(file => file.Digest, file => file.Length, StringComparer.Ordinal);
+        var missing = pending.Where(pair => !files.ContainsKey(pair.Key)).ToArray();
+        foreach (string digest in pending.Keys.Where(files.ContainsKey)) _ = LoadStage(digest);
+        if (files.Count + missing.Length > MaxStageObjects ||
+            files.Values.Sum() + missing.Sum(pair => (long)pair.Value.Length) > budget)
+            throw new InvalidOperationException("Stage store quota exhausted. Collect unretained artifacts before retrying.");
+        foreach (var pair in missing)
+        {
+            token.ThrowIfCancellationRequested();
+            File.Delete(Local("pending.v1"));
+            Write(pair.Key + ".stage", pair.Value, false);
+        }
     }
 
     // Only committed ledger entries count as retained. Crash before a ledger swap

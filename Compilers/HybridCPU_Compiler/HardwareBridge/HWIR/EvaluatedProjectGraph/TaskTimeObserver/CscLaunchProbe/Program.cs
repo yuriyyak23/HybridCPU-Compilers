@@ -70,6 +70,7 @@ internal static class Program
                     {
                         status = "Reopened", restored.Run.RunId, retention = expected,
                         requestSha256 = stateful?.RequestSha256 ?? restored.RequestSha256,
+                        compilerStageRoots = engine.GetCompilerStageRoots(expected, cancellationToken),
                         hasFreshCscEvidence = false
                     }, json);
                     cancellationToken.ThrowIfCancellationRequested();
