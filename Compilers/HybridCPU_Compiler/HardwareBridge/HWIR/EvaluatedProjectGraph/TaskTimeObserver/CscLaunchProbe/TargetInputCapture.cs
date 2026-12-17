@@ -83,7 +83,6 @@ internal sealed class TargetInputCapture : IDisposable
         captureDirectory = Path.GetFullPath(captureDirectory);
         if (!Directory.Exists(captureDirectory))
             throw new DirectoryNotFoundException("Target-input capture output directory must already exist.");
-        RejectReparsePath(manifestPath);
         byte[] manifest = ReadBounded(manifestPath, MaximumManifestBytes, "target-input manifest");
         if (manifest.Length < 1)
             throw new InvalidDataException("Target-input manifest is empty.");
@@ -162,6 +161,8 @@ internal sealed class TargetInputCapture : IDisposable
                 throw new InvalidDataException("Target-input journal contains an unknown row type.");
         }
         var observed = targetEvents.OrderBy(pair => pair.Value.Start).ToArray();
+        if (finalItemsObserved && observed[^1].Key != "BeforeCoreCompile")
+            throw new InvalidDataException("BeforeCoreCompile must be the final task input boundary.");
         if (observed.Any(pair => pair.Value.Start is null || pair.Value.End is null || !pair.Value.Success ||
                                  pair.Value.Start >= pair.Value.End) ||
             observed.Zip(observed.Skip(1), (left, right) => left.Value.End!.Value < right.Value.Start!.Value)
@@ -297,7 +298,10 @@ internal sealed class TargetInputCapture : IDisposable
 
     internal void HoldProjectInputs(List<FileStream> leases, CancellationToken token)
     {
-        foreach (var pin in new[] { _project, _assets, _producer })
+        var dependencies = _targets.Where(target => target.Name == "BeforeCoreCompile")
+            .SelectMany(target => target.Items).Where(item => item.ItemKind == "AnalyzerDependency")
+            .Select(item => new Artifact(item.FullPath, item.CapturedPath, item.ByteLength, item.Sha256));
+        foreach (var pin in new[] { _project, _assets, _producer }.Concat(dependencies))
         {
             token.ThrowIfCancellationRequested();
             RejectReparsePath(pin.FullPath);
@@ -306,7 +310,7 @@ internal sealed class TargetInputCapture : IDisposable
             GeneratedOutputCapture.CheckSingleLink(input);
             if (input.Length != pin.ByteLength ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(input, token).GetAwaiter().GetResult()) != pin.Sha256)
-                throw new InvalidDataException("Project, assets or producer changed before compiler launch.");
+                throw new InvalidDataException("Project, assets, producer or analyzer dependency changed before compiler launch.");
         }
     }
 
@@ -407,7 +411,7 @@ internal sealed class TargetInputCapture : IDisposable
         return arguments[1..];
     }
 
-    private static string[] ParseAnalyzerPaths(byte[] response, string cwd)
+    internal static string[] ParseAnalyzerPaths(byte[] response, string cwd)
     {
         var roots = new List<string>();
         foreach (string argument in ResponseArguments(response))
@@ -415,7 +419,9 @@ internal sealed class TargetInputCapture : IDisposable
             if (argument.StartsWith('@')) throw new InvalidDataException("Nested response files are outside this capture profile.");
             string? value = argument.StartsWith("/analyzer:", StringComparison.OrdinalIgnoreCase) ||
                             argument.StartsWith("-analyzer:", StringComparison.OrdinalIgnoreCase)
-                ? argument[10..] : null;
+                ? argument[10..] :
+                argument.StartsWith("/a:", StringComparison.OrdinalIgnoreCase) ||
+                argument.StartsWith("-a:", StringComparison.OrdinalIgnoreCase) ? argument[3..] : null;
             if (value is null) continue;
             string[] paths = value.Split(';', StringSplitOptions.None);
             if (paths.Any(string.IsNullOrWhiteSpace)) throw new InvalidDataException("Csc analyzer switch has an empty path.");
@@ -449,9 +455,11 @@ internal sealed class TargetInputCapture : IDisposable
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length is < 1 || stream.Length > maximum)
             throw new InvalidDataException($"{label} length is outside its bound.");
-        using var memory = new MemoryStream(checked((int)stream.Length));
-        stream.CopyTo(memory);
-        return memory.ToArray();
+        GeneratedOutputCapture.CheckSingleLink(stream);
+        byte[] bytes = new byte[checked((int)stream.Length)];
+        stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1) throw new InvalidDataException($"{label} grew during capture.");
+        return bytes;
     }
 
     internal static void RejectReparsePath(string path)

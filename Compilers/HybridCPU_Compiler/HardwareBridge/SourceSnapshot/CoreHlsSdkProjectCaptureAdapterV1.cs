@@ -1462,6 +1462,7 @@ public sealed record CoreHlsCaptureRunEvidenceV1
     // Derived only from the hashed target receipt. No additional receipt wire fields.
     internal string? AssetsSha256 { get; init; }
     internal IReadOnlyList<(string Sha256, long ByteLength)> AnalyzerPins { get; init; } = [];
+    internal IReadOnlyList<(string Path, string Sha256, long Bytes)> FinalAnalyzerDependencies { get; init; } = [];
 }
 
 /// <summary>Content identities only. Does not confer lease or Csc evidence.</summary>
@@ -2275,7 +2276,7 @@ internal sealed class CaptureWorkspace : IDisposable
         }
     }
 
-    private byte[] Read(string name, int max, CancellationToken token = default)
+    private byte[] Read(string name, int max, CancellationToken token = default, IncrementalHash? hash = null)
     {
         using var stream = File.OpenRead(Local(name));
         if (stream.Length < 1 || stream.Length > max) throw new InvalidDataException("Invalid workspace file size.");
@@ -2283,7 +2284,9 @@ internal sealed class CaptureWorkspace : IDisposable
         for (int offset = 0; offset < bytes.Length; offset += 65536)
         {
             token.ThrowIfCancellationRequested();
-            stream.ReadExactly(bytes.AsSpan(offset, Math.Min(bytes.Length - offset, 65536)));
+            var chunk = bytes.AsSpan(offset, Math.Min(bytes.Length - offset, 65536));
+            stream.ReadExactly(chunk);
+            hash?.AppendData(chunk);
         }
         if (stream.ReadByte() != -1) throw new InvalidDataException("Workspace changed while reading.");
         return bytes;
@@ -2790,6 +2793,10 @@ internal sealed class CaptureWorkspace : IDisposable
             if (artifacts is not null) WriteStageGraph(add, artifacts, token, verifyOnly: true);
             return Array.AsReadOnly(roots);
         }
+        // Generic project handles do not carry a retention ID. They must not
+        // mutate a physical selection, even if a project ID has been reused.
+        if (state.PhysicalVariants?.ContainsKey(expected.ProjectId) == true)
+            throw new InvalidDataException("Cannot extend a retained physical selection.");
         if (roots.Length >= 256) throw new InvalidOperationException("Project compiler stage root budget exhausted.");
         if (artifacts is not null)
             WriteStageGraph(add, artifacts, token);
@@ -2959,6 +2966,8 @@ internal sealed class CaptureWorkspace : IDisposable
         var current = Array.Find(roots, item => item.Stage == root.Stage && item.StageKeySha256 == root.StageKeySha256);
         if (current is null) return;
         if (current != root) throw new InvalidDataException("Stage content or ownership changed before retirement.");
+        if (state.PhysicalVariants?.ContainsKey(expected.ProjectId) == true)
+            throw new InvalidDataException("Physical stage roots require ReleasePhysicalVariant.");
         if (roots.Length == 1) state.StageRoots!.Remove(expected.ProjectId);
         else state.StageRoots![expected.ProjectId] = roots.Where(item => item != root).ToArray();
         token.ThrowIfCancellationRequested();
@@ -3159,7 +3168,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var liveStages = MarkStages(OwnedRoots(state), token);
         // Validate candidates before removing any pin. A digest-shaped name
         // alone is not sufficient permission to delete a file.
-        var files = StageFiles().Take(MaxStageObjects + 1).ToArray();
+        var files = StageFiles(token).Take(MaxStageObjects + 1).ToArray();
         if (files.Length > MaxStageObjects || files.Sum(f => f.Length) > budget)
             throw new InvalidDataException("Stage inventory exceeds workspace limits.");
         var retire = new Stack<string>();
@@ -3191,10 +3200,11 @@ internal sealed class CaptureWorkspace : IDisposable
     private static bool IsSha256(string? digest) =>
         digest is { Length: 64 } && digest.All(char.IsAsciiHexDigitLower);
 
-    private IEnumerable<(string Digest, long Length)> StageFiles()
+    private IEnumerable<(string Digest, long Length)> StageFiles(CancellationToken token)
     {
         foreach (string file in Directory.EnumerateFiles(root, "*.stage", SearchOption.TopDirectoryOnly))
         {
+            token.ThrowIfCancellationRequested();
             string digest = Path.GetFileNameWithoutExtension(file);
             if (IsSha256(digest))
                 yield return (digest, new FileInfo(Local(digest + ".stage")).Length);
@@ -3221,7 +3231,14 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Project changed before checkpoint discovery.");
         var roots = (state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [])
             .Where(r => r.WorkspaceOwned && r.Stage == "checkpoint").ToArray();
-        var candidates = new List<CoreHlsCompilerStageRootV1>();
+        var candidates = new List<CoreHlsCompilerStageRootV1>(roots.Length);
+        bool IncludesRequired(string[] edges)
+        {
+            if (pins.Length > edges.Length) return false;
+            foreach (string pin in pins)
+                if (Array.IndexOf(edges, pin) < 0) return false;
+            return true;
+        }
         var fresh = new Dictionary<string, string[]>(StringComparer.Ordinal);
         int hits = 0, reads = 0, shared = 0;
         long bytes = 0;
@@ -3241,20 +3258,22 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             if (checkpointEdges.TryGetValue(root.ArtifactSha256, out var edges)) hits++;
             else edges = Edges(root.ArtifactSha256);
-            if (pins.All(pin => edges.Contains(pin, StringComparer.Ordinal)))
+            if (IncludesRequired(edges))
                 candidates.Add(root);
         }
-        var matches = candidates.OrderBy(root => root.StageKeySha256, StringComparer.Ordinal).ToArray();
+        candidates.Sort(static (left, right) => string.CompareOrdinal(left.StageKeySha256, right.StageKeySha256));
+        var matches = candidates.ToArray();
         // A cached edge is only a hint. Re-read every selected envelope and its
         // closure by address under the same ledger lock, once per shared node.
         _ = WalkStages(matches.Select(root => root.ArtifactSha256), Edges, token, out shared);
         foreach (var root in matches)
-            if (!pins.All(Edges(root.ArtifactSha256).Contains))
+            if (checkpointEdges.ContainsKey(root.ArtifactSha256) && !IncludesRequired(fresh[root.ArtifactSha256]))
                 throw new InvalidDataException("Checkpoint index disagrees with its addressed dependencies.");
         foreach (var root in roots)
         {
-            if (!fresh.TryGetValue(root.ArtifactSha256, out var edges)) continue;
-            if (checkpointEdges.Count >= 256 && !checkpointEdges.ContainsKey(root.ArtifactSha256))
+            if (!fresh.TryGetValue(root.ArtifactSha256, out var edges) ||
+                checkpointEdges.ContainsKey(root.ArtifactSha256)) continue;
+            if (checkpointEdges.Count >= 256)
                 checkpointEdges.Remove(checkpointEdges.Keys.First());
             checkpointEdges[root.ArtifactSha256] = edges;
         }
@@ -3323,8 +3342,9 @@ internal sealed class CaptureWorkspace : IDisposable
     private byte[] LoadStageBytes(string digest, CancellationToken token)
     {
         if (!IsSha256(digest)) throw new InvalidDataException("Invalid stage digest.");
-        byte[] bytes = Read(digest + ".stage", (int)Math.Min(budget, MaxStageBytes), token);
-        if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] bytes = Read(digest + ".stage", (int)Math.Min(budget, MaxStageBytes), token, hash);
+        if (Convert.ToHexStringLower(hash.GetHashAndReset()) != digest)
             throw new InvalidDataException("Stage artifact digest mismatch.");
         return bytes;
     }
@@ -3357,16 +3377,15 @@ internal sealed class CaptureWorkspace : IDisposable
                 reader.TokenType != JsonTokenType.EndObject || reader.Read())
                 throw new InvalidDataException("Invalid stage envelope.");
             var dependencies = edges.ToArray();
-            // Only the dependency array needs serialization. The large base64 field
-            // stays encoded during reachability scans.
+            // Each validated lowercase digest occupies exactly 66 quoted bytes.
+            // The minimum JSON length rules out whitespace and escaped characters.
             ReadOnlySpan<byte> prefix = "{\"Payload\":\""u8;
             ReadOnlySpan<byte> middle = "\",\"Dependencies\":"u8;
             int encodedLength = checked(((length + 2) / 3) * 4);
             int separator = prefix.Length + encodedLength;
-            if (!bytes.AsSpan().StartsWith(prefix) || separator >= bytes.Length ||
-                !bytes.AsSpan(separator).StartsWith(middle) || bytes[^1] != (byte)'}' ||
-                !bytes.AsSpan(separator + middle.Length, bytes.Length - separator - middle.Length - 1)
-                    .SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(dependencies)))
+            int arrayLength = dependencies.Length == 0 ? 2 : 1 + 67 * dependencies.Length;
+            if (!bytes.AsSpan().StartsWith(prefix) || bytes.Length != separator + middle.Length + arrayLength + 1 ||
+                !bytes.AsSpan(separator).StartsWith(middle) || bytes[^1] != (byte)'}')
                 throw new InvalidDataException("Noncanonical stage envelope.");
             if (length % 3 != 0)
             {
@@ -3466,7 +3485,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Stage batch contains an unreachable artifact.");
 
         if (verifyOnly) return;
-        var files = StageFiles().Take(MaxStageObjects + 1).ToDictionary(file => file.Digest, file => file.Length, StringComparer.Ordinal);
+        var files = StageFiles(token).Take(MaxStageObjects + 1).ToDictionary(file => file.Digest, file => file.Length, StringComparer.Ordinal);
         // Persist dependencies before their users even for an unordered input batch.
         var missing = dependencyOrder.Where(id => pending.ContainsKey(id) && !files.ContainsKey(id))
             .Select(id => new KeyValuePair<string, byte[]>(id, pending[id])).ToArray();
@@ -3474,7 +3493,8 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             token.ThrowIfCancellationRequested();
             using var stream = File.OpenRead(Local(digest + ".stage"));
-            if (stream.Length != pending[digest].Length || Convert.ToHexStringLower(SHA256.HashData(stream)) != digest)
+            if (stream.Length != pending[digest].Length ||
+                Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != digest)
                 throw new InvalidDataException("Existing stage content differs from the published batch.");
         }
         if (files.Count + missing.Length > MaxStageObjects ||

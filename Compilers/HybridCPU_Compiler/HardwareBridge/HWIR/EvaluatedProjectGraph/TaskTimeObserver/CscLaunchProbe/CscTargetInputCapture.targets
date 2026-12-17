@@ -1,4 +1,28 @@
 <Project>
+  <!-- Validate evaluated destinations before PrepareForBuild creates directories.
+       Restore, MSBuild startup and the checkout remain launcher responsibilities. -->
+  <Target Name="_CwCheckIsolatedBuildPaths"
+          BeforeTargets="PrepareForBuild;_CwCscTargetInputCaptureValidate;_CwCscTargetInputCaptureBeforeCoreCompile"
+          Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' != ''">
+    <Error Condition="'$(CW_CSC_PROBE_SOURCE_ROOT)' == '' or '$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT)' == '' or
+                      '$(IntermediateOutputPath)' == '' or '$(OutDir)' == '' or '$(MSBuildProjectExtensionsPath)' == '' or
+                      '$(CwCscTargetInputManifestPath)' == '' or '$(CwCscTargetInputCaptureVersion)' != '2' or
+                      '$(EmitCompilerGeneratedFiles)' == 'true' or '$(CwCscRunId)' == '' or '$(CwCscNodeKey)' == '' or
+                      '$(CwCscTargetInputManifestPath)' != '$(CW_CSC_PROBE_TARGET_INPUTS_MANIFEST)'"
+           Text="Isolated Csc capture requires source and build roots, private MSBuild paths, a v2 journal and probe-owned generated files." />
+    <PropertyGroup>
+      <_CwProtectedRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '$(CW_CSC_PROBE_SOURCE_ROOT)'))</_CwProtectedRoot>
+      <_CwProjectRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)'))</_CwProjectRoot>
+    </PropertyGroup>
+    <Error Condition="!$(_CwProjectRoot.ToUpperInvariant().StartsWith('$(_CwProtectedRoot.ToUpperInvariant())'))"
+           Text="The project is outside the declared source root." />
+    <ItemGroup>
+      <_CwBuildDestination Include="$(BaseIntermediateOutputPath);$(IntermediateOutputPath);$(MSBuildProjectExtensionsPath);$(OutDir);$(OutputPath);$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT);$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT);$(CwCscTargetInputManifestPath);$(ProjectAssetsFile);$(GeneratedMSBuildEditorConfigFile);$(GeneratedAssemblyInfoFile);$(GeneratedGlobalUsingsFile)" />
+    </ItemGroup>
+    <Error Condition="$([MSBuild]::EnsureTrailingSlash('%(_CwBuildDestination.FullPath)').ToUpperInvariant().StartsWith('$(_CwProtectedRoot.ToUpperInvariant())'))"
+           Text="MSBuild capture destination is inside the protected source tree: %(_CwBuildDestination.FullPath)" />
+  </Target>
+
   <!-- Opt-in producer-side input journal. The host must provide a fresh, node-unique path. -->
   <Target Name="_CwCscTargetInputCaptureValidate" BeforeTargets="ResolveTargetingPackAssets;ResolveLockFileAnalyzers"
           Condition="'$(CwCscTargetInputManifestPath)' != ''">

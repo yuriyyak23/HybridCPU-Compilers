@@ -10,7 +10,7 @@ internal static class GeneratedOutputCapture
     private const int MaxDepth = 64;
 
     internal sealed record FilePin(string Path, long Bytes, string Sha256, string CapturedPath);
-    internal sealed record Published(string ReceiptPath, string CaptureDirectory, FilePin[] Files, string RootPath);
+    internal sealed record Published(string ReceiptPath, string CaptureDirectory, FilePin[] Files, string RootPath, string ReceiptSha256);
     private sealed record SourcePin(string RelativePath, long Bytes, long LastWriteTicks, string Sha256);
 
     internal static Published Capture(string rootPath, string publicationDirectory, int probePid,
@@ -22,7 +22,7 @@ internal static class GeneratedOutputCapture
     internal static Published Capture(string rootPath, string publicationDirectory, int probePid,
         int childPid, int childExitCode, string executablePath, string executableSha256,
         string[] arguments, string? responseSha256, Action? afterInitialInventory,
-        Microsoft.Win32.SafeHandles.SafeFileHandle? rootLease = null)
+        Microsoft.Win32.SafeHandles.SafeFileHandle? rootLease = null, CancellationToken cancellationToken = default)
     {
         if (childExitCode != 0) throw new InvalidDataException("Cannot capture outputs of a failed Csc invocation.");
         string root = Path.GetFullPath(rootPath);
@@ -37,7 +37,7 @@ internal static class GeneratedOutputCapture
         ValidateNoReparseComponents(publish);
 
         if (rootLease is not null) VerifyRoot(root, rootLease);
-        var sourcePins = Inventory(root);
+        var sourcePins = Inventory(root, cancellationToken);
         afterInitialInventory?.Invoke();
         string token = $"generated-output-{probePid}-{childPid}-{Guid.NewGuid():N}";
         string tempCapture = Path.Combine(publish, "." + token + ".tmp");
@@ -57,6 +57,7 @@ internal static class GeneratedOutputCapture
             long total = 0;
             foreach (var pin in sourcePins)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 total = checked(total + pin.Bytes);
                 if (total > MaxTotalBytes) throw new InvalidDataException("Generated output exceeds total byte budget.");
                 string source = Path.Combine(root, pin.RelativePath);
@@ -75,6 +76,7 @@ internal static class GeneratedOutputCapture
                 long copied = 0;
                 while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     copied = checked(copied + read);
                     if (copied > pin.Bytes)
                         throw new InvalidDataException("Generated output exceeds byte budget while copying.");
@@ -90,45 +92,26 @@ internal static class GeneratedOutputCapture
                     Path.Combine(finalCapture, pin.RelativePath)));
             }
 
-            var finalPins = Inventory(root);
+            var finalPins = Inventory(root, cancellationToken);
             if (!SameInventory(sourcePins, finalPins))
                 throw new IOException("Generated output tree changed during capture.");
 
             if (rootLease is not null) VerifyRoot(root, rootLease);
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.Move(tempCapture, finalCapture);
             moved = true;
-            var receiptModel = new
-            {
-                schema = "hybridcpu.csc-generated-output-capture/v1",
-                qualification = "DiagnosticOnly",
-                admission = "NotAdmitted",
-                probePid,
-                childPid,
-                childExitCode,
-                executablePath,
-                executableSha256,
-                arguments,
-                argvSha256 = Hash(JsonSerializer.SerializeToUtf8Bytes(arguments)),
-                responseSha256,
-                generatedFilesOutRoot = root,
-                captureDirectory = finalCapture,
-                files = files.Select(file => new
-                {
-                    path = file.Path,
-                    bytes = file.Bytes,
-                    sha256 = file.Sha256,
-                    capturedPath = file.CapturedPath
-                }).ToArray()
-            };
+            byte[] receiptBytes = SerializeReceipt(probePid, childPid, executablePath, executableSha256,
+                arguments, responseSha256, root, finalCapture, files);
             using (var stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                        65536, FileOptions.WriteThrough))
             {
                 createdReceipt = true;
-                JsonSerializer.Serialize(stream, receiptModel, new JsonSerializerOptions { WriteIndented = true });
+                stream.Write(receiptBytes);
                 stream.Flush(flushToDisk: true);
             }
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(tempReceipt, receipt);
-            return new Published(receipt, finalCapture, files.ToArray(), root);
+            return new Published(receipt, finalCapture, files.ToArray(), root, Hash(receiptBytes));
         }
         catch
         {
@@ -143,6 +126,30 @@ internal static class GeneratedOutputCapture
             try { if (createdReceipt) File.Delete(tempReceipt); } catch { }
             throw;
         }
+    }
+
+    internal static byte[] SerializeReceipt(int probePid, int childPid, string executablePath,
+        string executableSha256, string[] arguments, string? responseSha256, string root,
+        string finalCapture, IReadOnlyList<FilePin> files)
+    {
+        if (files.Count > MaxFiles || finalCapture.Length > 4096 ||
+            files.Sum(file => (long)file.Path.Length + file.CapturedPath.Length) > 4 * 1024 * 1024)
+            throw new InvalidDataException("Generated receipt exceeds its path budget.");
+        return JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "hybridcpu.csc-generated-output-capture/v1",
+            qualification = "DiagnosticOnly",
+            admission = "NotAdmitted",
+            probePid, childPid, childExitCode = 0, executablePath, executableSha256, arguments,
+            argvSha256 = Hash(JsonSerializer.SerializeToUtf8Bytes(arguments)),
+            responseSha256,
+            generatedFilesOutRoot = root,
+            captureDirectory = finalCapture,
+            files = files.Select(file => new
+            {
+                path = file.Path, bytes = file.Bytes, sha256 = file.Sha256, capturedPath = file.CapturedPath
+            }).ToArray()
+        }, new JsonSerializerOptions { WriteIndented = true });
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW",
@@ -283,23 +290,24 @@ internal static class GeneratedOutputCapture
         found.Add(value);
     }
 
-    private static List<SourcePin> Inventory(string root)
+    private static List<SourcePin> Inventory(string root, CancellationToken cancellationToken)
     {
         var result = new List<SourcePin>();
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
-        Visit(root, "", 0, result, paths, ref total);
+        Visit(root, "", 0, result, paths, ref total, cancellationToken);
         result.Sort((a, b) => StringComparer.Ordinal.Compare(a.RelativePath, b.RelativePath));
         return result;
     }
 
     private static void Visit(string directory, string relative, int depth, List<SourcePin> result,
-        HashSet<string> paths, ref long total)
+        HashSet<string> paths, ref long total, CancellationToken cancellationToken)
     {
         if (depth > MaxDepth) throw new InvalidDataException("Generated output exceeds directory depth budget.");
         ValidateNoReparseComponents(directory);
         foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (paths.Count >= MaxEntries) throw new InvalidDataException("Generated output exceeds directory-entry budget.");
             var attributes = File.GetAttributes(entry);
             if ((attributes & FileAttributes.ReparsePoint) != 0)
@@ -309,7 +317,7 @@ internal static class GeneratedOutputCapture
             if (!paths.Add(childRelative)) throw new InvalidDataException("Generated output has duplicate paths.");
             if ((attributes & FileAttributes.Directory) != 0)
             {
-                Visit(entry, childRelative, depth + 1, result, paths, ref total);
+                Visit(entry, childRelative, depth + 1, result, paths, ref total, cancellationToken);
                 continue;
             }
             if (result.Count >= MaxFiles) throw new InvalidDataException("Generated output exceeds file count budget.");
@@ -325,6 +333,7 @@ internal static class GeneratedOutputCapture
             long remaining = info.Length;
             while (remaining != 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
                 if (read == 0) throw new EndOfStreamException("Generated output shrank during inventory.");
                 digest.AppendData(buffer, 0, read);
