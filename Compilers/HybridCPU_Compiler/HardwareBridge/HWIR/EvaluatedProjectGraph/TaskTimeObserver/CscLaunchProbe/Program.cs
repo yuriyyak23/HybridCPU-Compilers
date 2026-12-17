@@ -9,6 +9,12 @@ internal static class Program
 {
     public static int Main(string[] args)
     {
+        if (args is ["--hls-capabilities", ..])
+        {
+            if (args.Length != 1) return 2;
+            Console.WriteLine(JsonSerializer.Serialize(CoreHlsCaptureEngineV1.Capabilities, JsonSerializerOptions.Web));
+            return 0;
+        }
         using var cancellation = new CancellationTokenSource();
         ConsoleCancelEventHandler cancelHandler = (_, eventArgs) =>
         {

@@ -12,11 +12,24 @@ public sealed record CoreHlsNodeObservationInputV1(string ProjectId, byte[] Host
 /// <summary>Configured workspace protection only. No assertion of independent deployment or hardware admission.</summary>
 public enum CoreHlsWorkspaceTrustV1 { InMemory, MachineHead, HttpsAuthority, PinnedHttpsAuthority }
 
+/// <summary>Wire support only. Executor availability, signer trust and admission are external.</summary>
+public sealed record CoreHlsCaptureCapabilitiesV1(string SchemaVersion, string MinimumCaptureSchema,
+    string MaximumCaptureSchema, string MinimumRequestSchema, string MaximumRequestSchema,
+    int MaxRequestBytes, string CompilerGraphDomain, string BindingReceiptSchema,
+    string FileObservationSchema, string FileObservationAdmission, bool ReopenTransfersCscEvidence);
+
 /// <summary>Standalone bounded adapter from a pinned SDK capture to reusable Core HLS requests.</summary>
 public sealed class CoreHlsCaptureEngineV1 : IDisposable
 {
     private readonly CoreHlsSnapshotStoreV1 _snapshots;
     public CoreHlsWorkspaceTrustV1 WorkspaceTrust => _snapshots.WorkspaceTrust;
+    public static CoreHlsCaptureCapabilitiesV1 Capabilities { get; } = new(
+        "hardwarebridge/csharp-hls-capture-capabilities/v1",
+        CoreHlsSdkProjectCaptureAdapterV1.Schema, CoreHlsSdkProjectCaptureAdapterV1.SchemaWithIncomingGlobalProperties,
+        CoreCSharpHlsRequestV2.Schema, CoreCSharpHlsRequestV2.SchemaWithIncomingGlobalProperties,
+        CoreCSharpHlsRequestV2.MaxRequestBytes, CoreHlsSdkProjectCaptureAdapterV1.CompilerGraphDomain,
+        CoreHlsCaptureBindingReceiptV1.CurrentSchema, HardwareBridgeCscFileIoObservationV2Reader.Schema,
+        HardwareBridgeCscFileIoObservationV2Reader.Admission, ReopenTransfersCscEvidence: false);
 
     public CoreHlsCaptureEngineV1(int maxPinnedSnapshots = 8,
         long maxRetainedBytes = 512L * 1024 * 1024)

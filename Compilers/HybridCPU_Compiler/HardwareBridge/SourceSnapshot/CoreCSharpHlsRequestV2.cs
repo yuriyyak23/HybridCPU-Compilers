@@ -277,7 +277,6 @@ public static class CoreCSharpHlsRequestV2
             input.GeneratorInputs?.AnalyzerDependencies is { Count: > 0 } ? SchemaWithAnalyzerDependencies :
             input.GeneratorInputs is not null ? SchemaWithGeneratorInputs :
             hasGenerated ? SchemaWithGeneratedSources : hasProjectGraph ? SchemaWithProjectGraph : Schema;
-        RequireGeneratorEvidence(input.AssemblyName, input.GeneratorInputs, input.GeneratedSources, input.GeneratorObservation);
         // Core treats the presence of generatedSources (even []) as generator lineage.
         // A capture pin or compiler profile alone must not invent a generator execution.
         bool generatedSchema = hasProjectLanguageVersion || hasGenerated || hasObservations || hasAttestations ||
@@ -529,13 +528,6 @@ public static class CoreCSharpHlsRequestV2
         row.InputSnapshotSha256, row.SandboxRequestSha256, row.GeneratedSourceCount, row.Evidence, row.Execution
     };
 
-    private static void RequireGeneratorEvidence(string assemblyName, CoreHlsGeneratorInputsInputV1? inputs,
-        IReadOnlyList<CoreHlsGeneratedSourceInputV1>? sources, CoreHlsGeneratorObservationInputV1? observation)
-    {
-        if (inputs?.Analyzers is { Count: > 0 } && sources is not { Count: > 0 } && observation is null)
-            throw new InvalidDataException($"CWHLS1017: project '{assemblyName}' requires its own generator output or zero-output observation. Run Core generator-request, execute the selected host, then attach-generated before produce.");
-    }
-
     // Check the exact frozen wire rows. Core verifies the signature and the reconstructed
     // compiler input snapshot against its independently configured trust pins.
     private static void ValidateGeneratorEvidence(Dictionary<string, object?> fields, List<WireFile> sources,
@@ -551,8 +543,10 @@ public static class CoreCSharpHlsRequestV2
         var analyzerRows = inputs?.GetValueOrDefault("analyzers") as List<WireFile>;
         if (pinnedCapture && (outputs.Length != 0 || observation is not null) && analyzerRows is not { Count: > 0 })
             throw new InvalidDataException("CWHLS1017: generator execution has no captured inputs on this project node.");
-        if (analyzerRows is { Count: > 0 } && outputs.Length == 0 && (observation is null || attestation is null))
-            throw new InvalidDataException($"CWHLS1017: {fields["assemblyName"]} requires a signed zero-output observation for its analyzers.");
+        if (analyzerRows is { Count: > 0 } && outputs.Length == 0 && observation is null)
+            throw new InvalidDataException($"CWHLS1017: project '{fields["assemblyName"]}' requires its own generator output or zero-output observation. Run Core generator-request, execute the selected host, then attach-generated before produce.");
+        if (pinnedCapture && analyzerRows is { Count: > 0 } && attestation is null)
+            throw new InvalidDataException($"CWHLS1017: {fields["assemblyName"]} requires its own signed generator manifest, including for zero outputs.");
         string? snapshot = observation?.InputSnapshotSha256, request = observation?.SandboxRequestSha256;
         if (outputs.Length != 0)
         {
@@ -820,7 +814,6 @@ public static class CoreCSharpHlsRequestV2
         if (generatedSchema) row["generatedSources"] = FreezeOutputs(node.GeneratedSources);
         if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
             includeGeneratorV2, includeNuGetBuildEffects, token);
-        RequireGeneratorEvidence(node.AssemblyName, node.GeneratorInputs, node.GeneratedSources, node.GeneratorObservation);
         ValidateGeneratorEvidence(row, sources, node.GeneratorObservation, node.GeneratorAttestation, pinnedCapture, token);
         if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
         if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);

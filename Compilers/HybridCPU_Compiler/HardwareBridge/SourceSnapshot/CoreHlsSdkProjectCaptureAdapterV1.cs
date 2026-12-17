@@ -28,6 +28,7 @@ public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] 
 /// </summary>
 public static class CoreHlsSdkProjectCaptureAdapterV1
 {
+    public const string CompilerGraphDomain = "hardwarebridge/compiler-graph/v1";
     public const string PackedTransitionProfile = "hwp-packed-transition-v1";
     public const string PackedTransitionSchema = "circuitweave.packed-transition/v1";
     public const string BoundedRamProfile = "hwp-bounded-ram-1r1w-v1";
@@ -235,12 +236,14 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             RejectDuplicateProperties(document.RootElement);
             containsFrameworkReferenceProfile = ContainsProperty(document.RootElement, "frameworkReferenceProfile");
             containsIncomingGlobalProperties = ContainsProperty(document.RootElement, "globalPropertiesToAdd");
-            capture = JsonSerializer.Deserialize<Capture>(captureBytes.Span, StrictJson) ??
+            capture = document.RootElement.Deserialize<Capture>(StrictJson) ??
                 throw new InvalidDataException("Core SDK project capture is missing.");
+            if (!document.RootElement.TryGetProperty("snapshot", out var snapshot) || snapshot.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Core SDK capture requires a snapshot object.");
             if (capture.SchemaVersion is SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
-                ValidateFrameworkReferencePropertyPlacement(document.RootElement.GetProperty("snapshot"), required: true);
+                ValidateFrameworkReferencePropertyPlacement(snapshot, required: true);
             if (capture.SchemaVersion == SchemaWithIncomingGlobalProperties)
-                ValidateIncomingGlobalPropertiesPlacement(document.RootElement.GetProperty("snapshot"), required: true);
+                ValidateIncomingGlobalPropertiesPlacement(snapshot, required: true);
         }
         catch (JsonException error)
         {
@@ -529,6 +532,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
                 throw new InvalidDataException("Project graph nodes must be an array.");
             foreach (JsonElement node in rows.EnumerateArray())
             {
+                if (node.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException("ProjectReference must be an object.");
                 bool isStandard = node.TryGetProperty("targetFramework", out JsonElement tfm) && tfm.GetString() == "netstandard2.0";
                 bool hasProfile = node.TryGetProperty("frameworkReferenceProfile", out _);
                 if (isStandard ? required && !hasProfile : hasProfile)
@@ -572,7 +577,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     private static bool HasNuGetBuildEffects(CaptureGeneratorInputs? inputs) => inputs?.NuGetBuildEffects is not null;
 
     private static bool HasNodeNuGetBuildEffects(IReadOnlyList<CaptureProjectNode>? nodes) =>
-        nodes?.Any(node => HasNuGetBuildEffects(node.GeneratorInputs) ||
+        nodes?.Any(node => node is null ? throw new InvalidDataException("Missing ProjectReference node.") :
+            HasNuGetBuildEffects(node.GeneratorInputs) ||
             HasNodeNuGetBuildEffects(node.ProjectReferences)) == true;
 
     private static void ValidateNuGetBuildEffects(CaptureGeneratorInputs? inputs, bool allowNuGetBuildEffects)
@@ -597,8 +603,8 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             throw new InvalidDataException("Core SDK project capture v1/v2 cannot carry a v3 buildImports closure.");
             return;
         }
-        if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties && capture.BuildImports is null)
-            throw new InvalidDataException("Core SDK project capture v5/v6 requires an explicit buildImports array.");
+        if (capture.SchemaVersion != SchemaWithCompilerProfile && capture.BuildImports is null)
+            throw new InvalidDataException("Core SDK project capture v4-v11 requires an explicit buildImports array.");
         if (capture.BuildImports is null) return;
         if (capture.BuildImports.Count > MaxBuildImportRows)
             throw new InvalidDataException("Core SDK project capture v3 buildImports must be a bounded array.");
@@ -624,7 +630,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         foreach (CaptureBuildImport row in capture.BuildImports)
         {
             bool approvedPath = row?.Path is "Directory.Build.props" or "Directory.Build.targets" ||
-                capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties && row?.Path == "SdkRoslynHost.targets";
+                capture.UseSdkRoslynForCompanion == false && row?.Path == "SdkRoslynHost.targets";
             if (row is null || !IsSha(row.ProjectSha256) || !projectShas.Contains(row.ProjectSha256) ||
                 !approvedPath ||
                 !IsSha(row.Sha256) || string.IsNullOrWhiteSpace(row.Base64) ||
@@ -637,7 +643,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             {
                 "Directory.Build.props" => ApprovedBuildPropsSha256,
                 "Directory.Build.targets" => ApprovedBuildTargetsSha256,
-                "SdkRoslynHost.targets" when capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithIncomingGlobalProperties => ApprovedSdkRoslynHostTargetsSha256,
+                "SdkRoslynHost.targets" => ApprovedSdkRoslynHostTargetsSha256,
                 _ => string.Empty
             };
             if (bytes.Length is < 1 or > MaxBuildImportBytes || Convert.ToBase64String(bytes) != row.Base64 ||
@@ -665,16 +671,19 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             return;
         }
 
-        if (capture.GraphRoot is null || !IsCanonicalAbsoluteDirectoryPath(capture.GraphRoot) ||
-            !IsPathWithin(capture.GraphRoot, capture.Snapshot.SourceRoot))
-            throw new InvalidDataException("Core SDK project capture v4/v5 requires a canonical absolute graphRoot containing the root project sourceRoot.");
+        // Core uses the root project's directory when no wider graph was pinned.
+        if (capture.GraphRoot is null && capture.SchemaVersion is SchemaWithExplicitGraphRoot or SchemaWithPinnedRoslynBuildProperty)
+            throw new InvalidDataException("Core SDK project capture v4/v5 requires an explicit graphRoot.");
+        string graphRoot = capture.GraphRoot ?? capture.Snapshot.SourceRoot;
+        if (!IsPathWithin(graphRoot, capture.Snapshot.SourceRoot))
+            throw new InvalidDataException("Capture graphRoot must contain the canonical project sourceRoot.");
 
         void ValidateNodes(IReadOnlyList<CaptureProjectNode>? nodes)
         {
             foreach (CaptureProjectNode node in nodes ?? [])
             {
                 if (node is null || !IsCanonicalAbsoluteDirectoryPath(node.SourceRoot) ||
-                    !IsPathWithin(capture.GraphRoot, node.SourceRoot))
+                    !IsPathWithin(graphRoot, node.SourceRoot))
                     throw new InvalidDataException("Core SDK project capture v4/v5 graphRoot must contain every canonical project-reference sourceRoot.");
                 ValidateNodes(node.ProjectReferences);
             }
@@ -686,8 +695,9 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     {
         if (capture.SchemaVersion is SchemaWithPinnedRoslynBuildProperty or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
         {
-            if (capture.UseSdkRoslynForCompanion is not false)
-                throw new InvalidDataException("Core SDK project capture v5 requires the pinned UseSdkRoslynForCompanion=false profile.");
+            if (capture.UseSdkRoslynForCompanion == true ||
+                capture.SchemaVersion == SchemaWithPinnedRoslynBuildProperty && capture.UseSdkRoslynForCompanion is null)
+                throw new InvalidDataException("UseSdkRoslynForCompanion must be false when specified and is required in v5.");
             return;
         }
         if (capture.UseSdkRoslynForCompanion is not null)
@@ -1073,7 +1083,7 @@ public sealed class CoreHlsCompilationSnapshotV1
         return new(companionSnapshot, configurationValue, captureSha256.ToLowerInvariant(),
             projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256,
             CoreCSharpHlsRequestV2.HashJson(
-                new { domain = "hardwarebridge/compiler-graph/v1", snapshot = frozenSnapshot }, cancellationToken));
+                new { domain = CoreHlsSdkProjectCaptureAdapterV1.CompilerGraphDomain, snapshot = frozenSnapshot }, cancellationToken));
     }
 
     /// <summary>Creates a new versioned request while reusing the captured project graph byte-for-byte.</summary>
@@ -3041,36 +3051,70 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Checkpoint payload does not match its manifest address.");
     }
 
-    private CoreHlsCompilerStageArtifactV1 LoadStage(string digest, CancellationToken token)
+    private byte[] LoadStageBytes(string digest, CancellationToken token)
     {
         if (!IsSha256(digest)) throw new InvalidDataException("Invalid stage digest.");
         byte[] bytes = Read(digest + ".stage", (int)Math.Min(budget, MaxStageBytes), token);
         if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
             throw new InvalidDataException("Stage artifact digest mismatch.");
-        var artifact = JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes);
-        ValidateStage(artifact);
-        return artifact!;
+        return bytes;
+    }
+
+    // Read the existing JsonSerializer envelope in writer order. GC and discovery
+    // validate the entire addressed envelope but need only its dependency edges.
+    private static string[] ReadStageEdges(byte[] bytes, Action<CoreHlsCompilerStageArtifactV1>? selected)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(bytes);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject ||
+                !reader.Read() || reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals("Payload"u8) ||
+                !reader.Read() || reader.TokenType != JsonTokenType.String || reader.ValueIsEscaped ||
+                !System.Buffers.Text.Base64.IsValid(reader.ValueSpan, out int length) || length > MaxStagePayload)
+                throw new InvalidDataException("Invalid stage payload.");
+            byte[]? payload = selected is null ? null : reader.GetBytesFromBase64();
+            if (!reader.Read() || reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals("Dependencies"u8) ||
+                !reader.Read() || reader.TokenType != JsonTokenType.StartArray)
+                throw new InvalidDataException("Missing stage dependencies.");
+            var edges = new List<string>();
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (edges.Count >= 256 || reader.TokenType != JsonTokenType.String ||
+                    reader.ValueSpan.Length != 64 || reader.GetString() is not string edge || !IsSha256(edge))
+                    throw new InvalidDataException("Invalid stage dependency.");
+                edges.Add(edge);
+            }
+            if (reader.TokenType != JsonTokenType.EndArray || !reader.Read() ||
+                reader.TokenType != JsonTokenType.EndObject || reader.Read())
+                throw new InvalidDataException("Invalid stage envelope.");
+            var dependencies = edges.ToArray();
+            selected?.Invoke(new(payload!, dependencies));
+            return dependencies;
+        }
+        catch (JsonException ex) { throw new InvalidDataException("Malformed stage envelope.", ex); }
     }
 
     private HashSet<string> MarkStages(IEnumerable<string> roots, CancellationToken token,
         IReadOnlyDictionary<string, byte[]>? pending = null, string? select = null,
         Action<CoreHlsCompilerStageArtifactV1>? found = null)
     {
-        var live = new HashSet<string>(StringComparer.Ordinal);
-        var work = new Stack<string>(roots.Distinct(StringComparer.Ordinal).Take(MaxStageObjects + 1));
+        var live = roots.Distinct(StringComparer.Ordinal).Take(MaxStageObjects + 1).ToHashSet(StringComparer.Ordinal);
+        if (live.Count > MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
+        var work = new Stack<string>(live);
         while (work.TryPop(out var digest))
         {
             token.ThrowIfCancellationRequested();
-            if (!live.Add(digest)) continue;
-            if (live.Count > MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
-            var artifact = pending?.TryGetValue(digest, out var bytes) == true
-                ? JsonSerializer.Deserialize<CoreHlsCompilerStageArtifactV1>(bytes)!
-                : LoadStage(digest, token);
-            if (pending?.ContainsKey(digest) == true) ValidateStage(artifact);
-            if (digest == select) found!(artifact);
-            foreach (var dependency in artifact.Dependencies)
-                if (!live.Contains(dependency)) work.Push(dependency);
+            byte[] envelope = pending?.TryGetValue(digest, out var bytes) == true
+                ? bytes : LoadStageBytes(digest, token);
+            token.ThrowIfCancellationRequested();
+            foreach (var dependency in ReadStageEdges(envelope, digest == select ? found : null))
+            {
+                if (!live.Add(dependency)) continue;
+                if (live.Count > MaxStageObjects) throw new InvalidDataException("Stage graph exceeds workspace capacity.");
+                work.Push(dependency);
+            }
         }
+        token.ThrowIfCancellationRequested();
         return live;
     }
 
