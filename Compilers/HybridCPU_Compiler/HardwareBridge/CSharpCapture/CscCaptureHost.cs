@@ -21,6 +21,7 @@ public static class CscCaptureHost
         FileStream? pinnedResponse = null;
         var compilerLeases = new List<FileStream>();
         var compilerInputs = new List<CompilerInput>();
+        string[]? capturedArguments = null;
         FileStream? log = null;
         var childStarted = false;
         var logFinalized = false;
@@ -221,8 +222,12 @@ public static class CscCaptureHost
                 byte[] responseBytes = new byte[checked((int)pinnedResponse.Length)];
                 pinnedResponse.ReadExactly(responseBytes);
                 pinnedResponse.Position = 0;
-                HoldCompilerInputs(cwd, TargetInputCapture.ResponseArguments(responseBytes),
-                    compilerLeases, compilerInputs, cancellationToken);
+                var expanded = TargetInputCapture.ResponseArguments(responseBytes);
+                if (expanded.Any(argument => argument.StartsWith('@')))
+                    throw new InvalidDataException("Nested compiler response files are outside the captured input closure.");
+                capturedArguments = commandArguments.SelectMany(argument => argument.StartsWith('@')
+                    ? expanded : new[] { argument }).ToArray();
+                HoldCompilerInputs(cwd, capturedArguments, compilerLeases, compilerInputs, cancellationToken);
             }
             else if (new[] { "CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY", "CW_CSC_PROBE_RUN_ID",
                              "CW_CSC_PROBE_NODE_KEY" }
@@ -260,7 +265,7 @@ public static class CscCaptureHost
                 try
                 {
                     string? text = null;
-                    if (pinnedResponse is not null)
+                    if (capturedArguments is null && pinnedResponse is not null)
                     {
                         pinnedResponse.Position = 0;
                         using var reader = new StreamReader(pinnedResponse, new System.Text.UTF8Encoding(false, true),
@@ -268,9 +273,9 @@ public static class CscCaptureHost
                         text = reader.ReadToEnd();
                         pinnedResponse.Position = 0;
                     }
-                    else if (commandArguments.Any(argument => argument.StartsWith('@')))
+                    else if (capturedArguments is null && commandArguments.Any(argument => argument.StartsWith('@')))
                         throw new InvalidDataException("Generated output capture requires a leased response.");
-                    var root = GeneratedOutputCapture.FindGeneratedRoot(commandArguments, text)
+                    var root = GeneratedOutputCapture.FindGeneratedRoot(capturedArguments ?? commandArguments, text)
                         ?? throw new InvalidDataException("Exact argv/response has no /generatedfilesout option.");
                     GeneratedOutputCapture.ValidateFreshRoot(root);
                     generatedRoot = root;
@@ -329,10 +334,8 @@ public static class CscCaptureHost
             {
                 try
                 {
-                    string[] responseArguments = TargetInputCapture.ResponseArguments(
-                        File.ReadAllBytes(responseCopyPath ?? throw new InvalidDataException(
-                            "Pinned Csc response snapshot is unavailable.")));
-                    compilerOutputPins = CaptureCompilerOutputs(cwd, responseArguments);
+                    compilerOutputPins = CaptureCompilerOutputs(cwd, capturedArguments ??
+                        throw new InvalidDataException("Leased compiler arguments are unavailable."));
                     compilerOutputCaptureStatus = "Captured";
                 }
                 catch (Exception ex)
@@ -525,7 +528,7 @@ public static class CscCaptureHost
     private static void HoldCompilerInputs(string cwd, string[] arguments, List<FileStream> leases,
         List<CompilerInput> inputs, CancellationToken token)
     {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
         foreach (string argument in arguments)
         {
@@ -562,7 +565,12 @@ public static class CscCaptureHost
                 // requiring one of these paths must fail the inventory join.
                 if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith("../", StringComparison.Ordinal))
                     continue;
-                if (!paths.Add(path)) continue;
+                if (!paths.TryAdd(path, kind))
+                {
+                    if (paths[path] != kind)
+                        throw new InvalidDataException("One Csc input path has conflicting compiler roles.");
+                    continue;
+                }
                 if (leases.Count >= 512) throw new InvalidDataException("Too many local Csc input leases.");
                 TargetInputCapture.RejectReparsePath(path);
                 var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
