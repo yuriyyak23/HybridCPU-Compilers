@@ -276,8 +276,10 @@ public static class CoreCSharpHlsRequestV2
             input.GeneratorInputs is not null ? SchemaWithGeneratorInputs :
             hasGenerated ? SchemaWithGeneratedSources : hasProjectGraph ? SchemaWithProjectGraph : Schema;
         RequireGeneratorEvidence(input.AssemblyName, input.GeneratorInputs, input.GeneratedSources, input.GeneratorObservation);
-        bool generatedSchema = schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or
-            SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties;
+        // Core treats the presence of generatedSources (even []) as generator lineage.
+        // A capture pin or compiler profile alone must not invent a generator execution.
+        bool generatedSchema = hasProjectLanguageVersion || hasGenerated || hasObservations || hasAttestations ||
+            input.GeneratorInputs is not null || graphGeneratorInputs;
         foreach (CoreHlsProjectNodeInputV1 node in projectReferences)
             projectRows.Add(SerializeProjectNode(node, input.Configuration, input.TargetFramework, 1,
                 ref graphCount, ref graphFileCount, ref graphSourceBytes, ref graphMetadataBytes, graphIds, generatedSchema,
@@ -288,7 +290,7 @@ public static class CoreCSharpHlsRequestV2
                 schema is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
                 schema is SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
                 schema is SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
-                schema == SchemaWithIncomingGlobalProperties,
+                schema == SchemaWithIncomingGlobalProperties, hasCaptureIdentity,
                 cancellationToken));
         if (profile == CoreHlsSdkProjectCaptureAdapterV1.PackedTransitionProfile)
             CoreHlsSdkProjectCaptureAdapterV1.ValidatePackedSourcePin(companion, input);
@@ -296,7 +298,7 @@ public static class CoreCSharpHlsRequestV2
             CoreHlsSdkProjectCaptureAdapterV1.ValidateBoundedRamSourcePin(companion, input);
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
-        object snapshot = BuildSnapshot(input, sources, references, projectRows, schema, cancellationToken);
+        object snapshot = BuildSnapshot(input, sources, references, projectRows, schema, generatedSchema, cancellationToken);
         var artifact = new CoreHlsRequestArtifactV2(schema, profile, input.Configuration,
             snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
             "", "CandidateOnly", "NotAdmitted");
@@ -325,7 +327,15 @@ public static class CoreCSharpHlsRequestV2
 
     // Keep only used chunks while writing. A large snapshot need not grow a contiguous
     // MemoryStream beyond the wire budget or make a second pass for its SHA-256.
-    private sealed class RequestBuffer(CancellationToken token) : Stream
+    internal static string HashJson<T>(T value, CancellationToken token, int limit = MaxRequestBytes,
+        JsonSerializerOptions? options = null)
+    {
+        using var buffer = new RequestBuffer(token, limit, digestOnly: true);
+        JsonSerializer.Serialize(buffer, value, options);
+        return buffer.FinishDigest();
+    }
+
+    private sealed class RequestBuffer(CancellationToken token, int limit = MaxRequestBytes, bool digestOnly = false) : Stream
     {
         private const int ChunkSize = 64 * 1024;
         private readonly List<byte[]> chunks = [];
@@ -335,19 +345,28 @@ public static class CoreCSharpHlsRequestV2
         public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
         public override void Write(ReadOnlySpan<byte> buffer)
         {
-            if (buffer.Length > MaxRequestBytes - size)
-                throw new InvalidDataException("Serialized Core HLS request exceeds the 384 MiB wire limit.");
+            if (buffer.Length > limit - size)
+                throw new InvalidDataException($"Serialized compiler input exceeds its {limit} byte limit.");
             while (!buffer.IsEmpty)
             {
                 token.ThrowIfCancellationRequested();
                 int offset = size % ChunkSize;
-                if (offset == 0) chunks.Add(GC.AllocateUninitializedArray<byte>(ChunkSize));
                 int count = Math.Min(ChunkSize - offset, buffer.Length);
-                buffer[..count].CopyTo(chunks[^1].AsSpan(offset));
-                hash.AppendData(chunks[^1].AsSpan(offset, count));
+                if (!digestOnly)
+                {
+                    if (offset == 0) chunks.Add(GC.AllocateUninitializedArray<byte>(ChunkSize));
+                    buffer[..count].CopyTo(chunks[^1].AsSpan(offset));
+                }
+                hash.AppendData(buffer[..count]);
                 size += count;
                 buffer = buffer[count..];
             }
+        }
+
+        internal string FinishDigest()
+        {
+            token.ThrowIfCancellationRequested();
+            return Convert.ToHexStringLower(hash.GetHashAndReset());
         }
 
         internal (byte[], string) Finish()
@@ -423,7 +442,7 @@ public static class CoreCSharpHlsRequestV2
     }
 
     private static object BuildSnapshot(CoreHlsRequestInputV2 input, List<WireFile> sources,
-        List<WireFile> references, List<object> projectRows, string schema, CancellationToken token)
+        List<WireFile> references, List<object> projectRows, string schema, bool generatedSchema, CancellationToken token)
     {
         var fields = new Dictionary<string, object?>
         {
@@ -434,13 +453,12 @@ public static class CoreCSharpHlsRequestV2
             ["projectSha256"] = input.ProjectSha256?.ToLowerInvariant(), ["compileItemMode"] = input.CompileItemMode
         };
         if (input.ProjectReferences is { Count: > 0 }) fields["projectReferences"] = projectRows;
-        if (schema is SchemaWithGeneratedSources or SchemaWithGeneratorInputs or SchemaWithAnalyzerDependencies or
-            SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
+        if (generatedSchema)
             fields["generatedSources"] = FreezeOutputs(input.GeneratedSources);
         if (input.GeneratorInputs is not null) fields["generatorInputs"] = SerializeGeneratorInputs(input.GeneratorInputs,
             schema is SchemaWithAnalyzerDependencies or SchemaWithProjectNodeGeneratorInputs or SchemaWithGeneratorObservations or SchemaWithGeneratorAttestations or SchemaWithCaptureIdentity or SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties,
             schema is SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties, token);
-        ValidateGeneratorEvidence(fields, sources, input.GeneratorObservation, input.GeneratorAttestation);
+        ValidateGeneratorEvidence(fields, sources, input.GeneratorObservation, input.GeneratorAttestation, input.CaptureSha256 is not null, token);
         if (input.GeneratorObservation is not null) fields["generatorObservation"] = SerializeObservation(input.GeneratorObservation);
         if (input.GeneratorAttestation is not null) fields["generatorAttestation"] = SerializeAttestation(input.GeneratorAttestation);
         if (schema is SchemaWithCompilerProfile or SchemaWithProjectLanguageVersion or SchemaWithProjectOutputType or SchemaWithNuGetBuildEffects or SchemaWithProjectEdgeMetadata or SchemaWithFrameworkReferenceProfile or SchemaWithIncomingGlobalProperties)
@@ -519,13 +537,17 @@ public static class CoreCSharpHlsRequestV2
     // Check the exact frozen wire rows. Core verifies the signature and the reconstructed
     // compiler input snapshot against its independently configured trust pins.
     private static void ValidateGeneratorEvidence(Dictionary<string, object?> fields, List<WireFile> sources,
-        CoreHlsGeneratorObservationInputV1? observation, CoreHlsGeneratorAttestationInputV1? attestation)
+        CoreHlsGeneratorObservationInputV1? observation, CoreHlsGeneratorAttestationInputV1? attestation,
+        bool pinnedCapture, CancellationToken token)
     {
         var outputs = fields.GetValueOrDefault("generatedSources") as CoreHlsGeneratedSourceInputV1[] ?? [];
         if (observation is not null && (outputs.Length != 0 || observation.GeneratedSourceCount != 0 ||
             !Digest(observation.InputSnapshotSha256) || !Digest(observation.SandboxRequestSha256) ||
             observation.Evidence != "StructuralOnly" || observation.Execution != "NotEstablished"))
             throw new InvalidDataException("Generator observation is reserved for a zero-output execution.");
+        if (pinnedCapture && (outputs.Length != 0 || observation is not null) &&
+            !fields.ContainsKey("generatorInputs"))
+            throw new InvalidDataException("CWHLS1017: generator execution has no captured inputs on this project node.");
         string? snapshot = observation?.InputSnapshotSha256, request = observation?.SandboxRequestSha256;
         if (outputs.Length != 0)
         {
@@ -536,6 +558,7 @@ public static class CoreCSharpHlsRequestV2
             string? previous = null;
             foreach (var row in outputs)
             {
+                token.ThrowIfCancellationRequested();
                 if (row is null || !SafePath(row.Path) || !row.Path.EndsWith(".cs", StringComparison.Ordinal) ||
                     row.HintName is not { Length: > 0 and <= 1024 } || row.HintName.Any(char.IsControl) ||
                     row.GeneratorTypeIdentity is not { Length: > 0 and <= 1024 } || row.GeneratorTypeIdentity.Any(char.IsControl) ||
@@ -556,15 +579,46 @@ public static class CoreCSharpHlsRequestV2
             }
         }
         if (attestation is null) return;
+        Span<byte> signature = stackalloc byte[80];
         if (attestation.Schema != "circuitweave.roslyn-generator-execution-attestation/v1" ||
             string.IsNullOrWhiteSpace(attestation.KeyId) || attestation.KeyId.Length > 128 ||
+            attestation.KeyId.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '_' or '-' or ':')) ||
+            string.IsNullOrWhiteSpace(attestation.HostId) || attestation.HostId.Length > 256 ||
+            string.IsNullOrWhiteSpace(attestation.KernelRelease) || attestation.KernelRelease.Length > 256 ||
+            !DateTimeOffset.TryParse(attestation.IssuedUtc, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind, out _) ||
             !Digest(attestation.RequestDocumentSha256) || !Digest(attestation.RequestDigest) ||
             !Digest(attestation.InputSnapshotSha256) || !Digest(attestation.ManifestSha256) ||
             !Digest(attestation.HostBudgetAttestationSha256) || !Digest(attestation.IsolationReceiptSha256) ||
             attestation.SignatureBase64 is not { Length: >= 80 and <= 256 } ||
+            !Convert.TryFromBase64String(attestation.SignatureBase64, signature, out int length) || length < 64 ||
+            Convert.ToBase64String(signature[..length]) != attestation.SignatureBase64 ||
             outputs.Length != attestation.GeneratedSourceCount || snapshot != attestation.InputSnapshotSha256 ||
             request != attestation.RequestDigest)
-            throw new InvalidDataException("Signed generator attestation does not match this project node.");
+            throw new InvalidDataException("CWHLS1017: signed generator attestation does not match this project node.");
+        if (!pinnedCapture) return;
+
+        // Same preimage as Core's CSharpHlsGeneratedSourceManifestV1. This is a
+        // content check only. Key custody, freshness and signature verification stay in Core.
+        var byPath = sources.ToDictionary(file => file.Path, StringComparer.Ordinal);
+        var manifest = new
+        {
+            Schema = "circuitweave.csharp-hls-generated-source-manifest/v1",
+            InputSnapshotSha256 = snapshot, SandboxRequestSha256 = request,
+            Evidence = "StructuralOnly", Execution = "NotEstablished",
+            Sources = outputs.Select(row =>
+            {
+                token.ThrowIfCancellationRequested();
+                string encoded = byPath[row.Path].Base64;
+                int padding = encoded.EndsWith("==", StringComparison.Ordinal) ? 2 : encoded.EndsWith('=') ? 1 : 0;
+                if (encoded.Length / 4 * 3 - padding > 2 * 1024 * 1024)
+                    throw new InvalidDataException("Generated source exceeds the Core manifest limit.");
+                return new { row.Path, row.HintName, row.GeneratorTypeIdentity, row.AnalyzerPath,
+                    row.AnalyzerSha256, row.Sha256, Base64 = encoded };
+            })
+        };
+        if (HashJson(manifest, token, 24 * 1024 * 1024, CoreWireJson) != attestation.ManifestSha256)
+            throw new InvalidDataException("CWHLS1017: signed manifest digest differs from the captured generator outputs.");
     }
 
     private static object SerializeAttestation(CoreHlsGeneratorAttestationInputV1 row) => new
@@ -649,7 +703,7 @@ public static class CoreCSharpHlsRequestV2
         ref long sourceTotal, ref long metadataTotal, HashSet<string> graphIds,
         bool generatedSchema, bool includeGeneratorV2, bool includeCompilerProfile, bool includeLanguageVersion,
         bool includeOutputType, bool includeNuGetBuildEffects, bool includeProjectEdgeMetadata,
-        bool includeFrameworkReferenceProfile, bool includeIncomingGlobalProperties,
+        bool includeFrameworkReferenceProfile, bool includeIncomingGlobalProperties, bool pinnedCapture,
         CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -692,7 +746,7 @@ public static class CoreCSharpHlsRequestV2
                 ref graphCount, ref graphFileCount, ref sourceTotal, ref metadataTotal, graphIds,
                 generatedSchema, includeGeneratorV2, includeCompilerProfile, includeLanguageVersion, includeOutputType,
                 includeNuGetBuildEffects, includeProjectEdgeMetadata, includeFrameworkReferenceProfile,
-                includeIncomingGlobalProperties, token));
+                includeIncomingGlobalProperties, pinnedCapture, token));
         var row = new Dictionary<string, object?>
         {
             ["projectId"] = node.ProjectId, ["sourceRoot"] = node.SourceRoot,
@@ -744,7 +798,7 @@ public static class CoreCSharpHlsRequestV2
         if (node.GeneratorInputs is not null) row["generatorInputs"] = SerializeGeneratorInputs(node.GeneratorInputs,
             includeGeneratorV2, includeNuGetBuildEffects, token);
         RequireGeneratorEvidence(node.AssemblyName, node.GeneratorInputs, node.GeneratedSources, node.GeneratorObservation);
-        ValidateGeneratorEvidence(row, sources, node.GeneratorObservation, node.GeneratorAttestation);
+        ValidateGeneratorEvidence(row, sources, node.GeneratorObservation, node.GeneratorAttestation, pinnedCapture, token);
         if (node.GeneratorObservation is not null) row["generatorObservation"] = SerializeObservation(node.GeneratorObservation);
         if (node.GeneratorAttestation is not null) row["generatorAttestation"] = SerializeAttestation(node.GeneratorAttestation);
         return row;

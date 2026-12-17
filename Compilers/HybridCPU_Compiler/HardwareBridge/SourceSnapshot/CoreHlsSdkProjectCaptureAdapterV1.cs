@@ -1082,7 +1082,7 @@ public sealed class CoreHlsCompilationSnapshotV1
             frozenSnapshot, initialRoot, initialIntent, initialTarget, toolchain, sourceIdentity, companion,
             expectedRequestSha256.ToLowerInvariant(), "CandidateOnly", "NotAdmitted",
             captureSha256.ToLowerInvariant(), projectSha256.ToLowerInvariant());
-        byte[] identityBytes = JsonSerializer.SerializeToUtf8Bytes(new
+        string snapshotSha256 = CoreCSharpHlsRequestV2.HashJson(new
         {
             domain = IdentityDomain,
             schema = schemaValue,
@@ -1093,15 +1093,13 @@ public sealed class CoreHlsCompilationSnapshotV1
             snapshot = frozenSnapshot,
             toolchain,
             sourceIdentity
-        });
-        cancellationToken.ThrowIfCancellationRequested();
-        string snapshotSha256 = Convert.ToHexString(SHA256.HashData(identityBytes)).ToLowerInvariant();
+        }, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         string companionSnapshot = CheckCompanion(companionBytes, initialRoot, initialIntent, profileValue);
         return new(companionSnapshot, configurationValue, captureSha256.ToLowerInvariant(),
             projectSha256.ToLowerInvariant(), frozenArtifact, toolchain, snapshotSha256,
-            Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-                new { domain = "hardwarebridge/compiler-graph/v1", snapshot = frozenSnapshot }))));
+            CoreCSharpHlsRequestV2.HashJson(
+                new { domain = "hardwarebridge/compiler-graph/v1", snapshot = frozenSnapshot }, cancellationToken));
     }
 
     /// <summary>Creates a new versioned request while reusing the captured project graph byte-for-byte.</summary>
@@ -1488,7 +1486,7 @@ public sealed record CoreHlsCompilerStageRootV1(string Stage, string StageKeySha
 /// <summary>Immutable on disk. The address covers both payload and dependency edges.</summary>
 public sealed record CoreHlsCompilerStageArtifactV1(byte[] Payload, string[] Dependencies)
 {
-    public string ComputeSha256() => Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(this)));
+    public string ComputeSha256() => CoreCSharpHlsRequestV2.HashJson(this, default);
 }
 
 
