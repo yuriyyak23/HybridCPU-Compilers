@@ -34,10 +34,19 @@ public sealed record CoreHlsEvaluationBindingV1(string Schema, string BuildRunId
 {
     public bool SdkClosureComplete => false;
     public string Admission => "NotAdmitted";
+
+    /// <summary>Closed camelCase projection accepted by Core CorrelateCsc.</summary>
+    public byte[] ToCoreJson()
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(this, new JsonSerializerOptions
+            { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        if (bytes.Length > 1024 * 1024) throw new InvalidDataException("Evaluation binding exceeds Core budget.");
+        return bytes;
+    }
 }
 
 /// <summary>Standalone bounded adapter from a pinned SDK capture to reusable Core HLS requests.</summary>
-public sealed class CoreHlsCaptureEngineV1 : IDisposable
+public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 {
     private readonly CoreHlsSnapshotStoreV1 _snapshots;
     private readonly object _variantScope = new();
@@ -159,9 +168,9 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         ArgumentNullException.ThrowIfNull(selectedRoots);
         token.ThrowIfCancellationRequested();
         var selection = selectedRoots.Take(257).ToArray();
-        if (selection.Length > 256 || selection.Length != selectedRoots.Count ||
+        if (selection.Length is < 1 or > 256 || selection.Length != selectedRoots.Count ||
             selection.Any(root => root is not { WorkspaceOwned: true }))
-            throw new InvalidDataException("Expected at most 256 workspace-owned variant roots.");
+            throw new InvalidDataException("Expected 1 to 256 workspace-owned variant roots.");
         return _snapshots.BindPhysicalVariant(_variantScope, expected, variantProjectId, selection, null, token);
     }
 
@@ -177,6 +186,17 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             roots.Any(root => root is not { WorkspaceOwned: true }) || roots.Distinct().Count() != roots.Length)
             throw new InvalidDataException("Expected a retention identity and an exact physical root set.");
         return _snapshots.BindPhysicalVariant(_variantScope, originalSource, variantProjectId, roots, retentionId, token);
+    }
+
+    /// <summary>Reopen only the exact retention generation, including when a project ID and
+    /// its content pins have been reused. No execution evidence is transferred.</summary>
+    public CoreHlsCompilationRequestV1 ReopenPhysicalVariant(CoreHlsVariantRetentionV1 receipt,
+        CoreHlsRequestInputV2 context, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(receipt);
+        if (!ReferenceEquals(receipt.Scope, _variantScope))
+            throw new InvalidDataException("Reacquire the retained selection on this workspace handle.");
+        return _snapshots.ReopenSelection(CreateRunId(), receipt.Variant, context, token, receipt);
     }
 
     /// <summary>Refuse retirement if any stage was added, replaced or removed since retention.</summary>
@@ -316,7 +336,14 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
     /// correlation. It cannot authenticate the observer or prove completeness of filesystem probes.</summary>
     public CoreHlsEvaluationBindingV1 BindEvaluation(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
-        string expectedRequestSha256, string expectedBuildRunId, CancellationToken token = default)
+        string expectedRequestSha256, string expectedBuildRunId, CancellationToken token = default) =>
+        BindEvaluationCore(request, evaluation, evaluationSha256, manifestSha256, expectedRequestSha256,
+            expectedBuildRunId, null, token);
+
+    private CoreHlsEvaluationBindingV1 BindEvaluationCore(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string expectedRequestSha256, string expectedBuildRunId, string? environmentPin, CancellationToken token,
+        Action<JsonElement, CoreHlsEvaluationBindingV1>? correlate = null)
     {
         var graph = _snapshots.CheckObservedRequest(request, token);
         var root = request.Run.Evidence!;
@@ -334,6 +361,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Text(envelope, "rootProjectSha256") != root.ProjectSha256 || Text(envelope, "root") != root.ProjectPath)
             throw new InvalidDataException("CWHLS3011: incompatible evaluation identity.");
         var closure = envelope.GetProperty("sdkImportClosure");
+        if (environmentPin is not null && Text(closure, "environmentSha256") != environmentPin)
+            throw new InvalidDataException("CWHLS3011: evaluation environment differs from the external challenge.");
         if (Text(closure, "manifestSha256") != Sha(manifestSha256, "manifest") ||
             Text(closure, "rootProject") != root.ProjectPath || !Boolean(closure, "sdkImportsVerified") ||
             Boolean(closure, "sdkClosureComplete"))
@@ -387,9 +416,11 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         }
         CheckEdges(_snapshots.GetCompilerInputs(request.Run), evaluated[string.Empty]);
         _snapshots.CheckObservedRequest(request, token);
-        return new("hardwarebridge/evaluation-csc-binding/v1", expectedBuildRunId, evaluationSha256.ToLowerInvariant(),
+        var binding = new CoreHlsEvaluationBindingV1("hardwarebridge/evaluation-csc-binding/v1", expectedBuildRunId, evaluationSha256.ToLowerInvariant(),
             manifestSha256.ToLowerInvariant(), request.Run.CaptureSha256, request.Run.SnapshotSha256,
             request.RequestSha256, graph, request.Run.FileObservation!.RunManifestSha256, result.AsReadOnly());
+        correlate?.Invoke(closure, binding);
+        return binding;
     }
 
     /// <summary>Bind diagnostic file observations to the exact successful Csc launch.</summary>
@@ -689,17 +720,21 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         var direct = staged.Where(input => input.Kind is not ("responseFile" or "analyzerDependency"))
             .ToDictionary(input => input.RelativePath, StringComparer.OrdinalIgnoreCase);
         var actual = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.CompilerInputPaths(cwd, args, cancellationToken)
-            .ToDictionary(row => row.RelativePath, row => row.Kind, StringComparer.Ordinal);
-        if (actual.Count != direct.Count || direct.Values.Any(file =>
-            actual.GetValueOrDefault(file.RelativePath) != file.Kind))
+            .ToArray();
+        if (actual.Length != direct.Count || actual.Any(row =>
+            !direct.TryGetValue(row.RelativePath, out var file) || file.RelativePath != row.RelativePath ||
+            row.Kind != file.Kind))
             throw new InvalidDataException("Csc argv and frozen project inventory differ in path, role or multiplicity.");
         if (!result.TryGetProperty("leasedResponseInputs", out var leases) ||
             leases.ValueKind != JsonValueKind.Array || leases.GetArrayLength() != direct.Count)
             throw new InvalidDataException("A complete same-run local Csc input lease inventory is required.");
+        int ordinal = 0;
         foreach (var lease in leases.EnumerateArray())
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!direct.Remove(Text(lease, "RelativePath"), out var input) ||
+            var argument = actual[ordinal++];
+            if (Text(lease, "RelativePath") != argument.RelativePath || Text(lease, "Kind") != argument.Kind ||
+                !direct.Remove(argument.RelativePath, out var input) ||
                 Text(lease, "Kind") != input.Kind || Text(lease, "Sha256") != input.Sha256 ||
                 Integer(lease, "Bytes") != input.ByteLength)
                 throw new InvalidDataException("The Csc response lease differs from the frozen compiler input.");
@@ -1041,6 +1076,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
             responseBytesRechecked: true)
         {
+            GeneratedReceiptSha256 = explicitOutputs ? Sha(Text(result, "generatedOutputReceiptSha256"), "generated receipt") : null,
+            ProbeSha256 = Sha(Text(launch, "probeSha256"), "launch probe"),
             TreeExitConfirmed = explicitOutputs && result.TryGetProperty("childProcessTreeExitConfirmed", out var tree) &&
                 tree.ValueKind == JsonValueKind.True,
             ProjectPath = Text(receipt.GetProperty("project"), "path"),

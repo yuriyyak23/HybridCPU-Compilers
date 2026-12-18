@@ -13,6 +13,7 @@
     <Compile Include="CoreHlsCaptureEngineV1.cs" />
     <Compile Include="CscCaptureHost.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
+    <Compile Include="CoreHlsExecutionEvidenceV1.cs" />
     <Compile Include="..\SourceSnapshot\BridgeSourceSnapshotV1.cs" />
     <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
     <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />

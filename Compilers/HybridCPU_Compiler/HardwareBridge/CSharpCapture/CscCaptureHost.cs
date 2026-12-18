@@ -79,6 +79,8 @@ public static class CscCaptureHost
             var expectedSha = NormalizeSha256(RequiredEnvironment("CW_CSC_PROBE_EXPECTED_SHA256"));
             string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
             string? childTemp = Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP");
+            // The launcher owns TEMP. Hold its directory identity until the final
+            // record is durable and never recursively remove launcher-owned paths.
             if (launchParent is null && (Environment.GetEnvironmentVariable("CW_CSC_PROBE_SOURCE_ROOT") is not null ||
                 Environment.GetEnvironmentVariable("CW_CSC_PROBE_BUILD_OUTPUT_ROOT") is not null))
                 throw new InvalidDataException("Partial isolated launch configuration cannot use the legacy output location.");
@@ -86,14 +88,17 @@ public static class CscCaptureHost
             if (launchParent is not null)
             {
                 GeneratedOutputCapture.ValidateLaunchDirectories(RequiredEnvironment("CW_CSC_PROBE_SOURCE_ROOT"),
-                    cwd, launchParent, outputRoot, RequiredEnvironment("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY"),
+                    cwd, childTemp ?? throw new InvalidDataException("Private compiler TEMP is required."),
+                    launchParent, outputRoot, RequiredEnvironment("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY"),
                     RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"), RequiredEnvironment("CW_CSC_PROBE_RSP_DIRECTORY"),
                     RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY"),
                     Path.GetDirectoryName(RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST")) ??
-                        throw new InvalidDataException("Missing manifest parent."),
-                    childTemp ?? throw new InvalidDataException("Private compiler TEMP is required."));
+                        throw new InvalidDataException("Missing manifest parent."));
             }
             var logDirectory = Path.GetFullPath(RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"));
+            using var tempReservation = launchParent is null ? null : ReserveTemp(childTemp!);
+            using var tempLease = launchParent is null ? null :
+                GeneratedOutputCapture.PinFreshRoot(Path.GetFullPath(childTemp!), logDirectory);
             var targetPath = Path.GetFullPath(targetPathRaw);
             var expectedPath = Path.GetFullPath(expectedPathRaw);
             var ownPid = Environment.ProcessId;
@@ -308,8 +313,7 @@ public static class CscCaptureHost
                 if (launchParent is not null)
                 {
                     TargetInputCapture.RejectReparsePath(childTemp);
-                    if (Directory.EnumerateFileSystemEntries(childTemp).Any())
-                        throw new IOException("Private Csc TEMP must be empty before launch.");
+                    GeneratedOutputCapture.ValidateFreshRoot(childTemp);
                     startInfo.Environment["TMPDIR"] = childTemp;
                     startInfo.Environment["DOTNET_CLI_HOME"] = childTemp;
                 }
@@ -379,63 +383,84 @@ public static class CscCaptureHost
 
             childStarted = true;
             CompilerJob.AttachAndResume(job, child, cancellationToken);
-            var childPid = child.Id;
-            long? childCreationFileTimeUtc = TryGetCreationFileTimeUtc(child);
-            var childStartedUtc = DateTimeOffset.UtcNow;
-            using var childDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            childDeadline.CancelAfter(timeout);
+            int childPid;
+            long? childCreationFileTimeUtc;
+            DateTimeOffset childStartedUtc;
             try
             {
-                child.WaitForExitAsync(childDeadline.Token).GetAwaiter().GetResult();
-            }
-            catch (OperationCanceledException) when (childDeadline.IsCancellationRequested)
-            {
-                bool cancelledByCaller = cancellationToken.IsCancellationRequested;
-                const bool terminationRequested = true;
-                string? terminationError = null;
+                childPid = child.Id;
+                childCreationFileTimeUtc = TryGetCreationFileTimeUtc(child);
+                childStartedUtc = DateTimeOffset.UtcNow;
+                using var childDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                childDeadline.CancelAfter(timeout);
                 try
                 {
+                    child.WaitForExitAsync(childDeadline.Token).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException) when (childDeadline.IsCancellationRequested)
+                {
+                    bool cancelledByCaller = cancellationToken.IsCancellationRequested;
+                    const bool terminationRequested = true;
+                    string? terminationError = null;
+                    try
+                    {
+                        CompilerJob.Terminate(job);
+                    }
+                    catch (InvalidOperationException) when (child.HasExited)
+                    {
+                        // Child exited between the state check and the termination request.
+                    }
+                    catch (Exception error) when (error is System.ComponentModel.Win32Exception or
+                        NotSupportedException or AggregateException or InvalidOperationException)
+                    {
+                        terminationError = error.GetType().Name;
+                    }
+                    // Waiting for the direct child does not establish descendant exit.
+                    bool drained = CompilerJob.WaitForEmpty(job);
+                    bool exited = child.WaitForExit(0);
+                    childExitCode = exited ? child.ExitCode : null;
+                    AppendRecord(log, new Dictionary<string, object?>
+                    {
+                        ["schema"] = "hybridcpu.csc-launch-probe/v1",
+                        ["record"] = "result",
+                        ["runId"] = runId,
+                        ["timestampUtc"] = DateTimeOffset.UtcNow,
+                        ["status"] = cancelledByCaller ? "Cancelled" : "TimedOut",
+                        ["childExitConfirmed"] = exited,
+                        ["childProcessTreeExitConfirmed"] = drained && exited,
+                        ["terminationError"] = terminationError,
+                        ["childStarted"] = true,
+                        ["childPid"] = child.Id,
+                        ["childExitCode"] = childExitCode,
+                        ["childProcessTreeTerminationRequested"] = terminationRequested
+                    });
+                    log.Flush(flushToDisk: true);
+                    logFinalized = true;
+                    return cancelledByCaller ? 130 : ProbeFailureExitCode;
+                }
+                childExitCode = child.ExitCode;
+                if (!CompilerJob.Empty(job))
+                {
                     CompilerJob.Terminate(job);
+                    throw new IOException(CompilerJob.WaitForEmpty(job)
+                        ? "Csc left running descendants. Job terminated, capture refused."
+                        : "Csc job termination unconfirmed. Capture refused.");
                 }
-                catch (InvalidOperationException) when (child.HasExited)
-                {
-                    // Child exited between the state check and the termination request.
-                }
-                catch (Exception error) when (error is System.ComponentModel.Win32Exception or
-                    NotSupportedException or AggregateException or InvalidOperationException)
-                {
-                    terminationError = error.GetType().Name;
-                }
-                // Waiting for the direct child does not establish descendant exit.
-                bool drained = CompilerJob.WaitForEmpty(job);
-                bool exited = child.WaitForExit(0);
-                childExitCode = exited ? child.ExitCode : null;
-                AppendRecord(log, new Dictionary<string, object?>
-                {
-                    ["schema"] = "hybridcpu.csc-launch-probe/v1",
-                    ["record"] = "result",
-                    ["runId"] = runId,
-                    ["timestampUtc"] = DateTimeOffset.UtcNow,
-                    ["status"] = cancelledByCaller ? "Cancelled" : "TimedOut",
-                    ["childExitConfirmed"] = exited,
-                    ["childProcessTreeExitConfirmed"] = drained && exited,
-                    ["terminationError"] = terminationError,
-                    ["childStarted"] = true,
-                    ["childPid"] = child.Id,
-                    ["childExitCode"] = childExitCode,
-                    ["childProcessTreeTerminationRequested"] = terminationRequested
-                });
-                log.Flush(flushToDisk: true);
-                logFinalized = true;
-                return cancelledByCaller ? 130 : ProbeFailureExitCode;
             }
-            childExitCode = child.ExitCode;
-            if (!CompilerJob.Empty(job))
+            catch (Exception failureDuringExecution)
             {
-                CompilerJob.Terminate(job);
-                throw new IOException(CompilerJob.WaitForEmpty(job)
-                    ? "Csc left running descendants. Job terminated, capture refused."
-                    : "Csc job termination unconfirmed. Capture refused.");
+                try
+                {
+                    if (!CompilerJob.Empty(job)) CompilerJob.Terminate(job);
+                    if (!CompilerJob.WaitForEmpty(job) || !child.WaitForExit(30_000))
+                        throw new IOException("Csc process tree exit unconfirmed.");
+                }
+                catch (Exception cleanup)
+                {
+                    throw new IOException("Csc containment cleanup failed.",
+                        new AggregateException(failureDuringExecution, cleanup));
+                }
+                throw;
             }
             cancellationToken.ThrowIfCancellationRequested();
             if (childExitCode == 0 && targetInputCapture is not null)
@@ -608,6 +633,19 @@ public static class CscCaptureHost
         {
             return null;
         }
+    }
+
+    private static Semaphore ReserveTemp(string path)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows private TEMP required.");
+        string canonical = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)).ToUpperInvariant();
+        string id = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.Unicode.GetBytes(canonical)));
+        // Existence, not the semaphore count, reserves the launcher-owned directory.
+        // Last handle close also releases the reservation after abnormal process exit.
+        var reservation = new Semaphore(0, 1, @"Global\CircuitWeave.CscTemp." + id, out bool created);
+        if (created) return reservation;
+        reservation.Dispose();
+        throw new IOException("Compiler TEMP is already reserved by another launch.");
     }
 
     private static class CompilerJob

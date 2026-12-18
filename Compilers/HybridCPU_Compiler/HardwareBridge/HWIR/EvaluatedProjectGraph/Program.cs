@@ -152,7 +152,7 @@ static object ObserveCompileSource(string path, int order)
         return new { path, order, status = "EvidenceUnavailable", reason = "source-read-failed", byteLength = (long?)null, sha256 = (string?)null };
     }
 }
-if (Under(output, modelRoot) || Under(output, compilerRoot)) throw new InvalidOperationException("Output inside an input tree is forbidden.");
+if (Under(output, sdk) || Under(output, modelRoot) || Under(output, compilerRoot)) throw new InvalidOperationException("Output inside an input tree is forbidden.");
 for (var parent = new DirectoryInfo(Path.GetDirectoryName(output)!); parent is not null; parent = parent.Parent)
     if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("Linked output ancestor is forbidden.");
 if (File.Exists(output) || !File.Exists(Path.Combine(sdk, "MSBuild.dll")) || !Directory.Exists(Path.Combine(sdk, "Sdks")))
@@ -180,9 +180,29 @@ if (buildRunId is not null && (inputPinManifest is null ||
     throw new ArgumentException("Build correlation requires manifest pins, explicit Configuration and EnableInternalTestHooks=false.");
 using var closure = inputPinManifest is null ? null :
     SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals);
+if (Path.GetExtension(project).Equals(".sln", StringComparison.OrdinalIgnoreCase))
+    throw new ArgumentException("Select a .csproj root and supply the pinned SolutionPath global for solution capture.");
+if (globals.TryGetValue("SolutionPath", out var solutionPath))
+{
+    if (closure is null || !Path.IsPathFullyQualified(solutionPath) ||
+        !solutionPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+        closure.PinnedFile(solutionPath).Length is < 1 or > 16 * 1024 * 1024)
+        throw new InvalidDataException("SolutionPath requires a bounded pinned solution before evaluation.");
+    string solutionDirectory = Path.GetDirectoryName(solutionPath)!;
+    if (Under(output, solutionDirectory) ||
+        compileObservationSidecarPath is not null && Under(compileObservationSidecarPath, solutionDirectory))
+        throw new InvalidOperationException("Output inside the solution tree is forbidden.");
+}
 using var collection = new ProjectCollection();
 var graph = new ProjectGraph(new ProjectGraphEntryPoint(project, globals), collection);
 if (graph.ProjectNodes.Count > 100) throw new InvalidDataException("Project graph exceeds limit.");
+closure?.CheckSolutionSelection(graph);
+(long Length, string Sha) ObserveFile(string path)
+{
+    if (closure is not null) return closure.PinnedFile(path);
+    using var stream = File.OpenRead(path);
+    return (stream.Length, Convert.ToHexStringLower(SHA256.HashData(stream)));
+}
 static string Identity(ProjectGraphNode node) => node.ProjectInstance.FullPath + "|" + string.Join(";", node.ProjectInstance.GlobalProperties.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).Select(p => p.Key + "=" + p.Value));
 var nodes = graph.ProjectNodes.OrderBy(Identity, StringComparer.OrdinalIgnoreCase).Select(node =>
 {
@@ -192,8 +212,8 @@ var nodes = graph.ProjectNodes.OrderBy(Identity, StringComparer.OrdinalIgnoreCas
     object? assets = null;
     if (Path.IsPathFullyQualified(assetsPath) && File.Exists(assetsPath))
     {
-        byte[] bytes = File.ReadAllBytes(assetsPath);
-        assets = new { path = assetsPath, length = bytes.LongLength, sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant() };
+        var observed = ObserveFile(assetsPath);
+        assets = new { path = assetsPath, length = observed.Length, sha256 = observed.Sha };
     }
     var evaluatedItems = new[] { "Reference", "PackageReference", "FrameworkReference", "Analyzer" }.ToDictionary(kind => kind,
         kind => instance.GetItems(kind).Select(item => new { identity = item.EvaluatedInclude,
@@ -202,7 +222,7 @@ var nodes = graph.ProjectNodes.OrderBy(Identity, StringComparer.OrdinalIgnoreCas
             privateAssets = item.GetMetadataValue("PrivateAssets"), includeAssets = item.GetMetadataValue("IncludeAssets"),
             excludeAssets = item.GetMetadataValue("ExcludeAssets"),
             fileSha256 = kind == "Analyzer" && File.Exists(item.GetMetadataValue("FullPath"))
-                ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(item.GetMetadataValue("FullPath")))).ToLowerInvariant() : null }).OrderBy(item => item.identity, StringComparer.OrdinalIgnoreCase).ToArray());
+                ? ObserveFile(item.GetMetadataValue("FullPath")).Sha : null }).OrderBy(item => item.identity, StringComparer.OrdinalIgnoreCase).ToArray());
     return new { id = Identity(node), project = instance.FullPath, globalProperties = instance.GlobalProperties,
         properties = new { configuration = instance.GetPropertyValue("Configuration"), targetFramework = instance.GetPropertyValue("TargetFramework"),
             targetFrameworks = instance.GetPropertyValue("TargetFrameworks"), defineConstants = instance.GetPropertyValue("DefineConstants"),
@@ -281,16 +301,32 @@ var result = new Dictionary<string, object?>
 {
     ["schema"] = "hardwarebridge.evaluated-project-graph/v2", ["disposition"] = "evaluation-only-unqualified",
     ["root"] = project,
-    ["rootProjectSha256"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(project))).ToLowerInvariant(),
+    ["rootProjectSha256"] = ObserveFile(project).Sha,
     ["sdkDirectory"] = sdk, ["globalProperties"] = globals, ["nodes"] = nodes, ["inventoryAudit"] = inventoryAudit,
     ["scope"] = "MSBuild ProjectGraph evaluated nodes, items and edges; project.assets.json bytes when present. Targets, restore freshness, resolved references, complete source generators and concurrent freshness are not established."
 };
 if (buildRunId is not null) result.Add("buildRunId", buildRunId);
 if (sdkImportClosure is not null) result.Add("sdkImportClosure", sdkImportClosure);
-using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+// Never publish an otherwise well-formed graph after a late stability refusal.
+string staging = output + "." + Guid.NewGuid().ToString("N") + ".pending";
+bool ownsStaging = false;
+try
 {
-    JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });
-    stream.Flush(true);
+    using (var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+    {
+        ownsStaging = true;
+        JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });
+        if (closure is not null && stream.Length > 64 * 1024 * 1024)
+            throw new InvalidDataException("SDK import closure exceeds the Core reader budget.");
+        stream.Flush(true);
+        closure?.VerifySerializationBoundary();
+    }
+    File.Move(staging, output, overwrite: false);
+    ownsStaging = false;
+}
+finally
+{
+    if (ownsStaging) File.Delete(staging);
 }
 if (compileObservationSidecarPath is not null)
 {

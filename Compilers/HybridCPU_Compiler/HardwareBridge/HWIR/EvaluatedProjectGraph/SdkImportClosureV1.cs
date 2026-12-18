@@ -18,6 +18,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private readonly Dictionary<string, string> directoryMembership = new(Paths);
     private readonly Dictionary<string, bool> ancestorProbes = new(Paths);
     private readonly string environmentIdentity = EnvironmentDigest();
+    private string[]? verifiedAssemblySet;
 
     private static string EnvironmentDigest()
     {
@@ -28,6 +29,53 @@ internal sealed class SdkImportClosureV1 : IDisposable
         return Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(values)));
     }
 
+    private readonly Dictionary<string, bool> packageSearch = new(Paths);
+
+    private bool ObservePackageDirectory(string path)
+    {
+        bool exists = ProbeDirectory(path);
+        if (packageSearch.TryGetValue(path, out bool previous) && previous != exists)
+            throw new InvalidDataException("Package search result changed: " + path);
+        if (packageSearch.Count >= MaximumFiles && !packageSearch.ContainsKey(path))
+            throw new InvalidDataException("Package search budget exceeded.");
+        packageSearch[path] = exists;
+        return exists;
+    }
+
+    private static bool ProbeDirectory(string path)
+    {
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+                throw new InvalidDataException("Ambiguous package search location: " + path);
+            RejectLinks(path);
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    private static bool ProbeFile(string path)
+    {
+        try
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+            if ((attributes & FileAttributes.ReparsePoint) != 0 || (attributes & FileAttributes.Directory) != 0)
+                throw new InvalidDataException("Filesystem probe resolved to a link or directory: " + path);
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    private static string[] LoadedAssemblyIdentity()
+    {
+        return AppDomain.CurrentDomain.GetAssemblies()
+            .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
+            .Select(a => a.FullName + "|" + a.ManifestModule.ModuleVersionId + "|" + Path.GetFullPath(a.Location))
+            .Order(StringComparer.Ordinal).ToArray();
+    }
     private void ObserveAncestors(string path)
     {
         for (var parent = new FileInfo(path).Directory; parent is not null; parent = parent.Parent)
@@ -35,8 +83,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                          "Directory.Packages.props", "NuGet.Config" })
             {
                 string probe = Path.Combine(parent.FullName, name);
-                bool exists = File.Exists(probe);
-                if (Directory.Exists(probe)) throw new InvalidDataException("Ambiguous ancestor probe.");
+                bool exists = ProbeFile(probe);
                 if (ancestorProbes.TryGetValue(probe, out bool previous) && previous != exists)
                     throw new InvalidDataException("Ancestor probe changed during evaluation: " + probe);
                 ancestorProbes[probe] = exists;
@@ -122,6 +169,47 @@ internal sealed class SdkImportClosureV1 : IDisposable
         catch { result.Dispose(); throw; }
     }
 
+    internal (long Length, string Sha) PinnedFile(string path)
+    {
+        path = Path.GetFullPath(path);
+        Require(path);
+        return (pins[path].Length, pins[path].Sha);
+    }
+
+    // A solution selects a project configuration. It is never substituted for
+    // the project root expected by the Core graph reader.
+    internal void CheckSolutionSelection(ProjectGraph graph)
+    {
+        if (!globals.TryGetValue("SolutionPath", out var path)) return;
+        if (!Path.IsPathFullyQualified(path) || !Paths.Equals(Path.GetFullPath(path), path) ||
+            !path.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+            PinnedFile(path).Length is < 1 or > 16 * 1024 * 1024 ||
+            !globals.TryGetValue("Platform", out var platform) ||
+            !globals.TryGetValue("Configuration", out var configuration))
+            throw new InvalidDataException("Solution selection requires pinned .sln, Configuration and Platform.");
+        var solution = Microsoft.Build.Construction.SolutionFile.Parse(path);
+        var selected = solution.SolutionConfigurations.SingleOrDefault(c =>
+            c.ConfigurationName == configuration && c.PlatformName.Replace(" ", "") == platform.Replace(" ", ""))
+            ?? throw new InvalidDataException("Missing or ambiguous solution configuration.");
+        var projects = solution.ProjectsInOrder
+            .Where(p => p.ProjectType == Microsoft.Build.Construction.SolutionProjectType.KnownToBeMSBuildFormat)
+            .ToDictionary(p => Path.GetFullPath(p.AbsolutePath), Paths);
+        foreach (var node in graph.ProjectNodes)
+        {
+            var instance = node.ProjectInstance;
+            if (!projects.TryGetValue(instance.FullPath, out var member) ||
+                !member.ProjectConfigurations.TryGetValue(selected.FullName, out var mapping) ||
+                !mapping.IncludeInBuild || mapping.ConfigurationName != instance.GetPropertyValue("Configuration") ||
+                mapping.PlatformName.Replace(" ", "") != instance.GetPropertyValue("Platform").Replace(" ", "") ||
+                !Paths.Equals(instance.GetPropertyValue("SolutionPath"), path))
+                throw new InvalidDataException("Solution mapping differs from graph: " + instance.FullPath);
+            foreach (var dependency in member.Dependencies)
+                if (!node.ProjectReferences.Any(edge => projects.TryGetValue(edge.ProjectInstance.FullPath, out var target) &&
+                    string.Equals(target.ProjectGuid, dependency, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("Solution-only dependency outside project graph: " + dependency);
+        }
+    }
+
     internal object Verify(ProjectGraph graph)
     {
         if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
@@ -173,6 +261,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 RejectDuplicates(root);
                 var folders = root.GetProperty("packageFolders").EnumerateObject().Select(p => p.Name).ToArray();
                 var libraries = root.GetProperty("libraries");
+                var packageFiles = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 foreach (var library in libraries.EnumerateObject())
                 {
                     if (library.Value.GetProperty("type").GetString() == "project")
@@ -190,10 +279,37 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     if (library.Value.GetProperty("type").GetString() != "package")
                         throw new InvalidDataException("Unsupported assets library kind.");
                     string relative = library.Value.GetProperty("path").GetString()!;
-                    var directories = folders.Select(f => SafeChild(f, relative)).Where(Directory.Exists).ToArray();
+                    var directories = folders.Select(f => SafeChild(f, relative)).Where(ObservePackageDirectory).ToArray();
                     if (directories.Length != 1) throw new InvalidDataException("Missing or ambiguous package directory.");
+                    string declared = library.Value.GetProperty("sha512").GetString()!;
+                    if (declared is not { Length: 88 } || Convert.FromBase64String(declared).Length != 64)
+                        throw new InvalidDataException("Malformed NuGet content hash: " + library.Name);
+                    var names = new HashSet<string>(Paths);
+                    packageFiles.Add(library.Name, names);
                     foreach (var file in library.Value.GetProperty("files").EnumerateArray())
-                        Require(SafeChild(directories[0], file.GetString()!));
+                    {
+                        string name = file.GetString()!;
+                        string path = SafeChild(directories[0], name);
+                        if (!names.Add(name.Replace('\\', '/')))
+                            throw new InvalidDataException("Duplicate package asset: " + name);
+                        Require(path);
+                        if (name.EndsWith(".nupkg.sha512", StringComparison.OrdinalIgnoreCase) &&
+                            name.IndexOfAny(['/', '\\']) < 0)
+                        {
+                            var sidecar = pins[path];
+                            if (sidecar.Length is < 88 or > 128) throw new InvalidDataException("Invalid package hash file.");
+                            using var reader = new StreamReader(sidecar.Lease, System.Text.Encoding.UTF8, true, 128, true);
+                            if (reader.ReadToEnd().Trim() != declared)
+                                throw new InvalidDataException("NuGet content hash differs from assets: " + library.Name);
+                            string archive = path[..^".sha512".Length];
+                            if (pins.TryGetValue(archive, out var approved))
+                            {
+                                Require(archive);
+                                if (Convert.ToBase64String(SHA512.HashData(approved.Lease)) != declared)
+                                    throw new InvalidDataException("Pinned package archive differs from assets: " + library.Name);
+                            }
+                        }
+                    }
                 }
                 foreach (var target in root.GetProperty("targets").EnumerateObject())
                 foreach (var entry in target.Value.EnumerateObject())
@@ -220,18 +336,30 @@ internal sealed class SdkImportClosureV1 : IDisposable
                         .Where(p => p.Value.ValueKind == JsonValueKind.Object && p.Name != "dependencies")
                         .Select(p => new { role = p.Name, assets = p.Value.EnumerateObject()
                             .Select(a => a.Name).Order(StringComparer.Ordinal).ToArray() }).ToArray();
+                    foreach (var role in roles)
+                        if (role.role is "compile" or "runtime" or "native" or "resource" or "runtimeTargets" or
+                            "contentFiles" or "build" or "buildMultiTargeting" or "buildTransitive" or "analyzers")
+                            foreach (string asset in role.assets)
+                                if (!packageFiles[entry.Name].Contains(asset.Replace('\\', '/')))
+                                    throw new InvalidDataException("Resolved package asset absent from file inventory: " + asset);
                     packages.Add(new { id = entry.Name[..separator], version = entry.Name[(separator + 1)..],
                         contentHash, target = target.Name, roles });
                 }
                 assetIdentity = new { path = assets, byteLength = pin.Length, sha256 = pin.Sha };
             }
+            string defaultLock = Path.Combine(Path.GetDirectoryName(instance.FullPath)!, "packages.lock.json");
+            bool defaultExists = ProbeFile(defaultLock);
+            if (defaultExists) Require(defaultLock);
+            if (ancestorProbes.TryGetValue(defaultLock, out bool priorDefault) && priorDefault != defaultExists)
+                throw new InvalidDataException("Default package lock changed during evaluation.");
+            ancestorProbes[defaultLock] = defaultExists;
             string lockPath = instance.GetPropertyValue("NuGetLockFilePath");
             if (string.IsNullOrEmpty(lockPath))
-                lockPath = Path.Combine(Path.GetDirectoryName(instance.FullPath)!, "packages.lock.json");
+                lockPath = defaultLock;
             else if (!Path.IsPathFullyQualified(lockPath))
                 lockPath = Path.GetFullPath(lockPath, Path.GetDirectoryName(instance.FullPath)!);
             lockPath = Path.GetFullPath(lockPath);
-            bool lockExists = File.Exists(lockPath);
+            bool lockExists = ProbeFile(lockPath);
             if (ancestorProbes.TryGetValue(lockPath, out bool previousLock) && previousLock != lockExists)
                 throw new InvalidDataException("Package lock changed during evaluation.");
             ancestorProbes[lockPath] = lockExists;
@@ -261,13 +389,16 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 return new { identity = a.FullName, mvid = a.ManifestModule.ModuleVersionId,
                     path = a.Location, sha256 = pins[a.Location].Sha };
             }).ToArray();
-        // Rescan SDK membership and rehash retained handles after evaluation.
+        // Rescan SDK membership after evaluation and again before publication.
         foreach (string file in Files(sdk)) Require(file);
-        foreach (string file in pins.Keys) Check(file);
-        if (EnvironmentDigest() != environmentIdentity)
-            throw new InvalidDataException("Evaluation environment changed.");
+        // Recheck every retained handle and path at the final serialization boundary.
+        if (assemblies.Select(a => a.identity).Distinct(StringComparer.Ordinal).Count() != assemblies.Length)
+            throw new InvalidDataException("Ambiguous managed assembly identity.");
+        verifiedAssemblySet = LoadedAssemblyIdentity();
+        if (EnvironmentDigest() != environmentIdentity || !verifiedAssemblySet.SequenceEqual(assemblies.Select(a => a.identity + "|" + a.mvid + "|" + Path.GetFullPath(a.path)).Order(StringComparer.Ordinal), StringComparer.Ordinal))
+            throw new InvalidDataException("Evaluation environment or loaded assembly set changed.");
         foreach (var probe in ancestorProbes)
-            if (File.Exists(probe.Key) != probe.Value || Directory.Exists(probe.Key))
+            if (ProbeFile(probe.Key) != probe.Value)
                 throw new InvalidDataException("Ancestor probe changed during evaluation: " + probe.Key);
         return new { manifestSha256 = manifestSha, rootProject = project, sdkDirectory = sdk,
             globalProperties = globals, nodes, verifiedFileCount = pins.Count,
@@ -286,6 +417,23 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 "target-time-input-closure", "Core-package-and-Update-verifier" } };
     }
 
+    internal void VerifySerializationBoundary()
+    {
+        if (verifiedAssemblySet is null || EnvironmentDigest() != environmentIdentity ||
+            !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
+            throw new InvalidDataException("Evaluation environment or loaded assembly set changed before serialization completed.");
+        foreach (var probe in ancestorProbes)
+            if (ProbeFile(probe.Key) != probe.Value)
+                throw new InvalidDataException("Filesystem probe changed before serialization completed: " + probe.Key);
+        foreach (var probe in packageSearch)
+            if (ProbeDirectory(probe.Key) != probe.Value)
+                throw new InvalidDataException("Package search changed before publication: " + probe.Key);
+        foreach (string path in pins.Keys) Check(path);
+        foreach (string file in Files(sdk)) Require(file);
+        if (EnvironmentDigest() != environmentIdentity ||
+            !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
+            throw new InvalidDataException("Runtime changed while finalizing evaluation.");
+    }
     private object[] ObserveItems(Project evaluated, Microsoft.Build.Execution.ProjectInstance instance)
     {
         var result = new List<object>();
@@ -298,12 +446,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
             {
                 var item = left[index];
                 var other = right[index];
+                Require(item.Xml.ContainingProject.FullPath);
                 var metadata = item.Metadata.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
                     .Select(m => new { name = m.Name, value = m.EvaluatedValue }).ToArray();
                 var otherMetadata = other.Metadata.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
                     .Select(m => new { name = m.Name, value = m.EvaluatedValue }).ToArray();
                 if (item.EvaluatedInclude != other.EvaluatedInclude ||
-                    !JsonSerializer.SerializeToUtf8Bytes(metadata).SequenceEqual(JsonSerializer.SerializeToUtf8Bytes(otherMetadata)))
+                    !metadata.SequenceEqual(otherMetadata))
                     throw new InvalidDataException("Evaluated item differs: " + kind);
                 string? path = null;
                 if (kind is "ProjectReference" or "Analyzer" or "AdditionalFiles" or "AnalyzerConfigFiles")
@@ -353,7 +502,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Approved input changed: " + path);
         pin.Lease.Position = 0;
         using var current = OpenFile(path);
-        if (current.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(current)) != pin.Sha)
+        // The lease just authenticated the entire file. A newly opened path must
+        // resolve to that same volume and 128-bit file ID, even for equal bytes.
+        if (current.Length != pin.Length ||
+            !ReadFileId(pin.Lease.SafeFileHandle, 18, out var leasedId, 24) ||
+            !ReadFileId(current.SafeFileHandle, 18, out var currentId, 24) ||
+            (leasedId.Low == 0 && leasedId.High == 0) ||
+            (leasedId.Volume, leasedId.Low, leasedId.High) != (currentId.Volume, currentId.Low, currentId.High))
             throw new InvalidDataException("Approved input path binding changed: " + path);
     }
 
@@ -414,6 +569,16 @@ internal sealed class SdkImportClosureV1 : IDisposable
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandleEx(Microsoft.Win32.SafeHandles.SafeFileHandle file,
         int informationClass, out FileStandardInfo data, uint size);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct FileIdInfo
+    {
+        public ulong Volume, Low, High;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    private static extern bool ReadFileId(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+        int informationClass, out FileIdInfo data, uint size);
 
     private static void RejectLinks(string path)
     {

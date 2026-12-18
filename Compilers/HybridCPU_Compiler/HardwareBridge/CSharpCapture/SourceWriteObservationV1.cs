@@ -8,7 +8,12 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 public sealed record SourceWriteReceiptV1(string Schema, string Owner, string RunId,
     string Root, string BaselineSha256, string BeforeSha256, string AfterSha256,
     int BeforeFiles, int AfterFiles, IReadOnlyList<string> ChangedPaths,
-    string Observation, string Limitation);
+    string Observation, string Limitation)
+{
+    /// <summary>Exact transport for the interval statement's sourceObservationSha256.</summary>
+    public byte[] ToEvidenceJson() => JsonSerializer.SerializeToUtf8Bytes(this, Wire);
+    private static readonly JsonSerializerOptions Wire = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+}
 
 /// <summary>Observes bounded source-tree content at two boundaries. The caller supplies
 /// the independently approved baseline digest and owns the run identity.</summary>

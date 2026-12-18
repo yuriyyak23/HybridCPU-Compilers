@@ -1433,6 +1433,8 @@ public sealed record CoreHlsCaptureRunEvidenceV1
     public string NodeKey { get; }
     public bool ResponseBytesRechecked { get; }
     // Derived only from the hashed target receipt. No additional receipt wire fields.
+    internal string? GeneratedReceiptSha256 { get; init; }
+    internal string? ProbeSha256 { get; init; }
     internal bool TreeExitConfirmed { get; init; }
     internal string? ProjectPath { get; init; }
     internal string? AssetsPath { get; init; }
@@ -1633,9 +1635,96 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
                     !digest.All(char.IsAsciiHexDigit))
                     throw new InvalidDataException(error + "missing, reused or inconsistent node receipt.");
                 ValidateSandboxDocument(document, digest, token);
+                MatchSandboxFiles(node, inputs, document, token);
             }
             if (node.TryGetProperty("projectReferences", out var children))
                 foreach (var child in children.EnumerateArray()) Visit(child, depth + 1);
+        }
+    }
+
+    // Compare the executor's original bytes before forwarding the inventory.
+    // Core remains responsible for the profile, canonical encoding, signed
+    // execution, request digest, manifest semantics and trust policy.
+    private static void MatchSandboxFiles(JsonElement node, JsonElement inputs, byte[] document,
+        CancellationToken token)
+    {
+        const string error = "CWHLS1017: sandbox inventory mismatch for ";
+        using var parsed = JsonDocument.Parse(document, new JsonDocumentOptions
+            { AllowDuplicateProperties = false, MaxDepth = 16 });
+        var sandbox = parsed.RootElement;
+        string root = node.GetProperty("sourceRoot").GetString()!;
+        char separator = !root.StartsWith('/') && root.Contains('\\') ? '\\' : '/';
+        var comparison = !root.StartsWith('/') && root.Contains(':')
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        string Virtual(string path) => root.TrimEnd('/', '\\') + separator + path.Replace('/', separator);
+        static string PathOf(JsonElement file) => file.GetProperty("path").GetString()!;
+        void MatchBytes(JsonElement expected, JsonElement blob, string role)
+        {
+            token.ThrowIfCancellationRequested();
+            string sha = expected.GetProperty("sha256").GetString()!;
+            byte[] bytes = blob.GetProperty("bytes").GetBytesFromBase64();
+            if (sha != blob.GetProperty("sha256").GetString() ||
+                sha != Convert.ToHexStringLower(SHA256.HashData(bytes)) ||
+                !expected.GetProperty("base64").ValueEquals(Convert.ToBase64String(bytes)))
+                throw new InvalidDataException(error + role);
+        }
+
+        var generated = new HashSet<string>(StringComparer.Ordinal);
+        if (node.TryGetProperty("generatedSources", out var outputs))
+            foreach (var file in outputs.EnumerateArray())
+                if (!generated.Add(PathOf(file))) throw new InvalidDataException(error + "generated sources");
+        var dependencies = new SortedDictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (string kind in new[] { "sources", "references" })
+        {
+            var files = node.GetProperty(kind == "sources" ? "sources" : "metadataReferences");
+            var aliases = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+            var remaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files.EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                string path = PathOf(file);
+                if (kind == "sources" && generated.Remove(path)) continue;
+                if (!remaining.Add(path) || !aliases.TryAdd(path, file) ||
+                    !aliases.TryAdd(kind == "sources" ? Virtual(path) : "references/" + path, file))
+                    throw new InvalidDataException(error + kind);
+                if (kind == "references" && path.StartsWith("refs/packages/", StringComparison.Ordinal))
+                    dependencies.Add("analyzer-dependencies/" + path[5..], file);
+            }
+            foreach (var blob in sandbox.GetProperty(kind).EnumerateArray())
+            {
+                if (!aliases.TryGetValue(blob.GetProperty("virtualPath").GetString()!, out var file) ||
+                    !remaining.Remove(PathOf(file))) throw new InvalidDataException(error + kind);
+                MatchBytes(file, blob, kind);
+            }
+            if (remaining.Count != 0 || generated.Count != 0) throw new InvalidDataException(error + kind);
+        }
+        if (inputs.TryGetProperty("analyzerDependencies", out var captured))
+            foreach (var file in captured.EnumerateArray())
+                if (!dependencies.TryAdd(PathOf(file), file)) throw new InvalidDataException(error + "duplicate dependency");
+        var observed = sandbox.GetProperty("analyzerDependencies");
+        if (observed.GetArrayLength() != dependencies.Count) throw new InvalidDataException(error + "dependencies");
+        int index = 0;
+        foreach (var (path, file) in dependencies)
+        {
+            var blob = observed[index++];
+            if (!blob.GetProperty("sandboxRelativePath").ValueEquals(path))
+                throw new InvalidDataException(error + "dependency order");
+            MatchBytes(file, blob, "dependency");
+        }
+        foreach (string kind in new[] { "analyzers", "additionalFiles", "analyzerConfigs", "embeddedFiles" })
+        {
+            var remaining = inputs.GetProperty(kind).EnumerateArray().ToDictionary(PathOf, StringComparer.Ordinal);
+            foreach (var blob in sandbox.GetProperty(kind).EnumerateArray())
+            {
+                string path = blob.GetProperty("sandboxRelativePath").GetString()!;
+                if (!remaining.Remove(path, out var file))
+                    throw new InvalidDataException(error + kind);
+                string expected = kind == "analyzers" ? path : Virtual(path[(path.IndexOf('/') + 1)..]);
+                if (!string.Equals(expected, blob.GetProperty("virtualPath").GetString(), comparison))
+                    throw new InvalidDataException(error + kind + " virtual path");
+                MatchBytes(file, blob, kind);
+            }
+            if (remaining.Count != 0) throw new InvalidDataException(error + kind);
         }
     }
 
@@ -1739,7 +1828,13 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         if (start < 0 || start + owned.Length - end > 3 * 1024 * 1024)
             throw new InvalidDataException("Missing or oversized snapshot envelope.");
         ReadOnlyMemory<byte> graph = owned.AsMemory(start, end - start);
-        string digest = Convert.ToHexStringLower(SHA256.HashData(graph.Span));
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        for (int offset = 0; offset < graph.Length; offset += 65536)
+        {
+            token.ThrowIfCancellationRequested();
+            hash.AppendData(graph.Span.Slice(offset, Math.Min(65536, graph.Length - offset)));
+        }
+        string digest = Convert.ToHexStringLower(hash.GetHashAndReset());
         byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(new
         {
             schema = "circuitweave.snapshot-addressed-request/v1",
@@ -1748,6 +1843,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         });
         token.ThrowIfCancellationRequested();
         retain(digest, graph);
+        token.ThrowIfCancellationRequested();
         return envelope;
     }
     public CoreHlsCaptureBindingReceiptV1 CreateCaptureBindingReceipt() =>
@@ -1888,7 +1984,11 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     public CoreHlsCompilationRequestV1 ReopenProject(string runId, CoreHlsProjectRetentionV1 expected,
-        CoreHlsRequestInputV2 context, CancellationToken token = default)
+        CoreHlsRequestInputV2 context, CancellationToken token = default) =>
+        ReopenSelection(runId, expected, context, token, null);
+
+    internal CoreHlsCompilationRequestV1 ReopenSelection(string runId, CoreHlsProjectRetentionV1 expected,
+        CoreHlsRequestInputV2 context, CancellationToken token, CoreHlsVariantRetentionV1? selection)
     {
         ArgumentNullException.ThrowIfNull(expected);
         token.ThrowIfCancellationRequested();
@@ -1897,10 +1997,10 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             EnsureAvailable(runId);
             bytes = (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .Reopen(expected.SnapshotSha256, expected.CaptureSha256, expected, token);
+                .Reopen(expected.SnapshotSha256, expected.CaptureSha256, expected, token, selection);
         }
         return ImportCore(runId, bytes, expected.CaptureSha256, context, null, token,
-            reopen: true, project: expected);
+            reopen: true, project: expected, selection: selection);
     }
 
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) =>
@@ -2108,7 +2208,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     private CoreHlsCompilationRequestV1 ImportCore(string runId, ReadOnlyMemory<byte> captureBytes,
         string expectedCaptureSha256, CoreHlsRequestInputV2 context,
         CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken, bool reopen = false,
-        CoreHlsProjectRetentionV1? project = null)
+        CoreHlsProjectRetentionV1? project = null, CoreHlsVariantRetentionV1? selection = null)
     {
         if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl) ||
             evidence is not null && !StringComparer.Ordinal.Equals(runId, evidence.RunId))
@@ -2148,7 +2248,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                     : importedSnapshot;
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
-                _workspace?.Acquire(run, captureBytes, cancellationToken, reopen, snapshot.CompilerGraphSha256, project);
+                _workspace?.Acquire(run, captureBytes, cancellationToken, reopen, snapshot.CompilerGraphSha256, project, selection);
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
@@ -2764,7 +2864,7 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal byte[] Reopen(string snapshot, string capture, CoreHlsProjectRetentionV1? project = null,
-        CancellationToken token = default)
+        CancellationToken token = default, CoreHlsVariantRetentionV1? selection = null)
     {
         using var gate = Lock();
         var state = Load();
@@ -2772,6 +2872,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Unknown snapshot and capture pair.");
         if (project is not null && Project(state, project.ProjectId) != project)
             throw new InvalidDataException("Project retention changed before reopen.");
+        if (selection is not null) CheckSelection(state, selection, project);
         return ReadBlob(blob, token);
     }
 
@@ -2881,7 +2982,7 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlyMemory<byte> capture, CancellationToken token, bool reopen,
-        string graph, CoreHlsProjectRetentionV1? project)
+        string graph, CoreHlsProjectRetentionV1? project, CoreHlsVariantRetentionV1? selection)
     {
         using var gate = Lock();
         var state = Load();
@@ -2896,6 +2997,11 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Project or compiler graph changed during capture admission.");
         if (state.Active.Count >= capacity)
             throw new InvalidOperationException("Workspace lease capacity exhausted.");
+        if (selection is not null)
+        {
+            CheckSelection(state, selection, project);
+            VerifyRetainedStages(selection.Roots.ToArray(), token);
+        }
         state = ConsumeRun(state, id, token);
         if (!state.Blobs.TryGetValue(run.CaptureSha256, out var blob))
         {
@@ -2920,7 +3026,9 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Compiler graph differs from retained capture.");
         state.Blobs[blob.Capture] = blob with { Graph = graph };
         state = state with { Version = Math.Max(3, state.Version), ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal) };
-        state.Active.Add(id, new(run.LeaseId, blob.Capture, checked(state.Clock + TimeSpan.TicksPerHour)));
+        var lease = new Lease(run.LeaseId, blob.Capture, checked(state.Clock + TimeSpan.TicksPerHour));
+        RequireLiveLease(state, lease);
+        state.Active.Add(id, lease);
         token.ThrowIfCancellationRequested();
         Commit(state);
     }
@@ -3142,7 +3250,17 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private void VerifyVariant(State state, CoreHlsVariantRetentionV1 receipt, CancellationToken token)
     {
+        var roots = CheckSelection(state, receipt, receipt.Variant);
+        VerifyBlob(state.Blobs[receipt.Variant.CaptureSha256], token);
+        VerifyRetainedStages(roots, token);
+        token.ThrowIfCancellationRequested();
+    }
+
+    private static CoreHlsCompilerStageRootV1[] CheckSelection(State state, CoreHlsVariantRetentionV1 receipt,
+        CoreHlsProjectRetentionV1? expected)
+    {
         var variant = receipt.Variant;
+        if (expected != variant) throw new InvalidDataException("Foreign variant selection.");
         string id = variant.ProjectId;
         if (state.PhysicalVariants?.GetValueOrDefault(id) is not { } owner ||
             owner.RetentionId != receipt.RetentionId || owner.SourceProjectId != receipt.Source.ProjectId ||
@@ -3152,9 +3270,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var roots = state.StageRoots?.GetValueOrDefault(id) ?? [];
         if (roots.Length != receipt.Roots.Count || !roots.ToHashSet().SetEquals(receipt.Roots))
             throw new InvalidDataException("Variant root ownership changed before retirement.");
-        VerifyBlob(state.Blobs[variant.CaptureSha256], token);
-        VerifyRetainedStages(roots, token);
-        token.ThrowIfCancellationRequested();
+        return roots;
     }
 
     internal void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token)
@@ -3489,9 +3605,10 @@ internal sealed class CaptureWorkspace : IDisposable
         bool IncludesRequired(string[] edges)
         {
             if (pins.Length > edges.Length) return false;
-            foreach (string pin in pins)
-                if (Array.IndexOf(edges, pin) < 0) return false;
-            return true;
+            if (pins.Length == 0) return true;
+            if (pins.Length <= 4) return pins.All(pin => Array.IndexOf(edges, pin) >= 0);
+            var addresses = new HashSet<string>(edges, StringComparer.Ordinal);
+            return pins.All(addresses.Contains);
         }
         var fresh = new Dictionary<string, string[]>(StringComparer.Ordinal);
         int hits = 0, reads = 0, shared = 0, reused = 0;
@@ -3674,7 +3791,13 @@ internal sealed class CaptureWorkspace : IDisposable
             remaining -= envelope.Length;
             token.ThrowIfCancellationRequested();
             var edges = ReadStageEdges(envelope, digest == select ? found : null);
-            if (checkpoints?.Contains(digest) == true) RememberCheckpoint(digest, edges);
+            if (checkpoints?.Contains(digest) == true)
+            {
+                if (checkpointEdges.TryGetValue(digest, out var cached) &&
+                    !cached.SequenceEqual(edges, StringComparer.Ordinal))
+                    throw new InvalidDataException("Checkpoint edge index differs from the retained envelope.");
+                RememberCheckpoint(digest, edges);
+            }
             return edges;
         }, token, out _, completed);
     }
@@ -3782,6 +3905,7 @@ internal sealed class CaptureWorkspace : IDisposable
             File.Delete(Local("pending.v1"));
             Write(pair.Key + ".stage", pair.Value, false);
         }
+        token.ThrowIfCancellationRequested();
     }
 
     // Only committed ledger entries count as retained. Crash before a ledger swap

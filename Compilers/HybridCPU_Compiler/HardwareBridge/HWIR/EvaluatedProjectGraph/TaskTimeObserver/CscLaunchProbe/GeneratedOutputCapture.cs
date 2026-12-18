@@ -93,14 +93,15 @@ internal static class GeneratedOutputCapture
                     Path.Combine(finalCapture, pin.RelativePath)));
             }
 
-            var finalPins = Inventory(root, cancellationToken);
-            if (!SameInventory(sourcePins, finalPins))
-                throw new IOException("Generated output tree changed during capture.");
-
             if (rootLease is not null) VerifyRoot(root, rootLease);
             cancellationToken.ThrowIfCancellationRequested();
             Directory.Move(tempCapture, finalCapture);
             movedCapture = true;
+            // Check original timestamps only against the original tree. Newly
+            // copied files have their own timestamps and must match by content.
+            if (!SameInventory(sourcePins, Inventory(root, cancellationToken)))
+                throw new IOException("Generated output tree changed during capture.");
+            if (rootLease is not null) VerifyRoot(root, rootLease);
             byte[] receiptBytes = SerializeReceipt(probePid, childPid, executablePath, executableSha256,
                 arguments, responseSha256, root, finalCapture, files);
             using (var stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
@@ -137,6 +138,9 @@ internal static class GeneratedOutputCapture
                 }
             }
             finally { foreach (var stream in readback) stream.Dispose(); }
+            var publishedPinsAfterReadback = Inventory(finalCapture, cancellationToken);
+            if (!SameInventory(sourcePins, publishedPinsAfterReadback, compareTimes: false))
+                throw new IOException("Published generated output membership changed during readback.");
             return new Published(receipt, finalCapture, files.ToArray(), root, Hash(receiptBytes));
         }
         catch
@@ -191,14 +195,14 @@ internal static class GeneratedOutputCapture
         CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     internal static extern bool CreateLeaf(string path, IntPtr security);
 
-    internal static void ValidateLaunchDirectories(string sourceRoot, string workingDirectory, params string[] directories)
+    internal static void ValidateLaunchDirectories(string sourceRoot, string workingDirectory, string childTemp, params string[] directories)
     {
         if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(sourceRoot) ||
             !IsWithin(sourceRoot, workingDirectory))
             throw new InvalidDataException("Expected a Windows project under the declared source root.");
         ValidateNoReparseComponents(sourceRoot);
         ValidateNoReparseComponents(workingDirectory);
-        foreach (string directory in directories)
+        foreach (string directory in directories.Append(childTemp))
         {
             ValidatePathText(directory);
             if (!Path.IsPathFullyQualified(directory) || directory.StartsWith(@"\\", StringComparison.Ordinal) ||
@@ -207,6 +211,8 @@ internal static class GeneratedOutputCapture
             ValidateNoReparseComponents(directory);
             HardwareBridge.CscLaunchProbe.TargetInputCapture.RejectReparsePath(directory);
         }
+        if (directories.Any(directory => IsWithin(directory, childTemp) || IsWithin(childTemp, directory)))
+            throw new InvalidDataException("Compiler TEMP must be disjoint from output and observation directories.");
     }
 
     internal static void ReserveLaunchRoot(string parent, string root, string publication, string workingDirectory,
@@ -377,10 +383,10 @@ internal static class GeneratedOutputCapture
         }
     }
 
-    private static bool SameInventory(List<SourcePin> a, List<SourcePin> b) => a.Count == b.Count &&
+    private static bool SameInventory(List<SourcePin> a, List<SourcePin> b, bool compareTimes = true) => a.Count == b.Count &&
         a.Zip(b).All(pair => pair.First.RelativePath == pair.Second.RelativePath &&
             pair.First.Bytes == pair.Second.Bytes && pair.First.Sha256 == pair.Second.Sha256 &&
-            pair.First.LastWriteTicks == pair.Second.LastWriteTicks);
+            (!compareTimes || pair.First.LastWriteTicks == pair.Second.LastWriteTicks));
 
     private static void ValidateNoReparseComponents(string path)
     {
