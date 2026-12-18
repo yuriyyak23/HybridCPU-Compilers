@@ -405,14 +405,20 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var nodes = graph.GetProperty("nodes");
         var proofNodes = closure.GetProperty("nodes");
         string root = Text(closure, "rootProject");
+        string[] requiredGaps = ["evaluation-filesystem-negative-probes", "resolver-runtime-and-environment",
+            "target-time-input-closure", "Core-package-and-Update-verifier"];
+        if (!closure.GetProperty("remainingEvidence").EnumerateArray().Select(item => item.GetString())
+                .SequenceEqual(requiredGaps, StringComparer.Ordinal))
+            throw new InvalidDataException("CWHLS3011: unsupported SDK observation boundary.");
         if (Text(graph, "root") != root || Text(graph, "sdkDirectory") != Text(closure, "sdkDirectory") ||
             !JsonElement.DeepEquals(graph.GetProperty("globalProperties"), closure.GetProperty("globalProperties")) ||
             nodes.GetArrayLength() is < 1 or > 100 || nodes.GetArrayLength() != proofNodes.GetArrayLength())
             throw new InvalidDataException("CWHLS3011: graph and closure invocation differ.");
 
         var projects = new Dictionary<string, JsonElement>(PathComparer);
+        var byId = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
         foreach (var node in nodes.EnumerateArray())
-            if (!projects.TryAdd(Text(node, "project"), node))
+            if (!projects.TryAdd(Text(node, "project"), node) || !byId.TryAdd(Text(node, "id"), node))
                 throw new InvalidDataException("CWHLS3011: ambiguous project path in evaluated graph.");
 
         var seen = new HashSet<string>(PathComparer);
@@ -450,6 +456,24 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
         if (!projects.TryGetValue(root, out var rootNode) || Text(rootNode, "project") != root)
             throw new InvalidDataException("CWHLS3011: evaluated graph omits its root.");
+
+        // Both views may agree on an orphan or a cycle. Only the selected root's DAG is admissible.
+        var active = new HashSet<string>(StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        void Visit(JsonElement node)
+        {
+            token.ThrowIfCancellationRequested();
+            string id = Text(node, "id");
+            if (visited.Contains(id)) return;
+            if (!active.Add(id)) throw new InvalidDataException("CWHLS3011: cyclic evaluated project reference.");
+            foreach (var edge in node.GetProperty("references").EnumerateArray())
+                Visit(byId[edge.GetString()!]);
+            active.Remove(id);
+            visited.Add(id);
+        }
+        Visit(rootNode);
+        if (visited.Count != projects.Count)
+            throw new InvalidDataException("CWHLS3011: evaluated project is unreachable from the selected root.");
     }
 
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>
@@ -710,10 +734,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     private static CompilerOutputIdentity[] ValidateCompilerOutputs(JsonElement launch, JsonElement result,
         string cwd, string[] args)
     {
-        // Early probe v1 used cwd and omitted roles. Only infer those roles when
-        // the leased argv uniquely identifies each complete relative path.
-        bool explicitRoot = launch.TryGetProperty("compilerOutputRoot", out _);
-        string root = explicitRoot ? Text(launch, "compilerOutputRoot") : cwd;
+        string root = Text(launch, "compilerOutputRoot");
         if (!Path.IsPathFullyQualified(root) || root.Any(char.IsControl))
             throw new InvalidDataException("Invalid Csc output root.");
         var expected = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.CompilerOutputPaths(
@@ -732,8 +753,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 throw new InvalidDataException("Invalid Csc output path or size.");
             int index = expected.FindIndex(output =>
                 Path.GetRelativePath(root, output.Path).Replace('\\', '/') == path);
-            if (index < 0 || pin.TryGetProperty("role", out _) != explicitRoot ||
-                explicitRoot && Text(pin, "role") != expected[index].Role)
+            if (index < 0 || Text(pin, "role") != expected[index].Role)
                 throw new InvalidDataException("Duplicate or incorrect Csc output path or role.");
             expected.RemoveAt(index);
             outputs.Add(new(path, bytes, Sha(Text(pin, "sha256"), "Csc output SHA-256")));
@@ -756,7 +776,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             .Select(arg => arg.GetString() ?? throw new InvalidDataException("Null Csc argument.")).ToArray();
         var args = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.ExpandResponse(cwd,
             original, Text(launch, "responseFilePath"), response);
-        ValidateTaskOptions(snapshot, args);
+        ValidateTaskOptions(snapshot, args, evidence.Configuration);
         var compilerOutputs = ValidateCompilerOutputs(launch, result, cwd, args);
         var generated = new Dictionary<string, string>(StringComparer.Ordinal);
         var physicalOutputs = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -911,7 +931,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return compilerOutputs;
     }
 
-    private static void ValidateTaskOptions(JsonElement snapshot, string[] arguments)
+    private static void ValidateTaskOptions(JsonElement snapshot, string[] arguments, string configuration)
     {
         var symbols = new HashSet<string>(StringComparer.Ordinal);
         var settings = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -932,6 +952,12 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                             throw new InvalidDataException("Duplicate or invalid compiler define.");
                     continue;
                 case "target": case "t": name = "outputType"; break;
+                case "optimize": case "optimize+": case "optimize-":
+                case "deterministic": case "deterministic+":
+                    if (colon >= 0) throw new InvalidDataException("Malformed compiler flag: " + name);
+                    value = name.EndsWith('-') ? "false" : "true";
+                    name = name.TrimEnd('+', '-');
+                    break;
                 case "langversion": name = "languageVersion"; break;
                 case "nullable": name = "nullableMode"; if (colon < 0) value = "enable"; break;
                 case "nullable+": case "nullable-":
@@ -945,6 +971,11 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
         if (!symbols.SetEquals(snapshot.GetProperty("defines").EnumerateArray().Select(item => item.GetString()!)))
             throw new InvalidDataException("Csc defines differ from the frozen node.");
+        if (snapshot.TryGetProperty("generatorAttestation", out _) &&
+            (settings.GetValueOrDefault("deterministic") != "true" ||
+             settings.GetValueOrDefault("optimize", "false") != (configuration == "Debug" ? "false" : "true") ||
+             !string.Equals(settings.GetValueOrDefault("nullableMode", "disable"), "disable", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("CWHLS1017: Csc flags differ from the signed generator profile v3.");
         foreach (string name in new[] { "assemblyName", "outputType", "languageVersion", "nullableMode" })
         {
             if (!snapshot.TryGetProperty(name, out _)) continue;

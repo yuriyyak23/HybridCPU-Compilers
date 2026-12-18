@@ -120,6 +120,7 @@ public sealed partial class CoreHlsCaptureEngineV1
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         RespectRequiredConstructorParameters = true,
+        RespectNullableAnnotations = true,
         AllowDuplicateProperties = false,
         UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
         MaxDepth = 8
@@ -269,15 +270,34 @@ public sealed partial class CoreHlsCaptureEngineV1
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
         Func<string, CancellationToken, Stream> openByDigest, CancellationToken token = default)
         => PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
-            challenge, interval, openByDigest, false, token);
+            challenge, interval, openByDigest, token);
 
     /// <summary>Require a structured isolation receipt before issuing the observer signing input.</summary>
     public CoreHlsExecutionEvidenceV1 PrepareIsolatedExecutionEvidence(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
         Func<string, CancellationToken, Stream> openByDigest, CancellationToken token = default)
-        => PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
-            challenge, interval, openByDigest, true, token);
+        => PrepareExecutionEvidence(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
+            challenge, interval, openByDigest, token);
+
+    private static void ValidateManifest(JsonElement root)
+    {
+        string project = Text(root, "rootProject");
+        string sdk = Text(root, "sdkDirectory");
+        if (Text(root, "schema") != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
+            Text(root, "contractVersion") != "1.0.0-rc.1" || Text(root, "owner") != "HardwareBridge" ||
+            Text(root, "approvalStatus") != "pending-owner-review" ||
+            !Path.IsPathFullyQualified(project) || Path.GetFullPath(project) != project ||
+            !Path.IsPathFullyQualified(sdk) || Path.GetFullPath(sdk) != sdk ||
+            root.GetProperty("pins").GetArrayLength() is < 1 or > 20000 ||
+            root.GetProperty("globalProperties").ValueKind != JsonValueKind.Object)
+            throw new InvalidDataException("CWHLS3011: unsupported SDK manifest.");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in root.GetProperty("globalProperties").EnumerateObject())
+            if (string.IsNullOrWhiteSpace(property.Name) || !names.Add(property.Name) ||
+                property.Value.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("CWHLS3011: ambiguous or malformed MSBuild global property.");
+    }
 
     /// <summary>Keep alive from before evaluation through evidence persistence. The host
     /// must separately prevent new directory entries and writable mappings.</summary>
@@ -288,8 +308,6 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
         internal readonly string Manifest, Compiler, Probe;
-        internal readonly string RootProject, SdkDirectory;
-        internal readonly JsonElement GlobalProperties;
         internal readonly DateTimeOffset Acquired;
 
         internal InputLease(CoreHlsExecutionChallengeV1 challenge, ReadOnlyMemory<byte> manifest,
@@ -310,16 +328,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                 using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions
                     { AllowDuplicateProperties = false, MaxDepth = 32 });
                 var root = doc.RootElement;
-                if (Text(root, "schema") != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
-                    Text(root, "contractVersion") != "1.0.0-rc.1" || Text(root, "owner") != "HardwareBridge" ||
-                    Text(root, "approvalStatus") != "pending-owner-review" ||
-                    root.GetProperty("pins").GetArrayLength() is < 1 or > 20000)
-                    throw new InvalidDataException("Unsupported SDK manifest.");
-                RootProject = Text(root, "rootProject");
-                SdkDirectory = Text(root, "sdkDirectory");
-                GlobalProperties = root.GetProperty("globalProperties").Clone();
-                if (GlobalProperties.ValueKind != JsonValueKind.Object)
-                    throw new InvalidDataException("Expected approved evaluation global properties.");
+                ValidateManifest(root);
                 foreach (var row in root.GetProperty("pins").EnumerateArray())
                 {
                     string path = Text(row, "path"), sha = Text(row, "sha256");
@@ -329,6 +338,10 @@ public sealed partial class CoreHlsCaptureEngineV1
                         throw new InvalidDataException("Ambiguous or oversized SDK inventory.");
                     Hold(path, sha, length);
                 }
+                if (!Files.ContainsKey(Text(root, "rootProject")) ||
+                    !Files.TryGetValue(Text(root, "contractPath"), out var contract) ||
+                    contract.Sha != Text(root, "contractSha256"))
+                    throw new InvalidDataException("CWHLS3011: missing approved project or contract pin.");
                 Hold(executor, challenge.ExecutorSha256, null);
                 Hold(probe, challenge.ProbeSha256, null);
                 Hold(compiler, challenge.CompilerSha256, null);
@@ -405,13 +418,13 @@ public sealed partial class CoreHlsCaptureEngineV1
         if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc)
             throw new InvalidDataException("CWHLS3011: missing interval input protection.");
         return PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256,
-            requestSha256, challenge, interval, openByDigest, true, token, scope, lease);
+            requestSha256, challenge, interval, openByDigest, token, scope, lease);
     }
 
     private CoreHlsExecutionEvidenceV1 PrepareEvidenceCore(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
-        Func<string, CancellationToken, Stream> openByDigest, bool requireIsolation, CancellationToken token,
+        Func<string, CancellationToken, Stream> openByDigest, CancellationToken token,
         CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null)
     {
         ArgumentNullException.ThrowIfNull(challenge);
@@ -486,33 +499,50 @@ public sealed partial class CoreHlsCaptureEngineV1
             requestSha256, challenge.BuildRunId, challenge.EnvironmentSha256, token,
             (closure, report) =>
             {
-                if (lease is not null)
-                {
-                    var files = closure.GetProperty("files");
-                    if (Text(closure, "rootProject") != lease.RootProject ||
-                        Text(closure, "sdkDirectory") != lease.SdkDirectory ||
-                        !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), lease.GlobalProperties) ||
-                        files.GetArrayLength() != lease.Files.Count)
-                        throw new InvalidDataException("CWHLS3011: evaluation differs from the leased invocation.");
-                    foreach (var file in files.EnumerateArray())
-                        if (!lease.Files.TryGetValue(Text(file, "path"), out var held) ||
-                            held != (Integer(file, "byteLength"), Text(file, "sha256")))
-                            throw new InvalidDataException("CWHLS3011: unleased evaluation input.");
-                }
                 CheckIntervalIndex(
                     Read("observerInterval", interval.ObserverIntervalSha256, 16 * MiB, keep: true),
                     challenge, interval, report, request.Run, closure, token);
+                Read("executor", challenge.ExecutorSha256, 256 * MiB);
+                Read("runManifest", report.RunManifestSha256, 16 * MiB);
+                using var manifest = JsonDocument.Parse(
+                    Read("sdkInputManifest", report.ManifestSha256, 2 * MiB, keep: true),
+                    new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 32 });
+                var approved = manifest.RootElement;
+                ValidateManifest(approved);
+                var files = closure.GetProperty("files");
+                if (Text(closure, "rootProject") != Text(approved, "rootProject") ||
+                    Text(closure, "sdkDirectory") != Text(approved, "sdkDirectory") ||
+                    !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), approved.GetProperty("globalProperties")) ||
+                    files.GetArrayLength() != approved.GetProperty("pins").GetArrayLength())
+                    throw new InvalidDataException("CWHLS3011: evaluation differs from the approved invocation.");
+                var inventory = new Dictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
+                foreach (var file in files.EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!inventory.TryAdd(Text(file, "path"), (Integer(file, "byteLength"), Text(file, "sha256"))))
+                        throw new InvalidDataException("CWHLS3011: duplicate evaluation input.");
+                }
+                if (!inventory.TryGetValue(Text(approved, "contractPath"), out var contract) ||
+                    contract.Sha != Text(approved, "contractSha256"))
+                    throw new InvalidDataException("CWHLS3011: normative contract differs from approval.");
+                long remaining = 4L << 30;
+                foreach (var pin in approved.GetProperty("pins").EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    string path = Text(pin, "path");
+                    if (!inventory.Remove(path, out var actual) ||
+                        actual != (Integer(pin, "byteLength"), Text(pin, "sha256")) ||
+                        actual.Length is < 0 or > 128L * MiB || (remaining -= actual.Length) < 0 ||
+                        lease is not null && (!lease.Files.TryGetValue(path, out var held) || held != actual))
+                        throw new InvalidDataException("CWHLS3011: evaluation input differs from approval or lease.");
+                }
             });
-        Read("executor", challenge.ExecutorSha256, 256 * MiB);
-        Read("runManifest", binding.RunManifestSha256, 16 * MiB);
-        Read("sdkInputManifest", binding.ManifestSha256, 2 * MiB);
         // Core ReviewExecution bounds each raw row independently of the request transport.
         Read("capture", binding.CaptureSha256, Math.Min(CoreCSharpHlsRequestV2.MaxRequestBytes, 256 * MiB));
         Read("fileSystemTrace", interval.FileSystemTraceSha256, 256 * MiB);
         Read("runtimeTrace", interval.RuntimeTraceSha256, 64 * MiB);
-        var isolation = Read("isolationReceipt", interval.IsolationReceiptSha256, 4 * MiB, keep: requireIsolation);
-        if (requireIsolation)
-            ValidateIsolationReceipt(isolation, interval.IsolationReceiptSha256, challenge, interval, binding, token);
+        var isolation = Read("isolationReceipt", interval.IsolationReceiptSha256, 4 * MiB, keep: true);
+        ValidateIsolationReceipt(isolation, interval.IsolationReceiptSha256, challenge, interval, binding, token);
         var source = JsonSerializer.Deserialize<SourceWriteReceiptV1>(
             Read("sourceObservation", interval.SourceObservationSha256, 4 * MiB, keep: true),
             ObserverWire);

@@ -160,11 +160,14 @@ internal sealed class SdkImportClosureV1 : IDisposable
             // Validate every installed SDK file before MSBuild can read imports,
             // resolvers or task declarations. Extra/unapproved files refuse.
             foreach (string file in result.Files(sdk)) result.Require(file);
-            result.Require(typeof(Project).Assembly.Location);
-            string selectedBuild = Path.Combine(sdk, "Microsoft.Build.dll");
-            result.Require(selectedBuild);
-            if (result.pins[typeof(Project).Assembly.Location].Sha != result.pins[selectedBuild].Sha)
-                throw new InvalidDataException("Loaded MSBuild differs from the selected SDK.");
+            foreach (var assembly in new[] { typeof(Project).Assembly, typeof(NuGet.Versioning.VersionRange).Assembly })
+            {
+                string selected = Path.Combine(sdk, assembly.GetName().Name + ".dll");
+                result.Require(assembly.Location);
+                result.Require(selected);
+                if (result.pins[assembly.Location].Sha != result.pins[selected].Sha)
+                    throw new InvalidDataException("Loaded evaluation dependency differs from the selected SDK: " + selected);
+            }
             if (Environment.ProcessPath is { } process) result.Require(process);
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
@@ -279,6 +282,38 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 var folders = root.GetProperty("packageFolders").EnumerateObject().Select(p => p.Name).ToArray();
                 var libraries = root.GetProperty("libraries");
                 var packageFiles = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                var restoredProject = root.GetProperty("project");
+                string? restoredPath = restoredProject.GetProperty("restore").GetProperty("projectPath").GetString();
+                if (restoredPath is null || !Path.IsPathFullyQualified(restoredPath) ||
+                    !Paths.Equals(Path.GetFullPath(restoredPath), instance.FullPath))
+                    throw new InvalidDataException("Assets belong to a different project. A fresh approved restore is required.");
+                var targetFrameworks = restoredProject.GetProperty("frameworks");
+                string framework = instance.GetPropertyValue("TargetFramework");
+                if (string.IsNullOrEmpty(framework) || !targetFrameworks.TryGetProperty(framework, out var frameworkRecord))
+                    throw new InvalidDataException("Assets do not contain the evaluated target framework.");
+                var requestedPackages = frameworkRecord.TryGetProperty("dependencies", out var frameworkDependencies)
+                    ? frameworkDependencies.EnumerateObject()
+                        .ToDictionary(p => p.Name, p => p.Value, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+                var direct = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var packageReference in instance.GetItems("PackageReference"))
+                {
+                    string id = packageReference.EvaluatedInclude;
+                    if (!direct.Add(id) || !requestedPackages.TryGetValue(id, out var requested))
+                        throw new InvalidDataException("Evaluated package reference is absent from target assets: " + id);
+                    string requestedVersion = packageReference.GetMetadataValue("Version");
+                    if (!string.IsNullOrWhiteSpace(requestedVersion) &&
+                        (!requested.TryGetProperty("version", out var assetVersion) ||
+                         !NuGet.Versioning.VersionRange.TryParse(requestedVersion, out var evaluatedRange) ||
+                         assetVersion.GetString() is not string rangeText ||
+                         !NuGet.Versioning.VersionRange.TryParse(rangeText, out var restoredRange) ||
+                         !evaluatedRange.Equals(restoredRange)))
+                        throw new InvalidDataException("Assets version range differs from evaluated PackageReference: " + id);
+                }
+                foreach (var (id, dependency) in requestedPackages)
+                    if (!direct.Contains(id) && (!dependency.TryGetProperty("autoReferenced", out var automatic) ||
+                        automatic.ValueKind != JsonValueKind.True))
+                        throw new InvalidDataException("Unevaluated direct package in restored assets: " + id);
                 foreach (var library in libraries.EnumerateObject())
                 {
                     if (library.Value.GetProperty("type").GetString() == "project")
@@ -296,7 +331,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     if (library.Value.GetProperty("type").GetString() != "package")
                         throw new InvalidDataException("Unsupported assets library kind.");
                     string relative = library.Value.GetProperty("path").GetString()!;
-                    var directories = folders.Select(f => SafeChild(f, relative)).Where(ObservePackageDirectory).ToArray();
+                    var normalizedRelative = relative.Replace('\\', '/');
+                    if (!StringComparer.OrdinalIgnoreCase.Equals(normalizedRelative, library.Name))
+                        throw new InvalidDataException("Package directory differs from its library identity: " + library.Name);
+                    var directories = folders.Select(f => SafeChild(f, normalizedRelative)).Where(ObservePackageDirectory).ToArray();
                     if (directories.Length != 1) throw new InvalidDataException("Missing or ambiguous package directory.");
                     string declared = library.Value.GetProperty("sha512").GetString()!;
                     if (declared is not { Length: 88 } || Convert.FromBase64String(declared).Length != 64)
@@ -306,8 +344,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     foreach (var file in library.Value.GetProperty("files").EnumerateArray())
                     {
                         string name = file.GetString()!;
-                        string path = SafeChild(directories[0], name);
-                        if (!names.Add(name.Replace('\\', '/')))
+                        string normalizedName = name.Replace('\\', '/');
+                        string path = SafeChild(directories[0], normalizedName);
+                        if (!names.Add(normalizedName))
                             throw new InvalidDataException("Duplicate package asset: " + name);
                         Require(path);
                         if (name.EndsWith(".nupkg.sha512", StringComparison.OrdinalIgnoreCase) &&
@@ -328,6 +367,12 @@ internal sealed class SdkImportClosureV1 : IDisposable
                         }
                     }
                 }
+                var selectedTargets = root.GetProperty("targets").EnumerateObject()
+                    .Where(p => p.Name == framework || p.Name.StartsWith(framework + "/", StringComparison.Ordinal)).ToArray();
+                if (selectedTargets.Length == 0)
+                    throw new InvalidDataException("Assets target graph does not match the evaluated framework.");
+                foreach (var target in selectedTargets)
+                    ValidateTargetPackages(target.Value, requestedPackages);
                 foreach (var target in root.GetProperty("targets").EnumerateObject())
                 foreach (var entry in target.Value.EnumerateObject())
                 {
@@ -357,8 +402,18 @@ internal sealed class SdkImportClosureV1 : IDisposable
                         if (role.role is "compile" or "runtime" or "native" or "resource" or "runtimeTargets" or
                             "contentFiles" or "build" or "buildMultiTargeting" or "buildTransitive" or "analyzers")
                             foreach (string asset in role.assets)
-                                if (!packageFiles[entry.Name].Contains(asset.Replace('\\', '/')))
+                            {
+                                string relative = asset.Replace('\\', '/');
+                                // NuGet can synthesize a sole _._ marker for a pruned group.
+                                // Keep it in the assets evidence without inventing a package file.
+                                if (role.assets.Length == 1 && (relative == "_._" || relative.EndsWith("/_._", StringComparison.Ordinal)))
+                                {
+                                    ValidatePackagePath(relative);
+                                    continue;
+                                }
+                                if (!packageFiles[entry.Name].Contains(relative))
                                     throw new InvalidDataException("Resolved package asset absent from file inventory: " + asset);
+                            }
                     packages.Add(new { id = entry.Name[..separator], version = entry.Name[(separator + 1)..],
                         contentHash, target = target.Name, roles });
                 }
@@ -574,11 +629,55 @@ internal sealed class SdkImportClosureV1 : IDisposable
 
     private static string SafeChild(string root, string relative)
     {
-        if (!Path.IsPathFullyQualified(root) || Path.IsPathRooted(relative) ||
-            relative.Replace('\\', '/').Split('/').Any(p => p is "" or "." or "..") || relative.Contains(':'))
-            throw new InvalidDataException("Invalid package asset path.");
+        if (!Path.IsPathFullyQualified(root)) throw new InvalidDataException("Invalid package root.");
+        ValidatePackagePath(relative);
         string normalized = relative.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
         return Path.GetFullPath(Path.Combine(root, normalized));
+    }
+
+    private static void ValidatePackagePath(string relative)
+    {
+        if (Path.IsPathRooted(relative) || relative.Contains(':') || relative.Any(char.IsControl) ||
+            relative.Replace('\\', '/').Split('/').Any(p => p is "" or "." or ".." || p.EndsWith(' ') || p.EndsWith('.')))
+            throw new InvalidDataException("Invalid package asset path.");
+    }
+
+    private static void ValidateTargetPackages(JsonElement target, Dictionary<string, JsonElement> requested)
+    {
+        var entries = new Dictionary<string, (NuGet.Versioning.NuGetVersion Version, JsonElement Row)>(
+            StringComparer.OrdinalIgnoreCase);
+        var pending = new Queue<string>();
+        foreach (var entry in target.EnumerateObject())
+        {
+            int slash = entry.Name.LastIndexOf('/');
+            if (slash <= 0 || !NuGet.Versioning.NuGetVersion.TryParse(entry.Name[(slash + 1)..], out var version) ||
+                !entries.TryAdd(entry.Name[..slash], (version, entry.Value)))
+                throw new InvalidDataException("Ambiguous target library: " + entry.Name);
+            if (entry.Value.GetProperty("type").ValueEquals("project")) pending.Enqueue(entry.Name[..slash]);
+        }
+        foreach (var (id, request) in requested)
+        {
+            if (!entries.TryGetValue(id, out var resolved) || !resolved.Row.GetProperty("type").ValueEquals("package") ||
+                !request.TryGetProperty("version", out var range) ||
+                range.GetString() is not string rangeText ||
+                !NuGet.Versioning.VersionRange.TryParse(rangeText, out var constraint) ||
+                !constraint.Satisfies(resolved.Version))
+                throw new InvalidDataException("Unsatisfied package reference in target: " + id);
+            pending.Enqueue(id);
+        }
+        var reachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        while (pending.TryDequeue(out var id))
+        {
+            if (!reachable.Add(id) || !entries[id].Row.TryGetProperty("dependencies", out var dependencies)) continue;
+            foreach (var dependency in dependencies.EnumerateObject())
+            {
+                if (!entries.ContainsKey(dependency.Name))
+                    throw new InvalidDataException("Missing target dependency: " + dependency.Name);
+                pending.Enqueue(dependency.Name);
+            }
+        }
+        if (reachable.Count != entries.Count)
+            throw new InvalidDataException("Unreachable package in target closure.");
     }
 
     private static FileStream OpenFile(string path)

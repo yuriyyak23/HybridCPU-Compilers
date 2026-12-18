@@ -1553,8 +1553,10 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         string expectedInventorySha256, string expectedRequestSha256, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(approvedDocuments);
-        if (approvedDocuments.Count is < 1 or > 256)
-            throw new InvalidDataException("CWHLS1017: invalid executor document count.");
+        if (approvedDocuments.Count is < 1 or > 256 ||
+            expectedInventorySha256 is not { Length: 64 } || !expectedInventorySha256.All(char.IsAsciiHexDigit) ||
+            expectedRequestSha256 is not { Length: 64 } || !expectedRequestSha256.All(char.IsAsciiHexDigit))
+            throw new InvalidDataException("CWHLS1017: invalid executor document count or approval pin.");
         using var transport = new MemoryStream();
         using (var writer = new Utf8JsonWriter(transport))
         {
@@ -1565,7 +1567,9 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             foreach (var (pin, document) in approvedDocuments)
             {
                 token.ThrowIfCancellationRequested();
-                if (++rows > 256 || writer.BytesCommitted + writer.BytesPending +
+                if (++rows > 256 || document.Length is < 2 or > 16 * 1024 * 1024 ||
+                    pin is not { Length: 64 } || !pin.All(char.IsAsciiHexDigit) ||
+                    writer.BytesCommitted + writer.BytesPending +
                     ((document.Length + 2L) / 3 * 4) > 32 * 1024 * 1024)
                     throw new InvalidDataException("CWHLS1017: generator inventory exceeds CLI bounds.");
                 var bytes = CopyPinned(document, pin, 16 * 1024 * 1024, "CWHLS1017: executor document", token);
@@ -1597,18 +1601,27 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             throw new InvalidDataException(error + "request identity mismatch.");
         using var pinned = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false });
         var envelope = pinned.RootElement;
-        if (envelope.EnumerateObject().Count() != 2 ||
-            envelope.GetProperty("schema").GetString() != "circuitweave.csharp-hls-generator-request-pins/v1" ||
-            envelope.GetProperty("requests").GetArrayLength() is < 1 or > 256)
+        if (envelope.ValueKind != JsonValueKind.Object || envelope.EnumerateObject().Count() != 2 ||
+            !envelope.TryGetProperty("schema", out var schema) || schema.ValueKind != JsonValueKind.String ||
+            schema.GetString() != "circuitweave.csharp-hls-generator-request-pins/v1" ||
+            !envelope.TryGetProperty("requests", out var rows) || rows.ValueKind != JsonValueKind.Array ||
+            rows.GetArrayLength() is < 1 or > 256)
             throw new InvalidDataException(error + "invalid generator inventory.");
         var documents = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in envelope.GetProperty("requests").EnumerateArray())
+        foreach (var row in rows.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
-            if (row.EnumerateObject().Count() != 2 || row.GetProperty("sha256").GetString() is not { } pin)
+            if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Count() != 2 ||
+                !row.TryGetProperty("sha256", out var sha) || sha.ValueKind != JsonValueKind.String ||
+                sha.GetString() is not { Length: 64 } pin || !pin.All(char.IsAsciiHexDigit) ||
+                !row.TryGetProperty("base64", out var content) || content.ValueKind != JsonValueKind.String)
                 throw new InvalidDataException(error + "invalid document row.");
-            var document = row.GetProperty("base64").GetBytesFromBase64();
-            if (document.Length is < 1 or > 16 * 1024 * 1024 ||
+            string encoded = content.GetString()!;
+            if (encoded.Length is < 4 or > ((16 * 1024 * 1024 + 2) / 3 * 4))
+                throw new InvalidDataException(error + "encoded document exceeds bounds.");
+            if (!content.TryGetBytesFromBase64(out var document) ||
+                document.Length is < 2 or > 16 * 1024 * 1024 ||
+                !string.Equals(Convert.ToBase64String(document), encoded, StringComparison.Ordinal) ||
                 !string.Equals(Convert.ToHexString(SHA256.HashData(document)), pin, StringComparison.OrdinalIgnoreCase) ||
                 !documents.TryAdd(pin, document))
                 throw new InvalidDataException(error + "duplicate, oversized or unpinned document.");
@@ -1647,7 +1660,8 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
                     !digest.All(char.IsAsciiHexDigit))
                     throw new InvalidDataException(error + "missing, reused or inconsistent node receipt.");
                 ValidateSandboxDocument(document, digest, token);
-                MatchSandboxFiles(node, inputs, document, token);
+                string configuration = (depth == 0 ? root : node).GetProperty("configuration").GetString()!;
+                MatchSandboxFiles(node, inputs, document, configuration, token);
             }
             if (node.TryGetProperty("projectReferences", out var children))
                 foreach (var child in children.EnumerateArray()) Visit(child, depth + 1);
@@ -1655,15 +1669,16 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
     }
 
     // Compare the executor's original bytes before forwarding the inventory.
-    // Core remains responsible for the profile, canonical encoding, signed
+    // Core remains responsible for canonical encoding, signed
     // execution, request digest, manifest semantics and trust policy.
     private static void MatchSandboxFiles(JsonElement node, JsonElement inputs, byte[] document,
-        CancellationToken token)
+        string configuration, CancellationToken token)
     {
         const string error = "CWHLS1017: sandbox inventory mismatch for ";
         using var parsed = JsonDocument.Parse(document, new JsonDocumentOptions
             { AllowDuplicateProperties = false, MaxDepth = 16 });
         var sandbox = parsed.RootElement;
+        MatchGeneratorProfile(node, sandbox.GetProperty("profile"), configuration);
         string root = node.GetProperty("sourceRoot").GetString()!;
         char separator = !root.StartsWith('/') && root.Contains('\\') ? '\\' : '/';
         var comparison = !root.StartsWith('/') && root.Contains(':')
@@ -1738,6 +1753,34 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             }
             if (remaining.Count != 0) throw new InvalidDataException(error + kind);
         }
+    }
+
+    private static void MatchGeneratorProfile(JsonElement node, JsonElement blob, string configuration)
+    {
+        const string error = "CWHLS1017: generator compiler profile differs from the frozen project.";
+        if (!blob.GetProperty("bytes").TryGetBytesFromBase64(out var bytes) ||
+            Convert.ToHexStringLower(SHA256.HashData(bytes)) != blob.GetProperty("sha256").GetString())
+            throw new InvalidDataException(error);
+        using var document = JsonDocument.Parse(bytes,
+            new JsonDocumentOptions { MaxDepth = 12, AllowDuplicateProperties = false });
+        var profile = document.RootElement;
+        string output = node.TryGetProperty("outputType", out var kind) && kind.ValueEquals("Exe") ? "exe" : "dll";
+        string language = node.TryGetProperty("languageVersion", out var version) ? version.GetString()! : "15.0";
+        if (profile.ValueKind != JsonValueKind.Object || profile.EnumerateObject().Count() != 14 ||
+            !profile.GetProperty("schema").ValueEquals("circuitweave.roslyn-generator-profile/v3") ||
+            !profile.GetProperty("assemblyName").ValueEquals(node.GetProperty("assemblyName").GetString()) ||
+            !profile.GetProperty("outputKind").ValueEquals(output) ||
+            configuration is not ("Debug" or "Release") ||
+            !profile.GetProperty("optimizationLevel").ValueEquals(configuration == "Debug" ? "debug" : "release") ||
+            !profile.GetProperty("deterministic").GetBoolean() || profile.GetProperty("allowUnsafe").GetBoolean() ||
+            !profile.GetProperty("languageVersion").ValueEquals(language) ||
+            !profile.GetProperty("documentationMode").ValueEquals("parse") ||
+            !profile.GetProperty("sourceKind").ValueEquals("regular") ||
+            !profile.GetProperty("sourceEncoding").ValueEquals("utf-8") ||
+            !profile.GetProperty("nullableMode").ValueEquals("disable") ||
+            profile.GetProperty("checkOverflow").GetBoolean() || profile.GetProperty("features").GetArrayLength() != 0 ||
+            !JsonElement.DeepEquals(profile.GetProperty("defines"), node.GetProperty("defines")))
+            throw new InvalidDataException(error);
     }
 
     private static void ValidateSandboxDocument(byte[] bytes, string digest, CancellationToken token)
