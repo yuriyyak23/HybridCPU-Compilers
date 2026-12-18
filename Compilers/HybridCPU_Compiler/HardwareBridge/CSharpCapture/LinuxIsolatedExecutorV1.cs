@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
 
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
@@ -17,27 +16,6 @@ public static class LinuxIsolatedExecutorV1
 
     public sealed record EvaluationResult(byte[] GraphBytes, string Sha256);
 
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int Open(string path, int flags);
-    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
-    private static extern int Statx(SafeFileHandle fd, string path, int flags, uint mask, [Out] byte[] stat);
-
-    private static FileStream OpenRegular(string path)
-    {
-        // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK. Reject a FIFO or device produced by the guest.
-        int fd = Open(path, 0xA0800);
-        if (fd < 0) throw new IOException("Cannot open isolated artifact.");
-        var handle = new SafeFileHandle(fd, true);
-        try
-        {
-            var stat = new byte[256];
-            if (Statx(handle, "", 0x1000, 5, stat) != 0 || (BitConverter.ToUInt32(stat) & 5) != 5 ||
-                BitConverter.ToUInt32(stat, 16) != 1 || (BitConverter.ToUInt16(stat, 28) & 0xf000) != 0x8000)
-                throw new IOException("Expected a regular single-link isolated artifact.");
-            return new FileStream(handle, FileAccess.Read);
-        }
-        catch { handle.Dispose(); throw; }
-    }
 
     private static async Task<string> HashRegularAsync(FileStream file, long length, CancellationToken token)
     {
@@ -118,7 +96,7 @@ public static class LinuxIsolatedExecutorV1
                 throw new InvalidDataException("Invalid exact evaluation artifact.");
             string path = Path.Combine(hostPack, relative);
             CheckHostPath(path);
-            using var stream = OpenRegular(path);
+            using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
             if (stream.Length != length || await HashRegularAsync(stream, length, token)
                 .ConfigureAwait(false) != input.GetProperty("sha256").GetString())
                 throw new InvalidDataException("Exact evaluation artifact differs from sidecar.");
@@ -140,7 +118,7 @@ public static class LinuxIsolatedExecutorV1
             request.Executable.Length == executableMount.SandboxPath.Length ? "" :
             request.Executable[(executableMount.SandboxPath.Length + 1)..]));
         CheckHostPath(executablePath);
-        using var executable = OpenRegular(executablePath);
+        using var executable = GeneratedOutputCapture.OpenPinnedRead(executablePath);
         long executableLength = executable.Length;
         if (executableLength is < 1 or > 512 * 1024 * 1024 ||
             await HashRegularAsync(executable, executableLength, token).ConfigureAwait(false) != executableSha256)
@@ -159,7 +137,7 @@ public static class LinuxIsolatedExecutorV1
         if (exit != 0) throw new IOException("Isolated graph evaluation failed: " + exit);
         if (exact) hostOutput = Path.Combine(hostOutput, "evaluation.json");
         CheckHostPath(hostOutput);
-        using var file = OpenRegular(hostOutput);
+        using var file = GeneratedOutputCapture.OpenPinnedRead(hostOutput);
         long length = file.Length;
         if (length is < 1 or > 64 * 1024 * 1024)
             throw new InvalidDataException("Graph exceeds readback budget.");
@@ -192,7 +170,7 @@ public static class LinuxIsolatedExecutorV1
             arguments.Sum(arg => (long)(arg?.Length ?? 0)) > 512 * 1024)
             throw new InvalidDataException("Isolation request exceeds bounds.");
         CheckHostPath(request.BubblewrapPath);
-        using var executableLease = OpenRegular(request.BubblewrapPath);
+        using var executableLease = GeneratedOutputCapture.OpenPinnedRead(request.BubblewrapPath);
         long launcherLength = executableLease.Length;
         if (launcherLength is < 1 or > 64 * 1024 * 1024 ||
             await HashRegularAsync(executableLease, launcherLength, token).ConfigureAwait(false) != request.BubblewrapSha256)

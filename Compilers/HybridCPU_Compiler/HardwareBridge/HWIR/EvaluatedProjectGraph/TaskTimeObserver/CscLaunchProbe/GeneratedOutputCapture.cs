@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 internal static class GeneratedOutputCapture
 {
@@ -285,8 +287,39 @@ internal static class GeneratedOutputCapture
     private static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
         System.Text.StringBuilder path, uint capacity, uint flags);
 
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int Open(string path, int flags);
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true)]
+    private static extern int Statx(SafeFileHandle fd, string path, int flags, uint mask, [Out] byte[] stat);
+
+    private static void CheckRegular(SafeFileHandle handle)
+    {
+        var stat = new byte[256];
+        if (Statx(handle, "", 0x1000, 5, stat) != 0 || (BitConverter.ToUInt32(stat) & 5) != 5 ||
+            BitConverter.ToUInt32(stat, 16) != 1 || (BitConverter.ToUInt16(stat, 28) & 0xf000) != 0x8000)
+            throw new IOException("Expected a regular single-link file.");
+    }
+
+    private static FileStream OpenRegular(string path)
+    {
+        // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK. Reject a FIFO or device produced by the guest.
+        int fd = Open(path, 0xA0800);
+        if (fd < 0) throw new IOException("Cannot open isolated artifact.");
+        var handle = new SafeFileHandle(fd, true);
+        try
+        {
+            CheckRegular(handle);
+            if (new FileInfo("/proc/self/fd/" + fd).LinkTarget != Path.GetFullPath(path))
+                throw new IOException("Opened file resolves to a different path.");
+            return new FileStream(handle, FileAccess.Read);
+        }
+        catch { handle.Dispose(); throw; }
+    }
+
     internal static void CheckSingleLink(FileStream input)
     {
+        if (OperatingSystem.IsLinux())
+            CheckRegular(input.SafeFileHandle);
         if (OperatingSystem.IsWindows() &&
             (!GetFileInformationByHandle(input.SafeFileHandle, out var info) || info.Links != 1 ||
              (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0))
@@ -296,6 +329,8 @@ internal static class GeneratedOutputCapture
     internal static FileStream OpenPinnedRead(string path)
     {
         ValidateNoReparseComponents(path);
+        if (OperatingSystem.IsLinux())
+            return OpenRegular(path);
         FileStream stream;
         if (OperatingSystem.IsWindows())
         {

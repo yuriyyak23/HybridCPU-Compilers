@@ -342,6 +342,27 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();
 
+    /// <summary>Read a bounded local capture input. Content approval is checked by the consuming operation.</summary>
+    public static byte[] ReadCaptureInput(string path, int maximumBytes, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (maximumBytes is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
+            throw new ArgumentOutOfRangeException(nameof(maximumBytes));
+        using var stream = GeneratedOutputCapture.OpenPinnedRead(Path.GetFullPath(path));
+        long length = stream.Length;
+        if (length < 1 || length > maximumBytes)
+            throw new InvalidDataException("A bound input file is empty or exceeds its size limit.");
+        byte[] bytes = GC.AllocateUninitializedArray<byte>((int)length);
+        for (int offset = 0; offset < bytes.Length; offset += 65536)
+        {
+            token.ThrowIfCancellationRequested();
+            stream.ReadExactly(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
+        }
+        if (stream.ReadByte() != -1) throw new InvalidDataException("Input file changed while being read.");
+        token.ThrowIfCancellationRequested();
+        return bytes;
+    }
+
     /// <summary>Host supplies the approved, provisioned AppContainer SID independently of project inputs.</summary>
     public static int RunAppContainerCscCapture(IReadOnlyList<string> arguments, string appContainerSid,
         TimeSpan timeout, CancellationToken token = default)

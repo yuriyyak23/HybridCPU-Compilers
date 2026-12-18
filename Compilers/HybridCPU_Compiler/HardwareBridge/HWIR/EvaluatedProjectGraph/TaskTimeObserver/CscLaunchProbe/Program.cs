@@ -74,7 +74,7 @@ internal static class Program
             };
             CoreHlsRequestInputV2 semantic = JsonSerializer.Deserialize<CoreHlsRequestInputV2>(semanticBytes, json)
                 ?? throw new InvalidDataException("Semantic context is empty.");
-            using var engine = persistent ? OpenWorkspace(options) : new CoreHlsCaptureEngineV1();
+            using var engine = persistent ? OpenWorkspace(options, cancellationToken) : new CoreHlsCaptureEngineV1();
             cancellationToken.ThrowIfCancellationRequested();
             (string Snapshot, string Capture)? expectedPin =
                 options.TryGetValue("--previous-snapshot-sha256", out var previous)
@@ -91,7 +91,7 @@ internal static class Program
                 var restored = engine.ReopenProject(expected, semantic, cancellationToken);
                 try
                 {
-                    var restoredTransition = ReadTransition(options, json);
+                    var restoredTransition = ReadTransition(options, json, cancellationToken);
                     byte[] manifest = engine.PublishReopenedProject(expected, restored, options["--request-output"],
                         options["--retention-manifest"], restoredTransition, cancellationToken);
                     published = true;
@@ -142,7 +142,7 @@ internal static class Program
                 return 0;
             }
             var observation = run.FileObservation;
-            if (ReadTransition(options, json) is { } transition)
+            if (ReadTransition(options, json, cancellationToken) is { } transition)
             {
                 var bound = scalar.WithTransition(transition);
                 receipt = bound.CreateCaptureBindingReceipt();
@@ -225,15 +225,15 @@ internal static class Program
         }
     }
 
-    private static CoreHlsTransitionV1? ReadTransition(Dictionary<string, string> options, JsonSerializerOptions json) =>
+    private static CoreHlsTransitionV1? ReadTransition(Dictionary<string, string> options, JsonSerializerOptions json, CancellationToken token) =>
         options.TryGetValue("--transition", out string? path)
-            ? JsonSerializer.Deserialize<CoreHlsTransitionV1>(ReadBounded(path, 256 * 1024), json)
+            ? JsonSerializer.Deserialize<CoreHlsTransitionV1>(ReadBounded(path, 256 * 1024, token), json)
                 ?? throw new InvalidDataException("Transition contract is empty.")
             : null;
 
-    private static CoreHlsCaptureEngineV1 OpenWorkspace(Dictionary<string, string> options)
+    private static CoreHlsCaptureEngineV1 OpenWorkspace(Dictionary<string, string> options, CancellationToken token)
     {
-        byte[] key = ReadBounded(options["--authority-key-file"], 32);
+        byte[] key = ReadBounded(options["--authority-key-file"], 32, token);
         try { return new(options["--workspace"], key, options.ContainsKey("--initialize")); }
         finally { CryptographicOperations.ZeroMemory(key); }
     }
@@ -277,22 +277,8 @@ internal static class Program
         return parsed;
     }
 
-    private static byte[] ReadBounded(string path, int maximum, CancellationToken token = default)
-    {
-        token.ThrowIfCancellationRequested();
-        RejectRedirects(Path.GetFullPath(path));
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (stream.Length is < 1 || stream.Length > maximum)
-            throw new InvalidDataException("A bound input file is empty or exceeds its size limit.");
-        byte[] bytes = new byte[checked((int)stream.Length)];
-        for (int offset = 0; offset < bytes.Length; offset += 65536)
-        {
-            token.ThrowIfCancellationRequested();
-            stream.ReadExactly(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
-        }
-        if (stream.ReadByte() != -1) throw new InvalidDataException("Input file changed while being read.");
-        return bytes;
-    }
+    private static byte[] ReadBounded(string path, int maximum, CancellationToken token) =>
+        CoreHlsCaptureEngineV1.ReadCaptureInput(path, maximum, token);
 
     private static bool Within(string root, string path)
     {

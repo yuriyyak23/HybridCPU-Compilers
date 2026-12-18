@@ -3534,9 +3534,9 @@ internal sealed class CaptureWorkspace : IDisposable
         if (string.Equals(request.Path, receipt.Path, OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             throw new InvalidDataException("Expected distinct publication destinations.");
+        using var directories = PinPublicationDirectories(intent);
         foreach (var output in new[] { request, receipt })
         {
-            CheckPublicationDirectory(output.Path);
             if (File.Exists(output.Path) || Directory.Exists(output.Path) || new FileInfo(output.Path).LinkTarget is not null)
                 throw new InvalidDataException("Publication requires new output files.");
         }
@@ -3625,15 +3625,41 @@ internal sealed class CaptureWorkspace : IDisposable
             Convert.ToHexStringLower(HMACSHA256.HashData(key, address)));
     }
 
-    private void CheckPublicationDirectory(string path)
+    private sealed class PublicationDirectories : IDisposable
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        for (var directory = new FileInfo(path).Directory; directory is not null; directory = directory.Parent)
-            if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                string.Equals(directory.FullName, root, comparison) ||
-                string.Equals(directory.FullName, Path.GetDirectoryName(anchor), comparison) ||
-                string.Equals(directory.FullName, Path.GetDirectoryName(legacyAnchor), comparison))
-                throw new InvalidDataException("Expected private publication directories outside workspace and authority storage.");
+        internal readonly Stack<IDisposable> Handles = new();
+        public void Dispose()
+        {
+            while (Handles.TryPop(out var handle)) handle.Dispose();
+        }
+    }
+
+    private PublicationDirectories PinPublicationDirectories(PublicationIntent intent)
+    {
+        var directories = new PublicationDirectories();
+        try
+        {
+            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            var seen = new HashSet<string>(comparer);
+            foreach (var output in new[] { intent.Request, intent.Receipt })
+            {
+                var parents = new Stack<string>();
+                for (var directory = new FileInfo(output.Path).Directory; directory is not null; directory = directory.Parent)
+                {
+                    if (!directory.Exists) throw new DirectoryNotFoundException(directory.FullName);
+                    if (parents.Count >= 128 || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                        comparer.Equals(directory.FullName, root) || comparer.Equals(directory.FullName, Path.GetDirectoryName(anchor)) ||
+                        comparer.Equals(directory.FullName, Path.GetDirectoryName(legacyAnchor)))
+                        throw new InvalidDataException("Expected private publication directories outside workspace and authority storage.");
+                    if (directory.Parent is not null) parents.Push(directory.FullName);
+                }
+                if (OperatingSystem.IsWindows())
+                    foreach (string parent in parents)
+                        if (seen.Add(parent)) directories.Handles.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
+            }
+            return directories;
+        }
+        catch { directories.Dispose(); throw; }
     }
 
     private State FinishPublication(State state, PublicationIntent intent)
@@ -3642,14 +3668,16 @@ internal sealed class CaptureWorkspace : IDisposable
         // pair receipt-first, and never replace a file installed by another owner.
         bool Available(OutputPin pin)
         {
-            CheckPublicationDirectory(pin.Path);
+            if (Directory.Exists(pin.Path)) return false;
             using var final = OpenMatchingOutput(pin);
             if (final is not null) return true;
             if (File.Exists(pin.Path) || Directory.Exists(pin.Path)) return false;
             using var staged = OpenMatchingOutput(pin with { Path = PublicationStage(intent, pin) });
             return staged is not null;
         }
-        if (Available(intent.Receipt) && Available(intent.Request))
+        using var directories = Directory.Exists(Path.GetDirectoryName(intent.Request.Path)) &&
+            Directory.Exists(Path.GetDirectoryName(intent.Receipt.Path)) ? PinPublicationDirectories(intent) : null;
+        if (directories is not null && Available(intent.Receipt) && Available(intent.Request))
         {
             foreach (var pin in new[] { intent.Receipt, intent.Request })
                 if (!File.Exists(pin.Path)) InstallFile(PublicationStage(intent, pin), pin.Path, overwrite: false);
