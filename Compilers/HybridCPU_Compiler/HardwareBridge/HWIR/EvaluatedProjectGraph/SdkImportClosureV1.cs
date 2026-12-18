@@ -15,6 +15,34 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private readonly string sdk;
     private readonly Dictionary<string, string> globals;
     private readonly string manifestSha;
+    private readonly Dictionary<string, string> directoryMembership = new(Paths);
+    private readonly Dictionary<string, bool> ancestorProbes = new(Paths);
+    private readonly string environmentIdentity = EnvironmentDigest();
+
+    private static string EnvironmentDigest()
+    {
+        // Hash the complete inherited environment without publishing its values.
+        var values = Environment.GetEnvironmentVariables().Cast<System.Collections.DictionaryEntry>()
+            .Select(p => new KeyValuePair<string, string>((string)p.Key, (string)p.Value!))
+            .OrderBy(p => p.Key, StringComparer.Ordinal).ToArray();
+        return Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(values)));
+    }
+
+    private void ObserveAncestors(string path)
+    {
+        for (var parent = new FileInfo(path).Directory; parent is not null; parent = parent.Parent)
+            foreach (string name in new[] { "global.json", "Directory.Build.props", "Directory.Build.targets",
+                         "Directory.Packages.props", "NuGet.Config" })
+            {
+                string probe = Path.Combine(parent.FullName, name);
+                bool exists = File.Exists(probe);
+                if (Directory.Exists(probe)) throw new InvalidDataException("Ambiguous ancestor probe.");
+                if (ancestorProbes.TryGetValue(probe, out bool previous) && previous != exists)
+                    throw new InvalidDataException("Ancestor probe changed during evaluation: " + probe);
+                ancestorProbes[probe] = exists;
+                if (exists) Require(probe);
+            }
+    }
 
     private SdkImportClosureV1(string project, string sdk, Dictionary<string, string> globals, string sha)
     {
@@ -77,6 +105,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 result.Check(path);
             }
             result.Check(project);
+            result.ObserveAncestors(project);
             result.Check(root.GetProperty("contractPath").GetString()!);
             if (result.pins[root.GetProperty("contractPath").GetString()!].Sha != root.GetProperty("contractSha256").GetString())
                 throw new InvalidDataException("Normative contract differs from manifest.");
@@ -84,6 +113,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
             // resolvers or task declarations. Extra/unapproved files refuse.
             foreach (string file in result.Files(sdk)) result.Require(file);
             result.Require(typeof(Project).Assembly.Location);
+            if (Environment.ProcessPath is { } process) result.Require(process);
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
+                    result.Require(assembly.Location);
             return result;
         }
         catch { result.Dispose(); throw; }
@@ -93,10 +126,14 @@ internal sealed class SdkImportClosureV1 : IDisposable
     {
         if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
         var nodes = new List<object>();
+        foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
+                Require(assembly.Location);
         foreach (var node in graph.ProjectNodes.OrderBy(n => n.ProjectInstance.FullPath, Paths))
         {
             var instance = node.ProjectInstance;
             Require(instance.FullPath);
+            ObserveAncestors(instance.FullPath);
             using var collection = new ProjectCollection(new Dictionary<string, string>(instance.GlobalProperties,
                 StringComparer.OrdinalIgnoreCase));
             // Recording duplicates preserves actual import order and provenance.
@@ -149,8 +186,21 @@ internal sealed class SdkImportClosureV1 : IDisposable
         // Rescan SDK membership and rehash retained handles after evaluation.
         foreach (string file in Files(sdk)) Require(file);
         foreach (string file in pins.Keys) Check(file);
+        if (EnvironmentDigest() != environmentIdentity)
+            throw new InvalidDataException("Evaluation environment changed.");
+        foreach (var probe in ancestorProbes)
+            if (File.Exists(probe.Key) != probe.Value || Directory.Exists(probe.Key))
+                throw new InvalidDataException("Ancestor probe changed during evaluation: " + probe.Key);
         return new { manifestSha256 = manifestSha, rootProject = project, sdkDirectory = sdk,
             globalProperties = globals, nodes, verifiedFileCount = pins.Count,
+            environmentSha256 = environmentIdentity,
+            runtime = new { framework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
+                architecture = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString(),
+                processPath = Environment.ProcessPath },
+            ancestorProbes = ancestorProbes.OrderBy(p => p.Key, Paths)
+                .Select(p => new { path = p.Key, exists = p.Value }).ToArray(),
+            directoryMembership = directoryMembership.OrderBy(p => p.Key, Paths)
+                .Select(p => new { path = p.Key, sha256 = p.Value }).ToArray(),
             files = pins.OrderBy(p => p.Key, Paths).Select(p =>
                 new { path = p.Key, byteLength = p.Value.Length, sha256 = p.Value.Sha }).ToArray(),
             sdkImportsVerified = true, sdkClosureComplete = false,
@@ -187,7 +237,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
         while (pending.TryPop(out var directory))
         {
             RejectLinks(directory);
-            foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+            var entries = Directory.EnumerateFileSystemEntries(directory).Take(MaximumFiles + 1).Order(Paths).ToArray();
+            if (entries.Length > MaximumFiles) throw new InvalidDataException("Directory membership exceeds bounds.");
+            string digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(entries)));
+            if (directoryMembership.TryGetValue(directory, out var previous) && previous != digest)
+                throw new InvalidDataException("SDK directory membership changed: " + directory);
+            directoryMembership[directory] = digest;
+            foreach (string path in entries)
             {
                 if (++count > MaximumFiles) throw new InvalidDataException("SDK directory inventory exceeds bounds.");
                 RejectLinks(path);
