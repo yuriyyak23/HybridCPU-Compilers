@@ -10,7 +10,7 @@
 
 Все пути HB отсчитываются от Compilers/HybridCPU_Compiler/HardwareBridge. Внешние пути отсчитываются от соответствующих checkout на рабочем столе. git.exe и rg.exe не стартовали из-за ошибки Windows 8 о нехватке памяти. До редактирования blob SHA-1 четырёх исходников после нормализации CRLF совпали с индексом Git v2. Это не полный git status.
 
-Roslyn 5.9.0.0 в PowerShell, CSharpCompilation.Emit(MemoryStream), Microsoft.NETCore.App.Ref 11.0.1. HardwareBridge.CSharpCapture 623104 байт, CscLaunchProbe 33280, HardwareBridge.Companion 297984. Для двух потребителей использована свежая ссылка на компиляцию SDK. Companion использовал HARDWAREBRIDGE_COMPANION, локальные HybridCPU DLL из HWEnv/.artifacts/bin/HardwareBridge.Companion/net11.0 и Microsoft.CodeAnalysis/CSharp 5.12.0 net10.0. CS1701 у Companion по System.Runtime 10 → 11. Проверка ограничена компиляцией исходников. DLL не сохранялись. Restore, MSBuild, тесты, CI, qualification, capture Actual8080, RTL и проверка восстановления после аварии не выполнялись.
+Roslyn 5.9.0.0 в PowerShell, CSharpCompilation.Emit(MemoryStream), Microsoft.NETCore.App.Ref 11.0.1. HardwareBridge.CSharpCapture 623104 байт, CscLaunchProbe 33280, HardwareBridge.Companion 297984. Для двух потребителей использована свежая ссылка на компиляцию SDK. Companion использовал HARDWAREBRIDGE_COMPANION, локальные HybridCPU DLL из artifacts/HWEnv-dot-artifacts/bin/HardwareBridge.Companion/net11.0 и Microsoft.CodeAnalysis/CSharp 5.12.0 net10.0. CS1701 у Companion по System.Runtime 10 → 11. Проверка ограничена компиляцией исходников. DLL не сохранялись. Restore, MSBuild, тесты, CI, qualification, capture Actual8080, RTL и проверка восстановления после аварии не выполнялись.
 
 ## AD-06 · DEV-06/07
 

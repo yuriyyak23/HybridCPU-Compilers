@@ -1,7 +1,7 @@
 <Project TreatAsLocalProperty="PublishAot">
   <PropertyGroup>
-    <HybridCpuSdkPackRoot Condition="'$(HybridCpuSdkPackRoot)' == ''">..\..\Packaging\</HybridCpuSdkPackRoot>
-    <HybridCpuCompilerPath Condition="'$(HybridCpuCompilerPath)' == ''">..\..\bin\Release\net10.0\HybridCPU.Compiler.NativeAot.Adapter.dll</HybridCpuCompilerPath>
+    <HybridCpuSdkPackRoot Condition="'$(HybridCpuSdkPackRoot)' == ''">..\..\..\Compilers\HybridCPU_Compiler\NativeAot\Packaging\</HybridCpuSdkPackRoot>
+    <HybridCpuCompilerPath Condition="'$(HybridCpuCompilerPath)' == ''">..\..\..\Compilers\HybridCPU_Compiler\NativeAot\bin\Release\net10.0\HybridCPU.Compiler.NativeAot.Adapter.dll</HybridCpuCompilerPath>
   </PropertyGroup>
   <Import Project="$(HybridCpuSdkPackRoot)HybridCPU.Sdk.props" />
   <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />

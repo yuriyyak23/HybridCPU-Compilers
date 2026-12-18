@@ -79,7 +79,7 @@ $packManifest2 = Get-Content -Raw -LiteralPath (Join-Path $pack2Root 'hybridcpu.
 if ($packManifest1 -ne $packManifest2) { throw 'HCPUB1309: independently installed pack manifests differ.' }
 if ($packManifest1 -match '(?i)llvm') { throw 'HCPUB1310: installed native publish pack contains LLVM contamination.' }
 
-$sample = Join-Path $adapterRoot 'Samples\Phase26RestrictedPublish\Phase26RestrictedPublish.csproj'
+$sample = Join-Path $adapterRoot '..\..\..\samples\NativeAot\Phase26RestrictedPublish\Phase26RestrictedPublish.csproj'
 & dotnet restore $sample -r hybridcpu --ignore-failed-sources
 if ($LASTEXITCODE -ne 0) { throw 'HCPUB1311: sample restore failed.' }
 $results = @()

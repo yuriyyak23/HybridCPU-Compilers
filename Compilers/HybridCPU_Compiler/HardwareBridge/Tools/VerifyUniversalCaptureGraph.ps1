@@ -6,11 +6,11 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Get-Location).Path
-$tempRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+$tempRoot = [System.IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\TempEnv\HardwareBridge'))
 $outputPath = [System.IO.Path]::GetFullPath((Join-Path $tempRoot $OutputDirectory))
 $tempPrefix = $tempRoot.TrimEnd([System.IO.Path]::DirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
 if (-not $outputPath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw 'OutputDirectory must resolve beneath HWEnv TempEnv/HardwareBridge.'
+    throw 'OutputDirectory must resolve beneath the repository TempEnv/HardwareBridge.'
 }
 if (Test-Path -LiteralPath $outputPath) {
     throw "Output directory already exists; choose a fresh path: $outputPath"

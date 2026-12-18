@@ -373,3 +373,23 @@ FodyWeavers.xsd
 /Compilers/HybridCPU_Compiler/HardwareBridge/**/.artifacts/
 /Compilers/HybridCPU_Compiler/HardwareBridge/**/.dotnet/
 /Compilers/HybridCPU_Compiler/HardwareBridge/**/.nuget/
+
+# Generated data at any depth. Source samples remain versioned.
+/artifacts/
+/TempEnv/
+/HWEnv/
+**/.artifacts/
+**/artifacts/
+**/TempEnv/
+**/.nuget/
+**/.dotnet/
+
+# Versioned reference outputs relocated from HardwareBridge tests.
+!/artifacts/
+/artifacts/*
+!/artifacts/reference/
+/artifacts/reference/*
+!/artifacts/reference/HardwareBridge/
+/artifacts/reference/HardwareBridge/*
+!/artifacts/reference/HardwareBridge/AssistAttemptChain/
+!/artifacts/reference/HardwareBridge/AssistAttemptChain/**

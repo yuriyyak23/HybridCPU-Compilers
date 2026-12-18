@@ -11,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $ilCompiler = [IO.Path]::GetFullPath($IlCompilerDirectory)
 $references = [IO.Path]::GetFullPath($RuntimeReferenceDirectory)
 $adapterRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$sample = Join-Path $adapterRoot 'Samples\Phase05ScalarControlFlowV2Publish\Phase05ScalarControlFlowV2Publish.csproj'
+$sample = Join-Path $adapterRoot '..\..\..\samples\NativeAot\Phase05ScalarControlFlowV2Publish\Phase05ScalarControlFlowV2Publish.csproj'
 if ([string]::IsNullOrWhiteSpace($DotNetHostPath)) { $DotNetHostPath = (Get-Command dotnet).Source }
 $dotnetHost = [IO.Path]::GetFullPath($DotNetHostPath)
 if (!(Test-Path -LiteralPath (Join-Path $ilCompiler 'ilc.dll')) -or

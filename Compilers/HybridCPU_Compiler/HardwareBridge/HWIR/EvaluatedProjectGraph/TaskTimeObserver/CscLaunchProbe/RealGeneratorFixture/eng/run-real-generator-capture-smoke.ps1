@@ -48,7 +48,7 @@ if (!(Test-Path -LiteralPath $generatorPath -PathType Leaf) -or (Sha256 $generat
     throw 'The installed System.Text.Json source generator does not match the pinned reference-pack image.'
 }
 
-$hwEnvTempRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+$hwEnvTempRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\TempEnv\HardwareBridge'))
 $tempRoot = Join-Path $hwEnvTempRoot ('csc-real-generator-capture-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
 $artifactsRoot = Join-Path $tempRoot 'artifacts'

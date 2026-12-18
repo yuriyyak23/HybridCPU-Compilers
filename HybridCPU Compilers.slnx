@@ -161,15 +161,15 @@
   <Folder Name="/Compilers/HybridCPU_Compiler/NativeAot/">
     <Project Path="Compilers/HybridCPU_Compiler/NativeAot/HybridCPU.Compiler.NativeAot.Adapter.csproj" />
   </Folder>
-  <Folder Name="/Compilers/HybridCPU_Compiler/NativeAot/Samples/" />
-  <Folder Name="/Compilers/HybridCPU_Compiler/NativeAot/Samples/Phase05ScalarControlFlowV2Publish/">
-    <Project Path="Compilers/HybridCPU_Compiler/NativeAot/Samples/Phase05ScalarControlFlowV2Publish/Phase05ScalarControlFlowV2Publish.csproj" />
+  <Folder Name="/samples/NativeAot/" />
+  <Folder Name="/samples/NativeAot/Phase05ScalarControlFlowV2Publish/">
+    <Project Path="samples/NativeAot/Phase05ScalarControlFlowV2Publish/Phase05ScalarControlFlowV2Publish.csproj" />
   </Folder>
-  <Folder Name="/Compilers/HybridCPU_Compiler/NativeAot/Samples/Phase07BoundedRecursionPublish/">
-    <Project Path="Compilers/HybridCPU_Compiler/NativeAot/Samples/Phase07BoundedRecursionPublish/Phase07BoundedRecursionPublish.csproj" />
+  <Folder Name="/samples/NativeAot/Phase07BoundedRecursionPublish/">
+    <Project Path="samples/NativeAot/Phase07BoundedRecursionPublish/Phase07BoundedRecursionPublish.csproj" />
   </Folder>
-  <Folder Name="/Compilers/HybridCPU_Compiler/NativeAot/Samples/Phase26RestrictedPublish/">
-    <Project Path="Compilers/HybridCPU_Compiler/NativeAot/Samples/Phase26RestrictedPublish/Phase26RestrictedPublish.csproj" />
+  <Folder Name="/samples/NativeAot/Phase26RestrictedPublish/">
+    <Project Path="samples/NativeAot/Phase26RestrictedPublish/Phase26RestrictedPublish.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/Oracle/">
     <Project Path="Compilers/HybridCPU_Compiler/Oracle/HybridCPU.Compiler.Oracle.csproj" />

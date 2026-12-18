@@ -1,7 +1,7 @@
-<!-- Keep companion build artifacts in the local HWEnv, outside the source checkout. Studio is a read-only consumer. -->
+<!-- Keep companion build artifacts beneath the repository artifacts root. -->
 <Project>
   <PropertyGroup>
-    <ArtifactsPath Condition="'$(ArtifactsPath)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\HWEnv\Artifacts\HardwareBridge\BuildCache'))</ArtifactsPath>
+    <ArtifactsPath Condition="'$(ArtifactsPath)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\artifacts\HardwareBridge\BuildCache'))</ArtifactsPath>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <GenerateTargetFrameworkAttribute>false</GenerateTargetFrameworkAttribute>
     <!-- Honor the caller's isolated artifacts root when a bridge candidate is built from Producer. -->

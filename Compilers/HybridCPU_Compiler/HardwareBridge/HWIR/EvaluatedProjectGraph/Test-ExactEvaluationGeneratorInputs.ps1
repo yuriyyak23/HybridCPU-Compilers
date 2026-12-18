@@ -15,7 +15,7 @@ if ([string]::IsNullOrWhiteSpace($ContractPath)) {
     $ContractPath = Join-Path $repoRoot 'Docs\roadmap\capture\HB_Exact_CSharp_HLS_Capture_V1.md'
 }
 if ([string]::IsNullOrWhiteSpace($EvidenceDirectory)) {
-    $EvidenceRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\HWEnv\TempEnv\HardwareBridge'))
+    $EvidenceRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot '..\..\..\TempEnv\HardwareBridge'))
     $EvidenceDirectory = Join-Path $EvidenceRoot ('ExactEvaluationGeneratorInputs-' + [Guid]::NewGuid().ToString('N'))
 }
 $SdkDirectory = [IO.Path]::GetFullPath($SdkDirectory)
