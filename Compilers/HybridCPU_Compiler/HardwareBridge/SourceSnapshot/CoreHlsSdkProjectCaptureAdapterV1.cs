@@ -67,9 +67,14 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     /// </summary>
     public static CoreHlsSnapshotBindingV1 AdaptAndPin(
         ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256,
-        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default)
+        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default) =>
+        AdaptAndPin(captureBytes, expectedCaptureSha256, semanticContext, cancellationToken, out _);
+
+    internal static CoreHlsSnapshotBindingV1 AdaptAndPin(
+        ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256,
+        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken, out byte[] frozenCapture)
     {
-        var adapted = AdaptAndWrite(captureBytes, expectedCaptureSha256, semanticContext, cancellationToken);
+        var adapted = AdaptAndWrite(captureBytes, expectedCaptureSha256, semanticContext, cancellationToken, out frozenCapture);
         CoreHlsCompilationSnapshotV1 snapshot = CoreHlsCompilationSnapshotV1.Pin(
             adapted.RequestBytes, adapted.Sha256, adapted.Artifact, cancellationToken);
         return new(adapted.RequestBytes, adapted.Sha256, adapted.Artifact, snapshot);
@@ -200,14 +205,15 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     /// </summary>
     public static (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) AdaptAndWrite(
         ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256,
-        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default)
+        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken = default) =>
+        AdaptAndWrite(captureBytes, expectedCaptureSha256, semanticContext, cancellationToken, out _);
+
+    private static (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) AdaptAndWrite(
+        ReadOnlyMemory<byte> captureBytes, string expectedCaptureSha256,
+        CoreHlsRequestInputV2 semanticContext, CancellationToken cancellationToken, out byte[] frozenCapture)
     {
         ArgumentNullException.ThrowIfNull(semanticContext);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (captureBytes.IsEmpty || captureBytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes ||
-            !IsSha(expectedCaptureSha256))
-            throw new InvalidDataException("Invalid capture size or SHA-256 pin.");
-        captureBytes = CoreHlsCompilationRequestV1.CopyPinned(captureBytes, expectedCaptureSha256,
+        frozenCapture = CoreHlsCompilationRequestV1.CopyPinned(captureBytes, expectedCaptureSha256,
             CoreCSharpHlsRequestV2.MaxRequestBytes, "Core SDK project capture", cancellationToken);
 
         Capture capture;
@@ -215,7 +221,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         bool containsIncomingGlobalProperties;
         try
         {
-            using JsonDocument document = JsonDocument.Parse(captureBytes, new JsonDocumentOptions
+            using JsonDocument document = JsonDocument.Parse(frozenCapture, new JsonDocumentOptions
             { MaxDepth = 16, AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
             RejectDuplicateProperties(document.RootElement);
             containsFrameworkReferenceProfile = ContainsProperty(document.RootElement, "frameworkReferenceProfile");
@@ -618,6 +624,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             if (row is null || !IsSha(row.ProjectSha256) || !projectShas.Contains(row.ProjectSha256) ||
                 !approvedPath ||
                 !IsSha(row.Sha256) || string.IsNullOrWhiteSpace(row.Base64) ||
+                row.Base64.Length > (MaxBuildImportBytes + 2) / 3 * 4 ||
                 !unique.Add(row.ProjectSha256.ToLowerInvariant() + "/" + row.Path))
                 throw new InvalidDataException("Core SDK build-import row has an unknown owner, path, duplicate or malformed SHA.");
             byte[] bytes;
@@ -688,9 +695,11 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
             throw new InvalidDataException("Only Core SDK project capture v5/v6 can carry useSdkRoslynForCompanion.");
     }
 
-    private static bool IsCanonicalAbsoluteDirectoryPath(string value)
+    private static bool IsCanonicalAbsoluteDirectoryPath(string? value)
     {
-        if (!PortableAbsolutePath(value) || value.Length == 0) return false;
+        if (value is null || !PortableAbsolutePath(value) || value.Length == 0) return false;
+        if (value.Length >= 3 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] == '/')
+            return false;
         bool windows = value.Length >= 3 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] == '\\' ||
             value.StartsWith("\\\\", StringComparison.Ordinal);
         char separator = windows ? '\\' : '/';
@@ -869,8 +878,9 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
 
     private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
-    private static bool PortableAbsolutePath(string value)
+    private static bool PortableAbsolutePath(string? value)
     {
+        if (string.IsNullOrEmpty(value)) return false;
         bool drive = value.Length >= 3 && char.IsAsciiLetter(value[0]) && value[1] == ':' && value[2] is '\\' or '/';
         bool unc = value.StartsWith("\\\\", StringComparison.Ordinal) || value.StartsWith("//", StringComparison.Ordinal);
         bool posix = value.StartsWith('/');
@@ -1024,6 +1034,8 @@ public sealed class CoreHlsCompilationSnapshotV1
         CoreHlsSourceIdentityV1 sourceIdentity = Deserialize<CoreHlsSourceIdentityV1>(sourceIdentityElement);
         cancellationToken.ThrowIfCancellationRequested();
         CoreHlsCompanionPayloadV1 companion = Deserialize<CoreHlsCompanionPayloadV1>(companionElement);
+        if (companion.Base64 is null || companion.Base64.Length > (1024 * 1024 + 2) / 3 * 4)
+            throw new InvalidDataException("Pinned Companion payload exceeds its encoded size limit.");
         byte[] companionBytes;
         try { companionBytes = Convert.FromBase64String(companion.Base64); }
         catch (FormatException error) { throw new InvalidDataException("Pinned Companion payload is invalid.", error); }
@@ -2225,8 +2237,10 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         bool reserved = true;
         try
         {
+            // Adaptation and durable publication must use the same pinned bytes.
+            // ReadOnlyMemory can still refer to a caller-owned mutable array.
             var binding = CoreHlsSdkProjectCaptureAdapterV1.AdaptAndPin(captureBytes, expectedCaptureSha256,
-                context, cancellationToken);
+                context, cancellationToken, out var frozenCapture);
             var importedSnapshot = evidence is null ? binding.Snapshot : binding.Snapshot.BindCaptureRunEvidence(evidence);
             CoreHlsCompilationSnapshotV1 snapshot;
             // The request envelope is a conservative retained-size bound for its cloned JSON graph.
@@ -2248,7 +2262,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                     : importedSnapshot;
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
-                _workspace?.Acquire(run, captureBytes, cancellationToken, reopen, snapshot.CompilerGraphSha256, project, selection);
+                _workspace?.Acquire(run, frozenCapture, cancellationToken, reopen, snapshot.CompilerGraphSha256, project, selection);
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
@@ -2606,8 +2620,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private byte[] Read(string name, int max, CancellationToken token = default, IncrementalHash? hash = null)
     {
-        using var stream = File.OpenRead(Local(name));
-        GeneratedOutputCapture.CheckSingleLink(stream);
+        using var stream = GeneratedOutputCapture.OpenPinnedRead(Local(name));
         if (stream.Length < 1 || stream.Length > max) throw new InvalidDataException("Invalid workspace file size.");
         byte[] bytes = new byte[(int)stream.Length];
         for (int offset = 0; offset < bytes.Length; offset += 65536)
@@ -2637,8 +2650,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private static byte[] ReadHead(string path)
     {
-        using var input = File.OpenRead(path);
-        GeneratedOutputCapture.CheckSingleLink(input);
+        using var input = GeneratedOutputCapture.OpenPinnedRead(path);
         var head = new byte[32];
         input.ReadExactly(head);
         if (input.ReadByte() != -1) throw new InvalidDataException("Invalid authority head.");
@@ -2652,8 +2664,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         if (!HeadExists(RecoveryFloorPath)) return null;
         if (remote is null) throw new InvalidDataException("A remote-bound workspace requires its authority.");
-        using var file = File.OpenRead(RecoveryFloorPath);
-        GeneratedOutputCapture.CheckSingleLink(file);
+        using var file = GeneratedOutputCapture.OpenPinnedRead(RecoveryFloorPath);
         if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid recovery floor size.");
         byte[] bytes = new byte[checked((int)file.Length)];
         file.ReadExactly(bytes);
@@ -2801,6 +2812,7 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(pending.Capture) ||
                 !ValidOutput(pending.Request) || !ValidOutput(pending.Receipt) ||
+                pending.Request.Length > CoreCSharpHlsRequestV2.MaxRequestBytes || pending.Receipt.Length > 1048576 ||
                 string.Equals(pending.Request.Path, pending.Receipt.Path, OperatingSystem.IsWindows()
                     ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 throw new InvalidDataException("Invalid publication intent.");
@@ -2918,17 +2930,28 @@ internal sealed class CaptureWorkspace : IDisposable
         finally { if (owned) File.Delete(temp); }
     }
 
-    private static string RunKey(string id) =>
-        Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
+    private static readonly System.Text.Encoding IdentityEncoding = new System.Text.UTF8Encoding(false, true);
+
+    private static string RunKey(string id)
+    {
+        try
+        {
+            // Replacement encoding would map distinct malformed identifiers to the same key.
+            return Convert.ToHexStringLower(SHA256.HashData(IdentityEncoding.GetBytes(id)));
+        }
+        catch (System.Text.EncoderFallbackException error)
+        {
+            throw new InvalidDataException("Workspace identity contains invalid Unicode.", error);
+        }
+    }
 
     // Verification-only callers do not need a second full capture in memory.
     private FileStream OpenVerifiedBlob(Blob blob, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        var stream = File.OpenRead(Local(blob.Capture + ".capture"));
+        var stream = GeneratedOutputCapture.OpenPinnedRead(Local(blob.Capture + ".capture"));
         try
         {
-            GeneratedOutputCapture.CheckSingleLink(stream);
             VerifyContent(stream, blob, token);
             Interlocked.Add(ref verifiedBytes, blob.Length);
             return stream;
@@ -2942,13 +2965,16 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Workspace capture length mismatch.");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         Span<byte> buffer = stackalloc byte[16384];
-        int count;
-        while ((count = stream.Read(buffer)) != 0)
+        int remaining = blob.Length;
+        while (remaining > 0)
         {
             token.ThrowIfCancellationRequested();
+            int count = stream.Read(buffer[..Math.Min(buffer.Length, remaining)]);
+            if (count == 0) throw new InvalidDataException("Workspace capture was truncated.");
             hash.AppendData(buffer[..count]);
+            remaining -= count;
         }
-        if (stream.Position != blob.Length || stream.Length != blob.Length ||
+        if (stream.ReadByte() != -1 || stream.Length != blob.Length ||
             Convert.ToHexStringLower(hash.GetHashAndReset()) != blob.Capture)
             throw new InvalidDataException("Workspace capture digest mismatch.");
     }
@@ -3057,7 +3083,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 if (string.CompareOrdinal(pages[middle].First, id) <= 0) page = middle;
                 else upper = middle;
             }
-            using var input = File.OpenRead(Local(segments[number] + ".run-keys"));
+            using var input = GeneratedOutputCapture.OpenPinnedRead(Local(segments[number] + ".run-keys"));
             if (input.Length != RunSegmentBytes) throw new InvalidDataException("Invalid run segment length.");
             input.Position = page * PageBytes;
             input.ReadExactly(segment);
@@ -3098,7 +3124,7 @@ internal sealed class CaptureWorkspace : IDisposable
         return state;
     }
 
-    internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlyMemory<byte> capture, CancellationToken token, bool reopen,
+    internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlySpan<byte> capture, CancellationToken token, bool reopen,
         string graph, CoreHlsProjectRetentionV1? project, CoreHlsVariantRetentionV1? selection)
     {
         using var gate = Lock();
@@ -3126,14 +3152,12 @@ internal sealed class CaptureWorkspace : IDisposable
             if (reopen || state.Blobs.Count >= 4096 ||
                 capture.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
                 throw new InvalidOperationException("Capture no longer retained or workspace budget exhausted.");
-            byte[] frozen = CoreHlsCompilationRequestV1.CopyPinned(capture, run.CaptureSha256,
-                CoreCSharpHlsRequestV2.MaxRequestBytes, "Workspace capture", token);
-            blob = new(run.CaptureSha256, run.SnapshotSha256, frozen.Length);
+            blob = new(run.CaptureSha256, run.SnapshotSha256, capture.Length);
             state.Blobs.Add(blob.Capture, blob);
             token.ThrowIfCancellationRequested();
             File.Delete(Local("pending.v1"));
             string name = blob.Capture + ".capture";
-            Write(name, frozen, false);
+            Write(name, capture, false);
         }
         else
         {
@@ -3506,17 +3530,13 @@ internal sealed class CaptureWorkspace : IDisposable
         if (expectedRequestSha is not null && request.Sha256 != expectedRequestSha)
             throw new InvalidDataException("Reopened request bytes changed before publication.");
         var receipt = Pin(publication.ReceiptPath, publication.Receipt);
+        var intent = new PublicationIntent(project, capture, request, receipt);
         if (string.Equals(request.Path, receipt.Path, OperatingSystem.IsWindows()
                 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             throw new InvalidDataException("Expected distinct publication destinations.");
         foreach (var output in new[] { request, receipt })
         {
-            string parent = Path.GetDirectoryName(output.Path)!;
-            for (DirectoryInfo? directory = new(parent); directory is not null; directory = directory.Parent)
-                if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                    string.Equals(directory.FullName, root, OperatingSystem.IsWindows()
-                        ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                    throw new InvalidDataException("Expected existing publication directories outside the workspace without redirects.");
+            CheckPublicationDirectory(output.Path);
             if (File.Exists(output.Path) || Directory.Exists(output.Path) || new FileInfo(output.Path).LinkTarget is not null)
                 throw new InvalidDataException("Publication requires new output files.");
         }
@@ -3530,10 +3550,10 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             // After the durable intent, existing crash recovery owns the pair.
             RequireLiveLease(state, lease);
-            var intent = new PublicationIntent(project, capture, request, receipt);
             state = state with { Version = Math.Max(4, state.Version), Publication = intent };
-            Commit(state);
+            // A lost CAS response may leave this intent authoritative even if Commit throws.
             journaled = true;
+            Commit(state);
             InstallFile(stagedReceipt!, receipt.Path, overwrite: false);
             stagedReceipt = null;
             InstallFile(stagedRequest!, request.Path, overwrite: false);
@@ -3551,8 +3571,11 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         finally
         {
-            if (stagedRequest is not null) File.Delete(stagedRequest);
-            if (stagedReceipt is not null) File.Delete(stagedReceipt);
+            if (!journaled)
+            {
+                if (stagedRequest is not null) File.Delete(stagedRequest);
+                if (stagedReceipt is not null) File.Delete(stagedReceipt);
+            }
         }
 
         OutputPin Pin(string path, byte[] bytes)
@@ -3564,24 +3587,76 @@ internal sealed class CaptureWorkspace : IDisposable
 
         void Stage(OutputPin pin, byte[] bytes, ref string? staged)
         {
-            string temp = pin.Path + ".tmp-" + Guid.NewGuid().ToString("N");
-            using var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            staged = temp;
-            for (int offset = 0; offset < bytes.Length; offset += 65536)
+            string temp = PublicationStage(intent, pin);
+            // An interrupted preparation can leave the authenticated bytes at this name.
+            if (File.Exists(temp))
             {
-                token.ThrowIfCancellationRequested();
-                stream.Write(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
+                using var prior = OpenMatchingOutput(pin with { Path = temp });
+                if (prior is null) throw new InvalidDataException("Existing staged publication differs from its pin.");
+                staged = temp;
+                return;
             }
-            stream.Flush(true);
+            string scratch = temp + "." + Guid.NewGuid().ToString("N");
+            bool owned = false;
+            try
+            {
+                using (var stream = new FileStream(scratch, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    owned = true;
+                    for (int offset = 0; offset < bytes.Length; offset += 65536)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        stream.Write(bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset)));
+                    }
+                    stream.Flush(true);
+                }
+                InstallFile(scratch, temp, overwrite: false);
+                staged = temp;
+                owned = false;
+            }
+            finally { if (owned) File.Delete(scratch); }
         }
+    }
+
+    private string PublicationStage(PublicationIntent intent, OutputPin output)
+    {
+        byte[] address = JsonSerializer.SerializeToUtf8Bytes(new { domain = "hardwarebridge/publication-stage/v1", intent, output.Path });
+        return Path.Combine(Path.GetDirectoryName(output.Path)!, ".hb-stage-" +
+            Convert.ToHexStringLower(HMACSHA256.HashData(key, address)));
+    }
+
+    private void CheckPublicationDirectory(string path)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        for (var directory = new FileInfo(path).Directory; directory is not null; directory = directory.Parent)
+            if (!directory.Exists || (directory.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                string.Equals(directory.FullName, root, comparison) ||
+                string.Equals(directory.FullName, Path.GetDirectoryName(anchor), comparison) ||
+                string.Equals(directory.FullName, Path.GetDirectoryName(legacyAnchor), comparison))
+                throw new InvalidDataException("Expected private publication directories outside workspace and authority storage.");
     }
 
     private State FinishPublication(State state, PublicationIntent intent)
     {
-        using var requestLease = OpenMatchingOutput(intent.Request);
-        using var receiptLease = OpenMatchingOutput(intent.Receipt);
-        if (requestLease is not null && receiptLease is not null)
+        // The request is the visibility boundary for consumers. Recover a staged
+        // pair receipt-first, and never replace a file installed by another owner.
+        bool Available(OutputPin pin)
         {
+            CheckPublicationDirectory(pin.Path);
+            using var final = OpenMatchingOutput(pin);
+            if (final is not null) return true;
+            if (File.Exists(pin.Path) || Directory.Exists(pin.Path)) return false;
+            using var staged = OpenMatchingOutput(pin with { Path = PublicationStage(intent, pin) });
+            return staged is not null;
+        }
+        if (Available(intent.Receipt) && Available(intent.Request))
+        {
+            foreach (var pin in new[] { intent.Receipt, intent.Request })
+                if (!File.Exists(pin.Path)) InstallFile(PublicationStage(intent, pin), pin.Path, overwrite: false);
+            using var requestLease = OpenMatchingOutput(intent.Request);
+            using var receiptLease = OpenMatchingOutput(intent.Receipt);
+            if (requestLease is null || receiptLease is null)
+                throw new InvalidDataException("Recovered publication differs from its durable intent.");
             using var captureLease = OpenVerifiedBlob(state.Blobs[intent.Capture]);
             return CommitPublication(state, intent);
         }
@@ -3617,8 +3692,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 if (parent.Attributes.HasFlag(FileAttributes.ReparsePoint)) return null;
             if (new FileInfo(pin.Path).LinkTarget is not null ||
                 File.GetAttributes(pin.Path).HasFlag(FileAttributes.ReparsePoint)) return null;
-            stream = new FileStream(pin.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            GeneratedOutputCapture.CheckSingleLink(stream);
+            stream = GeneratedOutputCapture.OpenPinnedRead(pin.Path);
             if (stream.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(stream)) != pin.Sha256)
                 return null;
             var retained = stream;
@@ -4038,7 +4112,7 @@ internal sealed class CaptureWorkspace : IDisposable
         foreach (string digest in pending.Keys.Where(files.ContainsKey))
         {
             token.ThrowIfCancellationRequested();
-            using var stream = File.OpenRead(Local(digest + ".stage"));
+            using var stream = GeneratedOutputCapture.OpenPinnedRead(Local(digest + ".stage"));
             if (stream.Length != pending[digest].Length ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != digest)
                 throw new InvalidDataException("Existing stage content differs from the published batch.");

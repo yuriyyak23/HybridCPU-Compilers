@@ -1,7 +1,5 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Microsoft.Win32.SafeHandles;
 
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
@@ -147,28 +145,21 @@ public static class SourceWriteObservationV1
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Reparse source entry refused: " + path);
                 if ((attributes & FileAttributes.Directory) != 0) { pending.Push(path); continue; }
-                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-                if (!GetFileInformationByHandle(stream.SafeFileHandle, out var info))
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-                var finalPath = new System.Text.StringBuilder(32768);
-                uint finalLength = GetFinalPathNameByHandleW(stream.SafeFileHandle, finalPath, (uint)finalPath.Capacity, 0);
-                if (finalLength == 0 || finalLength >= finalPath.Capacity ||
-                    !string.Equals(finalPath.ToString(), @"\\?\" + Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Redirected or unresolved source file refused: " + path);
-                if (info.Links != 1 || (info.Attributes & (uint)FileAttributes.ReparsePoint) != 0)
-                    throw new IOException("Linked source file refused: " + path);
+                using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
                 long length = stream.Length;
                 if (length > MaxBytes - total) throw new IOException("Source observation byte bound exceeded.");
                 total += length;
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 if ((pathChars += path.Length) > 8 * 1024 * 1024) throw new IOException("Source path budget exceeded.");
-                int read;
-                while ((read = stream.Read(buffer)) != 0)
+                for (long remaining = length; remaining > 0;)
                 {
                     token.ThrowIfCancellationRequested();
-                    hash.AppendData(buffer, 0, read);
+                    int countToRead = (int)Math.Min(remaining, buffer.Length);
+                    stream.ReadExactly(buffer, 0, countToRead);
+                    hash.AppendData(buffer, 0, countToRead);
+                    remaining -= countToRead;
                 }
-                if (stream.Position != length) throw new IOException("Source length changed: " + path);
+                if (stream.ReadByte() != -1) throw new IOException("Source length changed: " + path);
                 entries.Add(Path.GetRelativePath(root, path).Replace('\\', '/'),
                     (length, Convert.ToHexStringLower(hash.GetHashAndReset())));
             }
@@ -176,17 +167,4 @@ public static class SourceWriteObservationV1
         return entries;
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FileInfo
-    {
-        public uint Attributes;
-        public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
-        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
-    }
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,
-        System.Text.StringBuilder path, uint capacity, uint flags);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfo info);
 }

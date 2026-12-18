@@ -66,8 +66,7 @@ internal static class GeneratedOutputCapture
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 ValidateNoReparseComponents(destination);
                 ValidateNoReparseComponents(source);
-                using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read);
-                CheckSingleLink(input);
+                using var input = OpenPinnedRead(source);
                 if (input.Length != pin.Bytes) throw new IOException("Generated output changed after initial inventory.");
                 using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                     65536, FileOptions.WriteThrough);
@@ -123,9 +122,8 @@ internal static class GeneratedOutputCapture
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     ValidateNoReparseComponents(pin.Item1);
-                    var stream = new FileStream(pin.Item1, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var stream = OpenPinnedRead(pin.Item1);
                     readback.Add(stream);
-                    CheckSingleLink(stream);
                     string digest = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, cancellationToken)
                         .GetAwaiter().GetResult());
                     if (stream.Length != pin.Item2 || digest != pin.Item3)
@@ -282,12 +280,59 @@ internal static class GeneratedOutputCapture
     private static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
         out HandleInfo info);
 
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode,
+        ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        System.Text.StringBuilder path, uint capacity, uint flags);
+
     internal static void CheckSingleLink(FileStream input)
     {
         if (OperatingSystem.IsWindows() &&
             (!GetFileInformationByHandle(input.SafeFileHandle, out var info) || info.Links != 1 ||
              (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0))
             throw new IOException("Expected a single-link generated file.");
+    }
+
+    internal static FileStream OpenPinnedRead(string path)
+    {
+        ValidateNoReparseComponents(path);
+        FileStream stream;
+        if (OperatingSystem.IsWindows())
+        {
+            const uint genericRead = 0x80000000;
+            const uint openReparsePoint = 0x00200000;
+            var handle = OpenDirectory(path, genericRead, FileShare.Read, IntPtr.Zero,
+                FileMode.Open, openReparsePoint, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                var error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+                handle.Dispose();
+                throw new IOException("Cannot open pinned file.", new System.ComponentModel.Win32Exception(error));
+            }
+            try { stream = new FileStream(handle, FileAccess.Read); }
+            catch { handle.Dispose(); throw; }
+        }
+        else
+        {
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        }
+        try
+        {
+            CheckSingleLink(stream);
+            if (OperatingSystem.IsWindows())
+            {
+                string full = Path.GetFullPath(path);
+                string expected = full.StartsWith(@"\\?\", StringComparison.Ordinal) ? full :
+                    full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+                var finalPath = new System.Text.StringBuilder(expected.Length + 1);
+                uint size = GetFinalPathNameByHandleW(stream.SafeFileHandle, finalPath, (uint)finalPath.Capacity, 0);
+                if (size == 0 || size >= finalPath.Capacity ||
+                    !string.Equals(finalPath.ToString(), expected, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Pinned file resolves to a different path.");
+            }
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
     }
 
     private static void VerifyRoot(string root, Microsoft.Win32.SafeHandles.SafeFileHandle lease)
@@ -372,8 +417,7 @@ internal static class GeneratedOutputCapture
             if (info.Length > MaxFileBytes) throw new InvalidDataException("Generated output file exceeds byte budget.");
             total = checked(total + info.Length);
             if (total > MaxTotalBytes) throw new InvalidDataException("Generated output exceeds total byte budget.");
-            using var input = new FileStream(entry, FileMode.Open, FileAccess.Read, FileShare.Read);
-            CheckSingleLink(input);
+            using var input = OpenPinnedRead(entry);
             if (input.Length != info.Length) throw new IOException("Generated output changed during inventory.");
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] buffer = new byte[65536];
@@ -403,8 +447,8 @@ internal static class GeneratedOutputCapture
         string full = Path.GetFullPath(path);
         string? current = Path.GetPathRoot(full);
         if (current is null) throw new InvalidDataException("Path is not rooted.");
-        foreach (string part in full[current.Length..].Split(Path.DirectorySeparatorChar,
-                     Path.AltDirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        foreach (string part in full[current.Length..].Split(
+                     [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
         {
             current = Path.Combine(current, part);
             if (new DirectoryInfo(current).LinkTarget is not null)

@@ -285,9 +285,11 @@ public sealed partial class CoreHlsCaptureEngineV1
     {
         private readonly Stack<IDisposable> handles = new();
         private int closed;
-        internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
         internal readonly string Manifest, Compiler, Probe;
+        internal readonly string RootProject, SdkDirectory;
+        internal readonly JsonElement GlobalProperties;
         internal readonly DateTimeOffset Acquired;
 
         internal InputLease(CoreHlsExecutionChallengeV1 challenge, ReadOnlyMemory<byte> manifest,
@@ -313,6 +315,11 @@ public sealed partial class CoreHlsCaptureEngineV1
                     Text(root, "approvalStatus") != "pending-owner-review" ||
                     root.GetProperty("pins").GetArrayLength() is < 1 or > 20000)
                     throw new InvalidDataException("Unsupported SDK manifest.");
+                RootProject = Text(root, "rootProject");
+                SdkDirectory = Text(root, "sdkDirectory");
+                GlobalProperties = root.GetProperty("globalProperties").Clone();
+                if (GlobalProperties.ValueKind != JsonValueKind.Object)
+                    throw new InvalidDataException("Expected approved evaluation global properties.");
                 foreach (var row in root.GetProperty("pins").EnumerateArray())
                 {
                     string path = Text(row, "path"), sha = Text(row, "sha256");
@@ -356,11 +363,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                         if (parents.Count > 20000) throw new InvalidDataException("Too many input directories.");
                         handles.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
                     }
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException("Redirected input.");
-                var stream = File.OpenRead(path);
+                var stream = GeneratedOutputCapture.OpenPinnedRead(path);
                 handles.Push(stream);
-                GeneratedOutputCapture.CheckSingleLink(stream);
                 if (stream.Length > 256L * 1024 * 1024 || length.HasValue && stream.Length != length ||
                     Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != digest)
                     throw new InvalidDataException("Input differs from approved content.");
@@ -485,8 +489,11 @@ public sealed partial class CoreHlsCaptureEngineV1
                 if (lease is not null)
                 {
                     var files = closure.GetProperty("files");
-                    if (files.GetArrayLength() != lease.Files.Count)
-                        throw new InvalidDataException("CWHLS3011: incomplete leased inventory.");
+                    if (Text(closure, "rootProject") != lease.RootProject ||
+                        Text(closure, "sdkDirectory") != lease.SdkDirectory ||
+                        !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), lease.GlobalProperties) ||
+                        files.GetArrayLength() != lease.Files.Count)
+                        throw new InvalidDataException("CWHLS3011: evaluation differs from the leased invocation.");
                     foreach (var file in files.EnumerateArray())
                         if (!lease.Files.TryGetValue(Text(file, "path"), out var held) ||
                             held != (Integer(file, "byteLength"), Text(file, "sha256")))

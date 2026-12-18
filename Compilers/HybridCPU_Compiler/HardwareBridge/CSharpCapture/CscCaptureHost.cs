@@ -161,7 +161,7 @@ public static class CscCaptureHost
                     // Keep this read-only handle open through child execution so Windows will
                     // refuse another writer/delete opener after the pin has been checked.
                     if (launchParent is not null) TargetInputCapture.RejectReparsePath(targetPath);
-                    pinnedExecutable = new FileStream(targetPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    pinnedExecutable = GeneratedOutputCapture.OpenPinnedRead(targetPath);
                     observedSha = Convert.ToHexStringLower(SHA256.HashDataAsync(pinnedExecutable, cancellationToken).GetAwaiter().GetResult());
                     pinnedExecutable.Position = 0;
                 }
@@ -224,8 +224,7 @@ public static class CscCaptureHost
                 var attributes = File.GetAttributes(responsePath);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Response input is a reparse point.");
-                pinnedResponse = new FileStream(responsePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-                GeneratedOutputCapture.CheckSingleLink(pinnedResponse);
+                pinnedResponse = GeneratedOutputCapture.OpenPinnedRead(responsePath);
                 if (pinnedResponse.Length is < 1 or > 2 * 1024 * 1024)
                     throw new IOException("Response file exceeds the 2 MiB capture limit.");
                 responseLength = pinnedResponse.Length;
@@ -240,8 +239,7 @@ public static class CscCaptureHost
                     responseCopy.Flush(flushToDisk: true);
                 }
                 TargetInputCapture.RejectReparsePath(responseCopyPath!);
-                pinnedCopy = new FileStream(responseCopyPath!, FileMode.Open, FileAccess.Read, FileShare.Read);
-                GeneratedOutputCapture.CheckSingleLink(pinnedCopy);
+                pinnedCopy = GeneratedOutputCapture.OpenPinnedRead(responseCopyPath!);
                 if (pinnedCopy.Length != responseLength ||
                     !CryptographicOperations.FixedTimeEquals(
                         SHA256.HashData(pinnedCopy), Convert.FromHexString(responseSha256)))
@@ -840,9 +838,8 @@ public static class CscCaptureHost
             if (Path.IsPathRooted(local) || local == ".." || local.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 throw new InvalidDataException("Csc output is outside the captured working directory.");
             TargetInputCapture.RejectReparsePath(path);
-            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var stream = GeneratedOutputCapture.OpenPinnedRead(path);
             leases.Add(stream);
-            GeneratedOutputCapture.CheckSingleLink(stream);
             if (stream.Length is < 1 or > 128L * 1024 * 1024)
                 throw new InvalidDataException("Csc output length is outside its capture bound.");
             total = checked(total + stream.Length);
@@ -866,9 +863,8 @@ public static class CscCaptureHost
             string path = Path.GetFullPath(relative, cwd);
 
             TargetInputCapture.RejectReparsePath(path);
-            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var stream = GeneratedOutputCapture.OpenPinnedRead(path);
             leases.Add(stream);
-            GeneratedOutputCapture.CheckSingleLink(stream);
             long length = stream.Length;
             total = checked(total + length);
             if (length > 64L * 1024 * 1024 || total > 256L * 1024 * 1024)
@@ -979,7 +975,7 @@ public static class CscCaptureHost
 
     private static string HashFileSha256(string path, CancellationToken token)
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
         return Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
     }
 

@@ -39,6 +39,22 @@ public static class LinuxIsolatedExecutorV1
         catch { handle.Dispose(); throw; }
     }
 
+    private static async Task<string> HashRegularAsync(FileStream file, long length, CancellationToken token)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[(int)Math.Min(65536, length)];
+        for (long remaining = length; remaining > 0;)
+        {
+            int count = (int)Math.Min(remaining, buffer.Length);
+            await file.ReadExactlyAsync(buffer.AsMemory(0, count), token).ConfigureAwait(false);
+            hash.AppendData(buffer, 0, count);
+            remaining -= count;
+        }
+        token.ThrowIfCancellationRequested();
+        if (file.ReadByte() != -1) throw new IOException("Isolated artifact grew during verification.");
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
     /// <summary>Run the host-approved graph command with an explicit output mount.
     /// Runtime mounts and executable digest must originate from host approval.</summary>
     public static async Task<EvaluationResult> EvaluateAsync(Request request, string hostOutput,
@@ -103,8 +119,8 @@ public static class LinuxIsolatedExecutorV1
             string path = Path.Combine(hostPack, relative);
             CheckHostPath(path);
             using var stream = OpenRegular(path);
-            if (stream.Length != length || Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, token)
-                .ConfigureAwait(false)) != input.GetProperty("sha256").GetString())
+            if (stream.Length != length || await HashRegularAsync(stream, length, token)
+                .ConfigureAwait(false) != input.GetProperty("sha256").GetString())
                 throw new InvalidDataException("Exact evaluation artifact differs from sidecar.");
         }
         if (Directory.EnumerateFileSystemEntries(directory).Take(paths.Count + 1).Count() != paths.Count ||
@@ -125,8 +141,9 @@ public static class LinuxIsolatedExecutorV1
             request.Executable[(executableMount.SandboxPath.Length + 1)..]));
         CheckHostPath(executablePath);
         using var executable = OpenRegular(executablePath);
-        if (executable.Length is < 1 or > 512 * 1024 * 1024 ||
-            Convert.ToHexStringLower(await SHA256.HashDataAsync(executable, token).ConfigureAwait(false)) != executableSha256)
+        long executableLength = executable.Length;
+        if (executableLength is < 1 or > 512 * 1024 * 1024 ||
+            await HashRegularAsync(executable, executableLength, token).ConfigureAwait(false) != executableSha256)
             throw new InvalidDataException("Graph executable differs from approval.");
         CheckHostPath(Path.GetDirectoryName(hostOutput)!);
         CheckSandboxPath(sandboxOutput);
@@ -138,7 +155,7 @@ public static class LinuxIsolatedExecutorV1
         if (mount is null || Path.GetFullPath(Path.Combine(mount.HostPath,
             sandboxOutput[(mount.SandboxPath.Length + 1)..])) != hostOutput)
             throw new InvalidDataException("Graph output must be inside the approved private mount.");
-        int exit = await RunAsync(request, token).ConfigureAwait(false);
+        int exit = await RunAsync(request, executable, token).ConfigureAwait(false);
         if (exit != 0) throw new IOException("Isolated graph evaluation failed: " + exit);
         if (exact) hostOutput = Path.Combine(hostOutput, "evaluation.json");
         CheckHostPath(hostOutput);
@@ -156,7 +173,10 @@ public static class LinuxIsolatedExecutorV1
         return new(bytes, Convert.ToHexStringLower(SHA256.HashData(bytes)));
     }
 
-    public static async Task<int> RunAsync(Request request, CancellationToken token = default)
+    public static Task<int> RunAsync(Request request, CancellationToken token = default) =>
+        RunAsync(request, null, token);
+
+    private static async Task<int> RunAsync(Request request, FileStream? approvedEvaluator, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(request);
         token.ThrowIfCancellationRequested();
@@ -173,9 +193,9 @@ public static class LinuxIsolatedExecutorV1
             throw new InvalidDataException("Isolation request exceeds bounds.");
         CheckHostPath(request.BubblewrapPath);
         using var executableLease = OpenRegular(request.BubblewrapPath);
-        if (executableLease.Length is < 1 or > 64 * 1024 * 1024 ||
-            !CryptographicOperations.FixedTimeEquals(await SHA256.HashDataAsync(executableLease, token).ConfigureAwait(false),
-                Convert.FromHexString(request.BubblewrapSha256)))
+        long launcherLength = executableLease.Length;
+        if (launcherLength is < 1 or > 64 * 1024 * 1024 ||
+            await HashRegularAsync(executableLease, launcherLength, token).ConfigureAwait(false) != request.BubblewrapSha256)
             throw new InvalidDataException("Bubblewrap identity mismatch.");
 
         // Execute the verified open inode. A restricted procfs must fail closed.
@@ -220,6 +240,10 @@ public static class LinuxIsolatedExecutorV1
         if (!mounts.Any(m => !m.Writable && Within(exe, m.SandboxPath)) ||
             !destinations.Any(p => cwd == p || cwd.StartsWith(p + "/", StringComparison.Ordinal)))
             throw new InvalidDataException("Executable and working directory require explicit mounts.");
+        // A path below a directory bind can be replaced on the host after approval.
+        // Overlay the exact open evaluator inode after the ordinary mounts are installed.
+        if (approvedEvaluator is not null)
+            Add("--ro-bind", $"/proc/{Environment.ProcessId}/fd/{approvedEvaluator.SafeFileHandle.DangerousGetHandle()}", exe);
         Add("--remount-ro", "/", "--chdir", cwd, "--", exe);
         foreach (string arg in arguments)
         {

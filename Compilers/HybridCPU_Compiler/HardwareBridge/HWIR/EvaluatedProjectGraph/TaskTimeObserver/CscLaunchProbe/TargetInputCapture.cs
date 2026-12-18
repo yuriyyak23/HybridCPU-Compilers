@@ -293,9 +293,8 @@ internal sealed class TargetInputCapture : IDisposable
             token.ThrowIfCancellationRequested();
             string path = Path.Combine(_finalDirectory, pin.CapturedPath);
             RejectReparsePath(path);
-            var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var file = GeneratedOutputCapture.OpenPinnedRead(path);
             _publishedLeases.Add(file);
-            GeneratedOutputCapture.CheckSingleLink(file);
             if (file.Length != pin.ByteLength ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(file, token).GetAwaiter().GetResult()) != pin.Sha256)
                 throw new InvalidDataException($"Published target input changed: {pin.CapturedPath}.");
@@ -357,9 +356,8 @@ internal sealed class TargetInputCapture : IDisposable
         {
             token.ThrowIfCancellationRequested();
             RejectReparsePath(pin.FullPath);
-            var input = new FileStream(pin.FullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var input = GeneratedOutputCapture.OpenPinnedRead(pin.FullPath);
             leases.Add(input);
-            GeneratedOutputCapture.CheckSingleLink(input);
             if (input.Length != pin.ByteLength ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(input, token).GetAwaiter().GetResult()) != pin.Sha256)
                 throw new InvalidDataException("Project, assets, producer or analyzer dependency changed before compiler launch.");
@@ -371,8 +369,7 @@ internal sealed class TargetInputCapture : IDisposable
     {
         RejectReparsePath(path);
         string canonical = Path.GetFullPath(path);
-        using var source = new FileStream(canonical, FileMode.Open, FileAccess.Read, FileShare.Read);
-        GeneratedOutputCapture.CheckSingleLink(source);
+        using var source = GeneratedOutputCapture.OpenPinnedRead(canonical);
         if (source.Length < 1 || source.Length > maximumFileBytes)
             throw new InvalidDataException("Target input length is outside its per-file bound.");
         totalBytes = checked(totalBytes + source.Length);
@@ -511,10 +508,9 @@ internal sealed class TargetInputCapture : IDisposable
     private static byte[] ReadBounded(string path, int maximum, string label)
     {
         RejectReparsePath(path);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
         if (stream.Length is < 1 || stream.Length > maximum)
             throw new InvalidDataException($"{label} length is outside its bound.");
-        GeneratedOutputCapture.CheckSingleLink(stream);
         byte[] bytes = new byte[checked((int)stream.Length)];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1) throw new InvalidDataException($"{label} grew during capture.");

@@ -86,8 +86,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                     throw new InvalidDataException("Redirected deployment directory.");
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Redirected deployment image.");
-            using var stream = File.OpenRead(path);
-            GeneratedOutputCapture.CheckSingleLink(stream);
+            using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
             if (stream.Length is < 1 or > 512 * 1024 * 1024)
                 throw new InvalidDataException("Deployment image exceeds bounds.");
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -143,11 +142,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                     token.ThrowIfCancellationRequested();
                     if (pinned.Add(parent)) lease.Handles.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
                 }
-                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-                    throw new InvalidDataException("Redirected deployment image.");
-                var image = File.OpenRead(path);
+                var image = GeneratedOutputCapture.OpenPinnedRead(path);
                 lease.Handles.Push(image);
-                GeneratedOutputCapture.CheckSingleLink(image);
             }
             VerifyDeployment(expected, token);
             token.ThrowIfCancellationRequested();
@@ -376,12 +372,63 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             Text(graph, "buildRunId") != buildRunId || Text(graph, "root") != args[0] ||
             Text(graph, "sdkDirectory") != args[1] || Text(closure, "rootProject") != args[0] ||
             Text(closure, "sdkDirectory") != args[1] || Text(closure, "manifestSha256") != manifestSha256 ||
-            !Boolean(closure, "sdkImportsVerified") || Boolean(closure, "sdkClosureComplete") ||
-            graph.GetProperty("nodes").GetArrayLength() == 0 ||
-            graph.GetProperty("nodes").GetArrayLength() != closure.GetProperty("nodes").GetArrayLength())
+            !Boolean(closure, "sdkImportsVerified") || Boolean(closure, "sdkClosureComplete"))
             throw new InvalidDataException("CWHLS3011: inconsistent isolated evaluation graph.");
+        ValidateGraphClosure(graph, closure, token);
         token.ThrowIfCancellationRequested();
         return result;
+    }
+
+    private static void ValidateGraphClosure(JsonElement graph, JsonElement closure, CancellationToken token)
+    {
+        var nodes = graph.GetProperty("nodes");
+        var proofNodes = closure.GetProperty("nodes");
+        string root = Text(closure, "rootProject");
+        if (Text(graph, "root") != root || Text(graph, "sdkDirectory") != Text(closure, "sdkDirectory") ||
+            !JsonElement.DeepEquals(graph.GetProperty("globalProperties"), closure.GetProperty("globalProperties")) ||
+            nodes.GetArrayLength() is < 1 or > 100 || nodes.GetArrayLength() != proofNodes.GetArrayLength())
+            throw new InvalidDataException("CWHLS3011: graph and closure invocation differ.");
+
+        var projects = new Dictionary<string, JsonElement>(PathComparer);
+        foreach (var node in nodes.EnumerateArray())
+            if (!projects.TryAdd(Text(node, "project"), node))
+                throw new InvalidDataException("CWHLS3011: ambiguous project path in evaluated graph.");
+
+        var seen = new HashSet<string>(PathComparer);
+        foreach (var proof in proofNodes.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string path = Text(proof, "path");
+            if (!seen.Add(path) || !projects.TryGetValue(path, out var node) || Text(node, "project") != path ||
+                !JsonElement.DeepEquals(proof.GetProperty("globalProperties"), node.GetProperty("globalProperties")) ||
+                Text(proof, "configuration") != Text(node.GetProperty("properties"), "configuration") ||
+                Text(proof, "targetFramework") != Text(node.GetProperty("properties"), "targetFramework") ||
+                path == root && Text(proof, "projectSha256") != Text(graph, "rootProjectSha256"))
+                throw new InvalidDataException("CWHLS3011: inconsistent evaluated node identity.");
+            var globals = proof.GetProperty("globalProperties").EnumerateObject()
+                .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(p => p.Name + "=" + p.Value.GetString());
+            if (Text(node, "id") != path + "|" + string.Join(";", globals))
+                throw new InvalidDataException("CWHLS3011: invalid evaluated node id.");
+            var observedAssets = node.GetProperty("projectAssets");
+            var pinnedAssets = proof.GetProperty("projectAssets");
+            if (observedAssets.ValueKind != pinnedAssets.ValueKind || observedAssets.ValueKind != JsonValueKind.Null &&
+                (Text(observedAssets, "path") != Text(pinnedAssets, "path") ||
+                 Text(observedAssets, "sha256") != Text(pinnedAssets, "sha256") ||
+                 Integer(observedAssets, "length") != Integer(pinnedAssets, "byteLength")))
+                throw new InvalidDataException("CWHLS3011: inconsistent project assets.");
+            var edges = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var edge in proof.GetProperty("references").EnumerateArray())
+                if (!projects.TryGetValue(Text(edge, "path"), out var child) ||
+                    !JsonElement.DeepEquals(edge.GetProperty("globalProperties"), child.GetProperty("globalProperties")) ||
+                    !edges.Add(Text(child, "id")))
+                    throw new InvalidDataException("CWHLS3011: invalid closure reference.");
+            foreach (var edge in node.GetProperty("references").EnumerateArray())
+                if (!edges.Remove(edge.GetString()!))
+                    throw new InvalidDataException("CWHLS3011: unexpected evaluated project reference.");
+            if (edges.Count != 0) throw new InvalidDataException("CWHLS3011: missing evaluated project reference.");
+        }
+        if (!projects.TryGetValue(root, out var rootNode) || Text(rootNode, "project") != root)
+            throw new InvalidDataException("CWHLS3011: evaluated graph omits its root.");
     }
 
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>
@@ -453,6 +500,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             Text(envelope, "rootProjectSha256") != root.ProjectSha256 || Text(envelope, "root") != root.ProjectPath)
             throw new InvalidDataException("CWHLS3011: incompatible evaluation identity.");
         var closure = envelope.GetProperty("sdkImportClosure");
+        ValidateGraphClosure(envelope, closure, token);
         if (environmentPin is not null && Text(closure, "environmentSha256") != environmentPin)
             throw new InvalidDataException("CWHLS3011: evaluation environment differs from the external challenge.");
         if (Text(closure, "manifestSha256") != Sha(manifestSha256, "manifest") ||
@@ -775,25 +823,19 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                     throw new InvalidDataException("Generated receipt file exceeds its path or byte budget.");
                 string relative = path.Replace('/', Path.DirectorySeparatorChar);
                 files.Add(new(relative, bytes, Text(pin, "sha256"), Path.Combine(directory, relative)));
-                if (physicalOutputs.TryGetValue(path, out string? logical))
-                {
-                    if (generated.ContainsKey(path) && logical != path)
-                        throw new InvalidDataException("Ambiguous physical and logical generated output path.");
-                    path = logical;
-                }
+                if (!physicalOutputs.TryGetValue(path, out string? logical) ||
+                    generated.ContainsKey(path) && logical != path)
+                    throw new InvalidDataException("Generated output lacks an unambiguous generator identity and hint name.");
+                path = logical;
                 if (!retainedOutputs.Remove(path, out var retained) ||
                     retained.Sha != Text(pin, "sha256") || retained.Length != Integer(pin, "bytes"))
                     throw new InvalidDataException("Generated output differs from the same-run compiler output.");
             }
-            if (launch.TryGetProperty("compilerOutputRoot", out _))
-            {
-                byte[] document = GeneratedOutputCapture.SerializeReceipt(checked((int)Integer(launch, "probePid")),
-                    checked((int)Integer(result, "childPid")), Text(launch, "targetExecutablePath"),
-                    evidence.CompilerSha256, original,
-                    evidence.ResponseSha256, generatedRoot, directory, files);
-                if (Convert.ToHexStringLower(SHA256.HashData(document)) != Text(result, "generatedOutputReceiptSha256"))
-                    throw new InvalidDataException("Generated receipt differs from the pinned launch and output inventory.");
-            }
+            byte[] document = GeneratedOutputCapture.SerializeReceipt(checked((int)Integer(launch, "probePid")),
+                checked((int)Integer(result, "childPid")), Text(launch, "targetExecutablePath"),
+                evidence.CompilerSha256, original, evidence.ResponseSha256, generatedRoot, directory, files);
+            if (Convert.ToHexStringLower(SHA256.HashData(document)) != Text(result, "generatedOutputReceiptSha256"))
+                throw new InvalidDataException("Generated receipt differs from the pinned launch and output inventory.");
         }
         var dependenciesByPath = staged.Where(file => file.Kind == "analyzerDependency")
             .ToDictionary(file => file.RelativePath, PathComparer);
@@ -817,6 +859,12 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             !direct.TryGetValue(row.RelativePath, out var file) || file.RelativePath != row.RelativePath ||
             row.Kind != file.Kind))
             throw new InvalidDataException("Csc argv and frozen project inventory differ in path, role or multiplicity.");
+        // Core constructs Roslyn's input collections in snapshot order. In particular,
+        // swapping two partial type source files can affect initialization order.
+        foreach (var group in actual.GroupBy(row => row.Kind))
+            if (!group.Select(row => row.RelativePath).SequenceEqual(
+                staged.Where(file => file.Kind == group.Key).Select(file => file.RelativePath), StringComparer.Ordinal))
+                throw new InvalidDataException("Csc input order differs from the frozen node for " + group.Key);
         if (!result.TryGetProperty("leasedResponseInputs", out var leases) ||
             leases.ValueKind != JsonValueKind.Array || leases.GetArrayLength() != direct.Count)
             throw new InvalidDataException("A complete same-run local Csc input lease inventory is required.");
@@ -1069,12 +1117,13 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new InvalidDataException("Csc host run identity is malformed or inconsistent.");
         JsonElement launch = rows[0], response = rows[1], result = rows[2];
         string compilerSha = Sha(Text(launch, "targetExecutableSha256"), "Csc executable pin");
-        bool explicitOutputs = launch.TryGetProperty("compilerOutputRoot", out _);
-        if (launch.TryGetProperty("childTimeoutTicks", out _) != explicitOutputs ||
-            explicitOutputs && (Integer(launch, "childTimeoutTicks") < TimeSpan.TicksPerMillisecond ||
-                Integer(launch, "childTimeoutTicks") > 10 * TimeSpan.TicksPerMinute))
+        if (!launch.TryGetProperty("compilerOutputRoot", out _) ||
+            !result.TryGetProperty("generatedOutputReceiptSha256", out _))
+            throw new InvalidDataException("CWHLS1017: fresh binding requires an explicit compiler output root and generated receipt pin.");
+        long timeoutTicks = Integer(launch, "childTimeoutTicks");
+        if (timeoutTicks < TimeSpan.TicksPerMillisecond || timeoutTicks > 10 * TimeSpan.TicksPerMinute)
             throw new InvalidDataException("Csc deadline is outside the host contract.");
-        if (result.TryGetProperty("childProcessTreeExitConfirmed", out var exit) && exit.ValueKind != JsonValueKind.True ||
+        if (!Boolean(result, "childProcessTreeExitConfirmed") ||
             !Boolean(launch, "targetInputCaptureEnabled") || !Boolean(launch, "targetPathPinMatched") || !Boolean(launch, "targetHashPinMatched") ||
             Text(launch, "expectedExecutableSha256") != compilerSha ||
             !Boolean(response, "sourceHeldReadOnlyUntilChildExit") ||
@@ -1085,8 +1134,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         if (Text(result, "generatedOutputCaptureStatus") != "Captured" ||
             !result.TryGetProperty("generatedOutputPins", out var inventory) ||
             inventory.ValueKind != JsonValueKind.Array || inventory.GetArrayLength() > GeneratedOutputCapture.MaxFiles ||
-            string.IsNullOrWhiteSpace(Text(result, "generatedOutputReceipt")) ||
-            explicitOutputs != result.TryGetProperty("generatedOutputReceiptSha256", out _))
+            string.IsNullOrWhiteSpace(Text(result, "generatedOutputReceipt")))
             throw new InvalidDataException("Csc output capture was refused or its receipt is incomplete.");
         if (Text(result, "compilerOutputCaptureStatus") != "Captured" ||
             !result.TryGetProperty("compilerOutputPins", out var outputPins) ||
@@ -1168,10 +1216,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
             responseBytesRechecked: true)
         {
-            GeneratedReceiptSha256 = explicitOutputs ? Sha(Text(result, "generatedOutputReceiptSha256"), "generated receipt") : null,
+            GeneratedReceiptSha256 = Sha(Text(result, "generatedOutputReceiptSha256"), "generated receipt"),
             ProbeSha256 = Sha(Text(launch, "probeSha256"), "launch probe"),
-            TreeExitConfirmed = explicitOutputs && result.TryGetProperty("childProcessTreeExitConfirmed", out var tree) &&
-                tree.ValueKind == JsonValueKind.True,
+            TreeExitConfirmed = true,
             ProjectPath = Text(receipt.GetProperty("project"), "path"),
             AssetsPath = Text(receipt.GetProperty("projectAssets"), "path"),
             AssetsSha256 = Sha(Text(receipt.GetProperty("projectAssets"), "sha256"), "assets pin"),

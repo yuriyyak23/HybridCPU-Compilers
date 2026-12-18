@@ -161,6 +161,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
             // resolvers or task declarations. Extra/unapproved files refuse.
             foreach (string file in result.Files(sdk)) result.Require(file);
             result.Require(typeof(Project).Assembly.Location);
+            string selectedBuild = Path.Combine(sdk, "Microsoft.Build.dll");
+            result.Require(selectedBuild);
+            if (result.pins[typeof(Project).Assembly.Location].Sha != result.pins[selectedBuild].Sha)
+                throw new InvalidDataException("Loaded MSBuild differs from the selected SDK.");
             if (Environment.ProcessPath is { } process) result.Require(process);
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
@@ -441,6 +445,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
         foreach (var probe in packageSearch)
             if (ProbeDirectory(probe.Key) != probe.Value)
                 throw new InvalidDataException("Package search changed before publication: " + probe.Key);
+        foreach (var membership in directoryMembership)
+        {
+            RejectLinks(membership.Key);
+            _ = DirectoryEntries(membership.Key, out string digest);
+            if (digest != membership.Value)
+                throw new InvalidDataException("Directory membership changed before publication: " + membership.Key);
+        }
         foreach (string path in pins.Keys) Check(path);
         foreach (string file in Files(sdk)) Require(file);
         if (EnvironmentDigest() != environmentIdentity ||
@@ -539,9 +550,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
         while (pending.TryPop(out var directory))
         {
             RejectLinks(directory);
-            var entries = Directory.EnumerateFileSystemEntries(directory).Take(MaximumFiles + 1).Order(Paths).ToArray();
-            if (entries.Length > MaximumFiles) throw new InvalidDataException("Directory membership exceeds bounds.");
-            string digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(entries)));
+            var entries = DirectoryEntries(directory, out string digest);
             if (directoryMembership.TryGetValue(directory, out var previous) && previous != digest)
                 throw new InvalidDataException("SDK directory membership changed: " + directory);
             directoryMembership[directory] = digest;
@@ -555,32 +564,103 @@ internal sealed class SdkImportClosureV1 : IDisposable
         }
     }
 
+    private static string[] DirectoryEntries(string directory, out string digest)
+    {
+        var entries = Directory.EnumerateFileSystemEntries(directory).Take(MaximumFiles + 1).Order(Paths).ToArray();
+        if (entries.Length > MaximumFiles) throw new InvalidDataException("Directory membership exceeds bounds.");
+        digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(entries)));
+        return entries;
+    }
+
     private static string SafeChild(string root, string relative)
     {
         if (!Path.IsPathFullyQualified(root) || Path.IsPathRooted(relative) ||
             relative.Replace('\\', '/').Split('/').Any(p => p is "" or "." or "..") || relative.Contains(':'))
             throw new InvalidDataException("Invalid package asset path.");
-        return Path.GetFullPath(Path.Combine(root, relative));
+        string normalized = relative.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+        return Path.GetFullPath(Path.Combine(root, normalized));
     }
 
     private static FileStream OpenFile(string path)
     {
+        path = Path.GetFullPath(path);
         RejectLinks(path);
-        var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle;
+        if (OperatingSystem.IsLinux())
+        {
+            // O_NOFOLLOW | O_NONBLOCK prevents following a replaced leaf or
+            // blocking on a FIFO before the regular-file check.
+            int fd = OpenLinux(path, 0x20000 | 0x800 | 0x80000);
+            if (fd < 0) throw new IOException("Cannot open pinned input: " + path);
+            handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((IntPtr)fd, true);
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            // OPEN_EXISTING | FILE_FLAG_OPEN_REPARSE_POINT, with read sharing only.
+            handle = CreateFileWindows(path, 0x80000000, 1, IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                throw new IOException("Cannot open pinned input: " + path);
+            }
+        }
+        else throw new PlatformNotSupportedException();
+
+        FileStream? file = null;
         try
         {
+            file = new FileStream(handle, FileAccess.Read);
             if (OperatingSystem.IsLinux())
             {
                 _ = LinuxIdentity(file);
+                string? final = new FileInfo("/proc/self/fd/" + handle.DangerousGetHandle().ToInt64()).LinkTarget;
+                if (final is null || !Paths.Equals(final, path))
+                    throw new IOException("Pinned Linux handle resolved outside its expected path: " + path);
                 return file;
             }
-            if (!GetFileInformationByHandleEx(file.SafeFileHandle, 1, out var info, 24) ||
+            if (!ReadAttributeTag(handle, 9, out var attributes, 8) ||
+                (attributes.Attributes & (uint)FileAttributes.ReparsePoint) != 0 ||
+                !GetFileInformationByHandleEx(file.SafeFileHandle, 1, out var info, 24) ||
                 info.Links != 1 || info.DeletePending != 0 || info.Directory != 0)
                 throw new IOException("Expected a single regular pinned input: " + path);
+            var buffer = new System.Text.StringBuilder(32768);
+            uint size = GetFinalPathName(handle, buffer, (uint)buffer.Capacity, 0);
+            if (size == 0 || size >= buffer.Capacity)
+                throw new IOException("Cannot resolve pinned input handle: " + path);
+            string finalPath = buffer.ToString();
+            if (finalPath.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+                finalPath = @"\\" + finalPath[8..];
+            else if (finalPath.StartsWith(@"\\?\", StringComparison.Ordinal))
+                finalPath = finalPath[4..];
+            if (!Paths.Equals(finalPath, path))
+                throw new IOException("Pinned Windows handle resolved outside its expected path: " + path);
             return file;
         }
-        catch { file.Dispose(); throw; }
+        catch { file?.Dispose(); handle.Dispose(); throw; }
     }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int OpenLinux(string path, int flags);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "CreateFileW",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileWindows(string path,
+        uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct AttributeTagInfo
+    {
+        public uint Attributes, ReparseTag;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", SetLastError = true)]
+    private static extern bool ReadAttributeTag(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+        int informationClass, out AttributeTagInfo data, uint size);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetFinalPathName(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+        System.Text.StringBuilder path, uint length, uint flags);
 
     // Linux statx ABI. Require the mount ID as well as the inode, including on bind mounts.
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 256)]
