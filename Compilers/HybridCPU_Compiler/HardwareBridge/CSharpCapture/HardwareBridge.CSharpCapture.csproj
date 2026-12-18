@@ -14,6 +14,8 @@
     <Compile Include="CscCaptureHost.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
     <Compile Include="CoreHlsExecutionEvidenceV1.cs" />
+    <Compile Include="LinuxIsolatedExecutorV1.cs" />
+    <Compile Include="WindowsAppContainerV1.cs" />
     <Compile Include="..\SourceSnapshot\BridgeSourceSnapshotV1.cs" />
     <Compile Include="..\SourceSnapshot\CoreCSharpHlsRequestV2.cs" />
     <Compile Include="..\SourceSnapshot\CoreHlsSdkProjectCaptureAdapterV1.cs" />

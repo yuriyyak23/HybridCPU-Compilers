@@ -2517,7 +2517,8 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         if (create)
         {
-            if (HeadExists(anchor) || HeadExists(legacyAnchor)) throw new InvalidOperationException("Workspace path already has a trusted head.");
+            if (HeadExists(anchor) || HeadExists(legacyAnchor) || HeadExists(RecoveryFloorPath))
+                throw new InvalidOperationException("Workspace path already has a trusted head.");
             if (Directory.EnumerateFileSystemEntries(root).Any(p => Path.GetFileName(p) != "authority.lock"))
                 throw new InvalidOperationException("Workspace initialization requires an empty private directory.");
             if (remote?.Read() is not null)
@@ -2622,12 +2623,51 @@ internal sealed class CaptureWorkspace : IDisposable
         return head;
     }
 
+    // Machine-side lower bound, never a substitute for a live authenticated authority read.
+    private string RecoveryFloorPath => anchor + ".generation.v1";
+
+    private AuthorityHead? ReadRecoveryFloor()
+    {
+        if (!HeadExists(RecoveryFloorPath)) return null;
+        if (remote is null) throw new InvalidDataException("A remote-bound workspace requires its authority.");
+        using var file = File.OpenRead(RecoveryFloorPath);
+        GeneratedOutputCapture.CheckSingleLink(file);
+        if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid recovery floor size.");
+        byte[] bytes = new byte[checked((int)file.Length)];
+        file.ReadExactly(bytes);
+        if (file.ReadByte() != -1) throw new InvalidDataException("Recovery floor changed during read.");
+        var floor = WorkspaceAuthorityProtocol.Verify<RecoveryFloor>(bytes, key);
+        if (floor.Schema != "hardwarebridge/workspace-generation/v1" || floor.Slot != remote.Slot ||
+            floor.Workspace != Path.GetFileName(anchor) || floor.Head is not { Generation: > 0 } ||
+            !WorkspaceAuthorityProtocol.Digest(floor.Head.Digest))
+            throw new InvalidDataException("Recovery floor belongs to another workspace or authority.");
+        return floor.Head;
+    }
+
+    private sealed record RecoveryFloor(string Schema, string Workspace, string Slot, AuthorityHead Head);
+
+    private void PersistRecoveryFloor(AuthorityHead head, AuthorityHead? prior)
+    {
+        if (prior == head) return;
+        if (prior is not null && prior.Generation >= head.Generation)
+            throw new InvalidDataException("Cannot regress the machine recovery floor.");
+        var record = new RecoveryFloor("hardwarebridge/workspace-generation/v1", Path.GetFileName(anchor), remote!.Slot, head);
+        InstallMachineRecord(RecoveryFloorPath, WorkspaceAuthorityProtocol.Sign(record, key), prior is not null);
+        if (ReadRecoveryFloor() != head) throw new InvalidDataException("Recovery floor readback failed.");
+    }
+
     private State Load(bool enrollLegacy = false)
     {
         byte[] bytes;
+        var priorFloor = ReadRecoveryFloor();
         remoteHead = remote?.Read();
+        if (priorFloor is not null && (remoteHead is null || remoteHead.Generation < priorFloor.Generation ||
+            remoteHead.Generation == priorFloor.Generation && remoteHead != priorFloor))
+            throw new InvalidDataException("External authority conflicts with the durable machine generation.");
         bool machineBound = HeadExists(anchor);
         bool legacyBound = false;
+        bool promotePrepared = false;
+        byte[]? recoveredHead = null;
         if (remoteHead is { } external)
         {
             byte[] authoritative = Convert.FromHexString(external.Digest);
@@ -2643,8 +2683,8 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Invalid prepared workspace authority.");
             trustedHead = machineBound ? ReadHead(anchor) : null;
             if (trustedHead is null || !CryptographicOperations.FixedTimeEquals(trustedHead, authoritative))
-                InstallMachineHead(authoritative);
-            if (recover) InstallFile(Local(Prepared), Local(Ledger), true);
+                recoveredHead = authoritative;
+            promotePrepared = recover;
             machineBound = true;
         }
         else
@@ -2656,6 +2696,7 @@ internal sealed class CaptureWorkspace : IDisposable
             {
                 byte[] head = ReadHead(machineBound ? anchor : legacyAnchor);
                 if (machineBound) trustedHead = head;
+                byte[]? preparedBytes = null;
                 if (File.Exists(Local(Prepared)))
                 {
                     byte[] candidate = Read(Prepared, MaxLedger);
@@ -2664,10 +2705,11 @@ internal sealed class CaptureWorkspace : IDisposable
                         if (candidate.Length <= 32 || !CryptographicOperations.FixedTimeEquals(candidate.AsSpan(0, 32),
                             HMACSHA256.HashData(key, candidate.AsSpan(32))))
                             throw new InvalidDataException("Cannot promote unauthenticated prepared workspace data.");
-                        InstallFile(Local(Prepared), Local(Ledger), true);
+                        preparedBytes = candidate;
+                        promotePrepared = true;
                     }
                 }
-                bytes = Read(Ledger, MaxLedger);
+                bytes = preparedBytes ?? Read(Ledger, MaxLedger);
                 if (!CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
                     throw new InvalidDataException("Workspace authority rollback or unexpected ledger replacement.");
             }
@@ -2733,6 +2775,24 @@ internal sealed class CaptureWorkspace : IDisposable
         if (remote is not null && remoteHead is null &&
             remote.EnrollmentSha256 != Convert.ToHexStringLower(SHA256.HashData(bytes)))
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
+        if (state.Publication is { } pending)
+        {
+            if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(pending.Capture) ||
+                !ValidOutput(pending.Request) || !ValidOutput(pending.Receipt) ||
+                string.Equals(pending.Request.Path, pending.Receipt.Path, OperatingSystem.IsWindows()
+                    ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                throw new InvalidDataException("Invalid publication intent.");
+            ValidateProjectId(pending.Project);
+        }
+        // A matching digest alone must never promote an unsupported or malformed ledger.
+        if (remoteHead is not null) PersistRecoveryFloor(remoteHead, priorFloor);
+        if (recoveredHead is not null) InstallMachineHead(recoveredHead);
+        if (promotePrepared)
+        {
+            InstallFile(Local(Prepared), Local(Ledger), true);
+            if (!Read(Ledger, MaxLedger).AsSpan().SequenceEqual(bytes))
+                throw new InvalidDataException("Recovered ledger changed during promotion.");
+        }
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
@@ -2741,8 +2801,6 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         if (state.Publication is { } intent)
         {
-            if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(intent.Capture))
-                throw new InvalidDataException("Invalid publication intent.");
             state = FinishPublication(state, intent);
         }
         int before = state.Active.Count;
@@ -2794,25 +2852,39 @@ internal sealed class CaptureWorkspace : IDisposable
         if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
             throw new InvalidDataException("Machine authority changed during workspace commit.");
         byte[] nextHead = SHA256.HashData(bytes);
-        if (remote is not null) remoteHead = remote.Advance(remoteHead, nextHead);
+        if (remote is not null)
+        {
+            var prior = ReadRecoveryFloor();
+            if (prior != remoteHead) throw new InvalidDataException("Machine generation changed during commit.");
+            remoteHead = remote.Advance(remoteHead, nextHead);
+            PersistRecoveryFloor(remoteHead, prior);
+        }
         InstallMachineHead(nextHead);
         InstallFile(Local(Prepared), Local(Ledger), true);
     }
 
     private void InstallMachineHead(byte[] nextHead)
     {
-        string temp = anchor + "." + Guid.NewGuid().ToString("N");
+        InstallMachineRecord(anchor, nextHead, trustedHead is not null);
+        trustedHead = nextHead;
+    }
+
+    private static void InstallMachineRecord(string destination, byte[] bytes, bool replace)
+    {
+        string temp = destination + "." + Guid.NewGuid().ToString("N");
+        bool owned = false;
         try
         {
             using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                output.Write(nextHead);
+                owned = true;
+                output.Write(bytes);
                 output.Flush(true);
             }
-            InstallFile(temp, anchor, overwrite: trustedHead is not null);
-            trustedHead = nextHead;
+            InstallFile(temp, destination, overwrite: replace);
+            owned = false;
         }
-        finally { File.Delete(temp); }
+        finally { if (owned) File.Delete(temp); }
     }
 
     private static string RunKey(string id) =>
@@ -3068,6 +3140,7 @@ internal sealed class CaptureWorkspace : IDisposable
             if (release && !state.Active.ContainsKey(id)) return;
             throw new InvalidDataException("Expired or foreign workspace lease.");
         }
+        RequireLiveLease(state, lease);
         if (release) { state.Active.Remove(id); Commit(state); }
     }
 
@@ -3414,7 +3487,9 @@ internal sealed class CaptureWorkspace : IDisposable
             stagedReceipt = null;
             InstallFile(stagedRequest!, request.Path, overwrite: false);
             stagedRequest = null;
-            if (!Matches(request) || !Matches(receipt))
+            using var requestLease = OpenMatchingOutput(request);
+            using var receiptLease = OpenMatchingOutput(receipt);
+            if (requestLease is null || receiptLease is null)
                 throw new InvalidDataException("Publication changed before the workspace commit.");
             CommitPublication(state, intent);
         }
@@ -3452,7 +3527,9 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private State FinishPublication(State state, PublicationIntent intent)
     {
-        if (Matches(intent.Request) && Matches(intent.Receipt))
+        using var requestLease = OpenMatchingOutput(intent.Request);
+        using var receiptLease = OpenMatchingOutput(intent.Receipt);
+        if (requestLease is not null && receiptLease is not null)
         {
             VerifyBlob(state.Blobs[intent.Capture]);
             return CommitPublication(state, intent);
@@ -3476,19 +3553,30 @@ internal sealed class CaptureWorkspace : IDisposable
         return state;
     }
 
-    private static bool Matches(OutputPin pin)
+    private static bool ValidOutput(OutputPin pin) =>
+        pin is { Length: > 0, Path: { Length: > 0 } } && IsSha256(pin.Sha256) &&
+        Path.IsPathFullyQualified(pin.Path) && Path.GetFullPath(pin.Path) == pin.Path;
+
+    private static FileStream? OpenMatchingOutput(OutputPin pin)
     {
+        FileStream? stream = null;
         try
         {
             for (DirectoryInfo? parent = new(Path.GetDirectoryName(pin.Path)!); parent is not null; parent = parent.Parent)
-                if (parent.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+                if (parent.Attributes.HasFlag(FileAttributes.ReparsePoint)) return null;
             if (new FileInfo(pin.Path).LinkTarget is not null ||
-                File.GetAttributes(pin.Path).HasFlag(FileAttributes.ReparsePoint)) return false;
-            using var stream = new FileStream(pin.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            return stream.Length == pin.Length && Convert.ToHexStringLower(SHA256.HashData(stream)) == pin.Sha256;
+                File.GetAttributes(pin.Path).HasFlag(FileAttributes.ReparsePoint)) return null;
+            stream = new FileStream(pin.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            GeneratedOutputCapture.CheckSingleLink(stream);
+            if (stream.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(stream)) != pin.Sha256)
+                return null;
+            var retained = stream;
+            stream = null;
+            return retained;
         }
-        catch (FileNotFoundException) { return false; }
-        catch (DirectoryNotFoundException) { return false; }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        finally { stream?.Dispose(); }
     }
 
     internal HashSet<Guid> ActiveLeases()

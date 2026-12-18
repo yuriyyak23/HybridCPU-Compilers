@@ -16,7 +16,8 @@ public static class CscCaptureHost
     public static int Run(IReadOnlyList<string> arguments, CancellationToken cancellationToken = default) =>
         Run(arguments, ChildExecutionTimeout, cancellationToken);
 
-    internal static int Run(IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken)
+    internal static int Run(IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken,
+        string? appContainerSid = null)
     {
         if (timeout < TimeSpan.FromMilliseconds(1) || timeout > ChildExecutionTimeout)
             throw new ArgumentOutOfRangeException(nameof(timeout), "Csc deadline must be between 1 ms and 10 minutes.");
@@ -78,7 +79,29 @@ public static class CscCaptureHost
             var expectedPathRaw = RequiredEnvironment("CW_CSC_PROBE_EXPECTED_PATH");
             var expectedSha = NormalizeSha256(RequiredEnvironment("CW_CSC_PROBE_EXPECTED_SHA256"));
             string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
+            if (appContainerSid is not null && launchParent is null)
+                throw new InvalidDataException("AppContainer requires the full isolated launch configuration.");
             string? childTemp = Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP");
+            if (launchParent is not null)
+            {
+                if (!OperatingSystem.IsWindows())
+                    throw new PlatformNotSupportedException("Isolated compiler requires Windows containment.");
+                foreach (string path in new[] { cwd, launchParent, targetPathRaw, expectedPathRaw,
+                    RequiredEnvironment("CW_CSC_PROBE_SOURCE_ROOT"),
+                    RequiredEnvironment("CW_CSC_PROBE_RSP_DIRECTORY"),
+                    RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_MANIFEST"),
+                    RequiredEnvironment("CW_CSC_PROBE_TARGET_INPUTS_CAPTURE_DIRECTORY"),
+                    childTemp ?? throw new InvalidDataException("Private compiler TEMP is required."),
+                    RequiredEnvironment("CW_CSC_PROBE_BUILD_OUTPUT_ROOT"),
+                    RequiredEnvironment("CW_CSC_PROBE_GENERATED_OUTPUT_CAPTURE_DIRECTORY"),
+                    RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY") })
+                {
+                    if (!Path.IsPathFullyQualified(path) || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
+                        path.AsSpan(2).Contains(':') ||
+                        Path.GetPathRoot(path) is not string root || new DriveInfo(root).DriveType != DriveType.Fixed)
+                        throw new InvalidDataException("Isolated compiler requires local fixed-volume paths.");
+                }
+            }
             // The launcher owns TEMP. Hold its directory identity until the final
             // record is durable and never recursively remove launcher-owned paths.
             if (launchParent is null && (Environment.GetEnvironmentVariable("CW_CSC_PROBE_SOURCE_ROOT") is not null ||
@@ -299,8 +322,7 @@ public static class CscCaptureHost
                 var environment = startInfo.Environment;
                 foreach (string key in environment.Keys.ToArray())
                     if (key.ToUpperInvariant() is not ("SYSTEMROOT" or "WINDIR" or "SYSTEMDRIVE" or
-                        "PROCESSOR_ARCHITECTURE" or "NUMBER_OF_PROCESSORS" or "DOTNET_ROOT" or
-                        "DOTNET_ROOT_X64" or "DOTNET_ROOT_X86" or "DOTNET_ROOT_ARM64" or "DOTNET_ROOT(X86)"))
+                        "PROCESSOR_ARCHITECTURE" or "NUMBER_OF_PROCESSORS"))
                         environment.Remove(key);
             }
             foreach (var argument in commandArguments)
@@ -376,13 +398,15 @@ public static class CscCaptureHost
                 throw new PlatformNotSupportedException("Compiler capture requires Windows Job containment and independently established filesystem/network isolation. No qualified Linux executor is configured.");
             using var job = CompilerJob.Create();
             startInfo.StartSuspended = true;
-            using var child = new Process { StartInfo = startInfo };
             cancellationToken.ThrowIfCancellationRequested();
-            if (!child.Start())
+            using var sandbox = appContainerSid is null ? null :
+                HybridCPU.Compiler.HardwareBridge.CSharpCapture.WindowsAppContainerV1.Start(startInfo, appContainerSid);
+            using var child = sandbox?.Process ?? new Process { StartInfo = startInfo };
+            if (sandbox is null && !child.Start())
                 throw new InvalidOperationException("Process.Start returned false.");
 
             childStarted = true;
-            CompilerJob.AttachAndResume(job, child, cancellationToken);
+            CompilerJob.AttachAndResume(job, child, cancellationToken, sandbox is null ? null : sandbox.Resume);
             int childPid;
             long? childCreationFileTimeUtc;
             DateTimeOffset childStartedUtc;
@@ -694,7 +718,7 @@ public static class CscCaptureHost
         }
 
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-        internal static void AttachAndResume(SafeFileHandle job, Process child, CancellationToken token)
+        internal static void AttachAndResume(SafeFileHandle job, Process child, CancellationToken token, Action? resume)
         {
             if (!AssignProcessToJobObject(job, child.SafeHandle))
             {
@@ -714,7 +738,8 @@ public static class CscCaptureHost
             try
             {
                 token.ThrowIfCancellationRequested();
-                child.SafeHandle.Resume();
+                if (resume is null) child.SafeHandle.Resume();
+                else resume();
             }
             catch
             {

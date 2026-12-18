@@ -100,10 +100,11 @@ internal sealed class SdkImportClosureV1 : IDisposable
     }
 
     internal static SdkImportClosureV1 Open(string manifestPath, string sha, string project, string sdk,
-        Dictionary<string, string> globals)
+        Dictionary<string, string> globals, bool linuxIsolated = false)
     {
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("This route requires Windows read/write/delete sharing enforcement.");
+        if (!OperatingSystem.IsWindows() && !(linuxIsolated && OperatingSystem.IsLinux() &&
+            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64))
+            throw new PlatformNotSupportedException("Requires Windows sharing or isolated Linux x64 read-only mounts.");
         if (sha.Length != 64 || !sha.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("Expected independent lowercase manifest SHA-256.");
         using var manifest = OpenFile(manifestPath);
@@ -502,6 +503,12 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Approved input changed: " + path);
         pin.Lease.Position = 0;
         using var current = OpenFile(path);
+        if (OperatingSystem.IsLinux())
+        {
+            if (current.Length != pin.Length || LinuxIdentity(current) != LinuxIdentity(pin.Lease))
+                throw new InvalidDataException("Approved Linux input path binding changed: " + path);
+            return;
+        }
         // The lease just authenticated the entire file. A newly opened path must
         // resolve to that same volume and 128-bit file ID, even for equal bytes.
         if (current.Length != pin.Length ||
@@ -550,12 +557,46 @@ internal sealed class SdkImportClosureV1 : IDisposable
         var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
+            if (OperatingSystem.IsLinux())
+            {
+                _ = LinuxIdentity(file);
+                return file;
+            }
             if (!GetFileInformationByHandleEx(file.SafeFileHandle, 1, out var info, 24) ||
                 info.Links != 1 || info.DeletePending != 0 || info.Directory != 0)
                 throw new IOException("Expected a single regular pinned input: " + path);
             return file;
         }
         catch { file.Dispose(); throw; }
+    }
+
+    // Linux statx ABI. Require the mount ID as well as the inode, including on bind mounts.
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Explicit, Size = 256)]
+    private struct LinuxStat
+    {
+        [System.Runtime.InteropServices.FieldOffset(0)] public uint Mask;
+        [System.Runtime.InteropServices.FieldOffset(16)] public uint Links;
+        [System.Runtime.InteropServices.FieldOffset(28)] public ushort Mode;
+        [System.Runtime.InteropServices.FieldOffset(32)] public ulong Inode;
+        [System.Runtime.InteropServices.FieldOffset(144)] public ulong Mount;
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "statx")]
+    private static extern int Statx(Microsoft.Win32.SafeHandles.SafeFileHandle fd, string path, int flags,
+        uint mask, out LinuxStat stat);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "fstatvfs")]
+    private static extern int StatVfs(Microsoft.Win32.SafeHandles.SafeFileHandle fd, [System.Runtime.InteropServices.Out] ulong[] fields);
+
+    private static (ulong Mount, ulong Inode) LinuxIdentity(FileStream file)
+    {
+        const uint required = 0x1105; // STATX_MNT_ID | STATX_INO | STATX_NLINK | STATX_TYPE
+        var fields = new ulong[32]; // Linux x64 statvfs, f_flag at 72
+        if (Statx(file.SafeFileHandle, "", 0x1000, required, out var stat) != 0 ||
+            (stat.Mask & required) != required || stat.Links != 1 || (stat.Mode & 0xf000) != 0x8000 ||
+            stat.Inode == 0 || StatVfs(file.SafeFileHandle, fields) != 0 || (fields[9] & 1) == 0)
+            throw new IOException("Expected a single-link regular input on a read-only Linux mount.");
+        return (stat.Mount, stat.Inode);
     }
 
     [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, Size = 24)]

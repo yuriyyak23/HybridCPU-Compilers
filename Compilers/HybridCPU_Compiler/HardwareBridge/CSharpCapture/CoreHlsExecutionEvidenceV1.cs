@@ -57,7 +57,45 @@ public sealed class CoreHlsExecutionEvidenceV1
 
 public sealed partial class CoreHlsCaptureEngineV1
 {
+    private sealed record IsolationReceipt(string Schema, string BuildRunId, string NonceSha256,
+        string ExecutorSha256, string SourceRoot, string BaselineSha256, string EnvironmentSha256,
+        string RunManifestSha256, DateTimeOffset StartedUtc, DateTimeOffset FinishedUtc,
+        string FileSystemPolicy, string NetworkPolicy, string SourcePolicy, string[] NodeKeys);
+
+    /// <summary>Validate an independently pinned executor receipt. The host must authenticate
+    /// the executor and enforce the described policies throughout the interval.</summary>
+    public static void ValidateIsolationReceipt(ReadOnlyMemory<byte> bytes, string expectedSha256,
+        CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
+        CoreHlsEvaluationBindingV1 binding, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (bytes.Length is < 1 or > 4 * 1024 * 1024)
+            throw new InvalidDataException("Isolation receipt exceeds bounds.");
+        var frozen = bytes.ToArray();
+        if (Convert.ToHexStringLower(SHA256.HashData(frozen)) != expectedSha256 ||
+            expectedSha256 != interval.IsolationReceiptSha256)
+            throw new InvalidDataException("Isolation receipt pin mismatch.");
+        var receipt = JsonSerializer.Deserialize<IsolationReceipt>(frozen, ObserverWire);
+        if (receipt is null || receipt.Schema != IsolationReceiptSchema ||
+            binding.BuildRunId != challenge.BuildRunId || interval.ObservationStartedUtc >= interval.ObservationFinishedUtc ||
+            receipt.StartedUtc >= receipt.FinishedUtc ||
+            receipt.BuildRunId != challenge.BuildRunId || receipt.NonceSha256 != challenge.NonceSha256 ||
+            receipt.ExecutorSha256 != challenge.ExecutorSha256 || receipt.SourceRoot != challenge.SourceRoot ||
+            receipt.BaselineSha256 != challenge.BaselineSha256 || receipt.EnvironmentSha256 != challenge.EnvironmentSha256 ||
+            receipt.RunManifestSha256 != binding.RunManifestSha256 ||
+            receipt.StartedUtc.Offset != TimeSpan.Zero || receipt.FinishedUtc.Offset != TimeSpan.Zero ||
+            receipt.StartedUtc > interval.ObservationStartedUtc || receipt.FinishedUtc < interval.ObservationFinishedUtc ||
+            receipt.StartedUtc < challenge.StartUtc || receipt.FinishedUtc > challenge.EndUtc ||
+            receipt.FileSystemPolicy != "PinnedReadOnlyInputsPrivateWrites" ||
+            receipt.NetworkPolicy != "Deny" || receipt.SourcePolicy != "DenyWrite" ||
+            receipt.NodeKeys is null || receipt.NodeKeys.Length != binding.Nodes.Count ||
+            receipt.NodeKeys.Length is < 1 or > 256 ||
+            !receipt.NodeKeys.SequenceEqual(binding.Nodes.Select(node => node.NodeKey), StringComparer.Ordinal))
+            throw new InvalidDataException("Isolation receipt does not cover the approved execution.");
+        token.ThrowIfCancellationRequested();
+    }
     public static string ExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.Schema;
+    public static string IsolationReceiptSchema => "hardwarebridge/isolation-receipt/v1";
 
     private sealed record ObserverInterval(string Schema, string BuildRunId, string NonceSha256,
         string ExecutorSha256, string RunManifestSha256, string EvaluationSha256,
@@ -105,6 +143,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         var launches = run.ReferencedNodeObservations.ToDictionary(n => n.Evidence.NodeKey,
             n => (n.Evidence, n.Observation), StringComparer.Ordinal);
         launches.Add(run.Evidence!.NodeKey, (run.Evidence, run.FileObservation!));
+        var children = new HashSet<ulong>();
         foreach (var node in index.Nodes)
         {
             token.ThrowIfCancellationRequested();
@@ -112,13 +151,15 @@ public sealed partial class CoreHlsCaptureEngineV1
                 node.LaunchRunId != pair.Evidence.RunId || node.ResponseSha256 != pair.Evidence.ResponseSha256 ||
                 node.TargetInputReceiptSha256 != pair.Evidence.TargetInputReceiptSha256 ||
                 node.ParentProcessKey != pair.Observation.ParentProcessKey ||
+                node.ChildProcessKey == 0 || node.ParentProcessKey == 0 ||
+                node.ChildProcessKey == node.ParentProcessKey || !children.Add(node.ChildProcessKey) ||
                 node.ChildProcessKey != pair.Observation.ChildProcessKey)
                 throw new InvalidDataException("CWHLS3011: observer process or compiler receipt mismatch.");
         }
         if (launches.Count != 0) throw new InvalidDataException("CWHLS3011: incomplete process coverage.");
 
         if (index.Nodes.Any(n => n.ChildProcessKey == index.EvaluatorProcessKey ||
-            n.ParentProcessKey == index.EvaluatorProcessKey))
+            n.ParentProcessKey == index.EvaluatorProcessKey || children.Contains(n.ParentProcessKey)))
             throw new InvalidDataException("CWHLS3011: evaluation process reused as a compiler process.");
         var files = closure.GetProperty("files").EnumerateArray().ToDictionary(
             row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.OrdinalIgnoreCase);
@@ -145,6 +186,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         var directories = closure.GetProperty("directoryMembership").EnumerateArray().ToDictionary(
             row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.OrdinalIgnoreCase);
         var results = new Dictionary<string, (string Result, string? Sha)>(StringComparer.OrdinalIgnoreCase);
+        var enumerated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long sequence = -1;
         DateTimeOffset previous = pins.EvaluationStartedUtc;
         foreach (var probe in index.Probes)
@@ -166,14 +208,15 @@ public sealed partial class CoreHlsCaptureEngineV1
                 ("Enumerate", "Present") => directories.TryGetValue(probe.Path, out var digest) && probe.Sha256 == digest,
                 _ => false
             };
-            if (!valid || results.TryGetValue(probe.Path, out var old) && old != (probe.Result, probe.Sha256))
+            if (!valid || results.TryGetValue(probe.Operation + ":" + probe.Path, out var old) && old != (probe.Result, probe.Sha256))
                 throw new InvalidDataException("CWHLS3011: inconsistent, unsupported or unpinned filesystem event.");
-            results[probe.Path] = (probe.Result, probe.Sha256);
+            results[probe.Operation + ":" + probe.Path] = (probe.Result, probe.Sha256);
+            if (probe.Operation == "Enumerate") enumerated.Add(probe.Path);
             if (probe.Operation == "Open" && required.Remove(probe.Path, out bool exists) &&
                 exists != (probe.Result == "Present"))
                 throw new InvalidDataException("CWHLS3011: filesystem trace contradicts evaluator probe.");
         }
-        if (directories.Count == 0 || required.Count != 0 || directories.Keys.Any(path => !results.ContainsKey(path)))
+        if (directories.Count == 0 || required.Count != 0 || directories.Keys.Any(path => !enumerated.Contains(path)))
             throw new InvalidDataException("CWHLS3011: missing evaluator probe or SDK enumeration.");
     }
 
@@ -184,6 +227,21 @@ public sealed partial class CoreHlsCaptureEngineV1
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
         Func<string, CancellationToken, Stream> openByDigest, CancellationToken token = default)
+        => PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
+            challenge, interval, openByDigest, false, token);
+
+    /// <summary>Require a structured isolation receipt before issuing the observer signing input.</summary>
+    public CoreHlsExecutionEvidenceV1 PrepareIsolatedExecutionEvidence(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
+        Func<string, CancellationToken, Stream> openByDigest, CancellationToken token = default)
+        => PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
+            challenge, interval, openByDigest, true, token);
+
+    private CoreHlsExecutionEvidenceV1 PrepareEvidenceCore(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
+        Func<string, CancellationToken, Stream> openByDigest, bool requireIsolation, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(challenge);
         ArgumentNullException.ThrowIfNull(interval);
@@ -227,10 +285,11 @@ public sealed partial class CoreHlsCaptureEngineV1
                 return [];
             }
             using var input = openByDigest(digest, token);
-            if (input is not { CanRead: true, CanWrite: false, CanSeek: true } || input.Position != 0 ||
-                input.Length < 1 || input.Length > limit || input.Length > budget)
+            if (input is not { CanRead: true, CanWrite: false, CanSeek: true } || input.Position != 0)
                 throw new InvalidDataException("Missing immutable bounded input for " + role);
             long length = input.Length;
+            if (length < 1 || length > limit || length > budget)
+                throw new InvalidDataException("Raw evidence exceeds budget for " + role);
             budget -= length;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] data = new byte[keep ? checked((int)length) : 65536];
@@ -261,7 +320,9 @@ public sealed partial class CoreHlsCaptureEngineV1
         Read("capture", binding.CaptureSha256, CoreCSharpHlsRequestV2.MaxRequestBytes);
         Read("fileSystemTrace", interval.FileSystemTraceSha256, 256 * MiB);
         Read("runtimeTrace", interval.RuntimeTraceSha256, 64 * MiB);
-        Read("isolationReceipt", interval.IsolationReceiptSha256, 4 * MiB);
+        var isolation = Read("isolationReceipt", interval.IsolationReceiptSha256, 4 * MiB, keep: requireIsolation);
+        if (requireIsolation)
+            ValidateIsolationReceipt(isolation, interval.IsolationReceiptSha256, challenge, interval, binding, token);
         var source = JsonSerializer.Deserialize<SourceWriteReceiptV1>(
             Read("sourceObservation", interval.SourceObservationSha256, 4 * MiB, keep: true),
             ObserverWire);

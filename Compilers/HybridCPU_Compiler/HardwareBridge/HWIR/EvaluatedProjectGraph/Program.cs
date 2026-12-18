@@ -71,10 +71,17 @@ if (args.Length < 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQ
 string project = Path.GetFullPath(args[0]), sdk = Path.GetFullPath(args[1]), output = Path.GetFullPath(args[2]);
 string? priorInventoryPath = null, buildRunId = null;
 string? inputPinManifest = null, inputPinManifestSha = null;
+bool linuxIsolated = false;
 string? compileObservationSidecarPath = null;
 var globalOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 for (int i = 3; i < args.Length; i++)
 {
+    if (args[i] == "--linux-isolated-evaluation")
+    {
+        if (linuxIsolated || !OperatingSystem.IsLinux()) throw new ArgumentException("Invalid Linux evaluation mode.");
+        linuxIsolated = true;
+        continue;
+    }
     if (args[i].StartsWith("--build-run-id=", StringComparison.Ordinal))
     {
         string id = args[i]["--build-run-id=".Length..];
@@ -178,8 +185,10 @@ if (buildRunId is not null && (inputPinManifest is null ||
     !globalOverrides.TryGetValue("EnableInternalTestHooks", out var hooks) ||
     !string.Equals(hooks, "false", StringComparison.OrdinalIgnoreCase)))
     throw new ArgumentException("Build correlation requires manifest pins, explicit Configuration and EnableInternalTestHooks=false.");
+if (linuxIsolated && (buildRunId is null || inputPinManifest is null))
+    throw new ArgumentException("Linux isolated evaluation requires build identity and independent input pins.");
 using var closure = inputPinManifest is null ? null :
-    SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals);
+    SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals, linuxIsolated);
 if (Path.GetExtension(project).Equals(".sln", StringComparison.OrdinalIgnoreCase))
     throw new ArgumentException("Select a .csproj root and supply the pinned SolutionPath global for solution capture.");
 if (globals.TryGetValue("SolutionPath", out var solutionPath))

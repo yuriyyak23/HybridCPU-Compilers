@@ -24,6 +24,13 @@ internal static class Program
         Console.CancelKeyPress += cancelHandler;
         try
         {
+            // The trusted launcher supplies this prefix, never the project response file.
+            if (args is ["--appcontainer-csc", ..])
+            {
+                if (args.Length < 4 || args[2] != "--" || string.IsNullOrWhiteSpace(args[1])) return 2;
+                return CoreHlsCaptureEngineV1.RunAppContainerCscCapture(args[3..], args[1],
+                    TimeSpan.FromMinutes(10), cancellation.Token);
+            }
             return args.Length > 0 && args[0] is "--bind-hls-request" or "--retain-hls-project" or "--reopen-hls-project"
                 ? BindHlsRequest(args[0], args[1..], cancellation.Token)
                 : CoreHlsCaptureEngineV1.RunCscCapture(args, cancellation.Token);

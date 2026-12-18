@@ -9,12 +9,16 @@ namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 internal sealed class RemoteWorkspaceAuthority : IDisposable
 {
     private sealed record Binding(string Workspace, string Endpoint, string Slot, string SecretFile,
-        string CertificateSha256, string? EnrollmentSha256 = null, string? NextCertificateSha256 = null);
+        string CertificateSha256, string? EnrollmentSha256 = null, string? NextCertificateSha256 = null,
+        AuthorityHead? RecoveryFloor = null);
 
     private readonly HttpClient client;
     private readonly Uri endpoint;
     private readonly string slot;
     private readonly string secretFile;
+    private readonly object headGate = new();
+    private AuthorityHead? observed;
+    internal string Slot => slot;
     internal string? EnrollmentSha256 { get; }
     internal bool UsesCertificatePin { get; }
 
@@ -59,6 +63,8 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             {
                 if (item is null || string.IsNullOrEmpty(item.Workspace) || !Path.IsPathFullyQualified(item.Workspace) ||
                     !Digest(item.CertificateSha256) || !Digest(item.Slot) || !slots.Add(item.Slot) ||
+                    item.RecoveryFloor is { } floor && (floor.Generation <= 0 || !Digest(floor.Digest) ||
+                        item.EnrollmentSha256 is not null) ||
                     item.EnrollmentSha256 is not null && !Digest(item.EnrollmentSha256) ||
                     item.NextCertificateSha256 is not null && (!Digest(item.NextCertificateSha256) ||
                         item.NextCertificateSha256 == item.CertificateSha256))
@@ -75,8 +81,10 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(selected.SecretFile) &
                 (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite | UnixFileMode.OtherRead)) != 0)
                 throw new InvalidDataException("Insecure authority credential permissions.");
-            return Connect(selected.Endpoint, selected.Slot, selected.SecretFile,
+            var authority = Connect(selected.Endpoint, selected.Slot, selected.SecretFile,
                 selected.CertificateSha256, selected.EnrollmentSha256, selected.NextCertificateSha256);
+            authority.observed = selected.RecoveryFloor;
+            return authority;
         }
 
         if (Environment.GetEnvironmentVariable("CW_AUTHORITY_REQUIRE_POLICY") is not null)
@@ -120,11 +128,15 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             if (new FileInfo(path).LinkTarget is not null || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidDataException("Redirected authority policy.");
             using var input = File.OpenRead(path);
-            if (input.Length is < 1 or > 65536) throw new InvalidDataException("Invalid authority policy size.");
+            long length = input.Length;
+            if (length is < 1 or > 65536) throw new InvalidDataException("Invalid authority policy size.");
             if (!OperatingSystem.IsWindows() &&
                 (File.GetUnixFileMode(path) & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
                 throw new InvalidDataException("Authority policy is writable by other users.");
-            return JsonSerializer.Deserialize<Binding[]>(input, new JsonSerializerOptions
+            byte[] bytes = new byte[(int)length];
+            input.ReadExactly(bytes);
+            if (input.ReadByte() != -1) throw new InvalidDataException("Authority policy grew during read.");
+            return JsonSerializer.Deserialize<Binding[]>(bytes, new JsonSerializerOptions
             {
                 AllowDuplicateProperties = false,
                 RespectRequiredConstructorParameters = true,
@@ -135,7 +147,17 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    internal AuthorityHead? Read() => Exchange(null, null);
+    internal AuthorityHead? Read()
+    {
+        lock (headGate)
+        {
+            var head = Exchange(null, null);
+            if (observed is { } prior && (head is null || head.Generation < prior.Generation ||
+                head.Generation == prior.Generation && head.Digest != prior.Digest))
+                throw new InvalidDataException("Authority returned a missing, stale or conflicting generation.");
+            return observed = head;
+        }
+    }
 
     internal AuthorityHead Advance(AuthorityHead? previous, byte[] digest)
     {
@@ -143,9 +165,15 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             (prior.Generation <= 0 || !Digest(prior.Digest)))
             throw new InvalidDataException("Invalid authority advance identity.");
         var expected = new AuthorityHead(checked((previous?.Generation ?? 0) + 1), Convert.ToHexStringLower(digest));
-        if (Exchange(previous, expected.Digest) != expected)
-            throw new InvalidDataException("External authority did not confirm the requested generation.");
-        return expected;
+        lock (headGate)
+        {
+            if (observed is not null && observed != previous)
+                throw new InvalidDataException("Authority advance differs from the observed predecessor.");
+            if (Exchange(previous, expected.Digest) != expected)
+                throw new InvalidDataException("External authority did not confirm the requested generation.");
+            observed = expected;
+            return expected;
+        }
     }
 
     private AuthorityHead? Exchange(AuthorityHead? previous, string? next)

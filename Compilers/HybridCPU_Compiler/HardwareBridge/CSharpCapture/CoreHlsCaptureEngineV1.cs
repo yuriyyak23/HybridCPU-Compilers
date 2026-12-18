@@ -112,6 +112,60 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
     }
 
+    /// <summary>Windows host holds this through observation and process drain. Pre-load
+    /// trust and protection of the remaining runtime tree still belong to the host.</summary>
+    public static IDisposable AcquireDeploymentLease(CoreHlsDeploymentPinsV1 expected,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        token.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Deployment image leases require Windows sharing semantics.");
+        var lease = new DeploymentLease();
+        try
+        {
+            var pinned = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string? path in new[] { typeof(CoreHlsCaptureEngineV1).Assembly.Location,
+                         typeof(object).Assembly.Location, Environment.ProcessPath })
+            {
+                if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) ||
+                    Path.GetFullPath(path) != path || path.StartsWith(@"\\", StringComparison.Ordinal) ||
+                    new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed)
+                    throw new InvalidDataException("Deployment leases require local fixed-volume images.");
+                var parents = new Stack<string>();
+                for (var dir = new FileInfo(path).Directory; dir?.Parent is not null; dir = dir.Parent)
+                {
+                    if (parents.Count >= 128) throw new InvalidDataException("Deployment path too deep.");
+                    parents.Push(dir.FullName);
+                }
+                foreach (string parent in parents)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (pinned.Add(parent)) lease.Handles.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
+                }
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("Redirected deployment image.");
+                var image = File.OpenRead(path);
+                lease.Handles.Push(image);
+                GeneratedOutputCapture.CheckSingleLink(image);
+            }
+            VerifyDeployment(expected, token);
+            token.ThrowIfCancellationRequested();
+            return lease;
+        }
+        catch { lease.Dispose(); throw; }
+    }
+
+    private sealed class DeploymentLease : IDisposable
+    {
+        internal readonly Stack<IDisposable> Handles = new();
+        public void Dispose()
+        {
+            lock (Handles)
+                while (Handles.TryPop(out var handle)) handle.Dispose();
+        }
+    }
+
     public CoreHlsCaptureEngineV1(int maxPinnedSnapshots = 8,
         long maxRetainedBytes = 512L * 1024 * 1024)
     {
@@ -291,6 +345,44 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public void CollectUnleasedCaptures(CancellationToken token) => _snapshots.CollectUnleasedCaptures(token);
 
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();
+
+    /// <summary>Host supplies the approved, provisioned AppContainer SID independently of project inputs.</summary>
+    public static int RunAppContainerCscCapture(IReadOnlyList<string> arguments, string appContainerSid,
+        TimeSpan timeout, CancellationToken token = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(appContainerSid);
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        return global::HardwareBridge.CscLaunchProbe.CscCaptureHost.Run(arguments, timeout, token, appContainerSid);
+    }
+
+    /// <summary>Produce the pinned evaluation portion of exact capture. No target observation is inferred.</summary>
+    public static async Task<LinuxIsolatedExecutorV1.EvaluationResult> EvaluateLinuxCaptureAsync(
+        LinuxIsolatedExecutorV1.Request command, string hostOutput, string sandboxOutput,
+        string executableSha256, string manifestSha256, string buildRunId, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        var args = command.Arguments.Take(8193).ToArray();
+        if (args.Length is < 7 or > 8192 || !CoreHlsCaptureRunIdentityV1.IsValid(buildRunId) ||
+            !IsSha(manifestSha256) || !manifestSha256.All(char.IsAsciiHexDigitLower) ||
+            !args.Contains("--build-run-id=" + buildRunId, StringComparer.Ordinal) ||
+            !args.Contains("--input-pin-manifest-sha256=" + manifestSha256, StringComparer.Ordinal))
+            throw new InvalidDataException("CWHLS3011: Linux evaluation requires independent build and manifest pins.");
+        var result = await LinuxIsolatedExecutorV1.EvaluateAsync(command with { Arguments = args }, hostOutput,
+            sandboxOutput, executableSha256, token).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(result.GraphBytes, new JsonDocumentOptions { MaxDepth = 32 });
+        var graph = doc.RootElement;
+        var closure = graph.GetProperty("sdkImportClosure");
+        if (HasDuplicateProperties(graph) || Text(graph, "disposition") != "evaluation-only-unqualified" ||
+            Text(graph, "buildRunId") != buildRunId || Text(graph, "root") != args[0] ||
+            Text(graph, "sdkDirectory") != args[1] || Text(closure, "rootProject") != args[0] ||
+            Text(closure, "sdkDirectory") != args[1] || Text(closure, "manifestSha256") != manifestSha256 ||
+            !Boolean(closure, "sdkImportsVerified") || Boolean(closure, "sdkClosureComplete") ||
+            graph.GetProperty("nodes").GetArrayLength() == 0 ||
+            graph.GetProperty("nodes").GetArrayLength() != closure.GetProperty("nodes").GetArrayLength())
+            throw new InvalidDataException("CWHLS3011: inconsistent isolated evaluation graph.");
+        token.ThrowIfCancellationRequested();
+        return result;
+    }
 
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>
     public static int RunCscCapture(IReadOnlyList<string> arguments,

@@ -128,8 +128,9 @@ internal sealed class AuthorityStore : IDisposable
         if (new FileInfo(filePath).LinkTarget is not null)
             throw new InvalidDataException("Linked authority record.");
         using var file = File.OpenRead(filePath);
-        if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid authority file size.");
-        byte[] stored = new byte[(int)file.Length];
+        long length = file.Length;
+        if (length is <= 32 or > 4096) throw new InvalidDataException("Invalid authority file size.");
+        byte[] stored = new byte[(int)length];
         file.ReadExactly(stored);
         if (file.ReadByte() != -1) throw new InvalidDataException("Authority record grew while being read.");
         return stored;
@@ -186,9 +187,16 @@ internal sealed class AuthorityStore : IDisposable
             throw new InvalidDataException("Linked authority role.");
         if (File.Exists(marker))
         {
-            var info = new FileInfo(marker);
-            if (info.Length is < 1 or > 32) throw new InvalidDataException("Invalid authority role.");
-            string current = File.ReadAllText(marker);
+            string current;
+            using (var roleFile = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                long length = roleFile.Length;
+                if (length is < 1 or > 32) throw new InvalidDataException("Invalid authority role.");
+                Span<byte> roleBytes = stackalloc byte[(int)length];
+                roleFile.ReadExactly(roleBytes);
+                if (roleFile.ReadByte() != -1) throw new InvalidDataException("Authority role changed during read.");
+                current = System.Text.Encoding.UTF8.GetString(roleBytes);
+            }
             if (role == current) return;
             if (current != "standalone" || role != "replicated")
                 throw new InvalidDataException("Authority requires its provisioned storage role.");
@@ -245,6 +253,8 @@ internal sealed class AuthorityStore : IDisposable
             for (long offset = 0; offset < count; offset++)
             {
                 var record = ReadJournalRecord(first + offset);
+                if (offset == 0 && (record.Previous is not null || last is null && first != 1))
+                    throw new InvalidDataException("Journal seed requires its provisioned head.");
                 if (record.Previous != previousHead)
                     throw new InvalidDataException("Journal record has a stale or foreign predecessor.");
                 previousHead = record.Head;
