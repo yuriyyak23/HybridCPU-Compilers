@@ -21,11 +21,31 @@ internal static class WorkspaceAuthorityProtocol
 
     internal static byte[] Secret(string path)
     {
-        using var input = File.OpenRead(path);
+        if (!Path.IsPathFullyQualified(path))
+            throw new InvalidDataException("Expected an absolute authority secret path.");
+        for (DirectoryInfo? parent = new(Path.GetDirectoryName(path)!); parent is not null; parent = parent.Parent)
+            if (parent.LinkTarget is not null || parent.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException("Redirected authority secret directory.");
+        var info = new FileInfo(path);
+        if (info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            throw new InvalidDataException("Redirected authority secret.");
+        if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(path) &
+            (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite)) != 0)
+            throw new InvalidDataException("Insecure authority secret permissions.");
+        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (input.Length != 32) throw new InvalidDataException("Expected a dedicated 32-byte authority secret.");
         byte[] bytes = new byte[32];
-        input.ReadExactly(bytes);
-        return bytes;
+        try
+        {
+            input.ReadExactly(bytes);
+            if (input.ReadByte() != -1) throw new InvalidDataException("Authority secret changed during read.");
+            return bytes;
+        }
+        catch
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+            throw;
+        }
     }
 
     internal static byte[] Sign<T>(T message, byte[] secret)

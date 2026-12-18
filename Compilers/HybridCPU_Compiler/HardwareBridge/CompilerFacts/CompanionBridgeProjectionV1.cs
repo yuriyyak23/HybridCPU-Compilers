@@ -153,6 +153,7 @@ public static class CompanionBridgeProjectionV1
             cancellationToken.ThrowIfCancellationRequested();
             var provenance = method.Import.Provenance;
             if (method.Import.Status != RestrictedCilImportStatusV1.Success ||
+                method.Identity.MetadataToken is <= 0x06000000 or > 0x06ffffff ||
                 method.Import.Program is null || provenance is null || !IsSha(provenance.PeSha256) ||
                 ( !string.Equals(provenance.PeSha256, primary, StringComparison.OrdinalIgnoreCase) &&
                  !owned.Contains(provenance.PeSha256)) ||
@@ -165,7 +166,7 @@ public static class CompanionBridgeProjectionV1
             projected.Add(new(method.Identity.StableIdentity, method.Identity.AssemblyIdentity,
                 method.Identity.ModuleName, method.Identity.DeclaringType, method.Identity.MethodName,
                 method.Identity.CanonicalSignature, method.Identity.MetadataToken,
-                method.Identity.IdentityDigest, provenance.PeSha256, method.Import.Status.ToString(),
+                method.Identity.IdentityDigest, provenance.PeSha256.ToUpperInvariant(), method.Import.Status.ToString(),
                 Array.AsReadOnly(method.DirectCalleeIdentities.Order(StringComparer.Ordinal).ToArray())));
             diagnostics.AddRange(method.Import.Diagnostics.Select(d => new BridgeDiagnosticV1("CIL-method",
                 d.Code, "Diagnostic", d.Message, d.StableSourceIdentity)));
@@ -188,8 +189,10 @@ public static class CompanionBridgeProjectionV1
                 return Fail("HB2014", "Existing primary source-map content does not match source/PE/PDB.");
             foreach (ManagedSourceMapRowV1 row in map.Rows.OrderBy(r => r.IrIndex).ThenBy(r => r.IlOffset))
             {
-                if (++_rows > 131072) return Fail("HB2015", "Source-map row budget exceeded.");
-                mapRows.Add(new(method.Identity.StableIdentity, map.PeSha256, map.PdbSha256!,
+                if (row.MethodToken != method.Identity.MetadataToken)
+                    return Fail("HB2014", "Source-map MethodDef differs from the imported method.");
+                if (++_rows > 65536) return Fail("HB2015", "Source-map row budget exceeded.");
+                mapRows.Add(new(method.Identity.StableIdentity, map.PeSha256.ToUpperInvariant(), map.PdbSha256!.ToUpperInvariant(),
                     row.MethodToken, row.IlOffset, row.IrIndex, row.Document, row.DocumentChecksum,
                     row.Line, row.Column));
             }
@@ -203,8 +206,8 @@ public static class CompanionBridgeProjectionV1
                 e.CallerIlOffset, e.MetadataToken)).ToArray();
         cancellationToken.ThrowIfCancellationRequested();
         return new(BridgeCompilerFactsV1.SchemaId, "Candidate", snapshot.SnapshotDigest,
-            source.SourceInputDigest, source.ArtifactIdentity.Schema, source.ArtifactIdentity.PeSha256,
-            source.ArtifactIdentity.PdbSha256, graph.Graph.GraphDigest, graph.Graph.ContractDigest,
+            source.SourceInputDigest.ToUpperInvariant(), source.ArtifactIdentity.Schema, source.ArtifactIdentity.PeSha256.ToUpperInvariant(),
+            source.ArtifactIdentity.PdbSha256!.ToUpperInvariant(), graph.Graph.GraphDigest, graph.Graph.ContractDigest,
             graph.Status.ToString(), Array.AsReadOnly(graph.Graph.RootIdentities.Order(StringComparer.Ordinal).ToArray()),
             Array.AsReadOnly(projected.ToArray()), Array.AsReadOnly(edges), Array.AsReadOnly(mapRows.ToArray()),
             Array.AsReadOnly(diagnostics.OrderBy(d => d.Layer, StringComparer.Ordinal)

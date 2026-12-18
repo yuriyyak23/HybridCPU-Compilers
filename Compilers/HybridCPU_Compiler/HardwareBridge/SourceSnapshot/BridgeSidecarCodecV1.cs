@@ -130,12 +130,19 @@ public static class BridgeSidecarCodecV1
         (facts.Status is "Candidate" or "Rejected") && facts.Methods is not null &&
         facts.RootIdentities is not null && facts.Edges is not null && facts.SourceMaps is not null &&
         facts.Diagnostics is not null &&
-        (facts.Status != "Candidate" ||
+        (facts.Status == "Rejected"
+            ? facts.PeSha256 is null && facts.PdbSha256 is null && facts.SourceInputDigest is null
+            :
             (facts.ImportStatus == "Success" &&
              IsHexHash(facts.SourceInputDigest) && IsHexHash(facts.PeSha256) &&
              IsHexHash(facts.PdbSha256) && !string.IsNullOrWhiteSpace(facts.GraphDigest) &&
              !string.IsNullOrWhiteSpace(facts.GraphContractDigest) &&
-             facts.Methods.Count > 0 && facts.RootIdentities.Count > 0));
+             facts.Methods.Count > 0 && facts.RootIdentities.Count > 0 &&
+             facts.Methods.All(m => m is not null && m.MetadataToken is > 0x06000000 and <= 0x06ffffff &&
+                 IsHexHash(m.PeSha256)) &&
+             facts.SourceMaps.Count <= 65536 && facts.SourceMaps.All(m => m is not null &&
+                 m.MethodToken is > 0x06000000 and <= 0x06ffffff &&
+                 m.PeSha256 == facts.PeSha256 && m.PdbSha256 == facts.PdbSha256)));
 
     private static bool ValidOracle(GoldenObservationV1? observation) =>
         observation is not null && observation.Schema == GoldenObservationV1.SchemaId &&
@@ -152,7 +159,7 @@ public static class BridgeSidecarCodecV1
          observation.Status == "Blocked" && observation.Cases.Any(c => c.Status == "Blocked"));
 
     private static bool IsHexHash(string? value) =>
-        value is { Length: 64 } && value.All(Uri.IsHexDigit);
+        value is { Length: 64 } && value.All(char.IsAsciiHexDigitUpper);
 
     private static bool TryString(JsonElement value, string name, out string? text)
     {

@@ -68,7 +68,9 @@ public sealed record BridgeSourceSnapshotV1(
             References.Select(r => r.Sha256).Distinct(StringComparer.Ordinal).Count() != References.Count ||
             Roots.Any(r => r is null || string.IsNullOrWhiteSpace(r.TypeName) ||
                 string.IsNullOrWhiteSpace(r.MethodName) || r.TypeArguments is null ||
-                r.MethodArguments is null || r.TypeArguments.Count > 8 || r.MethodArguments.Count > 8) ||
+                r.MethodArguments is null || r.TypeArguments.Count > 8 || r.MethodArguments.Count > 8 ||
+                r.MetadataToken is <= 0x06000000 or > 0x06ffffff ||
+                r.MetadataToken is null && (r.TypeArguments.Count != 0 || r.MethodArguments.Count != 0)) ||
             Roots.Select(r => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(r))))
                 .Distinct(StringComparer.Ordinal).Count() != Roots.Count ||
             Documents.Sum(d => (long)d.Utf8Bytes) + References.Sum(r => (long)r.Bytes) > MaxTotalBytes)
@@ -81,7 +83,7 @@ public sealed record BridgeSourceSnapshotV1(
     }
 
     private static bool IsHexHash(string? value) =>
-        value is { Length: 64 } && value.All(Uri.IsHexDigit);
+        value is { Length: 64 } && value.All(char.IsAsciiHexDigitUpper);
 
 
     public static BridgeSourceSnapshotV1 Capture(
@@ -150,8 +152,9 @@ public sealed record BridgeSourceSnapshotV1(
             if (root is null) throw new ArgumentException("Null root.");
             RequireIdentity(root.TypeName, "root type");
             RequireIdentity(root.MethodName, "root method");
-            if (root.MetadataToken is < 0 || root.TypeArguments is null || root.MethodArguments is null ||
-                root.TypeArguments.Count > 8 || root.MethodArguments.Count > 8)
+            if (root.MetadataToken is <= 0x06000000 or > 0x06ffffff || root.TypeArguments is null || root.MethodArguments is null ||
+                root.TypeArguments.Count > 8 || root.MethodArguments.Count > 8 ||
+                root.MetadataToken is null && (root.TypeArguments.Count != 0 || root.MethodArguments.Count != 0))
                 throw new ArgumentException("Invalid root token or generic-argument budget.");
             string[] types = root.TypeArguments.ToArray(), methods = root.MethodArguments.ToArray();
             if (types.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || v.Any(char.IsControl)) ||

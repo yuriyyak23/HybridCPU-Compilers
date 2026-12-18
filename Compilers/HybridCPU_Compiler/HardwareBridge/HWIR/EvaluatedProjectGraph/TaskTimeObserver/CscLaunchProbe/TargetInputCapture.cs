@@ -175,7 +175,7 @@ internal sealed class TargetInputCapture : IDisposable
         if (!Hash(responseBytes).Equals(expectedResponseSha, StringComparison.Ordinal))
             throw new InvalidDataException("Csc response bytes changed after the pinned response snapshot.");
         string[] analyzerPaths = ParseAnalyzerPaths(responseBytes, cwd);
-        if (analyzerPaths.Length is < 1 or > MaximumRows)
+        if ((!finalItemsObserved && analyzerPaths.Length == 0) || analyzerPaths.Length > MaximumRows)
             throw new InvalidDataException("Csc response analyzer root count is outside the diagnostic bound.");
 
         string id = Guid.NewGuid().ToString("N");
@@ -318,11 +318,13 @@ internal sealed class TargetInputCapture : IDisposable
             var root = _analyzerRoots[index++];
             var items = final[path];
             if (!PathComparer.Equals(Path.GetFullPath(root.FullPath), path) ||
-                root.ByteLength != length || root.Sha256 != sha || items.Count() != 1 ||
-                items.First().ByteLength != length || items.First().Sha256 != sha)
+                root.ByteLength != length || root.Sha256 != sha ||
+                !items.Any() || items.Any(item => item.ByteLength != length || item.Sha256 != sha))
                 throw new InvalidDataException($"Analyzer changed between final target, response and lease at index {index - 1}.");
         }
-        if (index != _analyzerRoots.Length || index != final.Count)
+        if (index != _analyzerRoots.Length || index != final.Sum(group => group.Count()) ||
+            _analyzerRoots.GroupBy(root => Path.GetFullPath(root.FullPath), PathComparer)
+                .Any(group => group.Count() != final[group.Key].Count()))
             throw new InvalidDataException("Incomplete final analyzer lease set.");
     }
 
@@ -370,6 +372,7 @@ internal sealed class TargetInputCapture : IDisposable
         RejectReparsePath(path);
         string canonical = Path.GetFullPath(path);
         using var source = new FileStream(canonical, FileMode.Open, FileAccess.Read, FileShare.Read);
+        GeneratedOutputCapture.CheckSingleLink(source);
         if (source.Length < 1 || source.Length > maximumFileBytes)
             throw new InvalidDataException("Target input length is outside its per-file bound.");
         totalBytes = checked(totalBytes + source.Length);
@@ -409,6 +412,7 @@ internal sealed class TargetInputCapture : IDisposable
         var final = FinalAnalyzers;
         int itemCount = final.Sum(group => group.Count());
         int extraItems = itemCount;
+        var countedPaths = new HashSet<string>(PathComparer);
         var rows = new List<object>(_analyzerRoots.Length);
         int matched = 0;
         foreach (Artifact root in _analyzerRoots)
@@ -416,7 +420,7 @@ internal sealed class TargetInputCapture : IDisposable
             // ParseAnalyzerPaths requires distinct roots under PathComparer.
             var matches = final[Path.GetFullPath(root.FullPath)];
             int count = matches.Count();
-            extraItems -= count;
+            if (countedPaths.Add(Path.GetFullPath(root.FullPath))) extraItems -= count;
             var item = count == 1 ? matches.First() : null;
             bool exact = item is not null && item.ByteLength == root.ByteLength &&
                          StringComparer.Ordinal.Equals(item.Sha256, root.Sha256);
@@ -482,8 +486,8 @@ internal sealed class TargetInputCapture : IDisposable
             if (paths.Any(string.IsNullOrWhiteSpace)) throw new InvalidDataException("Csc analyzer switch has an empty path.");
             foreach (string path in paths) roots.Add(Path.GetFullPath(path, cwd));
         }
-        if (roots.Count == 0 || roots.Count > MaximumRows || roots.Distinct(PathComparer).Count() != roots.Count)
-            throw new InvalidDataException("Csc analyzer roots are absent, duplicated, or outside the diagnostic bound.");
+        if (roots.Count > MaximumRows)
+            throw new InvalidDataException("Csc analyzer roots exceed the diagnostic bound.");
         return roots.ToArray();
     }
 

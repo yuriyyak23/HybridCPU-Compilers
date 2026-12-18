@@ -139,6 +139,9 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
 
     internal AuthorityHead Advance(AuthorityHead? previous, byte[] digest)
     {
+        if (digest.Length != 32 || previous is { } prior &&
+            (prior.Generation <= 0 || !Digest(prior.Digest)))
+            throw new InvalidDataException("Invalid authority advance identity.");
         var expected = new AuthorityHead(checked((previous?.Generation ?? 0) + 1), Convert.ToHexStringLower(digest));
         if (Exchange(previous, expected.Digest) != expected)
             throw new InvalidDataException("External authority did not confirm the requested generation.");

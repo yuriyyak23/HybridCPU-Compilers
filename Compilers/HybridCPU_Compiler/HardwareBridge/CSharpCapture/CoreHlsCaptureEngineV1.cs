@@ -1,3 +1,5 @@
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,6 +20,22 @@ public sealed record CoreHlsCaptureCapabilitiesV1(string SchemaVersion, string M
     int MaxRequestBytes, string CompilerGraphDomain, string BindingReceiptSchema,
     string FileObservationSchema, string FileObservationAdmission, bool ReopenTransfersCscEvidence);
 
+public sealed record CoreHlsDeploymentPinsV1(string AssemblyFullName, Guid AssemblyMvid,
+    string AssemblySha256, string RuntimeVersion, string ProcessArchitecture,
+    string CoreLibSha256, string ProcessImageSha256);
+
+public sealed record CoreHlsEvaluatedNodeV1(string? ProjectId, string NodeKey, string ProjectSha256,
+    string AssetsSha256, string LaunchRunId, string CompilerSha256, string ResponseSha256,
+    string CscLogSha256, string TargetInputReceiptSha256, string ObservationSha256, string CscInputsSha256);
+
+public sealed record CoreHlsEvaluationBindingV1(string Schema, string BuildRunId, string EvaluationSha256,
+    string ManifestSha256, string CaptureSha256, string SnapshotSha256, string RequestSha256,
+    string CompilerGraphSha256, string RunManifestSha256, IReadOnlyList<CoreHlsEvaluatedNodeV1> Nodes)
+{
+    public bool SdkClosureComplete => false;
+    public string Admission => "NotAdmitted";
+}
+
 /// <summary>Standalone bounded adapter from a pinned SDK capture to reusable Core HLS requests.</summary>
 public sealed class CoreHlsCaptureEngineV1 : IDisposable
 {
@@ -31,6 +49,59 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
         CoreCSharpHlsRequestV2.MaxRequestBytes, CoreHlsSdkProjectCaptureAdapterV1.CompilerGraphDomain,
         CoreHlsCaptureBindingReceiptV1.CurrentSchema, HardwareBridgeCscFileIoObservationV2Reader.Schema,
         HardwareBridgeCscFileIoObservationV2Reader.Admission, ReopenTransfersCscEvidence: false);
+
+    /// <summary>Post-load consistency check against host approval. The host must verify
+    /// before loading and protect the runtime tree for the lifetime of the process.</summary>
+    public static CoreHlsCaptureCapabilitiesV1 VerifyDeployment(CoreHlsDeploymentPinsV1 expected,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        token.ThrowIfCancellationRequested();
+        var sdk = typeof(CoreHlsCaptureEngineV1).Assembly;
+        if (sdk.GetName().Name != "HardwareBridge.CSharpCapture" || sdk.FullName != expected.AssemblyFullName ||
+            sdk.ManifestModule.ModuleVersionId != expected.AssemblyMvid ||
+            Environment.Version.ToString() != expected.RuntimeVersion ||
+            System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString() != expected.ProcessArchitecture)
+            throw new InvalidDataException("Capture assembly, runtime or architecture differs from deployment approval.");
+        Check(sdk.Location, expected.AssemblySha256, expected.AssemblyMvid);
+        Check(typeof(object).Assembly.Location, expected.CoreLibSha256, typeof(object).Module.ModuleVersionId);
+        Check(Environment.ProcessPath, expected.ProcessImageSha256, null);
+        return Capabilities;
+
+        void Check(string? path, string pin, Guid? mvid)
+        {
+            if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !IsSha(pin))
+                throw new InvalidDataException("Deployment requires file-backed images and independent pins.");
+            for (var directory = new FileInfo(path).Directory; directory is not null; directory = directory.Parent)
+                if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("Redirected deployment directory.");
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException("Redirected deployment image.");
+            using var stream = File.OpenRead(path);
+            GeneratedOutputCapture.CheckSingleLink(stream);
+            if (stream.Length is < 1 or > 512 * 1024 * 1024)
+                throw new InvalidDataException("Deployment image exceeds bounds.");
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] block = new byte[65536];
+            long remaining = stream.Length;
+            while (remaining > 0)
+            {
+                token.ThrowIfCancellationRequested();
+                int count = (int)Math.Min(remaining, block.Length);
+                stream.ReadExactly(block.AsSpan(0, count));
+                hash.AppendData(block, 0, count);
+                remaining -= count;
+            }
+            if (stream.ReadByte() != -1 || !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(pin)))
+                throw new InvalidDataException("Deployment SHA-256 mismatch for " + Path.GetFileName(path));
+            if (mvid is null) return;
+            stream.Position = 0;
+            using var pe = new PEReader(stream);
+            var metadata = pe.GetMetadataReader();
+            if (metadata.GetGuid(metadata.GetModuleDefinition().Mvid) != mvid)
+                throw new InvalidDataException("Loaded and pinned module identities differ.");
+        }
+    }
 
     public CoreHlsCaptureEngineV1(int maxPinnedSnapshots = 8,
         long maxRetainedBytes = 512L * 1024 * 1024)
@@ -239,6 +310,86 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             _snapshots.Release(request.Run);
             throw;
         }
+    }
+
+    /// <summary>Join pinned evaluation to live per-node target receipts. This is a diagnostic
+    /// correlation. It cannot authenticate the observer or prove completeness of filesystem probes.</summary>
+    public CoreHlsEvaluationBindingV1 BindEvaluation(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string expectedRequestSha256, string expectedBuildRunId, CancellationToken token = default)
+    {
+        var graph = _snapshots.CheckObservedRequest(request, token);
+        var root = request.Run.Evidence!;
+        if (root.BuildRunId != expectedBuildRunId || request.RequestSha256 != Sha(expectedRequestSha256, "request"))
+            throw new InvalidDataException("CWHLS3011: stale request or build run.");
+        _ = CoreHlsCompilationRequestV1.CopyPinned(request.RequestBytes, expectedRequestSha256,
+            CoreCSharpHlsRequestV2.MaxRequestBytes, "Core request", token);
+        var bytes = CoreHlsCompilationRequestV1.CopyPinned(evaluation, evaluationSha256,
+            64 * 1024 * 1024, "evaluation", token);
+        using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+        var envelope = doc.RootElement;
+        if (HasDuplicateProperties(envelope) || Text(envelope, "schema") != "hardwarebridge.evaluated-project-graph/v2" ||
+            Text(envelope, "disposition") != "evaluation-only-unqualified" ||
+            Text(envelope, "buildRunId") != expectedBuildRunId ||
+            Text(envelope, "rootProjectSha256") != root.ProjectSha256 || Text(envelope, "root") != root.ProjectPath)
+            throw new InvalidDataException("CWHLS3011: incompatible evaluation identity.");
+        var closure = envelope.GetProperty("sdkImportClosure");
+        if (Text(closure, "manifestSha256") != Sha(manifestSha256, "manifest") ||
+            Text(closure, "rootProject") != root.ProjectPath || !Boolean(closure, "sdkImportsVerified") ||
+            Boolean(closure, "sdkClosureComplete"))
+            throw new InvalidDataException("CWHLS3011: unexpected manifest or unsupported completeness assertion.");
+        var nodes = closure.GetProperty("nodes");
+        if (nodes.GetArrayLength() != request.Run.ReferencedNodeObservations.Count + 1)
+            throw new InvalidDataException("CWHLS3011: evaluation and compiler node counts differ.");
+        var pending = nodes.EnumerateArray().ToList();
+        var evaluated = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var result = new List<CoreHlsEvaluatedNodeV1>();
+        void Join(string? id, CoreHlsCaptureRunEvidenceV1 evidence, HardwareBridgeCscFileIoObservationResultV2 io)
+        {
+            token.ThrowIfCancellationRequested();
+            var matches = pending.Where(n => Text(n, "path") == evidence.ProjectPath &&
+                Text(n, "projectSha256") == evidence.ProjectSha256 &&
+                Text(n, "configuration") == evidence.Configuration &&
+                Text(n, "targetFramework") == evidence.TargetFramework &&
+                Text(n, "sdkVersion") == evidence.SdkVersion).ToArray();
+            if (matches.Length != 1 || !evidence.ResponseBytesRechecked || !evidence.TreeExitConfirmed ||
+                evidence.BuildRunId != expectedBuildRunId || io.ProjectNodeId != evidence.NodeKey ||
+                io.RunId != expectedBuildRunId || io.ResponseSha256 != evidence.ResponseSha256 ||
+                io.ProjectCaptureSha256 != request.Run.CaptureSha256)
+                throw new InvalidDataException("CWHLS3011: ambiguous or mismatched Csc node " + evidence.NodeKey);
+            var assets = matches[0].GetProperty("projectAssets");
+            if (assets.ValueKind != JsonValueKind.Object || Text(assets, "path") != evidence.AssetsPath ||
+                Text(assets, "sha256") != evidence.AssetsSha256)
+                throw new InvalidDataException("CWHLS3011: target assets differ for " + evidence.NodeKey);
+            pending.Remove(matches[0]);
+            evaluated.Add(id ?? string.Empty, matches[0]);
+            result.Add(new(id, evidence.NodeKey, evidence.ProjectSha256, evidence.AssetsSha256!,
+                evidence.RunId, evidence.CompilerSha256, evidence.ResponseSha256, evidence.CscLogSha256,
+                evidence.TargetInputReceiptSha256, io.ReceiptSha256, io.CscInputsSha256));
+        }
+        Join(null, root, request.Run.FileObservation!);
+        foreach (var child in request.Run.ReferencedNodeObservations) Join(child.ProjectId, child.Evidence, child.Observation);
+        void CheckEdges(JsonElement snapshot, JsonElement parent)
+        {
+            token.ThrowIfCancellationRequested();
+            var edges = parent.GetProperty("references").EnumerateArray().ToList();
+            if (snapshot.TryGetProperty("projectReferences", out var children))
+                foreach (var child in children.EnumerateArray())
+                {
+                    var node = evaluated[Text(child, "projectId")];
+                    int index = edges.FindIndex(edge => Text(edge, "path") == Text(node, "path") &&
+                        JsonElement.DeepEquals(edge.GetProperty("globalProperties"), node.GetProperty("globalProperties")));
+                    if (index < 0) throw new InvalidDataException("CWHLS3011: reference or incoming globals differ.");
+                    edges.RemoveAt(index);
+                    CheckEdges(child, node);
+                }
+            if (edges.Count != 0) throw new InvalidDataException("CWHLS3011: unbound project reference.");
+        }
+        CheckEdges(_snapshots.GetCompilerInputs(request.Run), evaluated[string.Empty]);
+        _snapshots.CheckObservedRequest(request, token);
+        return new("hardwarebridge/evaluation-csc-binding/v1", expectedBuildRunId, evaluationSha256.ToLowerInvariant(),
+            manifestSha256.ToLowerInvariant(), request.Run.CaptureSha256, request.Run.SnapshotSha256,
+            request.RequestSha256, graph, request.Run.FileObservation!.RunManifestSha256, result.AsReadOnly());
     }
 
     /// <summary>Bind diagnostic file observations to the exact successful Csc launch.</summary>
@@ -796,7 +947,8 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             explicitOutputs && (Integer(launch, "childTimeoutTicks") < TimeSpan.TicksPerMillisecond ||
                 Integer(launch, "childTimeoutTicks") > 10 * TimeSpan.TicksPerMinute))
             throw new InvalidDataException("Csc deadline is outside the host contract.");
-        if (!Boolean(launch, "targetInputCaptureEnabled") || !Boolean(launch, "targetPathPinMatched") || !Boolean(launch, "targetHashPinMatched") ||
+        if (result.TryGetProperty("childProcessTreeExitConfirmed", out var exit) && exit.ValueKind != JsonValueKind.True ||
+            !Boolean(launch, "targetInputCaptureEnabled") || !Boolean(launch, "targetPathPinMatched") || !Boolean(launch, "targetHashPinMatched") ||
             Text(launch, "expectedExecutableSha256") != compilerSha ||
             !Boolean(response, "sourceHeldReadOnlyUntilChildExit") ||
             Text(result, "status") != "Exited" || !Boolean(result, "childStarted") ||
@@ -889,6 +1041,10 @@ public sealed class CoreHlsCaptureEngineV1 : IDisposable
             Text(receipt, "configuration"), Text(receipt, "targetFramework"), expectedSdk, buildId, nodeKey,
             responseBytesRechecked: true)
         {
+            TreeExitConfirmed = explicitOutputs && result.TryGetProperty("childProcessTreeExitConfirmed", out var tree) &&
+                tree.ValueKind == JsonValueKind.True,
+            ProjectPath = Text(receipt.GetProperty("project"), "path"),
+            AssetsPath = Text(receipt.GetProperty("projectAssets"), "path"),
             AssetsSha256 = Sha(Text(receipt.GetProperty("projectAssets"), "sha256"), "assets pin"),
             FinalAnalyzerDependencies = Array.AsReadOnly(receipt.GetProperty("targets").EnumerateArray()
                 .Single(target => Text(target, "name") == "BeforeCoreCompile").GetProperty("items").EnumerateArray()

@@ -1433,6 +1433,9 @@ public sealed record CoreHlsCaptureRunEvidenceV1
     public string NodeKey { get; }
     public bool ResponseBytesRechecked { get; }
     // Derived only from the hashed target receipt. No additional receipt wire fields.
+    internal bool TreeExitConfirmed { get; init; }
+    internal string? ProjectPath { get; init; }
+    internal string? AssetsPath { get; init; }
     internal string? AssetsSha256 { get; init; }
     internal IReadOnlyList<(string Sha256, long ByteLength)> AnalyzerPins { get; init; } = [];
     internal IReadOnlyList<(string Path, string Sha256, long Bytes)> FinalAnalyzerDependencies { get; init; } = [];
@@ -1467,7 +1470,11 @@ public sealed class CoreHlsVariantRetentionV1
 
 /// <summary>Discovery counters exclude subsequent Core manifest opens and payload decoding.</summary>
 public sealed record CoreHlsCheckpointSelectionV1(IReadOnlyList<CoreHlsCompilerStageRootV1> Roots,
-    int RootLookups, int CachedRootEdges, int EnvelopesRead, long EnvelopeBytes, int SharedEdges);
+    int RootLookups, int CachedRootEdges, int EnvelopesRead, long EnvelopeBytes, int SharedEdges)
+{
+    public int PrefixMisses => RootLookups - CachedRootEdges;
+    public int ReusedEdgeDecodes { get; internal init; }
+}
 
 /// <summary>Immutable on disk. The address covers both payload and dependency edges.</summary>
 public sealed record CoreHlsCompilerStageArtifactV1(byte[] Payload, string[] Dependencies)
@@ -1521,6 +1528,119 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         string digest = RootSandboxDigest(expectedDocumentSha256, token);
         var bytes = CopyPinned(document, expectedDocumentSha256, 768 * 1024 * 1024,
             "CWHLS1017: root sandbox document", token);
+        ValidateSandboxDocument(bytes, digest, token);
+        return new MemoryStream(bytes, writable: false);
+    }
+
+    /// <summary>Package canonical executor documents in caller-specified order.
+    /// Each document and the exact transport must have separate host approval.</summary>
+    public Stream AssembleGeneratorRequestPins(
+        IReadOnlyList<(string Sha256, ReadOnlyMemory<byte> Document)> approvedDocuments,
+        string expectedInventorySha256, string expectedRequestSha256, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(approvedDocuments);
+        if (approvedDocuments.Count is < 1 or > 256)
+            throw new InvalidDataException("CWHLS1017: invalid executor document count.");
+        using var transport = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(transport))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("schema", "circuitweave.csharp-hls-generator-request-pins/v1");
+            writer.WriteStartArray("requests");
+            int rows = 0;
+            foreach (var (pin, document) in approvedDocuments)
+            {
+                token.ThrowIfCancellationRequested();
+                if (++rows > 256 || writer.BytesCommitted + writer.BytesPending +
+                    ((document.Length + 2L) / 3 * 4) > 32 * 1024 * 1024)
+                    throw new InvalidDataException("CWHLS1017: generator inventory exceeds CLI bounds.");
+                var bytes = CopyPinned(document, pin, 16 * 1024 * 1024, "CWHLS1017: executor document", token);
+                writer.WriteStartObject();
+                writer.WriteString("sha256", pin.ToLowerInvariant());
+                writer.WriteBase64String("base64", bytes);
+                writer.WriteEndObject();
+                writer.Flush();
+            }
+            if (rows != approvedDocuments.Count)
+                throw new InvalidDataException("CWHLS1017: inconsistent executor document inventory.");
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return OpenGeneratorRequestPins(transport.GetBuffer().AsMemory(0, checked((int)transport.Length)),
+            expectedInventorySha256, expectedRequestSha256, token);
+    }
+
+    /// <summary>Freeze the independently approved Core CLI inventory. The host supplies both
+    /// pins. This check does not authenticate signatures or replace Core's semantic comparison.</summary>
+    public Stream OpenGeneratorRequestPins(ReadOnlyMemory<byte> inventory, string expectedInventorySha256,
+        string expectedRequestSha256, CancellationToken token = default)
+    {
+        const string error = "CWHLS1017: ";
+        var bytes = CopyPinned(inventory, expectedInventorySha256, 32 * 1024 * 1024, error + "generator inventory", token);
+        var request = CopyPinned(RequestBytes, expectedRequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
+            error + "Core request", token);
+        if (!string.Equals(expectedRequestSha256, RequestSha256, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException(error + "request identity mismatch.");
+        using var pinned = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false });
+        var envelope = pinned.RootElement;
+        if (envelope.EnumerateObject().Count() != 2 ||
+            envelope.GetProperty("schema").GetString() != "circuitweave.csharp-hls-generator-request-pins/v1" ||
+            envelope.GetProperty("requests").GetArrayLength() is < 1 or > 256)
+            throw new InvalidDataException(error + "invalid generator inventory.");
+        var documents = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in envelope.GetProperty("requests").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            if (row.EnumerateObject().Count() != 2 || row.GetProperty("sha256").GetString() is not { } pin)
+                throw new InvalidDataException(error + "invalid document row.");
+            var document = row.GetProperty("base64").GetBytesFromBase64();
+            if (document.Length is < 1 or > 16 * 1024 * 1024 ||
+                !string.Equals(Convert.ToHexString(SHA256.HashData(document)), pin, StringComparison.OrdinalIgnoreCase) ||
+                !documents.TryAdd(pin, document))
+                throw new InvalidDataException(error + "duplicate, oversized or unpinned document.");
+        }
+        using var parsed = JsonDocument.Parse(request, new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
+        var root = parsed.RootElement;
+        if (root.GetProperty("captureSha256").GetString() != Run.CaptureSha256)
+            throw new InvalidDataException(error + "capture identity mismatch.");
+        var receipts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int remaining = 257;
+        Visit(root.GetProperty("snapshot"), 0);
+        if (documents.Count != 0) throw new InvalidDataException(error + "unreferenced generator document.");
+        token.ThrowIfCancellationRequested();
+        return new MemoryStream(bytes, writable: false);
+
+        void Visit(JsonElement node, int depth)
+        {
+            token.ThrowIfCancellationRequested();
+            if (depth > 6 || --remaining < 0) throw new InvalidDataException(error + "graph bound exceeded.");
+            bool analyzers = node.TryGetProperty("generatorInputs", out var inputs) &&
+                inputs.GetProperty("analyzers").GetArrayLength() > 0;
+            bool signed = node.TryGetProperty("generatorAttestation", out var attestation);
+            bool observed = node.TryGetProperty("generatorObservation", out var observation);
+            int count = node.TryGetProperty("generatedSources", out var outputs) ? outputs.GetArrayLength() : 0;
+            if (analyzers != signed || (!signed && (observed || count != 0)))
+                throw new InvalidDataException(error + "missing or unexpected node evidence.");
+            if (signed)
+            {
+                if (attestation.GetProperty("requestDocumentSha256").GetString() is not { } pin ||
+                    !documents.Remove(pin, out var document) ||
+                    attestation.GetProperty("isolationReceiptSha256").GetString() is not { Length: 64 } receipt ||
+                    !receipt.All(char.IsAsciiHexDigit) || !receipts.Add(receipt) ||
+                    attestation.GetProperty("generatedSourceCount").GetInt32() != count ||
+                    (count == 0 ? !observed || observation.GetProperty("generatedSourceCount").GetInt32() != 0 : observed) ||
+                    attestation.GetProperty("requestDigest").GetString() is not { Length: 64 } digest ||
+                    !digest.All(char.IsAsciiHexDigit))
+                    throw new InvalidDataException(error + "missing, reused or inconsistent node receipt.");
+                ValidateSandboxDocument(document, digest, token);
+            }
+            if (node.TryGetProperty("projectReferences", out var children))
+                foreach (var child in children.EnumerateArray()) Visit(child, depth + 1);
+        }
+    }
+
+    private static void ValidateSandboxDocument(byte[] bytes, string digest, CancellationToken token)
+    {
         var header = new Utf8JsonReader(bytes, new JsonReaderOptions { MaxDepth = 16 });
         if (!header.Read() || header.TokenType != JsonTokenType.StartObject ||
             !header.Read() || header.TokenType != JsonTokenType.PropertyName || !header.ValueTextEquals("schema"u8) ||
@@ -1543,7 +1663,6 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         if (!header.Read() || header.TokenType != JsonTokenType.EndObject || header.Read())
             throw new InvalidDataException("CWHLS1017: unexpected sandbox document fields.");
         token.ThrowIfCancellationRequested();
-        return new MemoryStream(bytes, writable: false);
     }
 
     private string RootSandboxDigest(string expectedDocumentSha256, CancellationToken token)
@@ -1820,6 +1939,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                 .PublishReopened(expected, run, requestPath, manifestPath, wrapped?.RequestBytes ?? restored.RequestBytes,
                     wrapped?.RequestSha256 ?? restored.RequestSha256, token);
+        }
+    }
+
+    internal string CheckObservedRequest(CoreHlsCompilationRequestV1 request, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            var snapshot = Resolve(request.Run);
+            if (request.Run.FileObservation is null || request.Run.Evidence is null ||
+                snapshot.InitialRequestSha256 != request.RequestSha256)
+                throw new InvalidDataException("Expected the original request on a live observed capture lease.");
+            return snapshot.CompilerGraphSha256;
         }
     }
 
@@ -2958,6 +3090,10 @@ internal sealed class CaptureWorkspace : IDisposable
         var pins = state.ProjectCaptures!;
         bool existing = pins.ContainsKey(variantProjectId);
         var owner = state.PhysicalVariants?.GetValueOrDefault(variantProjectId);
+        // A new physical retention must never adopt an existing owner's lease.
+        // Reopening requires the caller's exact retention ID through BindPhysicalVariant.
+        if (physical && existing)
+            throw new InvalidDataException("Physical variant already exists; reacquire its exact retention identity.");
         if (existing && (physical != (owner is not null) ||
             owner is not null && owner.SourceProjectId != expected.ProjectId))
             throw new InvalidDataException("Variant identity already belongs to another retention.");
@@ -2968,12 +3104,9 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             if (roots.Any(root => !root.WorkspaceOwned))
                 throw new InvalidDataException("Physical variants require workspace-owned roots.");
-            retentionId = owner?.RetentionId ?? Guid.NewGuid();
-            if (!existing)
-            {
-                state = state with { PhysicalVariants = state.PhysicalVariants ?? new(StringComparer.Ordinal) };
-                state.PhysicalVariants.Add(variantProjectId, new(expected.ProjectId, retentionId));
-            }
+            retentionId = Guid.NewGuid();
+            state = state with { PhysicalVariants = state.PhysicalVariants ?? new(StringComparer.Ordinal) };
+            state.PhysicalVariants.Add(variantProjectId, new(expected.ProjectId, retentionId));
         }
         if (existing && (Project(state, variantProjectId) != variant ||
             !roots.ToHashSet().SetEquals(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
@@ -3283,7 +3416,7 @@ internal sealed class CaptureWorkspace : IDisposable
         foreach (var digest in retire)
         {
             File.Delete(Local(digest + ".stage"));
-            checkpointEdges.Remove(digest);
+            if (checkpointEdges.Remove(digest)) checkpointOrder.Remove(digest);
         }
         return state.Active.Values.Select(lease => lease.Id).ToHashSet();
     }
@@ -3309,12 +3442,20 @@ internal sealed class CaptureWorkspace : IDisposable
 
     // Core CommitRetained places every stage address directly in the checkpoint
     // envelope. Cache only those immutable edges, never payloads or ownership.
+    private readonly LinkedList<string> checkpointOrder = new();
     private readonly Dictionary<string, string[]> checkpointEdges = new(StringComparer.Ordinal);
 
     private void RememberCheckpoint(string digest, string[] edges)
     {
         if (checkpointEdges.ContainsKey(digest)) return;
-        if (checkpointEdges.Count >= 256) checkpointEdges.Remove(checkpointEdges.Keys.First());
+        if (checkpointEdges.Count >= 256)
+        {
+            // Dictionary slots can be reused immediately after removal. Evict in
+            // insertion order so a cold scan cannot keep evicting its newest row.
+            checkpointEdges.Remove(checkpointOrder.First!.Value);
+            checkpointOrder.RemoveFirst();
+        }
+        checkpointOrder.AddLast(digest);
         checkpointEdges.Add(digest, edges);
     }
 
@@ -3353,7 +3494,7 @@ internal sealed class CaptureWorkspace : IDisposable
             return true;
         }
         var fresh = new Dictionary<string, string[]>(StringComparer.Ordinal);
-        int hits = 0, reads = 0, shared = 0;
+        int hits = 0, reads = 0, shared = 0, reused = 0;
         long bytes = 0;
         string[] Edges(string digest)
         {
@@ -3364,6 +3505,13 @@ internal sealed class CaptureWorkspace : IDisposable
             bytes = checked(bytes + envelope.Length);
             if (bytes > budget) throw new InvalidDataException("Stage discovery exceeds byte budget.");
             reads++;
+            // LoadStageBytes just revalidated the address over the entire
+            // envelope. Only the already decoded immutable edges may be reused.
+            if (checkpointEdges.TryGetValue(digest, out var decoded))
+            {
+                reused++;
+                return fresh[digest] = decoded;
+            }
             return fresh[digest] = ReadStageEdges(envelope, null);
         }
         foreach (var root in roots)
@@ -3388,7 +3536,8 @@ internal sealed class CaptureWorkspace : IDisposable
                 RememberCheckpoint(root.ArtifactSha256, edges);
         }
         token.ThrowIfCancellationRequested();
-        return new(Array.AsReadOnly(matches), roots.Length, hits, reads, bytes, shared);
+        return new(Array.AsReadOnly(matches), roots.Length, hits, reads, bytes, shared)
+            { ReusedEdgeDecodes = reused };
     }
 
     private static IEnumerable<string> OwnedRoots(State state) =>

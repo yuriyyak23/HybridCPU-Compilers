@@ -69,12 +69,20 @@ if (args.Length > 0 && args[0] == "validate-compile-source-observations-v1")
 if (args.Length < 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[1]) || !Path.IsPathFullyQualified(args[2]))
     throw new ArgumentException("Expected absolute project, SDK directory, new output path, optional prior source inventory, --global-property=NAME=VALUE and --compile-source-observations-v1=<new absolute sidecar path> options.");
 string project = Path.GetFullPath(args[0]), sdk = Path.GetFullPath(args[1]), output = Path.GetFullPath(args[2]);
-string? priorInventoryPath = null;
+string? priorInventoryPath = null, buildRunId = null;
 string? inputPinManifest = null, inputPinManifestSha = null;
 string? compileObservationSidecarPath = null;
 var globalOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 for (int i = 3; i < args.Length; i++)
 {
+    if (args[i].StartsWith("--build-run-id=", StringComparison.Ordinal))
+    {
+        string id = args[i]["--build-run-id=".Length..];
+        if (buildRunId is not null || string.IsNullOrWhiteSpace(id) || id.Length > 128 || id.Any(char.IsControl))
+            throw new ArgumentException("Expected one bounded build run identity.");
+        buildRunId = id;
+        continue;
+    }
     if (args[i].StartsWith("--input-pin-manifest=", StringComparison.Ordinal))
     {
         if (inputPinManifest is not null) throw new ArgumentException("Duplicate input pin manifest.");
@@ -165,6 +173,11 @@ var globals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 foreach (var property in globalOverrides) globals[property.Key] = property.Value;
 if ((inputPinManifest is null) != (inputPinManifestSha is null))
     throw new ArgumentException("Input pin manifest and independent SHA-256 must be supplied together.");
+if (buildRunId is not null && (inputPinManifest is null ||
+    !globalOverrides.ContainsKey("Configuration") ||
+    !globalOverrides.TryGetValue("EnableInternalTestHooks", out var hooks) ||
+    !string.Equals(hooks, "false", StringComparison.OrdinalIgnoreCase)))
+    throw new ArgumentException("Build correlation requires manifest pins, explicit Configuration and EnableInternalTestHooks=false.");
 using var closure = inputPinManifest is null ? null :
     SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals);
 using var collection = new ProjectCollection();
@@ -272,6 +285,7 @@ var result = new Dictionary<string, object?>
     ["sdkDirectory"] = sdk, ["globalProperties"] = globals, ["nodes"] = nodes, ["inventoryAudit"] = inventoryAudit,
     ["scope"] = "MSBuild ProjectGraph evaluated nodes, items and edges; project.assets.json bytes when present. Targets, restore freshness, resolved references, complete source generators and concurrent freshness are not established."
 };
+if (buildRunId is not null) result.Add("buildRunId", buildRunId);
 if (sdkImportClosure is not null) result.Add("sdkImportClosure", sdkImportClosure);
 using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
 {

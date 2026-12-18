@@ -22,7 +22,8 @@ internal static class GeneratedOutputCapture
     internal static Published Capture(string rootPath, string publicationDirectory, int probePid,
         int childPid, int childExitCode, string executablePath, string executableSha256,
         string[] arguments, string? responseSha256, Action? afterInitialInventory,
-        Microsoft.Win32.SafeHandles.SafeFileHandle? rootLease = null, CancellationToken cancellationToken = default)
+        Microsoft.Win32.SafeHandles.SafeFileHandle? rootLease = null, CancellationToken cancellationToken = default,
+        List<FileStream>? publishedLeases = null)
     {
         if (childExitCode != 0) throw new InvalidDataException("Cannot capture outputs of a failed Csc invocation.");
         string root = Path.GetFullPath(rootPath);
@@ -44,7 +45,7 @@ internal static class GeneratedOutputCapture
         string finalCapture = Path.Combine(publish, token);
         string tempReceipt = Path.Combine(publish, "." + token + ".receipt.tmp");
         string receipt = Path.Combine(publish, token + ".receipt.json");
-        bool moved = false, createdReceipt = false;
+        bool createdReceipt = false, movedCapture = false;
         if (OperatingSystem.IsWindows())
         {
             if (!CreateLeaf(tempCapture, IntPtr.Zero))
@@ -99,7 +100,7 @@ internal static class GeneratedOutputCapture
             if (rootLease is not null) VerifyRoot(root, rootLease);
             cancellationToken.ThrowIfCancellationRequested();
             Directory.Move(tempCapture, finalCapture);
-            moved = true;
+            movedCapture = true;
             byte[] receiptBytes = SerializeReceipt(probePid, childPid, executablePath, executableSha256,
                 arguments, responseSha256, root, finalCapture, files);
             using (var stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
@@ -111,6 +112,31 @@ internal static class GeneratedOutputCapture
             }
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(tempReceipt, receipt);
+            createdReceipt = false;
+            // Reopen the published names and retain their identities through final log emission.
+            var readback = new List<FileStream>();
+            try
+            {
+                foreach (var pin in files.Select(file => (file.CapturedPath, file.Bytes, file.Sha256))
+                             .Append((receipt, (long)receiptBytes.Length, Hash(receiptBytes))))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ValidateNoReparseComponents(pin.Item1);
+                    var stream = new FileStream(pin.Item1, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    readback.Add(stream);
+                    CheckSingleLink(stream);
+                    string digest = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, cancellationToken)
+                        .GetAwaiter().GetResult());
+                    if (stream.Length != pin.Item2 || digest != pin.Item3)
+                        throw new IOException("Published generated output differs from its capture.");
+                }
+                if (publishedLeases is not null)
+                {
+                    publishedLeases.AddRange(readback);
+                    readback.Clear();
+                }
+            }
+            finally { foreach (var stream in readback) stream.Dispose(); }
             return new Published(receipt, finalCapture, files.ToArray(), root, Hash(receiptBytes));
         }
         catch
@@ -118,9 +144,13 @@ internal static class GeneratedOutputCapture
             // A collision on either rename does not confer ownership of the destination.
             try
             {
-                string owned = moved ? finalCapture : tempCapture;
-                ValidateNoReparseComponents(owned);
-                if (Directory.Exists(owned)) Directory.Delete(owned, true);
+                // A published name may have acquired readers or changed ownership.
+                // Leave failed publication for explicit recovery.
+                if (!movedCapture && Directory.Exists(tempCapture))
+                {
+                    ValidateNoReparseComponents(tempCapture);
+                    Directory.Delete(tempCapture, true);
+                }
             }
             catch { }
             try { if (createdReceipt) File.Delete(tempReceipt); } catch { }
