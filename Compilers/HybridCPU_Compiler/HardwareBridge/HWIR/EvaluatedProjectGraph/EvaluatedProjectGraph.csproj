@@ -25,6 +25,6 @@
     <Reference Include="Microsoft.NET.StringTools" HintPath="$(MSBuildBinPath)\Microsoft.NET.StringTools.dll" />
     <Reference Include="Microsoft.VisualStudio.SolutionPersistence" HintPath="$(MSBuildBinPath)\Microsoft.VisualStudio.SolutionPersistence.dll" />
     <Reference Include="NuGet.Frameworks" HintPath="$(MSBuildBinPath)\NuGet.Frameworks.dll" />
-    <Reference Include="NuGet.Versioning" HintPath="$(MSBuildBinPath)\NuGet.Versioning.dll" />
+    <Reference Include="NuGet.Versioning" HintPath="$([System.IO.Path]::Combine('$(NetCoreSdkRoot)', 'NuGet.Versioning.dll'))" />
   </ItemGroup>
 </Project>
