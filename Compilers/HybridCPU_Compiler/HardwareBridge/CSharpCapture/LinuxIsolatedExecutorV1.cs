@@ -160,7 +160,8 @@ public static class LinuxIsolatedExecutorV1
     {
         ArgumentNullException.ThrowIfNull(request);
         token.ThrowIfCancellationRequested();
-        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Linux isolation requires bubblewrap.");
+        if (!OperatingSystem.IsLinux() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            throw new PlatformNotSupportedException("Linux isolation requires x64 bubblewrap.");
         if (request.Timeout <= TimeSpan.Zero || request.Timeout > TimeSpan.FromHours(1) ||
             request.Mounts.Count is < 1 or > 256 || request.Arguments.Count > 8192 ||
             request.BubblewrapSha256.Length != 64 || !request.BubblewrapSha256.All(char.IsAsciiHexDigitLower))
@@ -171,9 +172,9 @@ public static class LinuxIsolatedExecutorV1
             arguments.Sum(arg => (long)(arg?.Length ?? 0)) > 512 * 1024)
             throw new InvalidDataException("Isolation request exceeds bounds.");
         CheckHostPath(request.BubblewrapPath);
-        using var executableLease = File.OpenRead(request.BubblewrapPath);
+        using var executableLease = OpenRegular(request.BubblewrapPath);
         if (executableLease.Length is < 1 or > 64 * 1024 * 1024 ||
-            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(executableLease),
+            !CryptographicOperations.FixedTimeEquals(await SHA256.HashDataAsync(executableLease, token).ConfigureAwait(false),
                 Convert.FromHexString(request.BubblewrapSha256)))
             throw new InvalidDataException("Bubblewrap identity mismatch.");
 
@@ -230,22 +231,49 @@ public static class LinuxIsolatedExecutorV1
         using var process = Process.Start(info) ?? throw new IOException("Bubblewrap failed to start.");
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(request.Timeout);
+        var pending = new List<Task>(3);
         try
         {
             process.StandardInput.Close();
-            var stdout = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
-            var stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null, timeout.Token);
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-            await Task.WhenAll(stdout, stderr).WaitAsync(timeout.Token).ConfigureAwait(false);
+            long remaining = 16L * 1024 * 1024;
+            async Task Drain(Stream pipe)
+            {
+                byte[] buffer = new byte[16384];
+                while (true)
+                {
+                    int count = await pipe.ReadAsync(buffer.AsMemory(), timeout.Token).ConfigureAwait(false);
+                    if (count == 0) return;
+                    if (Interlocked.Add(ref remaining, -count) < 0)
+                        throw new InvalidDataException("Linux executor exceeded combined stdout/stderr limit.");
+                }
+            }
+            // Observe pipe faults immediately, even when the child is blocked on a full pipe.
+            pending.Add(process.WaitForExitAsync(timeout.Token));
+            pending.Add(Drain(process.StandardOutput.BaseStream));
+            pending.Add(Drain(process.StandardError.BaseStream));
+            while (pending.Count != 0)
+            {
+                var done = await Task.WhenAny(pending).WaitAsync(timeout.Token).ConfigureAwait(false);
+                pending.Remove(done);
+                await done.ConfigureAwait(false);
+            }
             timeout.Token.ThrowIfCancellationRequested();
             return process.ExitCode;
         }
         catch
         {
+            timeout.Cancel();
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) when (process.HasExited) { }
             using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await process.WaitForExitAsync(drain.Token).ConfigureAwait(false);
+            var cleanup = Task.WhenAll(pending);
+            try { await cleanup.WaitAsync(drain.Token).ConfigureAwait(false); }
+            catch (Exception) when (cleanup.IsCompleted) { /* Preserve original failure. */ }
+            catch (OperationCanceledException ex)
+            {
+                throw new IOException("Linux executor pipe drain not confirmed.", ex);
+            }
             throw;
         }
     }

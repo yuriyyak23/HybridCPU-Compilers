@@ -189,12 +189,13 @@ if (linuxIsolated && (buildRunId is null || inputPinManifest is null))
     throw new ArgumentException("Linux isolated evaluation requires build identity and independent input pins.");
 using var closure = inputPinManifest is null ? null :
     SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals, linuxIsolated);
-if (Path.GetExtension(project).Equals(".sln", StringComparison.OrdinalIgnoreCase))
+if (SdkImportClosureV1.IsSolution(project) || closure is not null &&
+    !project.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
     throw new ArgumentException("Select a .csproj root and supply the pinned SolutionPath global for solution capture.");
 if (globals.TryGetValue("SolutionPath", out var solutionPath))
 {
     if (closure is null || !Path.IsPathFullyQualified(solutionPath) ||
-        !solutionPath.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+        !SdkImportClosureV1.IsSolution(solutionPath) ||
         closure.PinnedFile(solutionPath).Length is < 1 or > 16 * 1024 * 1024)
         throw new InvalidDataException("SolutionPath requires a bounded pinned solution before evaluation.");
     string solutionDirectory = Path.GetDirectoryName(solutionPath)!;

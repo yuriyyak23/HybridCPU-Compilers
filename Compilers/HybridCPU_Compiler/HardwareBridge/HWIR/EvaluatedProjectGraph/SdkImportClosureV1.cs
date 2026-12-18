@@ -179,19 +179,31 @@ internal sealed class SdkImportClosureV1 : IDisposable
 
     // A solution selects a project configuration. It is never substituted for
     // the project root expected by the Core graph reader.
+    internal static bool IsSolution(string path) =>
+        path.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+        path.EndsWith(".slnx", StringComparison.OrdinalIgnoreCase);
+
     internal void CheckSolutionSelection(ProjectGraph graph)
     {
         if (!globals.TryGetValue("SolutionPath", out var path)) return;
         if (!Path.IsPathFullyQualified(path) || !Paths.Equals(Path.GetFullPath(path), path) ||
-            !path.EndsWith(".sln", StringComparison.OrdinalIgnoreCase) ||
+            !IsSolution(path) ||
             PinnedFile(path).Length is < 1 or > 16 * 1024 * 1024 ||
             !globals.TryGetValue("Platform", out var platform) ||
             !globals.TryGetValue("Configuration", out var configuration))
-            throw new InvalidDataException("Solution selection requires pinned .sln, Configuration and Platform.");
-        var solution = Microsoft.Build.Construction.SolutionFile.Parse(path);
-        var selected = solution.SolutionConfigurations.SingleOrDefault(c =>
-            c.ConfigurationName == configuration && c.PlatformName.Replace(" ", "") == platform.Replace(" ", ""))
-            ?? throw new InvalidDataException("Missing or ambiguous solution configuration.");
+            throw new InvalidDataException("Solution selection requires pinned .sln or .slnx, Configuration and Platform.");
+        // Use the deployed MSBuild parser for both formats. No fallback to a
+        // directory scan or guessed default configuration on older runtimes.
+        Microsoft.Build.Construction.SolutionFile solution;
+        try { solution = Microsoft.Build.Construction.SolutionFile.Parse(path); }
+        catch (Exception ex) when (ex is Microsoft.Build.Exceptions.InvalidProjectFileException or
+            NotSupportedException or FileNotFoundException or FileLoadException)
+        {
+            throw new InvalidDataException("Pinned solution cannot be resolved by this MSBuild deployment.", ex);
+        }
+        var selected = solution.SolutionConfigurations.Where(c =>
+            c.ConfigurationName == configuration && c.PlatformName.Replace(" ", "") == platform.Replace(" ", "")).Take(2).ToArray();
+        if (selected.Length != 1) throw new InvalidDataException("Missing or ambiguous solution configuration.");
         var projects = solution.ProjectsInOrder
             .Where(p => p.ProjectType == Microsoft.Build.Construction.SolutionProjectType.KnownToBeMSBuildFormat)
             .ToDictionary(p => Path.GetFullPath(p.AbsolutePath), Paths);
@@ -199,7 +211,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
         {
             var instance = node.ProjectInstance;
             if (!projects.TryGetValue(instance.FullPath, out var member) ||
-                !member.ProjectConfigurations.TryGetValue(selected.FullName, out var mapping) ||
+                !member.ProjectConfigurations.TryGetValue(selected[0].FullName, out var mapping) ||
                 !mapping.IncludeInBuild || mapping.ConfigurationName != instance.GetPropertyValue("Configuration") ||
                 mapping.PlatformName.Replace(" ", "") != instance.GetPropertyValue("Platform").Replace(" ", "") ||
                 !Paths.Equals(instance.GetPropertyValue("SolutionPath"), path))

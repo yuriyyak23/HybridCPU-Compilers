@@ -132,14 +132,19 @@ internal static class WindowsAppContainerV1
         }
     }
 
+    internal static bool IsProfileSid(string? value) =>
+        value is { Length: <= 128 } && value.StartsWith("S-1-15-2-", StringComparison.Ordinal) &&
+        value.Split('-') is { Length: 11 } parts && parts.Skip(4).All(part =>
+            uint.TryParse(part, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
+                out var number) && number.ToString(System.Globalization.CultureInfo.InvariantCulture) == part);
+
     public static SuspendedChild Start(ProcessStartInfo start, string appContainerSid)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         if (start.UseShellExecute || start.RedirectStandardInput || start.RedirectStandardOutput ||
             start.RedirectStandardError || !Path.IsPathFullyQualified(start.FileName) ||
             !Path.IsPathFullyQualified(start.WorkingDirectory) ||
-            !appContainerSid.StartsWith("S-1-15-2-", StringComparison.Ordinal) || appContainerSid.Length > 128 ||
-            appContainerSid.Split('-').Length != 11 || appContainerSid.AsSpan(9).ContainsAnyExcept("0123456789-") ||
+            !IsProfileSid(appContainerSid) ||
             start.ArgumentList.Any(a => a.Contains('\0')))
             throw new InvalidDataException("Expected explicit executable, directory and provisioned AppContainer SID.");
         if (!ConvertStringSidToSid(appContainerSid, out nint sid)) throw new Win32Exception();

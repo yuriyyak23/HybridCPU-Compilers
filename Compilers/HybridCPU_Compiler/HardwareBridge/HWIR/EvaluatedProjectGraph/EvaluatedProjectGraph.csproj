@@ -23,6 +23,7 @@
     <Reference Include="Microsoft.Build.Framework" HintPath="$(MSBuildBinPath)\Microsoft.Build.Framework.dll" />
     <Reference Include="Microsoft.Build.Utilities.Core" HintPath="$(MSBuildBinPath)\Microsoft.Build.Utilities.Core.dll" />
     <Reference Include="Microsoft.NET.StringTools" HintPath="$(MSBuildBinPath)\Microsoft.NET.StringTools.dll" />
+    <Reference Include="Microsoft.VisualStudio.SolutionPersistence" HintPath="$(MSBuildBinPath)\Microsoft.VisualStudio.SolutionPersistence.dll" />
     <Reference Include="NuGet.Frameworks" HintPath="$(MSBuildBinPath)\NuGet.Frameworks.dll" />
   </ItemGroup>
 </Project>

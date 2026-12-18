@@ -17,14 +17,21 @@ public sealed record CoreHlsIntervalPinsV1(DateTimeOffset ObservationStartedUtc,
     string FileSystemTraceSha256, string RuntimeTraceSha256, string ObserverIntervalSha256,
     string IsolationReceiptSha256, string SourceObservationSha256, string? GeneratorRequestPinsSha256);
 
+/// <summary>Independent host pins for one invocation. No policy decision is implied.</summary>
+public sealed record CoreHlsExecutionScopeV2(Guid AttemptId, string SessionSha256, string SelectionSha256,
+    string RequestSha256, string SnapshotSha256, string AppContainerSid);
+
 public sealed class CoreHlsExecutionEvidenceV1
 {
     public const string Schema = "hardwarebridge/execution-evidence/v1";
+    public const string IsolatedSchema = "hardwarebridge/execution-evidence/v2";
+    public string StatementSchema { get; }
     private readonly byte[] statement;
     private readonly string expectedKey;
     private readonly DateTimeOffset expires;
-    internal CoreHlsExecutionEvidenceV1(byte[] bytes, string key, DateTimeOffset deadline)
+    internal CoreHlsExecutionEvidenceV1(byte[] bytes, string key, DateTimeOffset deadline, string schema)
     {
+        StatementSchema = schema;
         statement = bytes;
         expectedKey = key;
         expires = deadline;
@@ -78,7 +85,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         var receipt = JsonSerializer.Deserialize<IsolationReceipt>(frozen, ObserverWire);
         if (receipt is null || receipt.Schema != IsolationReceiptSchema ||
             binding.BuildRunId != challenge.BuildRunId || interval.ObservationStartedUtc >= interval.ObservationFinishedUtc ||
-            receipt.StartedUtc >= receipt.FinishedUtc ||
+            receipt.StartedUtc >= receipt.FinishedUtc || receipt.FinishedUtc > DateTimeOffset.UtcNow ||
             receipt.BuildRunId != challenge.BuildRunId || receipt.NonceSha256 != challenge.NonceSha256 ||
             receipt.ExecutorSha256 != challenge.ExecutorSha256 || receipt.SourceRoot != challenge.SourceRoot ||
             receipt.BaselineSha256 != challenge.BaselineSha256 || receipt.EnvironmentSha256 != challenge.EnvironmentSha256 ||
@@ -178,11 +185,22 @@ public sealed partial class CoreHlsCaptureEngineV1
         var required = closure.GetProperty("ancestorProbes").EnumerateArray().ToDictionary(
             row => Text(row, "path"), row => Boolean(row, "exists"), StringComparer.OrdinalIgnoreCase);
         foreach (var node in closure.GetProperty("nodes").EnumerateArray())
-            for (var parent = new FileInfo(Text(node, "path")).Directory; parent is not null; parent = parent.Parent)
+        {
+            var directory = new FileInfo(Text(node, "path")).Directory
+                ?? throw new InvalidDataException("CWHLS3011: missing project directory.");
+            if (!required.ContainsKey(Path.Combine(directory.FullName, "packages.lock.json")))
+                throw new InvalidDataException("CWHLS3011: missing project package lock probe.");
+            if (node.GetProperty("packageLock") is { ValueKind: JsonValueKind.Object } packageLock &&
+                (!required.GetValueOrDefault(Text(packageLock, "path")) ||
+                 !files.TryGetValue(Text(packageLock, "path"), out string? pinSha) ||
+                 pinSha != Text(packageLock, "sha256")))
+                throw new InvalidDataException("CWHLS3011: package lock differs from the observed inventory.");
+            for (var parent = directory; parent is not null; parent = parent.Parent)
                 foreach (string name in new[] { "global.json", "Directory.Build.props", "Directory.Build.targets",
                              "Directory.Packages.props", "NuGet.Config" })
                     if (!required.ContainsKey(Path.Combine(parent.FullName, name)))
                         throw new InvalidDataException("CWHLS3011: missing ancestor probe for " + name);
+        }
         var directories = closure.GetProperty("directoryMembership").EnumerateArray().ToDictionary(
             row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.OrdinalIgnoreCase);
         var results = new Dictionary<string, (string Result, string? Sha)>(StringComparer.OrdinalIgnoreCase);
@@ -216,6 +234,29 @@ public sealed partial class CoreHlsCaptureEngineV1
                 exists != (probe.Result == "Present"))
                 throw new InvalidDataException("CWHLS3011: filesystem trace contradicts evaluator probe.");
         }
+        // Manifest membership alone does not establish a successful evaluator open.
+        void RequireOpen(string path, string? digest = null)
+        {
+            if (!results.TryGetValue("Open:" + path, out var observed) || observed.Result != "Present" ||
+                digest is not null && observed.Sha != digest)
+                throw new InvalidDataException("CWHLS3011: missing or mismatched evaluator open for " + path);
+        }
+        foreach (var node in closure.GetProperty("nodes").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            RequireOpen(Text(node, "path"), Text(node, "projectSha256"));
+            var assets = node.GetProperty("projectAssets");
+            RequireOpen(Text(assets, "path"), Text(assets, "sha256"));
+            int order = 0;
+            foreach (var import in node.GetProperty("imports").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                if (Integer(import, "order") != order++)
+                    throw new InvalidDataException("CWHLS3011: non-contiguous import order.");
+                RequireOpen(Text(import, "owner"));
+                RequireOpen(Text(import, "path"));
+            }
+        }
         if (directories.Count == 0 || required.Count != 0 || directories.Keys.Any(path => !enumerated.Contains(path)))
             throw new InvalidDataException("CWHLS3011: missing evaluator probe or SDK enumeration.");
     }
@@ -238,10 +279,136 @@ public sealed partial class CoreHlsCaptureEngineV1
         => PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
             challenge, interval, openByDigest, true, token);
 
+    /// <summary>Keep alive from before evaluation through evidence persistence. The host
+    /// must separately prevent new directory entries and writable mappings.</summary>
+    public sealed class InputLease : IDisposable
+    {
+        private readonly Stack<IDisposable> handles = new();
+        private int closed;
+        internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.OrdinalIgnoreCase);
+        internal readonly CoreHlsExecutionChallengeV1 Challenge;
+        internal readonly string Manifest, Compiler, Probe;
+        internal readonly DateTimeOffset Acquired;
+
+        internal InputLease(CoreHlsExecutionChallengeV1 challenge, ReadOnlyMemory<byte> manifest,
+            string manifestSha256, string executor, string probe, string compiler, CancellationToken token)
+        {
+            Challenge = challenge;
+            Manifest = manifestSha256;
+            Compiler = compiler;
+            Probe = probe;
+            var parents = new HashSet<string>(StringComparer.Ordinal);
+            var held = new Dictionary<string, (string Path, string Sha)>(StringComparer.OrdinalIgnoreCase);
+            long remaining = 4L << 30;
+            try
+            {
+                handles.Push(AcquireDeploymentLease(challenge.Deployment, token));
+                var bytes = CoreHlsCompilationRequestV1.CopyPinned(manifest, manifestSha256,
+                    2 * 1024 * 1024, "SDK manifest", token);
+                using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions
+                    { AllowDuplicateProperties = false, MaxDepth = 32 });
+                var root = doc.RootElement;
+                if (Text(root, "schema") != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
+                    Text(root, "contractVersion") != "1.0.0-rc.1" || Text(root, "owner") != "HardwareBridge" ||
+                    Text(root, "approvalStatus") != "pending-owner-review" ||
+                    root.GetProperty("pins").GetArrayLength() is < 1 or > 20000)
+                    throw new InvalidDataException("Unsupported SDK manifest.");
+                foreach (var row in root.GetProperty("pins").EnumerateArray())
+                {
+                    string path = Text(row, "path"), sha = Text(row, "sha256");
+                    long length = Integer(row, "byteLength");
+                    if (length is < 0 or > 128L * 1024 * 1024 || (remaining -= length) < 0 ||
+                        !Files.TryAdd(path, (length, sha)))
+                        throw new InvalidDataException("Ambiguous or oversized SDK inventory.");
+                    Hold(path, sha, length);
+                }
+                Hold(executor, challenge.ExecutorSha256, null);
+                Hold(probe, challenge.ProbeSha256, null);
+                Hold(compiler, challenge.CompilerSha256, null);
+                Acquired = DateTimeOffset.UtcNow;
+                if (Acquired < challenge.StartUtc || Acquired >= challenge.EndUtc)
+                    throw new InvalidDataException("Input lease outside challenge window.");
+            }
+            catch { Dispose(); throw; }
+
+            void Hold(string path, string digest, long? length)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!IsSha(digest) || !digest.All(char.IsAsciiHexDigitLower) ||
+                    !Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) ||
+                    Path.GetFullPath(path) != path || path.AsSpan(2).Contains(':') ||
+                    new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed)
+                    throw new InvalidDataException("Noncanonical input path or digest.");
+                if (!held.TryAdd(path, (path, digest)))
+                {
+                    if (held[path] != (path, digest)) throw new InvalidDataException("Conflicting input identity.");
+                    return;
+                }
+                var stack = new Stack<string>();
+                for (var dir = new FileInfo(path).Directory; dir?.Parent is not null; dir = dir.Parent)
+                {
+                    if (stack.Count >= 128) throw new InvalidDataException("Input path too deep.");
+                    stack.Push(dir.FullName);
+                }
+                foreach (string parent in stack)
+                    if (parents.Add(parent))
+                    {
+                        if (parents.Count > 20000) throw new InvalidDataException("Too many input directories.");
+                        handles.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
+                    }
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("Redirected input.");
+                var stream = File.OpenRead(path);
+                handles.Push(stream);
+                GeneratedOutputCapture.CheckSingleLink(stream);
+                if (stream.Length > 256L * 1024 * 1024 || length.HasValue && stream.Length != length ||
+                    Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != digest)
+                    throw new InvalidDataException("Input differs from approved content.");
+            }
+        }
+
+        internal void CheckLive()
+        {
+            if (Volatile.Read(ref closed) != 0) throw new ObjectDisposedException(nameof(InputLease));
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref closed, 1) != 0) return;
+            while (handles.TryPop(out var handle)) handle.Dispose();
+        }
+    }
+
+    public static InputLease AcquireInputLease(CoreHlsExecutionChallengeV1 challenge,
+        ReadOnlyMemory<byte> manifest, string manifestSha256, string executorPath, string probePath,
+        string compilerPath, CancellationToken token = default) =>
+        new(challenge, manifest, manifestSha256, executorPath, probePath, compilerPath, token);
+
+    /// <summary>Opt-in signing envelope. Never infer isolated provenance from a v1 signature.</summary>
+    public CoreHlsExecutionEvidenceV1 PrepareScopedExecutionEvidence(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
+        CoreHlsExecutionScopeV2 scope, InputLease lease, Func<string, CancellationToken, Stream> openByDigest,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!WindowsAppContainerV1.IsProfileSid(scope.AppContainerSid) || scope.AttemptId == Guid.Empty || scope.RequestSha256 != requestSha256 ||
+            scope.SnapshotSha256 != request.Run.SnapshotSha256 ||
+            !IsSha(scope.SelectionSha256) || !scope.SelectionSha256.All(char.IsAsciiHexDigitLower) ||
+            !IsSha(scope.SessionSha256) || !scope.SessionSha256.All(char.IsAsciiHexDigitLower))
+            throw new InvalidDataException("CWHLS3011: invalid invocation or request scope.");
+        lease.CheckLive();
+        if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc)
+            throw new InvalidDataException("CWHLS3011: missing interval input protection.");
+        return PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256,
+            requestSha256, challenge, interval, openByDigest, true, token, scope, lease);
+    }
+
     private CoreHlsExecutionEvidenceV1 PrepareEvidenceCore(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
-        Func<string, CancellationToken, Stream> openByDigest, bool requireIsolation, CancellationToken token)
+        Func<string, CancellationToken, Stream> openByDigest, bool requireIsolation, CancellationToken token,
+        CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null)
     {
         ArgumentNullException.ThrowIfNull(challenge);
         ArgumentNullException.ThrowIfNull(interval);
@@ -255,10 +422,12 @@ public sealed partial class CoreHlsCaptureEngineV1
         if (challenge.StartUtc.Offset != TimeSpan.Zero || challenge.EndUtc.Offset != TimeSpan.Zero ||
             challenge.StartUtc >= challenge.EndUtc || challenge.StartUtc > DateTimeOffset.UtcNow ||
             DateTimeOffset.UtcNow > challenge.EndUtc || string.IsNullOrWhiteSpace(challenge.Owner) ||
-            challenge.Owner.Length > 256 || !Path.IsPathFullyQualified(challenge.SourceRoot))
+            challenge.Owner.Length > 256 || challenge.Owner.Any(char.IsControl) ||
+            !Path.IsPathFullyQualified(challenge.SourceRoot) || challenge.Deployment is null)
             throw new InvalidDataException("Invalid owner, source root or execution challenge window.");
         foreach (string digest in new[] { challenge.NonceSha256, challenge.ExecutorSha256, challenge.ProbeSha256,
-                     challenge.CompilerSha256, challenge.ObserverKeySha256, challenge.EnvironmentSha256, challenge.BaselineSha256 })
+                     challenge.CompilerSha256, challenge.ObserverKeySha256, challenge.EnvironmentSha256, challenge.BaselineSha256,
+                     challenge.Deployment.AssemblySha256, challenge.Deployment.CoreLibSha256, challenge.Deployment.ProcessImageSha256 })
             if (!IsSha(digest) || !digest.All(char.IsAsciiHexDigitLower))
                 throw new InvalidDataException("Independent challenge requires lowercase SHA-256 pins.");
         if (interval.ObservationStartedUtc.Offset != TimeSpan.Zero || interval.ObservationFinishedUtc.Offset != TimeSpan.Zero ||
@@ -268,7 +437,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             interval.ObservationFinishedUtc <= interval.EvaluationFinishedUtc ||
             interval.ObservationFinishedUtc > DateTimeOffset.UtcNow || interval.ObservationFinishedUtc > challenge.EndUtc)
             throw new InvalidDataException("Invalid evaluation or observer interval.");
-        VerifyDeployment(challenge.Deployment, token);
+        if (scope is null) VerifyDeployment(challenge.Deployment, token);
         var raw = new List<object>();
         long budget = 1024L * 1024 * 1024;
         var seen = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -311,13 +480,27 @@ public sealed partial class CoreHlsCaptureEngineV1
         const int MiB = 1024 * 1024;
         var binding = BindEvaluationCore(request, evaluation, evaluationSha256, manifestSha256,
             requestSha256, challenge.BuildRunId, challenge.EnvironmentSha256, token,
-            (closure, report) => CheckIntervalIndex(
-                Read("observerInterval", interval.ObserverIntervalSha256, 16 * MiB, keep: true),
-                challenge, interval, report, request.Run, closure, token));
+            (closure, report) =>
+            {
+                if (lease is not null)
+                {
+                    var files = closure.GetProperty("files");
+                    if (files.GetArrayLength() != lease.Files.Count)
+                        throw new InvalidDataException("CWHLS3011: incomplete leased inventory.");
+                    foreach (var file in files.EnumerateArray())
+                        if (!lease.Files.TryGetValue(Text(file, "path"), out var held) ||
+                            held != (Integer(file, "byteLength"), Text(file, "sha256")))
+                            throw new InvalidDataException("CWHLS3011: unleased evaluation input.");
+                }
+                CheckIntervalIndex(
+                    Read("observerInterval", interval.ObserverIntervalSha256, 16 * MiB, keep: true),
+                    challenge, interval, report, request.Run, closure, token);
+            });
         Read("executor", challenge.ExecutorSha256, 256 * MiB);
         Read("runManifest", binding.RunManifestSha256, 16 * MiB);
         Read("sdkInputManifest", binding.ManifestSha256, 2 * MiB);
-        Read("capture", binding.CaptureSha256, CoreCSharpHlsRequestV2.MaxRequestBytes);
+        // Core ReviewExecution bounds each raw row independently of the request transport.
+        Read("capture", binding.CaptureSha256, Math.Min(CoreCSharpHlsRequestV2.MaxRequestBytes, 256 * MiB));
         Read("fileSystemTrace", interval.FileSystemTraceSha256, 256 * MiB);
         Read("runtimeTrace", interval.RuntimeTraceSha256, 64 * MiB);
         var isolation = Read("isolationReceipt", interval.IsolationReceiptSha256, 4 * MiB, keep: requireIsolation);
@@ -391,7 +574,14 @@ public sealed partial class CoreHlsCaptureEngineV1
             Read("generatedReceipt", generatedPin, 32 * MiB, node.NodeKey);
             var log = Read("launchLog", node.CscLogSha256, 4 * MiB, node.NodeKey, keep: true);
             DateTimeOffset previous = interval.EvaluationFinishedUtc;
-            foreach (var row in ReadJsonLines(log, 3, "launch evidence"))
+            var rows = ReadJsonLines(log, 3, "launch evidence");
+            if (scope is not null && (Text(rows[0], "stdio") != "no-inherited-handles" ||
+                Text(rows[0], "environment") != "allowlist-private-temp" ||
+                Text(rows[0], "targetExecutablePath") != lease!.Compiler ||
+                Text(rows[2], "verifiedProbePath") != lease.Probe || Text(rows[2], "verifiedAppContainerSid") != scope.AppContainerSid ||
+                !Boolean(rows[2], "childProcessTreeExitConfirmed")))
+                throw new InvalidDataException("CWHLS3011: LPAC identity or process drain mismatch.");
+            foreach (var row in rows)
             {
                 DateTimeOffset time = row.GetProperty("timestampUtc").GetDateTimeOffset();
                 if (time.Offset != TimeSpan.Zero || time < previous || time > interval.ObservationFinishedUtc ||
@@ -400,15 +590,20 @@ public sealed partial class CoreHlsCaptureEngineV1
                 previous = time;
             }
         }
-        byte[] statement = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            schema = CoreHlsExecutionEvidenceV1.Schema,
-            challenge, interval, bindingSha256 = Convert.ToHexStringLower(SHA256.HashData(binding.ToCoreJson())),
-            binding, raw, sdkClosureComplete = false, admission = "NotAdmitted"
-        }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+        string schema = scope is null ? CoreHlsExecutionEvidenceV1.Schema : CoreHlsExecutionEvidenceV1.IsolatedSchema;
+        string bindingSha256 = Convert.ToHexStringLower(SHA256.HashData(binding.ToCoreJson()));
+        object payload = scope is null
+            ? new { schema, challenge, interval, bindingSha256, binding, raw,
+                sdkClosureComplete = false, admission = "NotAdmitted" }
+            : new { schema, scope, isolationReceiptSchema = IsolationReceiptSchema,
+                challenge, interval, bindingSha256, binding, raw,
+                sdkClosureComplete = false, admission = "NotAdmitted" };
+        byte[] statement = JsonSerializer.SerializeToUtf8Bytes(payload,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
         if (statement.Length > MiB || DateTimeOffset.UtcNow > challenge.EndUtc)
             throw new InvalidDataException("Execution statement exceeded size or time budget.");
         _snapshots.CheckObservedRequest(request, token);
-        return new(statement, challenge.ObserverKeySha256, challenge.EndUtc);
+        lease?.CheckLive();
+        return new(statement, challenge.ObserverKeySha256, challenge.EndUtc, schema);
     }
 }

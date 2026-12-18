@@ -58,7 +58,7 @@ internal sealed class AuthorityStore : IDisposable
             if (journalMode && !initialize && journalBaseline is null &&
                 (stateKeyFile is null || CryptographicOperations.FixedTimeEquals(stateKey, secret)))
                 throw new InvalidDataException("The journal requires a separate state key.");
-            if ((initialize || recoveryFile is not null) && File.Exists(path + ".role"))
+            if ((initialize || recoveryFile is not null) && RecordExists(path + ".role"))
                 throw new InvalidDataException("A provisioned authority requires its configured recovery procedure.");
             if (previous is not null && (stateKeyFile is null ||
                 CryptographicOperations.FixedTimeEquals(previous, secret) ||
@@ -66,17 +66,17 @@ internal sealed class AuthorityStore : IDisposable
                 CryptographicOperations.FixedTimeEquals(stateKey, secret)))
                 throw new InvalidDataException("Credential overlap requires three distinct keys.");
             if (journal is null && (serving || initialize || recoveryFile is not null || journalBaseline is not null) &&
-                File.Exists(path + ".advance"))
+                RecordExists(path + ".advance"))
                 throw new InvalidDataException("A prepared primary advance requires its independent journal.");
             if (journalBaseline is { } baseline)
             {
-                if (!journalMode || baseline.Generation <= 0 || !Digest(baseline.Digest) || File.Exists(path))
+                if (!journalMode || baseline.Generation <= 0 || !Digest(baseline.Digest) || RecordExists(path))
                     throw new InvalidDataException("Expected an uninitialized journal and a trusted positive baseline.");
                 string recordPath = RecordPath(baseline.Generation);
                 if (Directory.EnumerateFiles(Path.GetDirectoryName(path)!, slot + ".head.*.generation")
                     .Any(file => !StringComparer.Ordinal.Equals(Path.GetFileName(file), Path.GetFileName(recordPath))))
                     throw new InvalidDataException("Journal storage already contains other generations.");
-                if (!File.Exists(recordPath))
+                if (!RecordExists(recordPath))
                     WriteRecord(recordPath, Sign(new JournalRecord(slot, null, baseline), stateKey),
                         false, syncDirectory: true);
                 else if (ReadJournalRecord(baseline.Generation) != new JournalRecord(slot, null, baseline))
@@ -123,10 +123,24 @@ internal sealed class AuthorityStore : IDisposable
         }
     }
 
-    private static byte[] ReadRecord(string filePath)
+    // File.Exists also returns false for denied access and directories. Neither
+    // permits enrollment, a role change, or ignoring a prepared advance.
+    private static bool RecordExists(string filePath)
     {
         if (new FileInfo(filePath).LinkTarget is not null)
             throw new InvalidDataException("Linked authority record.");
+        try
+        {
+            if ((File.GetAttributes(filePath) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new InvalidDataException("Expected a regular authority record.");
+            return true;
+        }
+        catch (FileNotFoundException) { return false; }
+    }
+
+    private static byte[] ReadRecord(string filePath)
+    {
+        if (!RecordExists(filePath)) throw new FileNotFoundException("Missing authority record.", filePath);
         using var file = File.OpenRead(filePath);
         long length = file.Length;
         if (length is <= 32 or > 4096) throw new InvalidDataException("Invalid authority file size.");
@@ -179,13 +193,11 @@ internal sealed class AuthorityStore : IDisposable
         finally { if (owned) File.Delete(pending); }
     }
 
-    private void BindStorageRole()
+    private void BindStorageRole(bool validateOnly = false)
     {
         string marker = path + ".role";
         string role = journalMode ? "journal" : journal is not null ? "replicated" : "standalone";
-        if (new FileInfo(marker).LinkTarget is not null)
-            throw new InvalidDataException("Linked authority role.");
-        if (File.Exists(marker))
+        if (RecordExists(marker))
         {
             string current;
             using (var roleFile = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read))
@@ -198,12 +210,13 @@ internal sealed class AuthorityStore : IDisposable
                 current = System.Text.Encoding.UTF8.GetString(roleBytes);
             }
             if (role == current) return;
-            if (current != "standalone" || role != "replicated")
+            if (validateOnly || current != "standalone" || role != "replicated")
                 throw new InvalidDataException("Authority requires its provisioned storage role.");
             WriteRecord(marker, System.Text.Encoding.UTF8.GetBytes(role), true, syncDirectory: true);
         }
         else if (role != "standalone")
         {
+            if (validateOnly) throw new InvalidDataException("Provisioned authority role disappeared.");
             WriteRecord(marker, System.Text.Encoding.UTF8.GetBytes(role), false, syncDirectory: true);
         }
     }
@@ -339,6 +352,9 @@ internal sealed class AuthorityStore : IDisposable
             throw new InvalidDataException("Invalid slot or challenge.");
         lock (sync)
         {
+            BindStorageRole(validateOnly: true);
+            if (journal is null && RecordExists(path + ".advance"))
+                throw new InvalidDataException("Unexpected prepared primary advance.");
             if (ReadHead() != last) throw new IOException("Authority changed outside this service. Restart to reconcile.");
             if (journalMode) RecoverJournal();
             if (journal is not null) ReconcileJournal();
@@ -362,7 +378,7 @@ internal sealed class AuthorityStore : IDisposable
 
     internal void RekeyState(string newKeyFile)
     {
-        if (HasJournalRecords() || File.Exists(path + ".advance"))
+        if (HasJournalRecords() || RecordExists(path + ".advance"))
             throw new InvalidDataException("Reconcile pending primary advances before rekey. Journal records require their dedicated archive key.");
         byte[] newKey = Secret(newKeyFile);
         try

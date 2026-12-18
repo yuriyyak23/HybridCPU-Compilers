@@ -2446,8 +2446,22 @@ internal sealed class CapturePublication(string requestPath, byte[] request, str
     }
 }
 
+/// <summary>Process totals for workspace operations. No paths, project IDs or policy state.</summary>
+public sealed record CoreHlsWorkspaceCountersV1(long CaptureBytesVerified, long NewCaptures, long ReusedCaptures,
+    long Reopens, long Renewals, long Releases, long Expirations, long PhysicalReacquisitions)
+{
+    public static CoreHlsWorkspaceCountersV1 Read() => CaptureWorkspace.ReadCounters();
+}
+
 internal sealed class CaptureWorkspace : IDisposable
 {
+    private static long verifiedBytes, newCaptures, reusedCaptures, reopens, renewals, releases, expirations, reacquisitions;
+
+    internal static CoreHlsWorkspaceCountersV1 ReadCounters() => new(
+        Interlocked.Read(ref verifiedBytes), Interlocked.Read(ref newCaptures), Interlocked.Read(ref reusedCaptures),
+        Interlocked.Read(ref reopens), Interlocked.Read(ref renewals), Interlocked.Read(ref releases),
+        Interlocked.Read(ref expirations), Interlocked.Read(ref reacquisitions));
+
     private sealed record Blob(string Capture, string Snapshot, int Length, string? Graph = null);
     private sealed record Lease(Guid Id, string Capture, long Until);
     private sealed record VariantOwner(string SourceProjectId, Guid RetentionId);
@@ -2574,8 +2588,14 @@ internal sealed class CaptureWorkspace : IDisposable
         var machine = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {
-            return new(machine, new FileStream(Local("authority.lock"), FileMode.OpenOrCreate,
-                FileAccess.ReadWrite, FileShare.None));
+            GeneratedOutputCapture.CheckSingleLink(machine);
+            var local = new FileStream(Local("authority.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            try
+            {
+                GeneratedOutputCapture.CheckSingleLink(local);
+                return new(machine, local);
+            }
+            catch { local.Dispose(); throw; }
         }
         catch
         {
@@ -2587,6 +2607,7 @@ internal sealed class CaptureWorkspace : IDisposable
     private byte[] Read(string name, int max, CancellationToken token = default, IncrementalHash? hash = null)
     {
         using var stream = File.OpenRead(Local(name));
+        GeneratedOutputCapture.CheckSingleLink(stream);
         if (stream.Length < 1 || stream.Length > max) throw new InvalidDataException("Invalid workspace file size.");
         byte[] bytes = new byte[(int)stream.Length];
         for (int offset = 0; offset < bytes.Length; offset += 65536)
@@ -2617,6 +2638,7 @@ internal sealed class CaptureWorkspace : IDisposable
     private static byte[] ReadHead(string path)
     {
         using var input = File.OpenRead(path);
+        GeneratedOutputCapture.CheckSingleLink(input);
         var head = new byte[32];
         input.ReadExactly(head);
         if (input.ReadByte() != -1) throw new InvalidDataException("Invalid authority head.");
@@ -2803,12 +2825,21 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             state = FinishPublication(state, intent);
         }
+        // Recovery can involve a remote authority round trip. Expire against
+        // the time at which we hand the recovered state to the caller.
+        long recoveredAt = DateTime.UtcNow.Ticks;
+        if (recoveredAt < now) throw new InvalidDataException("Workspace clock moved backwards during recovery.");
+        now = recoveredAt;
         int before = state.Active.Count;
         foreach (var id in state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToArray())
             state.Active.Remove(id);
         state = state with { Clock = now };
         // Once an expiration has been observed a later clock adjustment must not revive it.
-        if (before != state.Active.Count) Commit(state);
+        if (before != state.Active.Count)
+        {
+            Commit(state);
+            Interlocked.Add(ref expirations, before - state.Active.Count);
+        }
         return state;
     }
 
@@ -2891,10 +2922,22 @@ internal sealed class CaptureWorkspace : IDisposable
         Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id)));
 
     // Verification-only callers do not need a second full capture in memory.
-    private void VerifyBlob(Blob blob, CancellationToken token = default)
+    private FileStream OpenVerifiedBlob(Blob blob, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        using var stream = File.OpenRead(Local(blob.Capture + ".capture"));
+        var stream = File.OpenRead(Local(blob.Capture + ".capture"));
+        try
+        {
+            GeneratedOutputCapture.CheckSingleLink(stream);
+            VerifyContent(stream, blob, token);
+            Interlocked.Add(ref verifiedBytes, blob.Length);
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
+    }
+
+    private static void VerifyContent(FileStream stream, Blob blob, CancellationToken token)
+    {
         if (stream.Length != blob.Length)
             throw new InvalidDataException("Workspace capture length mismatch.");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -2905,7 +2948,8 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             hash.AppendData(buffer[..count]);
         }
-        if (Convert.ToHexStringLower(hash.GetHashAndReset()) != blob.Capture)
+        if (stream.Position != blob.Length || stream.Length != blob.Length ||
+            Convert.ToHexStringLower(hash.GetHashAndReset()) != blob.Capture)
             throw new InvalidDataException("Workspace capture digest mismatch.");
     }
 
@@ -2915,6 +2959,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var bytes = Read(blob.Capture + ".capture", blob.Length, token, hash);
         if (bytes.Length != blob.Length || Convert.ToHexStringLower(hash.GetHashAndReset()) != blob.Capture)
             throw new InvalidDataException("Workspace capture digest mismatch.");
+        Interlocked.Add(ref verifiedBytes, bytes.Length);
         return bytes;
     }
 
@@ -3075,7 +3120,8 @@ internal sealed class CaptureWorkspace : IDisposable
             VerifyRetainedStages(selection.Roots.ToArray(), token);
         }
         state = ConsumeRun(state, id, token);
-        if (!state.Blobs.TryGetValue(run.CaptureSha256, out var blob))
+        bool reused = state.Blobs.TryGetValue(run.CaptureSha256, out var blob);
+        if (blob is null)
         {
             if (reopen || state.Blobs.Count >= 4096 ||
                 capture.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
@@ -3092,8 +3138,8 @@ internal sealed class CaptureWorkspace : IDisposable
         else
         {
             if (blob.Snapshot != run.SnapshotSha256) throw new InvalidDataException("Snapshot identity mismatch.");
-            VerifyBlob(blob, token);
         }
+        using var captureLease = OpenVerifiedBlob(blob, token);
         if (blob.Graph is not null && blob.Graph != graph)
             throw new InvalidDataException("Compiler graph differs from retained capture.");
         state.Blobs[blob.Capture] = blob with { Graph = graph };
@@ -3103,6 +3149,9 @@ internal sealed class CaptureWorkspace : IDisposable
         state.Active.Add(id, lease);
         token.ThrowIfCancellationRequested();
         Commit(state);
+        if (reused) Interlocked.Increment(ref reusedCaptures);
+        else Interlocked.Increment(ref newCaptures);
+        if (reopen) Interlocked.Increment(ref reopens);
     }
 
     private static void RequireLiveLease(State state, Lease lease)
@@ -3126,6 +3175,7 @@ internal sealed class CaptureWorkspace : IDisposable
         state.Active[id] = lease with { Until = until };
         token.ThrowIfCancellationRequested();
         Commit(state);
+        Interlocked.Increment(ref renewals);
         return new DateTimeOffset(until, TimeSpan.Zero);
     }
 
@@ -3141,22 +3191,22 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Expired or foreign workspace lease.");
         }
         RequireLiveLease(state, lease);
-        if (release) { state.Active.Remove(id); Commit(state); }
+        if (release) { state.Active.Remove(id); Commit(state); Interlocked.Increment(ref releases); }
     }
 
     internal void ReleaseOwned(IEnumerable<CoreHlsCaptureRunV1> runs)
     {
         using var gate = Lock();
         var state = Load();
-        bool changed = false;
+        int removed = 0;
         foreach (var run in runs)
         {
             string id = RunKey(run.RunId);
             if (state.Active.TryGetValue(id, out var lease) && lease.Id == run.LeaseId &&
-                lease.Capture == run.CaptureSha256 && state.Blobs[lease.Capture].Snapshot == run.SnapshotSha256)
-                changed |= state.Active.Remove(id);
+                lease.Capture == run.CaptureSha256 && state.Blobs[lease.Capture].Snapshot == run.SnapshotSha256 &&
+                state.Active.Remove(id)) removed++;
         }
-        if (changed) Commit(state);
+        if (removed != 0) { Commit(state); Interlocked.Add(ref releases, removed); }
     }
 
     private static void ValidateProjectId(string projectId)
@@ -3292,7 +3342,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (existing && (Project(state, variantProjectId) != variant ||
             !roots.ToHashSet().SetEquals(state.StageRoots?.GetValueOrDefault(variantProjectId) ?? [])))
             throw new InvalidDataException("Variant pin already identifies a different capture or stage set.");
-        VerifyBlob(state.Blobs[expected.CaptureSha256], token);
+        using var captureLease = OpenVerifiedBlob(state.Blobs[expected.CaptureSha256], token);
         VerifyRetainedStages(roots, token);
         token.ThrowIfCancellationRequested();
         if (existing) return variant;
@@ -3317,16 +3367,16 @@ internal sealed class CaptureWorkspace : IDisposable
         var receipt = new CoreHlsVariantRetentionV1(scope, source, source with { ProjectId = variantId }, roots, existing.Value);
         token.ThrowIfCancellationRequested();
         using var gate = Lock();
-        VerifyVariant(Load(), receipt, token);
+        using var captureLease = OpenVerifiedVariant(Load(), receipt, token);
+        Interlocked.Increment(ref reacquisitions);
         return receipt;
     }
 
-    private void VerifyVariant(State state, CoreHlsVariantRetentionV1 receipt, CancellationToken token)
+    private FileStream OpenVerifiedVariant(State state, CoreHlsVariantRetentionV1 receipt, CancellationToken token)
     {
         var roots = CheckSelection(state, receipt, receipt.Variant);
-        VerifyBlob(state.Blobs[receipt.Variant.CaptureSha256], token);
         VerifyRetainedStages(roots, token);
-        token.ThrowIfCancellationRequested();
+        return OpenVerifiedBlob(state.Blobs[receipt.Variant.CaptureSha256], token);
     }
 
     private static CoreHlsCompilerStageRootV1[] CheckSelection(State state, CoreHlsVariantRetentionV1 receipt,
@@ -3351,7 +3401,8 @@ internal sealed class CaptureWorkspace : IDisposable
         token.ThrowIfCancellationRequested();
         using var gate = Lock();
         var state = Load();
-        VerifyVariant(state, receipt, token);
+        using var captureLease = OpenVerifiedVariant(state, receipt, token);
+        token.ThrowIfCancellationRequested();
         string id = receipt.Variant.ProjectId;
         state.PhysicalVariants!.Remove(id);
         state.ProjectCaptures!.Remove(id);
@@ -3391,6 +3442,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!state.Blobs.TryGetValue(capture, out var blob) || blob.Snapshot != snapshot)
             throw new InvalidDataException("Unknown capture and snapshot pair.");
         var pins = state.ProjectCaptures ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        using var captureLease = run is null ? null : OpenVerifiedBlob(blob, token);
         if (run is null)
         {
             if (state.PhysicalVariants?.ContainsKey(projectId) == true)
@@ -3405,7 +3457,6 @@ internal sealed class CaptureWorkspace : IDisposable
             if (!state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
                 lease.Capture != capture || run.SnapshotSha256 != snapshot)
                 throw new InvalidDataException("Retention requires an active lease for this capture.");
-            VerifyBlob(blob, token);
             token.ThrowIfCancellationRequested();
             RequireLiveLease(state, lease);
             CheckProjectUpdate(state, projectId, capture, expected);
@@ -3433,7 +3484,7 @@ internal sealed class CaptureWorkspace : IDisposable
             !state.Active.TryGetValue(RunKey(run.RunId), out var lease) || lease.Id != run.LeaseId ||
             lease.Capture != expected.CaptureSha256)
             throw new InvalidDataException("Project, compiler graph or lease changed before reopen publication.");
-        VerifyBlob(state.Blobs[expected.CaptureSha256], token);
+        using var captureLease = OpenVerifiedBlob(state.Blobs[expected.CaptureSha256], token);
         var roots = state.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
         VerifyRetainedStages(roots, token);
         byte[] manifest = JsonSerializer.SerializeToUtf8Bytes(new
@@ -3531,7 +3582,7 @@ internal sealed class CaptureWorkspace : IDisposable
         using var receiptLease = OpenMatchingOutput(intent.Receipt);
         if (requestLease is not null && receiptLease is not null)
         {
-            VerifyBlob(state.Blobs[intent.Capture]);
+            using var captureLease = OpenVerifiedBlob(state.Blobs[intent.Capture]);
             return CommitPublication(state, intent);
         }
         state = state with { Publication = null };
@@ -3610,11 +3661,19 @@ internal sealed class CaptureWorkspace : IDisposable
             token, out _, digest => { if (!liveStages.Contains(digest)) retire.Push(digest); });
         var pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
-        foreach (string id in pinned) VerifyBlob(state.Blobs[id], token);
-        foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
-        token.ThrowIfCancellationRequested();
+        var protectedFiles = new Stack<FileStream>();
+        try
+        {
+            foreach (string id in pinned) protectedFiles.Push(OpenVerifiedBlob(state.Blobs[id], token));
+            foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
+            token.ThrowIfCancellationRequested();
+            Commit(state);
+        }
+        finally
+        {
+            while (protectedFiles.TryPop(out var file)) file.Dispose();
+        }
         // Once the live set is committed, finish reclaiming only unreferenced files.
-        Commit(state);
         RemoveOrphans(state);
         // Delete dependents first. An interrupted sweep leaves complete closures.
         foreach (var digest in retire)

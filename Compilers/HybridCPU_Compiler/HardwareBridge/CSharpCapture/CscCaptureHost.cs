@@ -208,8 +208,8 @@ public static class CscCaptureHost
                 ["childTempDirectory"] = childTemp,
                 ["inheritedTemp"] = Environment.GetEnvironmentVariable("TEMP"),
                 ["inheritedTmp"] = Environment.GetEnvironmentVariable("TMP"),
-                ["stdio"] = "inherited",
-                ["environment"] = "inherited",
+                ["stdio"] = appContainerSid is null ? "inherited" : "no-inherited-handles",
+                ["environment"] = launchParent is null ? "inherited" : "allowlist-private-temp",
                 ["childWorkingDirectory"] = cwd,
                 ["readBuffersClaimed"] = false
             };
@@ -544,7 +544,7 @@ public static class CscCaptureHost
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            AppendRecord(log, new Dictionary<string, object?>
+            var completed = new Dictionary<string, object?>
             {
                 ["schema"] = "hybridcpu.csc-launch-probe/v1",
                 ["record"] = "result",
@@ -579,7 +579,13 @@ public static class CscCaptureHost
                 ["targetInputCaptureStatus"] = targetInputCaptureStatus,
                 ["targetInputCaptureReason"] = targetInputCaptureReason,
                 ["childExitCode"] = childExitCode
-            });
+            };
+            if (sandbox is not null)
+            {
+                completed.Add("verifiedAppContainerSid", appContainerSid);
+                completed.Add("verifiedProbePath", Environment.ProcessPath);
+            }
+            AppendRecord(log, completed);
             log.Flush(flushToDisk: true);
             logFinalized = true;
             if (childExitCode == 0 && (launchParent is not null && generatedOutputCaptureStatus != "Captured" ||
