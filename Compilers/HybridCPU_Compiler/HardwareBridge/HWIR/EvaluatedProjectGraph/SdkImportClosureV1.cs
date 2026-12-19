@@ -699,7 +699,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 var metadata = pe.GetMetadataReader();
                 var mvid = metadata.GetGuid(metadata.GetModuleDefinition().Mvid);
                 if (mvid == Guid.Empty || mvid != a.ManifestModule.ModuleVersionId ||
-                    !metadata.IsAssembly || metadata.GetString(metadata.GetAssemblyDefinition().Name) != a.GetName().Name)
+                    !metadata.IsAssembly || metadata.GetAssemblyDefinition().GetAssemblyName().FullName != a.FullName)
                     throw new InvalidDataException("Loaded module differs from pinned evaluator image: " + a.Location);
                 return new { identity = a.FullName, mvid = a.ManifestModule.ModuleVersionId,
                     path = a.Location, sha256 = pins[a.Location].Sha };
@@ -1043,7 +1043,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Unreachable project or package in target closure.");
     }
 
-    private static FileStream OpenFile(string path)
+    internal static FileStream OpenFile(string path)
     {
         path = Path.GetFullPath(path);
         RejectLinks(path);

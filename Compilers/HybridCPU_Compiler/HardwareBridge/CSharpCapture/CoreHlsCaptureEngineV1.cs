@@ -266,6 +266,33 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             requireFreshCscEvidence, token);
     }
 
+    /// <summary>Reopen one approved scalar and its independently pinned transition.
+    /// The caller owns the returned Run and releases it once. Neither request
+    /// carries fresh compiler evidence.</summary>
+    public CoreHlsTransitionRequestV1 ReopenProjectTransition(CoreHlsProjectPinV1 approvedRevision,
+        CoreHlsProjectReusePinsV1 approved, string currentSelectionSha256, InputLease currentInputs,
+        CoreHlsRequestInputV2 context, CoreHlsTransitionV1 transition, string expectedTransitionSha256,
+        bool requireFreshCscEvidence, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(transition);
+        if (!IsSha(expectedTransitionSha256) || !expectedTransitionSha256.All(char.IsAsciiHexDigitLower))
+            throw new InvalidDataException("CWHLS3001: expected an independently approved transition SHA-256.");
+        var scalar = ReopenProjectRequest(approvedRevision, approved, currentSelectionSha256, currentInputs,
+            context, requireFreshCscEvidence, token);
+        try
+        {
+            var result = scalar.WithTransition(transition);
+            if (result.ScalarRequestSha256 != approved.RequestSha256 || result.RequestSha256 != expectedTransitionSha256)
+                throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
+                    "CWHLS3001: retained scalar or transition differs from the approved selection.");
+            currentInputs.CheckLive();
+            token.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch { Release(scalar.Run); throw; }
+    }
+
     private CoreHlsCompilationRequestV1 ReopenChecked(CoreHlsProjectPinV1? revision,
         CoreHlsProjectReusePinsV1 approved, string currentSelectionSha256, InputLease currentInputs,
         CoreHlsRequestInputV2 context, bool requireFreshCscEvidence, CancellationToken token)
@@ -333,6 +360,17 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public byte[] PublishReopenedProject(CoreHlsProjectRetentionV1 expected, CoreHlsCompilationRequestV1 restored,
         string requestPath, string manifestPath, CoreHlsTransitionV1? transition = null, CancellationToken token = default) =>
         _snapshots.PublishReopenedProject(expected, restored, requestPath, manifestPath, transition, token);
+
+    /// <summary>Publish the already bound transition without rebuilding it from caller-owned equations.</summary>
+    public byte[] PublishReopenedTransition(CoreHlsProjectRetentionV1 expected, CoreHlsTransitionRequestV1 restored,
+        string expectedTransitionSha256, string requestPath, string manifestPath, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(restored);
+        if (restored.RequestSha256 != expectedTransitionSha256)
+            throw new InvalidDataException("CWHLS3001: transition publication differs from approval.");
+        return _snapshots.PublishReopenedTransition(expected, restored, requestPath, manifestPath, token);
+    }
 
     /// <summary>Extend a live persistent lease by one hour from the authority clock.</summary>
     public DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token = default) =>
@@ -442,7 +480,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        issued.RequireIssued();
+        issued.RequireIssuedOwner();
         var publication = new CapturePublication(requestPath, request, receiptPath, receipt);
         CoreHlsCaptureBindingReceiptV1.VerifyTransfer(issued, publication.Request, requestPin, publication.Receipt, receiptPin);
         return _snapshots.RetainProject(projectId, issued.Run, expected, token, publication);
@@ -453,7 +491,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         string scalarRequestPin, (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        issued.RequireIssued();
+        issued.RequireIssuedOwner();
         var publication = new CapturePublication(requestPath, request, receiptPath, receipt);
         CoreHlsCaptureBindingReceiptV1.VerifyTransfer(issued, publication.Request, requestPin, publication.Receipt, receiptPin,
             scalarRequestPin);
@@ -605,10 +643,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new InvalidDataException("CWHLS3011: Linux evaluation requires independent build and manifest pins.");
         var result = await LinuxIsolatedExecutorV1.EvaluateAsync(command with { Arguments = args }, hostOutput,
             sandboxOutput, executableSha256, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(result.GraphBytes, new JsonDocumentOptions { MaxDepth = 32 });
+        using var doc = ParseStrictDocument(result.GraphBytes, "CWHLS3011: isolated evaluation");
         var graph = doc.RootElement;
         var closure = graph.GetProperty("sdkImportClosure");
-        if (HasDuplicateProperties(graph) || Text(graph, "disposition") != "evaluation-only-unqualified" ||
+        if (Text(graph, "disposition") != "evaluation-only-unqualified" ||
             Text(graph, "buildRunId") != buildRunId || Text(graph, "root") != args[0] ||
             Text(graph, "sdkDirectory") != args[1] || Text(closure, "rootProject") != args[0] ||
             Text(closure, "sdkDirectory") != args[1] || Text(closure, "manifestSha256") != manifestSha256 ||
@@ -623,6 +661,11 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     private static Dictionary<string, EvaluationFile> ValidateGraphClosure(JsonElement graph, JsonElement closure, CancellationToken token)
     {
+        ClosureFields(graph, "schema", "disposition", "root", "rootProjectSha256", "sdkDirectory",
+            "globalProperties", "nodes", "inventoryAudit", "scope", "buildRunId", "sdkImportClosure");
+        ClosureFields(closure, "manifestSha256", "rootProject", "sdkDirectory", "globalProperties", "nodes",
+            "verifiedFileCount", "environmentSha256", "runtime", "ancestorProbes", "directoryMembership",
+            "files", "sdkImportsVerified", "sdkClosureComplete", "remainingEvidence");
         if (Text(graph, "schema") != "hardwarebridge.evaluated-project-graph/v2" ||
             !IsSha(Text(closure, "environmentSha256")))
             throw new InvalidDataException("CWHLS3011: unsupported evaluation schema or missing environment pin.");
@@ -634,6 +677,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (var row in rows.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
+            ClosureFields(row, "path", "byteLength", "sha256");
             var file = new EvaluationFile(Text(row, "path"), Integer(row, "byteLength"), Text(row, "sha256"));
             if (file.Length is < 0 or > 128L * 1024 * 1024 || (remaining -= file.Length) < 0 ||
                 !IsSha(file.Sha) || !file.Sha.All(char.IsAsciiHexDigitLower) ||
@@ -644,17 +688,19 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         void Require(string path, string? digest = null, long? length = null)
         {
             token.ThrowIfCancellationRequested();
-            if (!files.TryGetValue(path, out var file) || digest is not null && file.Sha != digest ||
+            if (!files.TryGetValue(path, out var file) || file.Path != path || digest is not null && file.Sha != digest ||
                 length is not null && file.Length != length)
                 throw new InvalidDataException("CWHLS3011: evaluation inventory mismatch for " + path);
         }
         var runtime = closure.GetProperty("runtime");
+        ClosureFields(runtime, "framework", "architecture", "processPath", "assemblies");
         Require(Text(runtime, "processPath"));
         var identities = new HashSet<string>(StringComparer.Ordinal);
         var assemblyPaths = new HashSet<string>(PathComparer);
         var moduleIds = new HashSet<Guid>();
         foreach (var image in runtime.GetProperty("assemblies").EnumerateArray())
         {
+            ClosureFields(image, "identity", "mvid", "path", "sha256");
             Require(Text(image, "path"), Text(image, "sha256"));
             if (!identities.Add(Text(image, "identity")) || !assemblyPaths.Add(Text(image, "path")) ||
                 !Guid.TryParseExact(Text(image, "mvid"), "D", out var mvid) || mvid == Guid.Empty ||
@@ -662,6 +708,16 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 throw new InvalidDataException("CWHLS3011: ambiguous evaluator assembly identity.");
         }
         if (identities.Count == 0) throw new InvalidDataException("CWHLS3011: missing evaluator assemblies.");
+        var probes = new HashSet<string>(PathComparer);
+        foreach (var probe in closure.GetProperty("ancestorProbes").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            ClosureFields(probe, "path", "exists");
+            string path = Text(probe, "path");
+            if (!Path.IsPathFullyQualified(path) || path.Any(char.IsControl) || Path.GetFullPath(path) != path ||
+                !probes.Add(path) || Boolean(probe, "exists") != files.ContainsKey(path))
+                throw new InvalidDataException("CWHLS3011: ambiguous or inconsistent ancestor probe: " + path);
+        }
         ValidateSdkDirectories(closure, files, token);
         var nodes = graph.GetProperty("nodes");
         var proofNodes = closure.GetProperty("nodes");
@@ -686,18 +742,25 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (var proof in proofNodes.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
+            ClosureFields(proof, "path", "projectSha256", "globalProperties", "targetFramework", "configuration",
+                "sdkVersion", "msbuildVersion", "references", "items", "imports", "projectAssets", "packageLock",
+                "packages", "projectTargets");
             string path = Text(proof, "path");
             Require(path, Text(proof, "projectSha256"));
             foreach (string role in new[] { "projectAssets", "packageLock" })
             {
                 var input = proof.GetProperty(role);
                 if (input.ValueKind != JsonValueKind.Null)
+                {
+                    ClosureFields(input, "path", "byteLength", "sha256");
                     Require(Text(input, "path"), Text(input, "sha256"), Integer(input, "byteLength"));
+                }
             }
             int order = 0;
             var owners = new HashSet<string>(PathComparer) { path };
             foreach (var import in proof.GetProperty("imports").EnumerateArray())
             {
+                ClosureFields(import, "order", "path", "owner", "condition", "sdk");
                 if (Integer(import, "order") != order++ || !owners.Contains(Text(import, "owner")))
                     throw new InvalidDataException("CWHLS3011: import order or owner differs from the project import chain.");
                 Require(Text(import, "owner"));
@@ -709,6 +772,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 string kind = Text(item, "kind");
+                ClosureFields(item, "kind", "order", "include", "path", "metadata", "definingProject",
+                    "includeExpression", "updateExpression", "removeExpression", "condition", "metadataHistory");
                 int next = orders.GetValueOrDefault(kind);
                 if (kind is not ("ProjectReference" or "PackageReference" or "Analyzer" or "AdditionalFiles" or "AnalyzerConfigFiles") ||
                     Integer(item, "order") != next ||
@@ -720,8 +785,11 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 if (item.GetProperty("path").ValueKind != JsonValueKind.Null) Require(Text(item, "path"));
                 var metadata = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var row in item.GetProperty("metadata").EnumerateArray())
+                {
+                    ClosureFields(row, "name", "value");
                     if (!metadata.TryAdd(Text(row, "name"), Text(row, "value")))
                         throw new InvalidDataException("CWHLS3011: duplicate evaluated metadata for " + kind);
+                }
                 foreach (var history in item.GetProperty("metadataHistory").EnumerateArray())
                 {
                     token.ThrowIfCancellationRequested();
@@ -730,9 +798,12 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                         throw new InvalidDataException("CWHLS3011: invalid item metadata history length.");
                     string name = Text(history[0], "name");
                     foreach (var change in history.EnumerateArray())
+                    {
+                        ClosureFields(change, "name", "value", "owner", "condition", "unevaluated", "line", "itemCondition");
                         if (!owners.Contains(Text(change, "owner")) || Integer(change, "line") < 0 ||
                             !StringComparer.OrdinalIgnoreCase.Equals(name, Text(change, "name")))
                             throw new InvalidDataException("CWHLS3011: invalid metadata origin for " + name);
+                    }
                     if (!metadata.Remove(name, out var value) || value != Text(history[count - 1], "value"))
                         throw new InvalidDataException("CWHLS3011: metadata history disagrees with " + name);
                 }
@@ -741,6 +812,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             ValidateRestoredPackages(proof, token);
             foreach (var target in proof.GetProperty("projectTargets").EnumerateArray())
             {
+                ClosureFields(target, "identity", "target", "path", "sha256");
                 string library = Text(target, "path");
                 Require(library, Text(target, "sha256"));
                 if (PathComparer.Equals(path, library) || !projects.ContainsKey(library))
@@ -753,11 +825,27 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 Text(proof, "targetFramework") != Text(node.GetProperty("properties"), "targetFramework") ||
                 path == root && Text(proof, "projectSha256") != Text(graph, "rootProjectSha256"))
                 throw new InvalidDataException("CWHLS3011: inconsistent evaluated node identity.");
-            foreach (string kind in new[] { "Analyzer", "PackageReference" })
+            ClosureFields(node, "id", "project", "globalProperties", "properties", "compileFiles",
+                "projectAssets", "evaluatedItems", "references");
+            ClosureFields(node.GetProperty("properties"), "configuration", "targetFramework", "targetFrameworks",
+                "defineConstants", "enableInternalTestHooks", "assemblyName");
+            var groups = node.GetProperty("evaluatedItems");
+            ClosureFields(groups, "Reference", "PackageReference", "FrameworkReference", "Analyzer");
+            foreach (var group in groups.EnumerateObject())
             {
+                string kind = group.Name;
+                foreach (var entry in group.Value.EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    ClosureFields(entry, "identity", "fullPath", "version", "hintPath", "aliases",
+                        "privateAssets", "includeAssets", "excludeAssets", "fileSha256");
+                    if (kind != "Analyzer" && entry.GetProperty("fileSha256").ValueKind != JsonValueKind.Null)
+                        throw new InvalidDataException("CWHLS3011: unexpected evaluated file hash for " + kind);
+                }
+                if (kind is not ("Analyzer" or "PackageReference")) continue;
                 var projected = proof.GetProperty("items").EnumerateArray().Where(i => Text(i, "kind") == kind)
                     .OrderBy(i => Text(i, "include"), StringComparer.OrdinalIgnoreCase).ToArray();
-                var observed = node.GetProperty("evaluatedItems").GetProperty(kind);
+                var observed = group.Value;
                 if (observed.GetArrayLength() != projected.Length)
                     throw new InvalidDataException("CWHLS3011: inconsistent evaluation count for " + kind);
                 int ordinal = 0;
@@ -768,11 +856,26 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                     if (Text(row, "identity") != Text(item, "include") ||
                         kind == "Analyzer" && !PathComparer.Equals(Text(row, "fullPath"), Text(item, "path")))
                         throw new InvalidDataException("CWHLS3011: inconsistent evaluation identity for " + kind);
+                    // The graph projects these fields separately from the ordered
+                    // item history. A matching Include alone does not bind them.
+                    var fields = item.GetProperty("metadata").EnumerateArray().ToDictionary(
+                        m => Text(m, "name"), m => Text(m, "value"), StringComparer.OrdinalIgnoreCase);
+                    foreach (string field in new[] { "version", "hintPath", "aliases", "privateAssets", "includeAssets", "excludeAssets" })
+                        if (Text(row, field) != fields.GetValueOrDefault(field, string.Empty))
+                            throw new InvalidDataException($"CWHLS3011: {kind} {field} differs from its evaluated metadata.");
                     if (kind == "Analyzer") Require(Text(row, "fullPath"), Text(row, "fileSha256"));
                 }
             }
+            var compilePaths = new HashSet<string>(PathComparer);
+            string? previousSource = null;
             foreach (var source in node.GetProperty("compileFiles").EnumerateArray())
-                Require(source.GetString() ?? throw new InvalidDataException("CWHLS3011: missing Compile item path."));
+            {
+                string input = source.GetString() ?? throw new InvalidDataException("CWHLS3011: missing Compile item path.");
+                if (!compilePaths.Add(input) || StringComparer.OrdinalIgnoreCase.Compare(previousSource, input) > 0)
+                    throw new InvalidDataException("CWHLS3011: duplicate or unordered Compile item in " + path);
+                Require(input);
+                previousSource = input;
+            }
             var globalNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (path.Contains('|') || proof.GetProperty("globalProperties").EnumerateObject().Any(p =>
                     string.IsNullOrEmpty(p.Name) || !globalNames.Add(p.Name) ||
@@ -784,6 +887,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             if (Text(node, "id") != path + "|" + string.Join(";", globals))
                 throw new InvalidDataException("CWHLS3011: invalid evaluated node id.");
             var observedAssets = node.GetProperty("projectAssets");
+            if (observedAssets.ValueKind != JsonValueKind.Null)
+                ClosureFields(observedAssets, "path", "length", "sha256");
             var pinnedAssets = proof.GetProperty("projectAssets");
             if (observedAssets.ValueKind != pinnedAssets.ValueKind || observedAssets.ValueKind != JsonValueKind.Null &&
                 (Text(observedAssets, "path") != Text(pinnedAssets, "path") ||
@@ -792,10 +897,13 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 throw new InvalidDataException("CWHLS3011: inconsistent project assets.");
             var edges = new HashSet<string>(StringComparer.Ordinal);
             foreach (var edge in proof.GetProperty("references").EnumerateArray())
+            {
+                ClosureFields(edge, "path", "globalProperties");
                 if (!projects.TryGetValue(Text(edge, "path"), out var child) ||
                     !JsonElement.DeepEquals(edge.GetProperty("globalProperties"), child.GetProperty("globalProperties")) ||
                     !edges.Add(Text(child, "id")))
                     throw new InvalidDataException("CWHLS3011: invalid closure reference.");
+            }
             foreach (var edge in node.GetProperty("references").EnumerateArray())
                 if (!edges.Remove(edge.GetString()!))
                     throw new InvalidDataException("CWHLS3011: unexpected evaluated project reference.");
@@ -846,6 +954,16 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return files;
     }
 
+    // Both entry points reject duplicate JSON names before validating this closed v2 inventory.
+    private static void ClosureFields(JsonElement record, params ReadOnlySpan<string> names)
+    {
+        if (record.ValueKind != JsonValueKind.Object || record.GetPropertyCount() != names.Length)
+            throw new InvalidDataException("CWHLS3011: unknown or missing evaluation fields.");
+        foreach (string name in names)
+            if (!record.TryGetProperty(name, out _))
+                throw new InvalidDataException("CWHLS3011: missing evaluation field " + name);
+    }
+
     private static void ValidateRestoredPackages(JsonElement proof, CancellationToken token)
     {
         var packages = proof.GetProperty("packages");
@@ -858,6 +976,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (var package in packages.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
+            ClosureFields(package, "id", "version", "contentHash", "target", "roles");
             string id = Text(package, "id"), version = Text(package, "version"), target = Text(package, "target");
             string content = Text(package, "contentHash");
             if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(target) ||
@@ -868,6 +987,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             var roles = new HashSet<string>(StringComparer.Ordinal);
             foreach (var role in package.GetProperty("roles").EnumerateArray())
             {
+                ClosureFields(role, "role", "assets");
                 if (!roles.Add(Text(role, "role"))) throw new InvalidDataException("CWHLS3011: duplicate package role.");
                 string? previous = null;
                 foreach (var entry in role.GetProperty("assets").EnumerateArray())
@@ -942,19 +1062,13 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var root = request.Run.Evidence!;
         if (root.BuildRunId != expectedBuildRunId || request.RequestSha256 != Sha(expectedRequestSha256, "request"))
             throw new InvalidDataException("CWHLS3011: stale request or build run.");
-        // Only the address is consumed here. No caller-owned bytes are parsed or
-        // retained, so hashing does not require another request-sized array.
-        if (request.RequestBytes is not { Length: > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes })
-            throw new InvalidDataException("Invalid Core request size.");
-        using (var stream = new MemoryStream(request.RequestBytes, writable: false))
-            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult(),
-                    Convert.FromHexString(expectedRequestSha256)))
-                throw new InvalidDataException("Core request bytes differ from the supplied SHA-256 pin.");
+        // CheckObservedRequest authenticates the mutable request bytes at both
+        // boundaries. The independent approval above must match that same digest.
         var bytes = CoreHlsCompilationRequestV1.CopyPinned(evaluation, evaluationSha256,
             64 * 1024 * 1024, "evaluation", token);
-        using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
+        using var doc = ParseStrictDocument(bytes, "CWHLS3011: evaluation");
         var envelope = doc.RootElement;
-        if (HasDuplicateProperties(envelope) || Text(envelope, "schema") != "hardwarebridge.evaluated-project-graph/v2" ||
+        if (Text(envelope, "schema") != "hardwarebridge.evaluated-project-graph/v2" ||
             Text(envelope, "disposition") != "evaluation-only-unqualified" ||
             Text(envelope, "buildRunId") != expectedBuildRunId ||
             Text(envelope, "rootProjectSha256") != root.ProjectSha256 || Text(envelope, "root") != root.ProjectPath)
@@ -1412,6 +1526,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (var row in closure.GetProperty("directoryMembership").EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
+            ClosureFields(row, "path", "sha256");
             string path = Text(row, "path");
             if (directories.Count >= 20000 || Path.GetFullPath(path) != path ||
                 !PathComparer.Equals(path, sdk) && !Under(path) || files.ContainsKey(path) ||
@@ -1876,22 +1991,24 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         string text;
         try { text = new UTF8Encoding(false, true).GetString(bytes.Span); }
         catch (DecoderFallbackException error) { throw new InvalidDataException(label + " is not strict UTF-8.", error); }
-        string[] lines = text.Split('\n', expectedCount + 1, StringSplitOptions.RemoveEmptyEntries);
-        if (lines.Length != expectedCount) throw new InvalidDataException(label + " record count differs from the bounded schema.");
-        JsonElement[] result = new JsonElement[lines.Length];
-        for (int i = 0; i < lines.Length; i++)
+        using var lines = new StringReader(text);
+        JsonElement[] result = new JsonElement[expectedCount];
+        for (int i = 0; i < expectedCount; i++)
         {
-            using JsonDocument document = JsonDocument.Parse(lines[i].TrimEnd('\r'), new JsonDocumentOptions { MaxDepth = 32 });
-            if (HasDuplicateProperties(document.RootElement)) throw new InvalidDataException(label + " contains duplicate properties.");
+            if (lines.ReadLine() is not { Length: > 0 } line)
+                throw new InvalidDataException(label + " contains a missing or empty record.");
+            using JsonDocument document = JsonDocument.Parse(line,
+                new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
             result[i] = document.RootElement.Clone();
         }
+        if (lines.ReadLine() is not null)
+            throw new InvalidDataException(label + " contains unconsumed records.");
         return result;
     }
 
     private static JsonElement ReadJson(ReadOnlyMemory<byte> bytes, string label)
     {
-        using JsonDocument document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
-        if (HasDuplicateProperties(document.RootElement)) throw new InvalidDataException(label + " contains duplicate properties.");
+        using JsonDocument document = ParseStrictDocument(bytes, label);
         return document.RootElement.Clone();
     }
 
@@ -1924,17 +2041,15 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
 
-    private static bool HasDuplicateProperties(JsonElement element)
+    private static JsonDocument ParseStrictDocument(ReadOnlyMemory<byte> bytes, string label)
     {
-        if (element.ValueKind == JsonValueKind.Object)
+        try
         {
-            HashSet<string> names = new(StringComparer.Ordinal);
-            foreach (JsonProperty property in element.EnumerateObject())
-                if (!names.Add(property.Name) || HasDuplicateProperties(property.Value)) return true;
+            return JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
         }
-        else if (element.ValueKind == JsonValueKind.Array)
-            foreach (JsonElement item in element.EnumerateArray())
-                if (HasDuplicateProperties(item)) return true;
-        return false;
+        catch (JsonException error)
+        {
+            throw new InvalidDataException(label + " contains malformed JSON or duplicate properties.", error);
+        }
     }
 }

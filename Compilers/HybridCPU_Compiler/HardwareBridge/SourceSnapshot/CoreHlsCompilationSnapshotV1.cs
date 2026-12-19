@@ -19,10 +19,7 @@ public sealed partial class CoreHlsSnapshotStoreV1
         {
             token.ThrowIfCancellationRequested();
             var run = request.Run;
-            request.RequireIssued();
-            if (!string.Equals(Convert.ToHexString(SHA256.HashData(request.RequestBytes)),
-                    request.RequestSha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("CWHLS3001: issued request bytes changed.");
+            request.RequireIssued(token);
             var entry = ResolveEntry(run);
             if (run.FileObservation is not null || run.Evidence is not { } evidence ||
                 evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
@@ -85,9 +82,6 @@ public static class CoreHlsCscObservationBindingV1
         try
         {
             request.RequireIssued();
-            if (!string.Equals(Convert.ToHexString(SHA256.HashData(request.RequestBytes)),
-                    request.RequestSha256, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("CWHLS3001: issued request bytes changed.");
         }
         catch (InvalidDataException ex)
         {

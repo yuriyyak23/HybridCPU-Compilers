@@ -665,7 +665,9 @@ internal static class ExactEvaluationV1
         for (DirectoryInfo? directory = info.Directory; directory is not null; directory = directory.Parent)
             if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw Refuse("LINKED_ANCESTOR", "File has a linked ancestor: " + path);
-        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        // Check the opened handle as well as the preflight path. A replacement
+        // between stat and open must not redirect evaluation or pack readback.
+        var stream = SdkImportClosureV1.OpenFile(path);
         try
         {
             if (stream.Length != info.Length) throw Refuse("FILE_CHANGED", "File length changed during open: " + path);

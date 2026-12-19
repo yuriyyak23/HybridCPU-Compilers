@@ -25,7 +25,14 @@ public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] 
         ReferenceEquals(pin.Bytes, RequestBytes) && ReferenceEquals(pin.Run, Run) &&
         pin.Digest == RequestSha256 && pin.Scalar == ScalarRequestSha256;
 
-    internal void RequireIssued()
+    internal void RequireIssued(CancellationToken token = default)
+    {
+        RequireIssuedOwner();
+        if (!CoreHlsCaptureBindingReceiptV1.MatchesRequest(RequestBytes, RequestSha256, token))
+            throw new InvalidDataException("CWHLS3001: issued transition bytes changed.");
+    }
+
+    internal void RequireIssuedOwner()
     {
         if (!IsIssued)
             throw new InvalidDataException("CWHLS3001: transition does not belong to this capture run.");
@@ -114,7 +121,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(transition);
-        request.RequireIssued();
+        request.RequireIssuedOwner();
         if (request.RequestBytes is not { Length: > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes } ||
             request.Run is null || request.Artifact is null || request.Artifact.RequestSha256 != request.RequestSha256 ||
             request.Artifact.UpstreamCaptureSha256 != request.Run.CaptureSha256 ||
@@ -1611,7 +1618,16 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         ReferenceEquals(pin.Run, Run) && ReferenceEquals(pin.Artifact, Artifact) &&
         ReferenceEquals(pin.Bytes, RequestBytes) && pin.Digest == RequestSha256 &&
         Artifact.RequestSha256 == RequestSha256 && Artifact.UpstreamCaptureSha256 == Run.CaptureSha256;
-    internal void RequireIssued()
+    internal void RequireIssued(CancellationToken token = default)
+    {
+        RequireIssuedOwner();
+        if (!CoreHlsCaptureBindingReceiptV1.MatchesRequest(RequestBytes, RequestSha256, token))
+            throw new InvalidDataException("CWHLS3001: issued request bytes changed.");
+    }
+
+    // For paths that immediately hash their own frozen copy or verify the
+    // request in the receipt codec. Object identity alone cannot pin a byte[].
+    internal void RequireIssuedOwner()
     {
         if (!IsIssued)
             throw new InvalidDataException("CWHLS3001: request does not belong to this capture run.");
@@ -1647,7 +1663,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
     public Stream OpenRootSandboxRequest(ReadOnlyMemory<byte> document, string expectedDocumentSha256,
         CancellationToken token = default)
     {
-        RequireIssued();
+        RequireIssuedOwner();
         var request = CopyPinned(RequestBytes, RequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
             "Core request", token);
         using var parsed = JsonDocument.Parse(request, new JsonDocumentOptions
@@ -1675,7 +1691,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         string expectedInventorySha256, string expectedRequestSha256, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(approvedDocuments);
-        RequireIssued();
+        RequireIssuedOwner();
         if (approvedDocuments.Count is < 1 or > 256 ||
             expectedInventorySha256 is not { Length: 64 } || !expectedInventorySha256.All(char.IsAsciiHexDigit) ||
             expectedRequestSha256 is not { Length: 64 } || !expectedRequestSha256.All(char.IsAsciiHexDigit))
@@ -1717,7 +1733,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         string expectedRequestSha256, CancellationToken token = default)
     {
         const string error = "CWHLS1017: ";
-        RequireIssued();
+        RequireIssuedOwner();
         var bytes = CopyPinned(inventory, expectedInventorySha256, 32 * 1024 * 1024, error + "generator inventory", token);
         var request = CopyPinned(RequestBytes, expectedRequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
             error + "Core request", token);
@@ -1941,7 +1957,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
     {
         ArgumentNullException.ThrowIfNull(retain);
         token.ThrowIfCancellationRequested();
-        RequireIssued();
+        RequireIssuedOwner();
         if (RequestSha256 is not { Length: 64 } || !RequestSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("Expected a canonical request SHA-256 pin.");
         byte[] owned = CopyPinned(RequestBytes, RequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
@@ -2022,13 +2038,13 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
 
     internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCompilationRequestV1 request)
     {
-        request.RequireIssued();
+        request.RequireIssuedOwner();
         return Create(request.Run, request.RequestBytes, request.RequestSha256, null);
     }
 
     internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsTransitionRequestV1 request)
     {
-        request.RequireIssued();
+        request.RequireIssuedOwner();
         return Create(request.Run, request.RequestBytes, request.RequestSha256, request.ScalarRequestSha256);
     }
 
@@ -2063,9 +2079,21 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
             throw new InvalidDataException("CWHLS3001: request or capture binding receipt differs from the issued transfer.");
     }
 
-    internal static bool MatchesRequest(ReadOnlySpan<byte> bytes, string pin) =>
-        bytes.Length is > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes && IsDigest(pin) &&
-        Convert.ToHexStringLower(SHA256.HashData(bytes)) == pin;
+    internal static bool MatchesRequest(ReadOnlySpan<byte> bytes, string pin, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (bytes.Length is 0 or > CoreCSharpHlsRequestV2.MaxRequestBytes || !IsDigest(pin)) return false;
+        if (!token.CanBeCanceled) return Convert.ToHexStringLower(SHA256.HashData(bytes)) == pin;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        while (!bytes.IsEmpty)
+        {
+            token.ThrowIfCancellationRequested();
+            int count = Math.Min(65536, bytes.Length);
+            hash.AppendData(bytes[..count]);
+            bytes = bytes[count..];
+        }
+        return Convert.ToHexStringLower(hash.GetHashAndReset()) == pin;
+    }
 
     internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCaptureRunV1 run,
         byte[] requestBytes, string requestSha256, string? scalarRequestSha256)
@@ -2229,21 +2257,39 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     {
         ArgumentNullException.ThrowIfNull(expected);
         ArgumentNullException.ThrowIfNull(restored);
+        token.ThrowIfCancellationRequested();
+        if (transition is not null)
+            return PublishReopenedTransition(expected, restored.WithTransition(transition), requestPath, manifestPath, token);
+        restored.RequireIssued(token);
+        return PublishReopenedCore(expected, restored.Run, restored.RequestSha256, restored.RequestBytes,
+            restored.RequestSha256, requestPath, manifestPath, token);
+    }
+
+    internal byte[] PublishReopenedTransition(CoreHlsProjectRetentionV1 expected, CoreHlsTransitionRequestV1 restored,
+        string requestPath, string manifestPath, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        token.ThrowIfCancellationRequested();
+        restored.RequireIssued(token);
+        return PublishReopenedCore(expected, restored.Run, restored.ScalarRequestSha256, restored.RequestBytes,
+            restored.RequestSha256, requestPath, manifestPath, token);
+    }
+
+    private byte[] PublishReopenedCore(CoreHlsProjectRetentionV1 expected, CoreHlsCaptureRunV1 run,
+        string scalarSha256, byte[] request, string requestSha256, string requestPath, string manifestPath,
+        CancellationToken token)
+    {
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            var run = restored.Run;
-            restored.RequireIssued();
             var entry = ResolveEntry(run, checkWorkspace: false);
             if (run.Evidence is not null || run.FileObservation is not null || run.ReferencedNodeObservations.Count != 0 ||
-                entry.Snapshot.InitialRequestSha256 != restored.RequestSha256 ||
+                entry.Snapshot.InitialRequestSha256 != scalarSha256 ||
                 entry.Snapshot.CompilerGraphSha256 != expected.CompilerGraphSha256 ||
                 expected.CaptureSha256 != run.CaptureSha256 || expected.SnapshotSha256 != run.SnapshotSha256)
                 throw new InvalidDataException("Reopen publication requires the original unobserved request and graph.");
-            var wrapped = transition is null ? null : restored.WithTransition(transition);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .PublishReopened(expected, run, requestPath, manifestPath, wrapped?.RequestBytes ?? restored.RequestBytes,
-                    wrapped?.RequestSha256 ?? restored.RequestSha256, token);
+                .PublishReopened(expected, run, requestPath, manifestPath, request, requestSha256, token);
         }
     }
 
@@ -2254,7 +2300,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             token.ThrowIfCancellationRequested();
             var snapshot = Resolve(request.Run);
-            request.RequireIssued();
+            request.RequireIssued(token);
             if (request.Run.FileObservation is null || request.Run.Evidence is null ||
                 snapshot.InitialRequestSha256 != request.RequestSha256)
                 throw new InvalidDataException("Expected the original request on a live observed capture lease.");
@@ -2984,23 +3030,27 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             byte[] authoritative = Convert.FromHexString(external.Digest);
             // A lost response can leave the committed bytes in the prepared file.
-            byte[]? prepared = File.Exists(Local(Prepared)) ? Read(Prepared, MaxLedger) : null;
-            bool recover = prepared is not null &&
-                CryptographicOperations.FixedTimeEquals(SHA256.HashData(prepared), authoritative);
-            bytes = recover ? prepared! : Read(Ledger, MaxLedger);
-            if (!recover && !CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), authoritative))
+            byte[]? prepared = HeadExists(Local(Prepared)) ? Read(Prepared, MaxLedger, token) : null;
+            // A read of the predecessor cannot rule out an Advance still in
+            // flight. Keep the candidate and its blobs until the authority
+            // confirms it or independent recovery resolves the transaction.
+            bytes = prepared ?? Read(Ledger, MaxLedger, token);
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes), authoritative))
+            {
+                if (prepared is not null)
+                    throw new IOException("Prepared workspace advance is unconfirmed. Reconcile with the authority before reuse or GC.");
                 throw new InvalidDataException("External authority rejected stale or foreign workspace data.");
-            if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
-                HMACSHA256.HashData(key, bytes.AsSpan(32))))
-                throw new InvalidDataException("Invalid prepared workspace authority.");
+            }
             trustedHead = machineBound ? ReadHead(anchor) : null;
             if (trustedHead is null || !CryptographicOperations.FixedTimeEquals(trustedHead, authoritative))
                 recoveredHead = authoritative;
-            promotePrepared = recover;
+            promotePrepared = prepared is not null;
             machineBound = true;
         }
         else
         {
+            if (remote is not null && HeadExists(Local(Prepared)))
+                throw new IOException("Workspace enrollment is unconfirmed. Preserve the prepared ledger for independent recovery.");
             if (!machineBound && (!enrollLegacy || trustedHead is not null))
                 throw new InvalidDataException("Missing machine authority head.");
             legacyBound = !machineBound && HeadExists(legacyAnchor);
@@ -3009,27 +3059,26 @@ internal sealed class CaptureWorkspace : IDisposable
                 byte[] head = ReadHead(machineBound ? anchor : legacyAnchor);
                 if (machineBound) trustedHead = head;
                 byte[]? preparedBytes = null;
-                if (File.Exists(Local(Prepared)))
+                if (HeadExists(Local(Prepared)))
                 {
-                    byte[] candidate = Read(Prepared, MaxLedger);
+                    byte[] candidate = Read(Prepared, MaxLedger, token);
                     if (CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(candidate)))
                     {
-                        if (candidate.Length <= 32 || !CryptographicOperations.FixedTimeEquals(candidate.AsSpan(0, 32),
-                            HMACSHA256.HashData(key, candidate.AsSpan(32))))
-                            throw new InvalidDataException("Cannot promote unauthenticated prepared workspace data.");
                         preparedBytes = candidate;
                         promotePrepared = true;
                     }
                 }
-                bytes = preparedBytes ?? Read(Ledger, MaxLedger);
-                if (!CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
+                bytes = preparedBytes ?? Read(Ledger, MaxLedger, token);
+                if (preparedBytes is null && !CryptographicOperations.FixedTimeEquals(head, SHA256.HashData(bytes)))
                     throw new InvalidDataException("Workspace authority rollback or unexpected ledger replacement.");
             }
             else
             {
-                bytes = Read(Ledger, MaxLedger);
+                bytes = Read(Ledger, MaxLedger, token);
             }
         }
+        // Authenticate the selected bytes once, before deserialization or promotion.
+        token.ThrowIfCancellationRequested();
         if (bytes.Length <= 32 || !CryptographicOperations.FixedTimeEquals(bytes.AsSpan(0, 32),
                 HMACSHA256.HashData(key, bytes.AsSpan(32))))
             throw new InvalidDataException("Invalid workspace authority.");
@@ -3109,7 +3158,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
-                RunPages = (state.RunSegments ?? []).Select(ReadSegmentIndex).ToArray() };
+                RunPages = (state.RunSegments ?? []).Select(digest => ReadSegmentIndex(digest, token)).ToArray() };
             Commit(state);
         }
         if (state.Publication is { } intent)
@@ -3172,7 +3221,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (data.Length > MaxLedger - 32) throw new InvalidOperationException("Authority budget exhausted.");
         File.Delete(Local("pending.v1"));
         byte[] bytes = [.. HMACSHA256.HashData(key, data), .. data];
-        Write(Prepared, bytes, true);
+        Write(Prepared, bytes, replace: remote is null);
         if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
             throw new InvalidDataException("Machine authority changed during workspace commit.");
         byte[] nextHead = SHA256.HashData(bytes);
@@ -3335,10 +3384,11 @@ internal sealed class CaptureWorkspace : IDisposable
     private const int PagesPerSegment = 128;
     private const int PageBytes = RunSegmentBytes / PagesPerSegment;
 
-    private RunPage[] ReadSegmentIndex(string digest)
+    private RunPage[] ReadSegmentIndex(string digest, CancellationToken token)
     {
-        var bytes = Read(digest + ".run-keys", RunSegmentBytes);
-        if (bytes.Length != RunSegmentBytes || Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var bytes = Read(digest + ".run-keys", RunSegmentBytes, token, hash);
+        if (bytes.Length != RunSegmentBytes || Convert.ToHexStringLower(hash.GetHashAndReset()) != digest)
             throw new InvalidDataException("Run identity segment failed integrity validation.");
         return IndexSegment(bytes);
     }
@@ -4111,7 +4161,7 @@ internal sealed class CaptureWorkspace : IDisposable
         for (int i = 0; i < segments.Length; i++)
         {
             token.ThrowIfCancellationRequested();
-            if (!ReadSegmentIndex(segments[i]).SequenceEqual(state.RunPages![i]))
+            if (!ReadSegmentIndex(segments[i], token).SequenceEqual(state.RunPages![i]))
                 throw new InvalidDataException("Run archive page index does not match its segment.");
         }
         var liveStages = MarkStages(OwnedRoots(state), token);

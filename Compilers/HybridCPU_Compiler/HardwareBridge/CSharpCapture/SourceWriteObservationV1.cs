@@ -126,6 +126,8 @@ public static class SourceWriteObservationV1
         for (DirectoryInfo? parent = new(root); parent != null; parent = parent.Parent)
             if ((parent.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Reparse source directory refused: " + parent.FullName);
+        using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         var entries = new SortedDictionary<string, (long, string)>(StringComparer.Ordinal);
         var pending = new Stack<string>();
         pending.Push(root);
@@ -142,6 +144,7 @@ public static class SourceWriteObservationV1
             for (DirectoryInfo? ancestor = new(directory); ancestor != null; ancestor = ancestor.Parent)
                 if ((ancestor.Attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Reparse source directory refused: " + ancestor.FullName);
+            using var directoryLease = directory == root ? null : GeneratedOutputCapture.PinDirectoryIdentity(directory);
             foreach (string path in Directory.EnumerateFileSystemEntries(directory))
             {
                 token.ThrowIfCancellationRequested();
@@ -154,7 +157,6 @@ public static class SourceWriteObservationV1
                 long length = stream.Length;
                 if (length > MaxBytes - total) throw new IOException("Source observation byte bound exceeded.");
                 total += length;
-                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 if ((pathChars += path.Length) > 8 * 1024 * 1024) throw new IOException("Source path budget exceeded.");
                 for (long remaining = length; remaining > 0;)
                 {
@@ -168,7 +170,9 @@ public static class SourceWriteObservationV1
                 entries.Add(Path.GetRelativePath(root, path).Replace('\\', '/'),
                     (length, Convert.ToHexStringLower(hash.GetHashAndReset())));
             }
+            GeneratedOutputCapture.VerifyRoot(directory, directoryLease ?? rootLease);
         }
+        GeneratedOutputCapture.VerifyRoot(root, rootLease);
         return entries;
     }
 

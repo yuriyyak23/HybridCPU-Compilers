@@ -1108,12 +1108,20 @@ public sealed partial class CoreHlsCaptureEngineV1
                     document.GetProperty("files").GetArrayLength() != rows[2].GetProperty("generatedOutputPins").GetArrayLength())
                     throw new InvalidDataException("CWHLS1017: generated receipt differs from the compiler launch: " + node.NodeKey);
                 var generatedPins = rows[2].GetProperty("generatedOutputPins");
+                static bool PortablePath(string path) =>
+                    !string.IsNullOrWhiteSpace(path) && !path.Contains('\\') && !path.Contains(':') &&
+                    !path.Any(char.IsControl) && path.Split('/').All(part =>
+                        part.Length != 0 && !part.EndsWith('.') && !part.EndsWith(' '));
+                var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 int fileIndex = 0;
                 foreach (var file in document.GetProperty("files").EnumerateArray())
                 {
                     token.ThrowIfCancellationRequested();
                     var pin = generatedPins[fileIndex++];
-                    if (Text(file, "path").Replace('\\', '/') != Text(pin, "path") ||
+                    string path = Text(pin, "path");
+                    if (!PortablePath(path) || !paths.Add(path) || Integer(pin, "bytes") < 0 ||
+                        !IsSha(Text(pin, "sha256")) || !Text(pin, "sha256").All(char.IsAsciiHexDigitLower) ||
+                        Text(file, "path").Replace('\\', '/') != path ||
                         Integer(file, "bytes") != Integer(pin, "bytes") || Text(file, "sha256") != Text(pin, "sha256"))
                         throw new InvalidDataException("CWHLS1017: generated file inventory differs from Csc.");
                 }
@@ -1126,7 +1134,9 @@ public sealed partial class CoreHlsCaptureEngineV1
                 foreach (var output in outputs.EnumerateArray())
                 {
                     string role = Text(output, "role"), outputPath = Text(output, "path");
-                    if (role is not ("out" or "refout") || !outputRoles.Add(role) ||
+                    if (output.EnumerateObject().Count() != 4 || !PortablePath(outputPath) ||
+                        !paths.Add(outputPath) || Integer(output, "bytes") <= 0 ||
+                        role is not ("out" or "refout") || !outputRoles.Add(role) ||
                         string.CompareOrdinal(previousOutput, outputPath) >= 0)
                         throw new InvalidDataException("CWHLS3011: Csc output identity or order mismatch: " + node.NodeKey);
                     previousOutput = outputPath;

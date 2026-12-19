@@ -1,4 +1,28 @@
 <Project>
+  <!-- The launcher supplies private paths before evaluation. Check each node
+       before restore and again before build, since these may be separate calls. -->
+  <Target Name="_CwCheckIsolatedRestorePaths"
+          BeforeTargets="_GenerateRestoreProjectSpec;Restore;_CwCheckIsolatedBuildPaths"
+          Condition="'$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' != '' or '$(CW_CSC_PROBE_EXECUTION_V2)' != ''">
+    <Error Condition="'$(CW_CSC_PROBE_SOURCE_ROOT)' == '' or '$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT)' == '' or
+                      '$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT)' == '' or '$(MSBuildProjectExtensionsPath)' == '' or
+                      !$([System.IO.Path]::IsPathFullyQualified('$(CW_CSC_PROBE_SOURCE_ROOT)')) or
+                      !$([System.IO.Path]::IsPathFullyQualified('$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT)'))"
+           Text="Isolated restore requires absolute source and build roots and launcher-provided private paths." />
+    <PropertyGroup>
+      <_CwRestoreRoot>$([MSBuild]::NormalizeDirectory('$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT)'))</_CwRestoreRoot>
+      <_CwSourceRoot>$([MSBuild]::NormalizeDirectory('$(CW_CSC_PROBE_SOURCE_ROOT)'))</_CwSourceRoot>
+    </PropertyGroup>
+    <Error Condition="$(_CwRestoreRoot.ToUpperInvariant().StartsWith('$(_CwSourceRoot.ToUpperInvariant())')) or
+                      $(_CwSourceRoot.ToUpperInvariant().StartsWith('$(_CwRestoreRoot.ToUpperInvariant())'))"
+           Text="The private build root must be disjoint from the protected source tree." />
+    <ItemGroup>
+      <_CwRestoreDestination Include="$(MSBuildProjectExtensionsPath);$(RestoreOutputPath);$(ProjectAssetsFile);$(ProjectAssetsCacheFile)" />
+    </ItemGroup>
+    <Error Condition="!$([MSBuild]::EnsureTrailingSlash('%(_CwRestoreDestination.FullPath)').ToUpperInvariant().StartsWith('$(_CwRestoreRoot.ToUpperInvariant())'))"
+           Text="Restore destination outside the private build root: %(_CwRestoreDestination.FullPath)" />
+  </Target>
+
   <!-- Validate evaluated destinations before PrepareForBuild creates directories.
        Restore, MSBuild startup and the checkout remain launcher responsibilities. -->
   <Target Name="_CwCheckIsolatedBuildPaths"
@@ -17,8 +41,11 @@
     <Error Condition="!$(_CwProjectRoot.ToUpperInvariant().StartsWith('$(_CwProtectedRoot.ToUpperInvariant())'))"
            Text="The project is outside the declared source root." />
     <ItemGroup>
-      <_CwBuildDestination Include="$(BaseIntermediateOutputPath);$(IntermediateOutputPath);$(MSBuildProjectExtensionsPath);$(OutDir);$(OutputPath);$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT);$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT);$(CwCscTargetInputManifestPath);$(ProjectAssetsFile);$(GeneratedMSBuildEditorConfigFile);$(GeneratedAssemblyInfoFile);$(GeneratedGlobalUsingsFile)" />
+      <_CwPrivateBuildPath Include="$(BaseIntermediateOutputPath);$(IntermediateOutputPath);$(MSBuildProjectExtensionsPath);$(OutDir);$(OutputPath);$(ProjectAssetsFile);$(GeneratedMSBuildEditorConfigFile);$(GeneratedAssemblyInfoFile);$(GeneratedGlobalUsingsFile);$(DocumentationFile);$(PdbFile);$(TargetPath);$(TargetRefPath);@(IntermediateAssembly);@(IntermediateRefAssembly);$(AssemblyAttributesPath);$(TargetFrameworkMonikerAssemblyAttributesPath)" />
+      <_CwBuildDestination Include="@(_CwPrivateBuildPath);$(CW_CSC_PROBE_BUILD_OUTPUT_ROOT);$(CW_CSC_PROBE_GENERATED_OUTPUT_PARENT);$(CwCscTargetInputManifestPath)" />
     </ItemGroup>
+    <Error Condition="!$([MSBuild]::EnsureTrailingSlash('%(_CwPrivateBuildPath.FullPath)').ToUpperInvariant().StartsWith('$(_CwRestoreRoot.ToUpperInvariant())'))"
+           Text="Build destination outside the private build root: %(_CwPrivateBuildPath.FullPath)" />
     <Error Condition="$([MSBuild]::EnsureTrailingSlash('%(_CwBuildDestination.FullPath)').ToUpperInvariant().StartsWith('$(_CwProtectedRoot.ToUpperInvariant())'))"
            Text="MSBuild capture destination is inside the protected source tree: %(_CwBuildDestination.FullPath)" />
   </Target>
