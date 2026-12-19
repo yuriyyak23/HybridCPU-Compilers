@@ -2175,14 +2175,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     internal CoreHlsCompilationRequestV1 ReopenSelection(string runId, CoreHlsProjectRetentionV1 expected,
         CoreHlsRequestInputV2 context, CancellationToken token, CoreHlsVariantRetentionV1? selection,
-        CoreHlsProjectReusePinsV1? approved = null, string? rootProjectSha256 = null)
+        CoreHlsProjectReusePinsV1? approved = null, string? rootProjectSha256 = null, CoreHlsProjectPinV1? revision = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         token.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(expected.SnapshotSha256);
         return ImportCore(runId, default, expected.CaptureSha256, context, null, token,
             reopenSnapshot: expected.SnapshotSha256, project: expected, selection: selection, approved: approved,
-            rootProjectSha256: rootProjectSha256);
+            rootProjectSha256: rootProjectSha256, revision: revision);
     }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
@@ -2425,7 +2425,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         string expectedCaptureSha256, CoreHlsRequestInputV2 context,
         CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken, string? reopenSnapshot = null,
         CoreHlsProjectRetentionV1? project = null, CoreHlsVariantRetentionV1? selection = null,
-        CoreHlsProjectReusePinsV1? approved = null, string? rootProjectSha256 = null)
+        CoreHlsProjectReusePinsV1? approved = null, string? rootProjectSha256 = null, CoreHlsProjectPinV1? revision = null)
     {
         if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl) ||
             evidence is not null && !StringComparer.Ordinal.Equals(runId, evidence.RunId))
@@ -2491,7 +2491,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 ReserveBytes(retained);
                 _reservedBytes -= retained;
                 _workspace?.Acquire(run, frozenCapture, cancellationToken, reopenedBytes is not null,
-                    snapshot.CompilerGraphSha256, project, selection, requireSource: approved is not null);
+                    snapshot.CompilerGraphSha256, project, selection, requireSource: approved is not null, revision);
                 _retainedBytes += retained;
                 _runs.Add(runId, new(run, snapshot, retained));
                 if (!hasCachedGraph)
@@ -3422,10 +3422,16 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal void Acquire(CoreHlsCaptureRunV1 run, ReadOnlySpan<byte> capture, CancellationToken token, bool reopen,
-        string graph, CoreHlsProjectRetentionV1? project, CoreHlsVariantRetentionV1? selection, bool requireSource)
+        string graph, CoreHlsProjectRetentionV1? project, CoreHlsVariantRetentionV1? selection, bool requireSource,
+        CoreHlsProjectPinV1? revision)
     {
         using var gate = Lock();
         var state = Load(token: token);
+        if (revision is not null)
+        {
+            var current = CurrentProjectPin(state, revision.ProjectId);
+            if (current != revision) throw new CoreHlsPinConflictException(current);
+        }
         string id = RunKey(run.RunId);
         RemoveOrphans(state, token);
         // Adaptation runs outside the workspace lock. Recheck the project edge
@@ -3771,6 +3777,11 @@ internal sealed class CaptureWorkspace : IDisposable
         ChangePinLocked(state, projectId, snapshot, capture, run, expected, token, publication);
     }
 
+    private CoreHlsProjectPinV1 CurrentProjectPin(State state, string projectId) =>
+        new(CoreHlsCaptureEngineV1.ProjectPinSchema, projectId,
+            Convert.ToHexStringLower(trustedHead ?? throw new InvalidDataException("Missing authenticated ledger.")),
+            remoteHead?.Generation, state.ProjectCaptures?.ContainsKey(projectId) == true ? Project(state, projectId) : null);
+
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
         CoreHlsCaptureRunV1? replacement, CancellationToken token)
     {
@@ -3779,18 +3790,15 @@ internal sealed class CaptureWorkspace : IDisposable
         var state = Load(token: token);
         if (state.PhysicalVariants?.ContainsKey(projectId) == true)
             throw new InvalidDataException("Physical retention requires the exact variant identity and roots.");
-        CoreHlsProjectPinV1 Current() => new(CoreHlsCaptureEngineV1.ProjectPinSchema, projectId,
-            Convert.ToHexStringLower(trustedHead ?? throw new InvalidDataException("Missing authenticated ledger.")),
-            remoteHead?.Generation, state.ProjectCaptures?.ContainsKey(projectId) == true ? Project(state, projectId) : null);
         token.ThrowIfCancellationRequested();
-        var current = Current();
+        var current = CurrentProjectPin(state, projectId);
         if (expected is null) return current;
         if (current != expected) throw new CoreHlsPinConflictException(current);
         var old = current.Retention;
         ChangePinLocked(state, projectId, replacement?.SnapshotSha256 ?? old!.SnapshotSha256,
             replacement?.CaptureSha256 ?? old!.CaptureSha256, replacement,
             old is null ? null : (old.SnapshotSha256, old.CaptureSha256), token, null);
-        return Current();
+        return CurrentProjectPin(state, projectId);
     }
 
     private void ChangePinLocked(State state, string projectId, string snapshot, string capture,

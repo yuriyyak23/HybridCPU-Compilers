@@ -247,12 +247,34 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public CoreHlsCompilationRequestV1 ReopenProjectRequest(CoreHlsProjectReusePinsV1 approved,
         string currentSelectionSha256, InputLease currentInputs, CoreHlsRequestInputV2 context,
         bool requireFreshCscEvidence, CancellationToken token = default)
+        => ReopenChecked(null, approved, currentSelectionSha256, currentInputs, context, requireFreshCscEvidence, token);
+
+    /// <summary>Compare the approved ledger again under the new lease's commit lock.</summary>
+    public CoreHlsCompilationRequestV1 ReopenProjectRequest(CoreHlsProjectPinV1 approvedRevision,
+        CoreHlsProjectReusePinsV1 approved, string currentSelectionSha256, InputLease currentInputs,
+        CoreHlsRequestInputV2 context, bool requireFreshCscEvidence, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(approvedRevision);
+        ArgumentNullException.ThrowIfNull(approved);
+        if (approvedRevision.Schema != ProjectPinSchema)
+            throw new NotSupportedException("Unsupported project pin schema.");
+        if (approvedRevision.Retention is null || approvedRevision.Retention != approved.Project ||
+            approvedRevision.ProjectId != approved.Project.ProjectId)
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale, "Revision differs from approved project.");
+        return ReopenChecked(approvedRevision, approved, currentSelectionSha256, currentInputs, context,
+            requireFreshCscEvidence, token);
+    }
+
+    private CoreHlsCompilationRequestV1 ReopenChecked(CoreHlsProjectPinV1? revision,
+        CoreHlsProjectReusePinsV1 approved, string currentSelectionSha256, InputLease currentInputs,
+        CoreHlsRequestInputV2 context, bool requireFreshCscEvidence, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (requireFreshCscEvidence)
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.FreshRunRequired,
                 "A reopened lease cannot establish fresh compiler execution.");
-        try { return ReopenApprovedProject(approved, currentSelectionSha256, currentInputs, context, token); }
+        try { return ReopenApprovedProject(approved, currentSelectionSha256, currentInputs, context, token, revision); }
         catch (FileNotFoundException error)
         {
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Missing, "Required workspace file is missing.", error);
@@ -265,7 +287,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     }
 
     private CoreHlsCompilationRequestV1 ReopenApprovedProject(CoreHlsProjectReusePinsV1 approved,
-        string currentSelectionSha256, InputLease currentInputs, CoreHlsRequestInputV2 context, CancellationToken token)
+        string currentSelectionSha256, InputLease currentInputs, CoreHlsRequestInputV2 context, CancellationToken token,
+        CoreHlsProjectPinV1? revision)
     {
         ArgumentNullException.ThrowIfNull(approved);
         ArgumentNullException.ThrowIfNull(approved.Project);
@@ -291,7 +314,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                 "Stale selection, SDK manifest or environment. Fresh capture required.");
         var request = _snapshots.ReopenSelection(CreateRunId(), approved.Project, context, token, null,
-            approved, currentInputs.RootProjectSha256);
+            approved, currentInputs.RootProjectSha256, revision);
         try
         {
             currentInputs.CheckLive();

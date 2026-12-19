@@ -337,8 +337,14 @@ internal static class ExactEvaluationV1
                     });
                 }
 
+                var compilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var item in node.ProjectInstance.GetItems("Compile"))
-                    AddInput(RequiredItemPath(item), "compile-source", Path.GetFileName(RequiredItemPath(item)), discovered.Count);
+                {
+                    string source = RequiredItemPath(item);
+                    if (!compilePaths.Add(source))
+                        throw Refuse("DUPLICATE_COMPILE_SOURCE", "Repeated Compile in one project instance: " + source);
+                    AddInput(source, "compile-source", Path.GetFileName(source), discovered.Count);
+                }
                 foreach (var item in node.ProjectInstance.GetItems("Reference"))
                 {
                     string referencePath = item.GetMetadataValue("FullPath");
@@ -447,6 +453,8 @@ internal static class ExactEvaluationV1
                 {
                     string path = RequiredItemPath(item);
                     Pin input = byPath[Path.GetFullPath(path)];
+                    if (input.Path != path || discovered[path].Kind != "compile-source")
+                        throw Refuse("COMPILE_SOURCE_IDENTITY", "Compile differs from the exact inventory: " + path);
                     return new { path, sha256 = input.Sha256, byteLength = input.ByteLength, order };
                 }).ToArray();
                 var references = instance.GetItems("Reference").Select(item =>

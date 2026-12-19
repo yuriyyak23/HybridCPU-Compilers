@@ -771,7 +771,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             if (kind == "project") projects.Add(path);
             if (kind == "compile-source" && !compileInputs.TryAdd(path, (length, digest)))
                 throw new InvalidDataException("CWHLS3011: repeated exact compile input.");
-            if (relative != "inputs/" + name || name.Length == 0 || name.Contains(':') || name.EndsWith('.') ||
+            if (relative != "inputs/" + name || name.Length == 0 || name.Contains(':') || name.Contains('\\') || name.EndsWith('.') ||
                 name.EndsWith(' ') || !names.Add(name) || !paths.Add(path) || length is < 0 or > 128L * 1024 * 1024 ||
                 length == 0 && Text(row, "kind") != "generator-input" || (remaining -= length) < 0 ||
                 !lease.Files.TryGetValue(path, out var pin) || pin != (length, digest))

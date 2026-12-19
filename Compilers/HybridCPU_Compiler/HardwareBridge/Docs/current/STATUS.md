@@ -1,6 +1,12 @@
 # HardwareBridge · текущее состояние
 
-Рабочие изменения от HB `c4cf22f7`, Core `f0ba0434` и Studio `978518d5`. [Контракты capture, требования к развёртыванию v2 и границы проверки](HB-capture-workspace-c4cf22f.md). [Предыдущая сверка](HB-capture-workspace-8e89581c.md).
+Сверены HB `a8283f6`, Core `ba1168c` и Studio `d1a2d92` с локальными правками ToolProviders. [Предыдущие контракты capture и требования к развёртыванию v2](HB-capture-workspace-c4cf22f.md).
+
+Core теперь проверяет уникальность Compile внутри узла, порядок, использование inventory и сортировку compilerOutputPins. ExactEvaluationV1 отклоняет повторный Compile и расхождение написания пути с inventory. Общий файл в разных узлах допустим. Core по-прежнему отклоняет непустые packageIdentities и UpdateProvenance. SDK admission Actual8080 остаётся заблокированным.
+
+Studio CommitObserved уже вызывает ReadProjectPin и ReplaceProjectPin. Core CompileReopenedAsync проверяет approvedRevision до reopen. Для проверки этой же ревизии в момент выдачи lease передайте её первым аргументом новой перегрузки ReopenProjectRequest перед approved. Аналогично для Studio ReopenApproved при наличии утверждённой ревизии. Старый вызов проверяет retention без сравнения всего ledger. Новый путь повторно сравнивает ledger SHA, generation и retention под блокировкой Acquire перед изменением состояния. При CoreHlsPinConflictException заново рассмотреть Current. Изменение самого lease меняет ledger, поэтому после успеха прежнюю ревизию повторно не использовать. Форматы project-pin/v1 и project-request-reuse/v1 сохранены.
+
+Для Core Host с --bridge-ledger-sha256 нужны BridgeProjectPinV1=true и закреплённая BridgeCaptureAssembly. После обновления DLL требуется новое утверждение digest у потребителей. Выборочная offline-компиляция CSharpCapture, WorkspaceAuthority, EvaluatedProjectGraph, CscLaunchProbe и Companion прошла с предупреждениями CS1701. Межпроектный запуск и конкурентное восстановление не проверялись.
 
 | Область | Действующий контракт |
 |---|---|
