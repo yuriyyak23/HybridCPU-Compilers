@@ -17,9 +17,20 @@ public sealed record CoreHlsIntervalPinsV1(DateTimeOffset ObservationStartedUtc,
     string FileSystemTraceSha256, string RuntimeTraceSha256, string ObserverIntervalSha256,
     string IsolationReceiptSha256, string SourceObservationSha256, string? GeneratorRequestPinsSha256);
 
-/// <summary>Independent host pins for one invocation. No policy decision is implied.</summary>
+/// <summary>Independent Host pins for one invocation. SnapshotSha256 is Core's
+/// CSharpHlsRequestReaderV2 SnapshotDigest for RequestSha256. The separate HB
+/// workspace snapshot address remains in the signed evaluation binding.</summary>
 public sealed record CoreHlsExecutionScopeV2(Guid AttemptId, string SessionSha256, string SelectionSha256,
     string RequestSha256, string SnapshotSha256, string AppContainerSid);
+
+/// <summary>Implemented by the independent Host. Match the issued challenge, authorized
+/// observer and invocation against Host state and atomically spend the nonce once,
+/// across processes and restarts. A lost response must not be retried as a fresh grant.</summary>
+public interface ICoreHlsExecutionAuthorityV2
+{
+    bool TryConsume(CoreHlsExecutionChallengeV1 challenge, CoreHlsExecutionScopeV2 scope,
+        string statementSha256, CancellationToken token);
+}
 
 public sealed class CoreHlsExecutionEvidenceV1
 {
@@ -27,22 +38,30 @@ public sealed class CoreHlsExecutionEvidenceV1
     public const string IsolatedSchema = "hardwarebridge/execution-evidence/v2";
     public string StatementSchema { get; }
     private readonly byte[] statement;
-    private readonly string expectedKey;
+    private readonly CoreHlsExecutionChallengeV1 challenge;
+    private readonly CoreHlsExecutionScopeV2? scope;
+    private int consumptionStarted;
     private readonly DateTimeOffset expires;
     private readonly DateTimeOffset issued;
     private readonly long issuedTimestamp;
-    internal CoreHlsExecutionEvidenceV1(byte[] bytes, string key, DateTimeOffset observedUntil, DateTimeOffset deadline, string schema)
+    internal CoreHlsExecutionEvidenceV1(byte[] bytes, CoreHlsExecutionChallengeV1 challenge,
+        DateTimeOffset observedUntil, CoreHlsExecutionScopeV2? scope, DateTimeOffset clockStart, long clockTimestamp)
     {
-        StatementSchema = schema;
+        StatementSchema = scope is null ? Schema : IsolatedSchema;
         statement = bytes;
-        expectedKey = key;
-        issuedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        this.challenge = challenge;
+        this.scope = scope;
+        issuedTimestamp = clockTimestamp;
         issued = DateTimeOffset.UtcNow;
-        if (issued < observedUntil || issued >= deadline)
+        expires = challenge.EndUtc;
+        if (issued < observedUntil || issued < clockStart || issued >= expires)
             throw new InvalidDataException("Execution clock changed or challenge expired during final lease verification.");
-        expires = deadline;
+        remaining = expires - clockStart;
         Sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
+        CheckFreshness();
     }
+
+    private readonly TimeSpan remaining;
 
     public string Sha256 { get; }
     public Stream OpenStatement() => new MemoryStream(statement, writable: false);
@@ -55,7 +74,7 @@ public sealed class CoreHlsExecutionEvidenceV1
         if (subjectPublicKeyInfo.Length is < 1 or > 1024 || signature.Length != 64)
             throw new InvalidDataException("Expected a bounded P-256 key and P1363 signature.");
         byte[] key = subjectPublicKeyInfo.ToArray();
-        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(key), Convert.FromHexString(expectedKey)))
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(key), Convert.FromHexString(challenge.ObserverKeySha256)))
             throw new CryptographicException("Observer key differs from the external challenge.");
         using var verifier = ECDsa.Create();
         verifier.ImportSubjectPublicKeyInfo(key, out int count);
@@ -64,9 +83,33 @@ public sealed class CoreHlsExecutionEvidenceV1
                 DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
             throw new CryptographicException("Invalid observer signature.");
         token.ThrowIfCancellationRequested();
+        CheckFreshness();
+    }
+
+    /// <summary>One Host decision per statement. Signature-only review never enters this
+    /// path and cannot confer authority. Success does not establish Core admission.</summary>
+    public void VerifyAndConsumeScopedEvidence(ICoreHlsExecutionAuthorityV2 authority,
+        CoreHlsExecutionChallengeV1 expectedChallenge, CoreHlsExecutionScopeV2 expectedScope,
+        ReadOnlySpan<byte> subjectPublicKeyInfo, ReadOnlySpan<byte> signature, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (authority is null || scope is null || expectedScope != scope || expectedChallenge != challenge ||
+            expectedChallenge.StartUtc.Offset != TimeSpan.Zero || expectedChallenge.EndUtc.Offset != TimeSpan.Zero)
+            throw new InvalidDataException("CWHLS2010: independent authority and matching scoped challenge required.");
+        VerifyObserverSignature(subjectPublicKeyInfo, signature, token);
+        if (Interlocked.Exchange(ref consumptionStarted, 1) != 0)
+            throw new InvalidOperationException("CWHLS2010: nonce consumption was already attempted.");
+        if (!authority.TryConsume(challenge, scope, Sha256, token))
+            throw new InvalidDataException("CWHLS2010: observer authority or single-use challenge was not confirmed.");
+        token.ThrowIfCancellationRequested();
+        CheckFreshness();
+    }
+
+    private void CheckFreshness()
+    {
         var now = DateTimeOffset.UtcNow;
         if (now < issued || now >= expires ||
-            System.Diagnostics.Stopwatch.GetElapsedTime(issuedTimestamp) >= expires - issued)
+            System.Diagnostics.Stopwatch.GetElapsedTime(issuedTimestamp) >= remaining)
             throw new InvalidDataException("Execution clock changed or challenge expired.");
     }
 }
@@ -111,6 +154,11 @@ public sealed partial class CoreHlsCaptureEngineV1
         token.ThrowIfCancellationRequested();
     }
     public static string ExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.Schema;
+    public static string ScopedExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.IsolatedSchema;
+    /// <summary>Reader must consume these raw roles in launch result order.
+    /// The second role is present exactly when Csc emitted the second pinned file.</summary>
+    public static IReadOnlyList<string> ScopedCompilerOutputRoles { get; } =
+        Array.AsReadOnly(new[] { "compilerOutput0", "compilerOutput1" });
     public static string IsolationReceiptSchema => "hardwarebridge/isolation-receipt/v1";
 
     private sealed record ObserverInterval(string Schema, string BuildRunId, string NonceSha256,
@@ -318,12 +366,19 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
         internal readonly string Manifest, Compiler, Probe;
+        internal readonly string RootProjectSha256;
+        internal readonly string? RuntimeIdentifier;
         internal readonly DateTimeOffset Acquired;
+        internal readonly long StartedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        internal readonly DateTimeOffset StartedUtc = DateTimeOffset.UtcNow;
 
         internal InputLease(CoreHlsExecutionChallengeV1 challenge, ReadOnlyMemory<byte> manifest,
             string manifestSha256, string executor, string probe, string compiler, CancellationToken token)
         {
             Challenge = challenge;
+            if (challenge.StartUtc.Offset != TimeSpan.Zero || challenge.EndUtc.Offset != TimeSpan.Zero ||
+                StartedUtc < challenge.StartUtc || StartedUtc >= challenge.EndUtc)
+                throw new InvalidDataException("Input lease requires a live UTC challenge.");
             Manifest = manifestSha256;
             Compiler = compiler;
             Probe = probe;
@@ -349,16 +404,20 @@ public sealed partial class CoreHlsCaptureEngineV1
                         throw new InvalidDataException("Ambiguous or oversized SDK inventory.");
                     Hold(path, sha, length);
                 }
-                if (!Files.ContainsKey(Text(root, "rootProject")) ||
+                if (!Files.TryGetValue(Text(root, "rootProject"), out var project) ||
                     !Files.TryGetValue(Text(root, "contractPath"), out var contract) ||
                     contract.Sha != Text(root, "contractSha256"))
                     throw new InvalidDataException("CWHLS3011: missing approved project or contract pin.");
+                RootProjectSha256 = project.Sha;
+                foreach (var property in root.GetProperty("globalProperties").EnumerateObject())
+                    if (property.Name.Equals("RuntimeIdentifier", StringComparison.OrdinalIgnoreCase))
+                        RuntimeIdentifier = property.Value.GetString();
                 Hold(executor, challenge.ExecutorSha256, null);
                 Hold(probe, challenge.ProbeSha256, null);
                 Hold(compiler, challenge.CompilerSha256, null);
                 Acquired = DateTimeOffset.UtcNow;
-                if (Acquired < challenge.StartUtc || Acquired >= challenge.EndUtc)
-                    throw new InvalidDataException("Input lease outside challenge window.");
+                if (Acquired < StartedUtc) throw new InvalidDataException("Clock moved backwards during lease acquisition.");
+                CheckLive();
             }
             catch { Dispose(); throw; }
 
@@ -398,6 +457,9 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal void CheckLive()
         {
             if (Volatile.Read(ref closed) != 0) throw new ObjectDisposedException(nameof(InputLease));
+            if (DateTimeOffset.UtcNow < Acquired || DateTimeOffset.UtcNow >= Challenge.EndUtc ||
+                System.Diagnostics.Stopwatch.GetElapsedTime(StartedTimestamp) >= Challenge.EndUtc - StartedUtc)
+                throw new InvalidDataException("Input lease expired or clock moved backwards.");
         }
 
         public void Dispose()
@@ -420,8 +482,13 @@ public sealed partial class CoreHlsCaptureEngineV1
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(lease);
+        ArgumentNullException.ThrowIfNull(interval);
+        token.ThrowIfCancellationRequested();
         if (!WindowsAppContainerV1.IsProfileSid(scope.AppContainerSid) || scope.AttemptId == Guid.Empty || scope.RequestSha256 != requestSha256 ||
-            scope.SnapshotSha256 != request.Run.SnapshotSha256 ||
+            !IsSha(scope.RequestSha256) || !scope.RequestSha256.All(char.IsAsciiHexDigitLower) ||
+            !IsSha(scope.SnapshotSha256) || !scope.SnapshotSha256.All(char.IsAsciiHexDigitLower) ||
             !IsSha(scope.SelectionSha256) || !scope.SelectionSha256.All(char.IsAsciiHexDigitLower) ||
             !IsSha(scope.SessionSha256) || !scope.SessionSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("CWHLS3011: invalid invocation or request scope.");
@@ -438,6 +505,8 @@ public sealed partial class CoreHlsCaptureEngineV1
         Func<string, CancellationToken, Stream> openByDigest, CancellationToken token,
         CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null)
     {
+        long clockTimestamp = lease?.StartedTimestamp ?? System.Diagnostics.Stopwatch.GetTimestamp();
+        DateTimeOffset clockStart = lease?.StartedUtc ?? DateTimeOffset.UtcNow;
         ArgumentNullException.ThrowIfNull(challenge);
         ArgumentNullException.ThrowIfNull(interval);
         ArgumentNullException.ThrowIfNull(openByDigest);
@@ -451,7 +520,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("Invalid execution challenge build identity.");
         if (challenge.StartUtc.Offset != TimeSpan.Zero || challenge.EndUtc.Offset != TimeSpan.Zero ||
             challenge.StartUtc >= challenge.EndUtc || challenge.StartUtc > DateTimeOffset.UtcNow ||
-            DateTimeOffset.UtcNow > challenge.EndUtc || string.IsNullOrWhiteSpace(challenge.Owner) ||
+            DateTimeOffset.UtcNow >= challenge.EndUtc || string.IsNullOrWhiteSpace(challenge.Owner) ||
             challenge.Owner.Length > 256 || challenge.Owner.Any(char.IsControl) ||
             !Path.IsPathFullyQualified(challenge.SourceRoot) || challenge.Deployment is null)
             throw new InvalidDataException("Invalid owner, source root or execution challenge window.");
@@ -487,9 +556,10 @@ public sealed partial class CoreHlsCaptureEngineV1
             if (input is not { CanRead: true, CanWrite: false, CanSeek: true } || input.Position != 0)
                 throw new InvalidDataException("Missing immutable bounded input for " + role);
             long length = input.Length;
-            if (length < 1 || length > limit || length > budget)
+            bool repeated = seen.TryGetValue(digest, out long previousLength);
+            if (length < 1 || length > limit || (repeated ? length != previousLength : length > budget))
                 throw new InvalidDataException("Raw evidence exceeds budget for " + role);
-            budget -= length;
+            if (!repeated) budget -= length;
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] data = new byte[keep ? checked((int)length) : 65536];
             for (int offset = 0; offset < length; offset += 65536)
@@ -549,7 +619,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                         lease is not null && (!lease.Files.TryGetValue(path, out var held) || held != actual))
                         throw new InvalidDataException("CWHLS3011: evaluation input differs from approval or lease.");
                 }
-            });
+            }, scope?.SnapshotSha256);
         // Core ReviewExecution bounds each raw row independently of the request transport.
         Read("capture", binding.CaptureSha256, Math.Min(CoreCSharpHlsRequestV2.MaxRequestBytes, 256 * MiB));
         Read("fileSystemTrace", interval.FileSystemTraceSha256, 256 * MiB);
@@ -644,7 +714,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                 foreach (var output in outputs.EnumerateArray())
                 {
                     string digest = Text(output, "sha256");
-                    Read(ordinal++ == 0 ? "compilerOutput0" : "compilerOutput1", digest, 128 * MiB, node.NodeKey);
+                    Read(ScopedCompilerOutputRoles[ordinal++], digest, 128 * MiB, node.NodeKey);
                     if (seen[digest] != Integer(output, "bytes"))
                         throw new InvalidDataException("CWHLS3011: Csc output length mismatch: " + node.NodeKey);
                 }
@@ -670,9 +740,9 @@ public sealed partial class CoreHlsCaptureEngineV1
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
         if (statement.Length > MiB || DateTimeOffset.UtcNow > challenge.EndUtc)
             throw new InvalidDataException("Execution statement exceeded size or time budget.");
-        _snapshots.CheckObservedRequest(request, token);
+        _snapshots.CheckObservedRequest(request, token, scope?.SnapshotSha256);
         lease?.CheckLive();
         token.ThrowIfCancellationRequested();
-        return new(statement, challenge.ObserverKeySha256, interval.ObservationFinishedUtc, challenge.EndUtc, schema);
+        return new(statement, challenge, interval.ObservationFinishedUtc, scope, clockStart, clockTimestamp);
     }
 }

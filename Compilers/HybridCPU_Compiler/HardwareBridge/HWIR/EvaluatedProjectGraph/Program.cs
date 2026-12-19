@@ -217,6 +217,8 @@ if (closure is not null)
         string tfm = root.GetPropertyValue("TargetFramework");
         if (string.IsNullOrWhiteSpace(tfm) || tfm.Contains(';') ||
             globals.TryGetValue("TargetFramework", out var selected) && selected != tfm ||
+            globals.TryGetValue("RuntimeIdentifier", out var rid) &&
+                (string.IsNullOrWhiteSpace(rid) || rid.Contains(';') || rid != root.GetPropertyValue("RuntimeIdentifier")) ||
             string.IsNullOrWhiteSpace(globals["Configuration"]) ||
             root.GetPropertyValue("Configuration") != globals["Configuration"] ||
             graph.ProjectNodes.Any(n => !n.ProjectInstance.GetPropertyValue("EnableInternalTestHooks")
@@ -337,45 +339,80 @@ if (sdkImportClosure is not null) result.Add("sdkImportClosure", sdkImportClosur
 // Never publish an otherwise well-formed graph after a late stability refusal.
 string staging = output + "." + Guid.NewGuid().ToString("N") + ".pending";
 bool ownsStaging = false;
+string? sidecarStage = null;
+bool sidecarInstalled = false;
+string? graphDigest = null;
 try
 {
+    long graphLength;
     using (var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
     {
         ownsStaging = true;
-        JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });
+        var options = new JsonSerializerOptions { WriteIndented = true };
+        if (compileObservationSidecarPath is null)
+            JsonSerializer.Serialize(stream, result, options);
+        else
+        {
+            using var sha = SHA256.Create();
+            using (var hashing = new CryptoStream(stream, sha, CryptoStreamMode.Write, leaveOpen: true))
+                JsonSerializer.Serialize(hashing, result, options);
+            graphDigest = Convert.ToHexStringLower(sha.Hash!);
+            if (stream.Length > 128L * 1024 * 1024)
+                throw new InvalidDataException("Graph exceeds the compile observation reader budget.");
+        }
+        graphLength = stream.Length;
         if (closure is not null && stream.Length > 64 * 1024 * 1024)
             throw new InvalidDataException("SDK import closure exceeds the Core reader budget.");
         stream.Flush(true);
-        closure?.VerifySerializationBoundary();
+    }
+    if (compileObservationSidecarPath is not null)
+    {
+        object Observe(string path, int order)
+        {
+            if (closure is null) return ObserveCompileSource(path, order);
+            var pin = closure.PinnedFile(path);
+            return new { path, order, status = "Observed", reason = (string?)null, byteLength = pin.Length, sha256 = pin.Sha };
+        }
+        var sidecar = new
+        {
+            schema = "hardwarebridge.compile-source-observations/v1",
+            disposition = "unqualified-source-byte-observation",
+            graphPath = output, graphByteLength = graphLength, graphSha256 = graphDigest,
+            nodes = nodes.Select(node => new
+            {
+                id = node.id, project = node.project,
+                compileFiles = node.compileFiles.Select((path, order) => Observe(path, order))
+            }),
+            scope = "Opt-in per-node hashes of currently readable evaluated Compile files. This is not a Csc invocation record or generated-source zero-output observation."
+        };
+        string path = compileObservationSidecarPath + "." + Guid.NewGuid().ToString("N") + ".pending";
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        sidecarStage = path;
+        JsonSerializer.Serialize(stream, sidecar, new JsonSerializerOptions { WriteIndented = true });
+        if (stream.Length > 32L * 1024 * 1024)
+            throw new InvalidDataException("Compile observation sidecar exceeds the reader budget.");
+        stream.Flush(true);
+    }
+    closure?.VerifySerializationBoundary();
+    if (sidecarStage is not null)
+    {
+        File.Move(sidecarStage, compileObservationSidecarPath!, overwrite: false);
+        sidecarStage = null;
+        sidecarInstalled = true;
     }
     File.Move(staging, output, overwrite: false);
     ownsStaging = false;
 }
+catch (Exception error) when (sidecarInstalled && ownsStaging)
+{
+    // Keep both pieces for independent comparison. Never overwrite the conflicting path.
+    ownsStaging = false;
+    throw new IOException($"Partial publication. Sidecar {compileObservationSidecarPath} installed. " +
+        $"Graph {staging} ({graphDigest}) pending for {output}. Revalidate both before recovery.", error);
+}
 finally
 {
     if (ownsStaging) File.Delete(staging);
-}
-if (compileObservationSidecarPath is not null)
-{
-    object[] observationNodes = nodes.Select(node => (object)new
-    {
-        id = node.id,
-        project = node.project,
-        compileFiles = node.compileFiles.Select((path, order) => ObserveCompileSource(path, order)).ToArray()
-    }).ToArray();
-    byte[] graphBytes = File.ReadAllBytes(output);
-    var sidecar = new
-    {
-        schema = "hardwarebridge.compile-source-observations/v1",
-        disposition = "unqualified-source-byte-observation",
-        graphPath = output,
-        graphByteLength = graphBytes.LongLength,
-        graphSha256 = Convert.ToHexString(SHA256.HashData(graphBytes)).ToLowerInvariant(),
-        nodes = observationNodes,
-        scope = "Opt-in per-node hashes of currently readable evaluated Compile files. This is not a Csc invocation record or generated-source zero-output observation."
-    };
-    using var sidecarStream = new FileStream(compileObservationSidecarPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-    JsonSerializer.Serialize(sidecarStream, sidecar, new JsonSerializerOptions { WriteIndented = true });
-    sidecarStream.Flush(true);
+    if (sidecarStage is not null) File.Delete(sidecarStage);
 }
 Console.WriteLine($"Evaluated {nodes.Length} project graph nodes; no targets executed.");

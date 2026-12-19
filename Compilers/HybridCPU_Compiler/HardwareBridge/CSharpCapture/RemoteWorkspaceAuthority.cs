@@ -174,13 +174,19 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             {
                 confirmed = Exchange(previous, expected.Digest);
             }
-            catch (IOException failure)
+            catch (Exception failure) when (failure is IOException or InvalidDataException)
             {
-                // The authority may have committed before the response was lost.
+                // A truncated or unauthenticated reply is also an unknown outcome.
+                // Never use its contents or repeat the compare-and-swap.
                 // A fresh authenticated read can establish this exact generation.
                 // Any other result leaves the prepared ledger for reopen recovery.
                 // Read also remembers a newer head, preventing rollback after an ambiguous response.
-                confirmed = Read();
+                try { confirmed = Read(); }
+                catch (Exception recovery) when (recovery is IOException or InvalidDataException)
+                {
+                    throw new IOException("Authority advance and independent read are unconfirmed; reopen the workspace.",
+                        new AggregateException(failure, recovery));
+                }
                 if (confirmed != expected)
                     throw new IOException("Authority advance outcome is unconfirmed; reopen the workspace.", failure);
             }

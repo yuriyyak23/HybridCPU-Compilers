@@ -325,6 +325,48 @@ public static class CoreCSharpHlsRequestV2
             ["companion"] = artifact.Companion
         };
         if (captureSha256 is not null) request["captureSha256"] = captureSha256;
+        if (artifact.Snapshot is JsonElement { ValueKind: JsonValueKind.Object } frozen)
+        {
+            // This element was cloned from the original WriteEnvelope output. Keep
+            // its exact UTF-8 (including escapes) and serialize only the scalar fields.
+            request["snapshot"] = null;
+            byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(request, CoreWireJson);
+            var reader = new Utf8JsonReader(envelope);
+            while (reader.Read())
+            {
+                if (reader.CurrentDepth != 1 || reader.TokenType != JsonTokenType.PropertyName ||
+                    !reader.ValueTextEquals("snapshot"u8)) continue;
+                if (!reader.Read() || reader.TokenType != JsonTokenType.Null) break;
+                ReadOnlySpan<byte> graph = System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(frozen);
+                var prefix = envelope.AsSpan(0, checked((int)reader.TokenStartIndex));
+                var suffix = envelope.AsSpan(checked((int)reader.BytesConsumed));
+                if (graph.Length > MaxRequestBytes - prefix.Length - suffix.Length)
+                    throw new InvalidDataException("Rebound request exceeds the Core byte limit.");
+                byte[] result = GC.AllocateUninitializedArray<byte>(prefix.Length + graph.Length + suffix.Length);
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                int offset = 0;
+                void Append(ReadOnlySpan<byte> value)
+                {
+                    while (!value.IsEmpty)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int count = Math.Min(65536, value.Length);
+                        var block = result.AsSpan(offset, count);
+                        value[..count].CopyTo(block);
+                        hash.AppendData(block);
+                        offset += count;
+                        value = value[count..];
+                    }
+                }
+                Append(prefix);
+                Append(graph);
+                Append(suffix);
+                token.ThrowIfCancellationRequested();
+                string digest = Convert.ToHexStringLower(hash.GetHashAndReset());
+                return (result, digest, artifact with { RequestSha256 = digest });
+            }
+            throw new InvalidDataException("Missing compiler snapshot slot in scalar envelope.");
+        }
         using var buffer = new RequestBuffer(token);
         JsonSerializer.Serialize(buffer, request, CoreWireJson);
         var (bytes, sha) = buffer.Finish();
@@ -342,13 +384,30 @@ public static class CoreCSharpHlsRequestV2
     }
 
     internal static (byte[] Bytes, string Digest) EncodeStage(CoreHlsCompilerStageArtifactV1 artifact,
-        int limit, CancellationToken token)
+        int limit, CancellationToken token, bool digestOnly = false)
     {
         token.ThrowIfCancellationRequested();
-        using var buffer = new RequestBuffer(token, limit);
-        // Keep default JSON options identical to HashJson and the persisted stage address.
-        JsonSerializer.Serialize(buffer, artifact);
-        return buffer.Finish();
+        using var buffer = new RequestBuffer(token, limit, digestOnly);
+        // Same property names, order and standard base64 as the persisted v1
+        // envelope. Flush between segments so the writer never buffers a whole payload.
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WritePropertyName(nameof(artifact.Payload));
+            ReadOnlySpan<byte> payload = artifact.Payload;
+            do
+            {
+                token.ThrowIfCancellationRequested();
+                int length = Math.Min(48 * 1024, payload.Length);
+                writer.WriteBase64StringSegment(payload[..length], length == payload.Length);
+                writer.Flush();
+                payload = payload[length..];
+            } while (!payload.IsEmpty);
+            writer.WritePropertyName(nameof(artifact.Dependencies));
+            JsonSerializer.Serialize(writer, artifact.Dependencies);
+            writer.WriteEndObject();
+        }
+        return digestOnly ? ([], buffer.FinishDigest()) : buffer.Finish();
     }
 
     private sealed class RequestBuffer(CancellationToken token, int limit = MaxRequestBytes, bool digestOnly = false) : Stream

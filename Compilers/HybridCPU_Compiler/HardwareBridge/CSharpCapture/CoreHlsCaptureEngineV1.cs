@@ -24,6 +24,23 @@ public sealed record CoreHlsDeploymentPinsV1(string AssemblyFullName, Guid Assem
     string AssemblySha256, string RuntimeVersion, string ProcessArchitecture,
     string CoreLibSha256, string ProcessImageSha256);
 
+/// <summary>Original lineage retained by the approving Host, outside capture data.
+/// Selection includes the solution, project node, RID and semantic selection.</summary>
+public sealed record CoreHlsProjectReusePinsV1(CoreHlsProjectRetentionV1 Project, string SelectionSha256,
+    string RequestSha256, string ManifestSha256, string EnvironmentSha256, string TargetFramework,
+    string Configuration, string? RuntimeIdentifier);
+
+public enum CoreHlsReuseRefusalV1 { Stale, Missing, Untrusted, Incompatible, FreshRunRequired }
+
+/// <summary>Cancellation uses OperationCanceledException. Authority outages and
+/// interrupted publications retain their original I/O errors for recovery.</summary>
+public sealed class CoreHlsReuseException : IOException
+{
+    public CoreHlsReuseRefusalV1 Reason { get; }
+    internal CoreHlsReuseException(CoreHlsReuseRefusalV1 reason, string message, Exception? cause = null)
+        : base(message, cause) => Reason = reason;
+}
+
 public sealed record CoreHlsEvaluatedNodeV1(string? ProjectId, string NodeKey, string ProjectSha256,
     string AssetsSha256, string LaunchRunId, string CompilerSha256, string ResponseSha256,
     string CscLogSha256, string TargetInputReceiptSha256, string ObservationSha256, string CscInputsSha256);
@@ -186,6 +203,66 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public CoreHlsCompilationRequestV1 ReopenProject(CoreHlsProjectRetentionV1 expected,
         CoreHlsRequestInputV2 context, CancellationToken token = default) =>
         _snapshots.ReopenProject(CreateRunId(), expected, context, token);
+
+    public const string ProjectRequestReuseSchema = "hardwarebridge/project-request-reuse/v1";
+
+    /// <summary>Reopen a source project for the same independently approved selection.
+    /// The Host holds the current input lease throughout the call and revalidates the
+    /// selection and directory membership. A fresh observation still requires a new run.</summary>
+    public CoreHlsCompilationRequestV1 ReopenProjectRequest(CoreHlsProjectReusePinsV1 approved,
+        string currentSelectionSha256, InputLease currentInputs, CoreHlsRequestInputV2 context,
+        bool requireFreshCscEvidence, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (requireFreshCscEvidence)
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.FreshRunRequired,
+                "A reopened lease cannot establish fresh compiler execution.");
+        try { return ReopenApprovedProject(approved, currentSelectionSha256, currentInputs, context, token); }
+        catch (FileNotFoundException error)
+        {
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Missing, "Required workspace file is missing.", error);
+        }
+        catch (InvalidDataException error)
+        {
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Untrusted,
+                "Cannot verify the retained capture, context or authority.", error);
+        }
+    }
+
+    private CoreHlsCompilationRequestV1 ReopenApprovedProject(CoreHlsProjectReusePinsV1 approved,
+        string currentSelectionSha256, InputLease currentInputs, CoreHlsRequestInputV2 context, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(approved);
+        ArgumentNullException.ThrowIfNull(approved.Project);
+        ArgumentNullException.ThrowIfNull(currentInputs);
+        ArgumentNullException.ThrowIfNull(context);
+        currentInputs.CheckLive();
+        if (WorkspaceTrust == CoreHlsWorkspaceTrustV1.InMemory ||
+            new[] { approved.SelectionSha256, approved.RequestSha256, approved.ManifestSha256,
+                approved.EnvironmentSha256, approved.Project.SnapshotSha256, approved.Project.CaptureSha256,
+                approved.Project.CompilerGraphSha256 }.Any(pin => !IsSha(pin) || !pin.All(char.IsAsciiHexDigitLower)))
+            throw new InvalidDataException("Untrusted project reuse pins or missing persistent authority.");
+        if (approved.TargetFramework is not ("net10.0" or "net11.0") ||
+            approved.Configuration is not ("Debug" or "Release") ||
+            approved.RuntimeIdentifier is { } rid && (string.IsNullOrWhiteSpace(rid) || rid.Length > 256 || rid.Any(char.IsControl)))
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Incompatible, "Incompatible project selection.");
+        if (approved.SelectionSha256 != currentSelectionSha256 || approved.ManifestSha256 != currentInputs.Manifest ||
+            approved.EnvironmentSha256 != currentInputs.Challenge.EnvironmentSha256 ||
+            approved.RuntimeIdentifier != currentInputs.RuntimeIdentifier ||
+            context.Configuration != "ExplicitFilesOnly" && context.Configuration != approved.Configuration ||
+            context.TargetFramework != "unspecified" && context.TargetFramework != approved.TargetFramework)
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
+                "Stale selection, SDK manifest or environment. Fresh capture required.");
+        var request = _snapshots.ReopenSelection(CreateRunId(), approved.Project, context, token, null,
+            approved, currentInputs.RootProjectSha256);
+        try
+        {
+            currentInputs.CheckLive();
+            token.ThrowIfCancellationRequested();
+            return request;
+        }
+        catch { Release(request.Run); throw; }
+    }
 
     /// <summary>Commit the exact reopened request and its Core retention manifest under the project lock.</summary>
     public byte[] PublishReopenedProject(CoreHlsProjectRetentionV1 expected, CoreHlsCompilationRequestV1 restored,
@@ -527,14 +604,20 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     private CoreHlsEvaluationBindingV1 BindEvaluationCore(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string expectedRequestSha256, string expectedBuildRunId, string? environmentPin, CancellationToken token,
-        Action<JsonElement, CoreHlsEvaluationBindingV1>? correlate = null)
+        Action<JsonElement, CoreHlsEvaluationBindingV1>? correlate = null, string? coreInputDigest = null)
     {
-        var graph = _snapshots.CheckObservedRequest(request, token);
+        var graph = _snapshots.CheckObservedRequest(request, token, coreInputDigest);
         var root = request.Run.Evidence!;
         if (root.BuildRunId != expectedBuildRunId || request.RequestSha256 != Sha(expectedRequestSha256, "request"))
             throw new InvalidDataException("CWHLS3011: stale request or build run.");
-        _ = CoreHlsCompilationRequestV1.CopyPinned(request.RequestBytes, expectedRequestSha256,
-            CoreCSharpHlsRequestV2.MaxRequestBytes, "Core request", token);
+        // Only the address is consumed here. No caller-owned bytes are parsed or
+        // retained, so hashing does not require another request-sized array.
+        if (request.RequestBytes is not { Length: > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes })
+            throw new InvalidDataException("Invalid Core request size.");
+        using (var stream = new MemoryStream(request.RequestBytes, writable: false))
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult(),
+                    Convert.FromHexString(expectedRequestSha256)))
+                throw new InvalidDataException("Core request bytes differ from the supplied SHA-256 pin.");
         var bytes = CoreHlsCompilationRequestV1.CopyPinned(evaluation, evaluationSha256,
             64 * 1024 * 1024, "evaluation", token);
         using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
@@ -591,6 +674,22 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 foreach (var child in children.EnumerateArray())
                 {
                     var node = evaluated[Text(child, "projectId")];
+                    // Matching two projections of the same evaluation is insufficient.
+                    // Compare the captured incoming edge against MSBuild's child globals.
+                    var incoming = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var property in node.GetProperty("globalProperties").EnumerateObject())
+                        if (property.Value.ValueKind != JsonValueKind.String ||
+                            !incoming.TryAdd(property.Name, property.Value.GetString()!))
+                            throw new InvalidDataException("CWHLS3011: ambiguous incoming project globals.");
+                    if (child.TryGetProperty("globalPropertiesToAdd", out var additions))
+                        foreach (var addition in additions.EnumerateArray())
+                            if (!incoming.TryGetValue(Text(addition, "name"), out var value) ||
+                                value != Text(addition, "value"))
+                                throw new InvalidDataException("CWHLS3011: captured child global differs from evaluation.");
+                    if (child.TryGetProperty("globalPropertiesToRemove", out var removals))
+                        foreach (var removed in removals.EnumerateArray())
+                            if (incoming.ContainsKey(removed.GetString()!))
+                                throw new InvalidDataException("CWHLS3011: removed project global remains in evaluation.");
                     int index = edges.FindIndex(edge => Text(edge, "path") == Text(node, "path") &&
                         JsonElement.DeepEquals(edge.GetProperty("globalProperties"), node.GetProperty("globalProperties")));
                     if (index < 0) throw new InvalidDataException("CWHLS3011: reference or incoming globals differ.");
@@ -1145,7 +1244,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(expected);
-        if (!IsSha(expectedScalarRequestSha256))
+        if (!IsSha(expectedScalarRequestSha256) || !expectedScalarRequestSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("Missing or invalid scalar request address.");
         return _snapshots.CreateRequestCore(run, root, intent, target, canonicalCompanionJson,
             cancellationToken, expected, expectedScalarRequestSha256);

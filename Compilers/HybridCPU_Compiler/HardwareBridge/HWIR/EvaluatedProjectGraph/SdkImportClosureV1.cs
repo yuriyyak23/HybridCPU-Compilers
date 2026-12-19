@@ -2,7 +2,6 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Build.Evaluation;
 using Microsoft.Build.Graph;
-using Paket;
 
 // A verifier for independently approved file pins. It does not resolve packages,
 // execute targets, or confer compiler admission on evaluation observations.
@@ -31,6 +30,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
     }
 
     private readonly Dictionary<string, bool> packageSearch = new(Paths);
+    private readonly Dictionary<string, (string Identity, string ContentHash)> verifiedArchives = new(Paths);
 
     private bool ObservePackageDirectory(string path)
     {
@@ -118,16 +118,24 @@ internal sealed class SdkImportClosureV1 : IDisposable
         using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
         RejectDuplicates(document.RootElement);
         var root = document.RootElement;
+        static string ManifestPath(JsonElement root, string field)
+        {
+            string? path = root.GetProperty(field).GetString();
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || Path.GetFullPath(path) != path)
+                throw new InvalidDataException("Expected a canonical absolute manifest path: " + field);
+            return path;
+        }
+        string contractPath = ManifestPath(root, "contractPath");
         if (root.GetProperty("schema").GetString() != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
             root.GetProperty("contractVersion").GetString() != "1.0.0-rc.1" ||
             root.GetProperty("owner").GetString() != "HardwareBridge" ||
             root.GetProperty("approvalStatus").GetString() != "pending-owner-review" ||
-            !Paths.Equals(Path.GetFullPath(root.GetProperty("rootProject").GetString()!), project) ||
-            !Paths.Equals(Path.GetFullPath(root.GetProperty("sdkDirectory").GetString()!), sdk))
+            ManifestPath(root, "rootProject") != project || ManifestPath(root, "sdkDirectory") != sdk)
             throw new InvalidDataException("Incompatible independently pinned evaluation manifest.");
         var properties = root.GetProperty("globalProperties").EnumerateObject().ToDictionary(p => p.Name,
             p => p.Value.GetString()!, StringComparer.OrdinalIgnoreCase);
-        if (properties.Count != globals.Count || properties.Any(p => !globals.TryGetValue(p.Key, out var v) || p.Value != v))
+        if (properties.Count != globals.Count || properties.Any(p => string.IsNullOrWhiteSpace(p.Key) ||
+            p.Value is null || !globals.TryGetValue(p.Key, out var v) || p.Value != v))
             throw new InvalidDataException("Incoming global properties differ from approved manifest.");
         var result = new SdkImportClosureV1(project, sdk, globals, sha);
         try
@@ -155,13 +163,15 @@ internal sealed class SdkImportClosureV1 : IDisposable
             }
             result.Check(project);
             result.ObserveAncestors(project);
-            result.Check(root.GetProperty("contractPath").GetString()!);
-            if (result.pins[root.GetProperty("contractPath").GetString()!].Sha != root.GetProperty("contractSha256").GetString())
+            result.Check(contractPath);
+            if (result.pins[contractPath].Sha != root.GetProperty("contractSha256").GetString())
                 throw new InvalidDataException("Normative contract differs from manifest.");
             // Validate every installed SDK file before MSBuild can read imports,
             // resolvers or task declarations. Extra/unapproved files refuse.
             foreach (string file in result.Files(sdk)) result.Require(file);
-            foreach (var assembly in new[] { typeof(Project).Assembly, typeof(NuGet.Versioning.VersionRange).Assembly })
+            foreach (var assembly in new[] { typeof(Project).Assembly, typeof(NuGet.Versioning.VersionRange).Assembly,
+                typeof(NuGet.Packaging.PackageArchiveReader).Assembly, typeof(NuGet.Common.ILogger).Assembly,
+                typeof(NuGet.Configuration.ISettings).Assembly, typeof(NuGet.Frameworks.NuGetFramework).Assembly })
             {
                 string selected = Path.Combine(sdk, assembly.GetName().Name + ".dll");
                 result.Require(assembly.Location);
@@ -262,16 +272,32 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     owner = import.ImportingElement.ContainingProject.FullPath,
                     condition = import.ImportingElement.Condition, sdk = import.ImportingElement.Sdk };
             }).ToArray();
-            foreach (var item in instance.GetItems("Compile"))
-                Require(item.GetMetadataValue("FullPath"));
+            foreach (string kind in new[] { "Compile", "EditorConfigFiles", "GlobalAnalyzerConfigFiles",
+                "EmbeddedResource", "EmbeddedFiles", "AdditionalFiles", "AnalyzerConfigFiles", "Analyzer" })
+                foreach (var item in instance.GetItems(kind))
+                    Require(item.GetMetadataValue("FullPath"));
+            string projectDirectory = Path.GetDirectoryName(instance.FullPath)!;
+            foreach (var item in instance.GetItems("Reference"))
+            {
+                string hint = item.GetMetadataValue("HintPath");
+                if (!string.IsNullOrWhiteSpace(hint))
+                    Require(Path.GetFullPath(hint, projectDirectory));
+                else if (Path.IsPathFullyQualified(item.EvaluatedInclude) ||
+                         item.EvaluatedInclude.IndexOfAny(['/', '\\']) >= 0)
+                    Require(Path.GetFullPath(item.EvaluatedInclude, projectDirectory));
+            }
             string assets = instance.GetPropertyValue("ProjectAssetsFile");
-            if (instance.GetItems("PackageReference").Any() && (string.IsNullOrEmpty(assets) || !Path.IsPathFullyQualified(assets)))
+            if (string.IsNullOrEmpty(assets) ? instance.GetItems("PackageReference").Any() ||
+                instance.GetItems("ProjectReference").Any() : !Path.IsPathFullyQualified(assets))
                 throw new InvalidDataException("Restored package assets are required.");
             object? assetIdentity = null;
             var packages = new List<object>();
             var projectLibraries = new Dictionary<string, string>(StringComparer.Ordinal);
             var projectTargets = new List<object>();
             object? lockIdentity = null;
+            // Keep the base TFM resolution while the assets document is open.
+            // NuGet RID lock groups may contain only additions to this group.
+            var basePackages = new Dictionary<string, (string Version, string Hash)>(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrEmpty(assets))
             {
                 Require(assets);
@@ -383,6 +409,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                         throw new InvalidDataException("Malformed NuGet content hash: " + library.Name);
                     var names = new HashSet<string>(Paths);
                     packageFiles.Add(library.Name, names);
+                    string? archiveHashPath = null;
                     foreach (var file in library.Value.GetProperty("files").EnumerateArray())
                     {
                         string name = file.GetString()!;
@@ -394,26 +421,20 @@ internal sealed class SdkImportClosureV1 : IDisposable
                         if (name.EndsWith(".nupkg.sha512", StringComparison.OrdinalIgnoreCase) &&
                             name.IndexOfAny(['/', '\\']) < 0)
                         {
-                            var sidecar = pins[path];
-                            if (sidecar.Length is < 88 or > 128) throw new InvalidDataException("Invalid package hash file.");
-                            using var reader = new StreamReader(sidecar.Lease, System.Text.Encoding.UTF8, true, 128, true);
-                            if (reader.ReadToEnd().Trim() != declared)
-                                throw new InvalidDataException("NuGet content hash differs from assets: " + library.Name);
-                            string archive = path[..^".sha512".Length];
-                            if (pins.TryGetValue(archive, out var approved))
-                            {
-                                Require(archive);
-                                if (Convert.ToBase64String(SHA512.HashData(approved.Lease)) != declared)
-                                    throw new InvalidDataException("Pinned package archive differs from assets: " + library.Name);
-                            }
+                            if (archiveHashPath is not null || !StringComparer.OrdinalIgnoreCase.Equals(
+                                    name, library.Name.Replace('/', '.') + ".nupkg.sha512"))
+                                throw new InvalidDataException("Unexpected NuGet archive hash path: " + name);
+                            archiveHashPath = path;
                         }
                     }
+                    VerifyPackageArchive(archiveHashPath, library.Name, declared);
                 }
                 var selectedTargets = root.GetProperty("targets").EnumerateObject()
                     .Where(p => p.Name == framework || p.Name.StartsWith(framework + "/", StringComparison.Ordinal)).ToArray();
                 string rid = instance.GetPropertyValue("RuntimeIdentifier");
                 string selectedTarget = string.IsNullOrEmpty(rid) ? framework : framework + "/" + rid;
-                if (!selectedTargets.Any(target => target.Name == selectedTarget))
+                if (!selectedTargets.Any(target => target.Name == selectedTarget) ||
+                    !selectedTargets.Any(target => target.Name == framework))
                     throw new InvalidDataException("Assets target graph does not match the evaluated framework.");
                 foreach (var target in selectedTargets)
                     ValidateTargetPackages(target.Value, requestedPackages, projectLibraries, directProjects);
@@ -438,6 +459,8 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     string? contentHash = library.TryGetProperty("sha512", out var hash) ? hash.GetString() : null;
                     if (contentHash is not { Length: 88 } || Convert.FromBase64String(contentHash).Length != 64)
                         throw new InvalidDataException("Missing package content hash: " + entry.Name);
+                    if (target.Name == framework)
+                        basePackages.Add(entry.Name[..separator], (entry.Name[(separator + 1)..], contentHash));
                     var roles = entry.Value.EnumerateObject()
                         .Where(p => p.Value.ValueKind == JsonValueKind.Object && p.Name != "dependencies")
                         .Select(p => new { role = p.Name, assets = p.Value.EnumerateObject()
@@ -483,9 +506,12 @@ internal sealed class SdkImportClosureV1 : IDisposable
             {
                 Require(lockPath);
                 var lockPin = pins[lockPath];
+                if (assetIdentity is not null)
+                    CheckPackageLock(lockPin.Lease, instance.GetPropertyValue("TargetFramework"), basePackages);
                 lockIdentity = new { path = lockPath, byteLength = lockPin.Length, sha256 = lockPin.Sha };
             }
-            else if (instance.GetPropertyValue("RestoreLockedMode").Equals("true", StringComparison.OrdinalIgnoreCase))
+            else if (instance.GetPropertyValue("RestoreLockedMode").Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                instance.GetPropertyValue("RestorePackagesWithLockFile").Equals("true", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Locked restore requires a pinned package lock.");
             nodes.Add(new { path = instance.FullPath, projectSha256 = pins[instance.FullPath].Sha, globalProperties = instance.GlobalProperties,
                 targetFramework = instance.GetPropertyValue("TargetFramework"),
@@ -566,12 +592,16 @@ internal sealed class SdkImportClosureV1 : IDisposable
             "CheckForOverflowUnderflow", "AllowUnsafeBlocks", "Deterministic", "PathMap", "DebugType",
             "WarningsAsErrors", "WarningsNotAsErrors", "TreatWarningsAsErrors", "NoWarn", "WarningLevel",
             "Features", "CscToolPath", "CscToolExe", "RoslynTargetsPath", "MSBuildSDKsPath",
-            "ManagePackageVersionsCentrally", "CentralPackageVersionOverrideEnabled" })
+            "ManagePackageVersionsCentrally", "CentralPackageVersionOverrideEnabled", "CentralPackageTransitivePinningEnabled",
+            "NuGetLockFilePath", "RestoreLockedMode", "RestorePackagesWithLockFile", "RuntimeIdentifiers",
+            "ImplicitUsings", "RunAnalyzers", "RunAnalyzersDuringBuild", "AnalysisLevel", "EnforceCodeStyleInBuild",
+            "ProduceReferenceAssembly", "OutputAssembly", "IntermediateOutputPath", "CompilerGeneratedFilesOutputPath",
+            "RootNamespace", "SignAssembly", "AssemblyOriginatorKeyFile", "PublicSign", "DelaySign" })
             if (project.GetPropertyValue(name) != instance.GetPropertyValue(name))
                 throw new InvalidDataException("Compiler property changed during evaluation: " + name);
 
         foreach (string kind in new[] { "Compile", "Reference", "FrameworkReference", "PackageVersion",
-            "EditorConfigFiles", "GlobalAnalyzerConfigFiles", "EmbeddedResource", "CompilerVisibleProperty",
+            "EditorConfigFiles", "GlobalAnalyzerConfigFiles", "EmbeddedResource", "EmbeddedFiles", "CompilerVisibleProperty",
             "CompilerVisibleItemMetadata" })
         {
             var graphItems = instance.GetItems(kind).ToArray();
@@ -717,6 +747,65 @@ internal sealed class SdkImportClosureV1 : IDisposable
         if (Path.IsPathRooted(relative) || relative.Contains(':') || relative.Any(char.IsControl) ||
             relative.Replace('\\', '/').Split('/').Any(p => p is "" or "." or ".." || p.EndsWith(' ') || p.EndsWith('.')))
             throw new InvalidDataException("Invalid package asset path.");
+    }
+
+    private void VerifyPackageArchive(string? sidecarPath, string identity, string declared)
+    {
+        if (sidecarPath is null || pins[sidecarPath].Length is < 88 or > 128)
+            throw new InvalidDataException("Missing or invalid package hash file: " + identity);
+        // The archive and sidecar leases live for the entire graph, and both
+        // are rechecked with every other manifest pin before publication.
+        if (verifiedArchives.TryGetValue(sidecarPath, out var previous))
+        {
+            if (!StringComparer.OrdinalIgnoreCase.Equals(identity, previous.Identity) || declared != previous.ContentHash)
+                throw new InvalidDataException("Conflicting package identity across projects: " + identity);
+            return;
+        }
+        Require(sidecarPath);
+        using var reader = new StreamReader(pins[sidecarPath].Lease, System.Text.Encoding.UTF8, true, 128, true);
+        string archivePath = sidecarPath[..^".sha512".Length];
+        Require(archivePath);
+        var archive = pins[archivePath].Lease;
+        // The global packages folder pins the complete .nupkg. Assets and lock
+        // files use NuGet's content hash, which can differ for signed archives.
+        string archiveHash = Convert.ToBase64String(SHA512.HashData(archive));
+        if (reader.ReadToEnd().Trim() != archiveHash)
+            throw new InvalidDataException("Package archive differs from .nupkg.sha512: " + identity);
+        archive.Position = 0;
+        using var package = new NuGet.Packaging.PackageArchiveReader(archive, leaveStreamOpen: true);
+        var actual = package.GetIdentity();
+        if (!StringComparer.OrdinalIgnoreCase.Equals(identity, actual.Id + "/" + actual.Version.ToNormalizedString()) ||
+            package.GetContentHash(CancellationToken.None, () => archiveHash) != declared)
+            throw new InvalidDataException("NuGet identity or content hash differs from assets: " + identity);
+        verifiedArchives.Add(sidecarPath, (identity, declared));
+    }
+
+    private static void CheckPackageLock(Stream stream, string framework,
+        Dictionary<string, (string Version, string Hash)> resolved)
+    {
+        using var document = JsonDocument.Parse(stream);
+        var root = document.RootElement;
+        RejectDuplicates(root);
+        if (root.GetProperty("version").GetInt32() is not (1 or 2) ||
+            !root.GetProperty("dependencies").TryGetProperty(framework, out var group))
+            throw new InvalidDataException("Package lock does not cover the evaluated framework: " + framework);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in group.EnumerateObject())
+        {
+            if (!names.Add(row.Name))
+                throw new InvalidDataException("Ambiguous lock dependency: " + row.Name);
+            string? type = row.Value.GetProperty("type").GetString();
+            if (type == "Project") continue;
+            if (type is not ("Direct" or "Transitive" or "CentralTransitive") ||
+                !resolved.Remove(row.Name, out var asset) ||
+                !NuGet.Versioning.NuGetVersion.TryParse(row.Value.GetProperty("resolved").GetString(), out var version) ||
+                !NuGet.Versioning.NuGetVersion.TryParse(asset.Version, out var actual) ||
+                !NuGet.Versioning.VersionComparer.VersionReleaseMetadata.Equals(version, actual) ||
+                row.Value.GetProperty("contentHash").GetString() != asset.Hash)
+                throw new InvalidDataException("Package lock differs from resolved assets: " + row.Name);
+        }
+        if (resolved.Count != 0)
+            throw new InvalidDataException("Package lock omits resolved packages for " + framework);
     }
 
     private static void ValidateTargetPackages(JsonElement target, Dictionary<string, JsonElement> requested,
