@@ -121,9 +121,7 @@ internal sealed partial class ScopedExecutionHost
     {
         // The issuer holds its own lease before either worker can start, and
         // reconstructs the statement independently of the capture process.
-        using var lease = CoreHlsCaptureEngineV1.AcquireInputLease(issued.Challenge,
-            Read(issued.ManifestSha256, 2 * MiB, token), issued.ManifestSha256,
-            issued.ExecutorPath, issued.ProbePath, issued.CompilerPath, token);
+        using var lease = LeaseInputs(token);
         Publish("Issued", issuance, token);
         Report(new { status = "Issued", issued.AttemptId, issuedSha256 = issuedPin, issued.Challenge.NonceSha256 });
 

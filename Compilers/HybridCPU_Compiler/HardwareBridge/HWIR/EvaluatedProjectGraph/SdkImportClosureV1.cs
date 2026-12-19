@@ -19,6 +19,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private readonly Dictionary<string, string> globals;
     private readonly string manifestSha;
     private readonly Dictionary<string, string> directoryMembership = new(Paths);
+    // Scoped to the same pinned evaluation. Keep exact names, never infer
+    // membership from timestamps or from the continued existence of file handles.
+    private readonly Dictionary<string, string[]> sdkEntries = new(StringComparer.Ordinal);
     private readonly Dictionary<string, bool> ancestorProbes = new(Paths);
     // Preflight probes are local stability guards. They are not observed MSBuild lookups.
     private readonly HashSet<string> preflightProjects = new(Paths);
@@ -748,12 +751,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
             if (ProbeDirectory(probe.Key) != probe.Value)
                 throw new InvalidDataException("Package search changed before publication: " + probe.Key);
         foreach (string path in pins.Keys) Check(path);
-        // Files recomputes each directory digest. Check coverage as well so
-        // a missing subtree cannot disappear between inventory and publication.
-        int visited = 0;
-        foreach (string file in Files(sdk, () => visited++)) Require(file);
-        if (visited != directoryMembership.Count)
-            throw new InvalidDataException("SDK directory coverage changed before publication.");
+        foreach (string file in Files(sdk)) Require(file);
         if (EnvironmentDigest() != environmentIdentity ||
             !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
             throw new InvalidDataException("Runtime changed while finalizing evaluation.");
@@ -882,20 +880,34 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Approved input path binding changed: " + path);
     }
 
-    private IEnumerable<string> Files(string root, Action? visit = null)
+    private IEnumerable<string> Files(string root)
     {
         var pending = new Stack<string>();
         pending.Push(root);
         int count = 0;
+        long remaining = 64L << 20;
+        int entriesRemaining = 2 * MaximumFiles;
+        bool initial = sdkEntries.Count == 0;
         while (pending.TryPop(out var directory))
         {
             count++;
             RejectLinks(directory);
-            visit?.Invoke();
-            var entries = DirectoryEntries(directory, out string digest);
-            if (directoryMembership.TryGetValue(directory, out var previous) && previous != digest)
+            var entries = Directory.EnumerateFileSystemEntries(directory)
+                .Take(entriesRemaining + 1).Order(Paths).ToArray();
+            if ((entriesRemaining -= entries.Length) < 0)
+                throw new InvalidDataException("SDK membership exceeds bounds.");
+            foreach (string entry in entries)
+                if ((remaining -= System.Text.Encoding.UTF8.GetByteCount(entry)) < 0)
+                    throw new InvalidDataException("SDK membership paths exceed bounds.");
+            if (initial)
+            {
+                sdkEntries.Add(directory, entries);
+                directoryMembership.Add(directory,
+                    Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(entries))));
+            }
+            else if (!sdkEntries.TryGetValue(directory, out var previous) ||
+                !entries.SequenceEqual(previous, StringComparer.Ordinal))
                 throw new InvalidDataException("SDK directory membership changed: " + directory);
-            directoryMembership[directory] = digest;
             foreach (string path in entries)
             {
                 RejectLinks(path);
@@ -908,16 +920,8 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 else yield return path;
             }
         }
-    }
-
-    private static string[] DirectoryEntries(string directory, out string digest)
-    {
-        // A directory can contain both files and subdirectories. Only files
-        // count against the independently pinned file inventory.
-        var entries = Directory.EnumerateFileSystemEntries(directory).Take(2 * MaximumFiles + 1).Order(Paths).ToArray();
-        if (entries.Length > 2 * MaximumFiles) throw new InvalidDataException("Directory membership exceeds bounds.");
-        digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(entries)));
-        return entries;
+        if (count != sdkEntries.Count)
+            throw new InvalidDataException("SDK directory coverage changed.");
     }
 
     private static string SafeChild(string root, string relative)

@@ -75,21 +75,22 @@ public static class BridgeSegmentIndexV2
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (input is null || !SafeRelativePath(input.Path) || !seen.Add(input.Path) ||
-                input.Role is not ("source" or "owned-body" or "metadata-only" or
+                input.Role is not ("source" or "generated-source" or "owned-body" or "metadata-only" or
                                    "unselected" or "compiler-pe" or "compiler-pdb"))
                 throw new ArgumentException("HBINT03_V2_PATH_ROLE: duplicate, traversing, or unknown role.");
             long size = input.Bytes.Length;
+            bool sourceText = input.Role is "source" or "generated-source";
             if (size < (input.Role == "source" ? 0 : 1) ||
-                size > (input.Role == "source" ? 2_097_152 : 33_554_432) ||
+                size > (sourceText ? 2_097_152 : 33_554_432) ||
                 (total = checked(total + size)) > MaxWorkspaceBytes)
                 throw new ArgumentException("HBINT03_V2_SIZE: file or aggregate budget.");
-            if (input.Role == "source")
+            if (sourceText)
             {
                 // Hash the same bytes that passed UTF-8 validation.
                 byte[] source = input.Bytes.ToArray();
                 _ = StrictSourceUtf8.GetCharCount(source);
                 rows.Add(new(input.Path, input.Role, Hash(source), size));
-                sources++;
+                if (input.Role == "source") sources++;
                 continue;
             }
             rows.Add(new(input.Path, input.Role, Hash(input.Bytes.Span), size));

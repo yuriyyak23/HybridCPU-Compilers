@@ -15,6 +15,46 @@ internal sealed partial class ScopedExecutionHost
         byte[] ControllerPublicKey, byte[] ObserverPublicKey, string HostAssemblySha256,
         CoreHlsDeploymentPinsV1 Deployment, string Inbox, string NonceRoot, string? WorkerSid = null);
     private readonly Principals roles;
+    private sealed record Governance(string Schema, string BridgeCommit, string CoreCommit,
+        string KeySha256, byte[] PublicKey, string StatementSha256, byte[] Statement, byte[] Signature);
+    private readonly Governance governance;
+    private readonly string governancePin;
+
+    private static byte[] ReadGovernance(RegistryKey machine, Guid id)
+    {
+        using var root = machine.OpenSubKey(Policy) ?? throw Denied("Missing execution policy.");
+        CheckRegistry(root);
+        string name = "Deployment." + id.ToString("D");
+        if (root.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames)
+                is not byte[] { Length: > 0 and <= 65536 } data || root.GetValueKind(name) != RegistryValueKind.Binary)
+            throw Denied("UnprotectedMasterRef: missing independent deployment approval.");
+        if (root.GetValue("GovernanceKeySha256", null, RegistryValueOptions.DoNotExpandEnvironmentNames)
+                is not byte[] { Length: 32 } pin || root.GetValueKind("GovernanceKeySha256") != RegistryValueKind.Binary ||
+            Convert.ToHexStringLower(pin) != Parse<Governance>(data).KeySha256)
+            throw Denied("Missing or changed machine governance key pin.");
+        return data;
+    }
+
+    private static Governance VerifyGovernance(byte[] data, Principals policy, Issued plan, CancellationToken token)
+    {
+        var approval = Parse<Governance>(data);
+        if (approval.Schema != "hardwarebridge/machine-deployment/v1" ||
+            approval.KeySha256 == Hash(policy.ControllerPublicKey) ||
+            approval.PublicKey.Length is < 1 or > 1024 || !CanonicalKey(approval.PublicKey))
+            throw Denied("Invalid independent deployment signer.");
+        var reviewed = CoreHlsCaptureEngineV1.VerifyProtectedDeployment(plan.Challenge,
+            approval.Statement, approval.StatementSha256, approval.KeySha256, approval.PublicKey, approval.Signature,
+            approval.BridgeCommit, approval.CoreCommit, plan.ManifestSha256, token);
+        if (reviewed.SelectionSha256 != plan.SelectionSha256 || reviewed.AppContainerSid != plan.AppContainerSid)
+            throw Denied("Deployment approval differs from the selected execution.");
+        return approval;
+    }
+
+    private CoreHlsCaptureEngineV1.InputLease LeaseInputs(CancellationToken token) =>
+        CoreHlsCaptureEngineV1.AcquireApprovedInputLease(issued.Challenge, governance.Statement,
+            governance.StatementSha256, governance.KeySha256, governance.PublicKey, governance.Signature,
+            governance.BridgeCommit, governance.CoreCommit, Read(issued.ManifestSha256, 2 * MiB, token),
+            issued.ManifestSha256, issued.ExecutorPath, issued.ProbePath, issued.CompilerPath, token);
     private const string Attempts = Policy + @"\Attempts";
     private const string Spent = Policy + @"\Spent";
 
@@ -144,6 +184,8 @@ internal sealed partial class ScopedExecutionHost
     {
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         var current = ReadPolicy(machine);
+        if (Hash(ReadGovernance(machine, issued.AttemptId)) != governancePin)
+            throw Denied("Deployment approval changed or revoked.");
         if (!JsonElement.DeepEquals(JsonSerializer.SerializeToElement(current, Wire), JsonSerializer.SerializeToElement(roles, Wire)))
             throw Denied("Machine execution policy changed.");
         CheckRegistry(attempt, roles.IssuerSid, true);

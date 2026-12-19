@@ -46,9 +46,10 @@ if (args is ["seed-journal", var journalSlot, var journalDir, var journalStateKe
     return;
 }
 
-bool proxy = args.Length == 4;
+bool proxy = args.Length == 4 && WorkspaceAuthorityProtocol.Digest(args[0]);
 string? command = args.FirstOrDefault();
-bool primaryRole = command is "serve-primary" or "check-primary";
+bool backupPrimary = command == "backup-primary";
+bool primaryRole = command is "serve-primary" or "check-primary" || backupPrimary;
 bool journalRole = command is "serve-journal" or "check-journal";
 bool check = command is "check-primary" or "check-journal";
 bool recover = args.Length == 2 && args[0] == "recover-journal";
@@ -59,8 +60,9 @@ if (proxy)
 }
 else
 {
-    if (args.Length != 2 || (command != "serve" && !recover && !primaryRole && !journalRole) || !Path.IsPathFullyQualified(args[1]))
-        throw new ArgumentException("Use serve-primary, serve-journal, check-primary, check-journal or recover-journal with an absolute settings file.");
+    if (args.Length != (backupPrimary ? 3 : 2) || (command != "serve" && !recover && !primaryRole && !journalRole) ||
+        !Path.IsPathFullyQualified(args[1]) || backupPrimary && !Path.IsPathFullyQualified(args[2]))
+        throw new ArgumentException("Expected an absolute settings file and, for backup-primary, an absolute backup destination.");
     using var file = File.OpenRead(args[1]);
     long length = file.Length;
     if (length is < 1 or > 16384) throw new InvalidDataException("Invalid service configuration size.");
@@ -93,7 +95,7 @@ using var journal = settings.Journal is { } link
     ? RemoteWorkspaceAuthority.FromDeployment(link.Endpoint, settings.Slot, link.SecretFile,
         link.CertificateSha256, link.NextCertificateSha256)
     : null;
-using var certificate = proxy || recover ? null :
+using var certificate = proxy || recover || backupPrimary ? null :
     X509Certificate2.CreateFromPemFile(settings.CertificateFile, settings.PrivateKeyFile);
 if (primaryRole || journalRole)
 {
@@ -130,8 +132,14 @@ if (check)
 
 using var store = new AuthorityStore(settings.Slot, settings.StateDirectory, settings.SecretFile, false,
     settings.PreviousSecretFile, settings.StateKeyFile, journal: journal,
-    journalMode: settings.JournalMode, recoverFromJournal: recover, serving: !recover);
+    journalMode: settings.JournalMode, recoverFromJournal: recover, serving: !recover && !backupPrimary,
+    backupPrimary: backupPrimary);
 if (recover) return;
+if (backupPrimary)
+{
+    store.Export(args[2]);
+    return;
+}
 
 var address = IPAddress.Parse(settings.ListenAddress);
 

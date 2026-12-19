@@ -1,6 +1,6 @@
 # HardwareBridge · текущее состояние
 
-Сверены HB `ef8a478`, Core `8fe9d2d` и Studio `666077c` с локальными правками ToolProviders. [Предыдущие контракты capture и требования к развёртыванию v2](HB-capture-workspace-c4cf22f.md).
+Сверены HB `0c6e9441`, Core `03fe3dba` и Studio `9c62acc1`. Учтены локальные правки Core и Studio. [Новые условия запуска, pin и recovery](HB-protected-capture.md). [Предыдущие контракты capture и требования к развёртыванию v2](HB-capture-workspace-c4cf22f.md).
 
 Core теперь проверяет уникальность Compile внутри узла, порядок, использование inventory и сортировку compilerOutputPins. ExactEvaluationV1 отклоняет повторный Compile и расхождение написания пути с inventory. Общий файл в разных узлах допустим. Core по-прежнему отклоняет непустые packageIdentities и UpdateProvenance. SDK admission Actual8080 остаётся заблокированным.
 

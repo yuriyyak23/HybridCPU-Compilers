@@ -87,6 +87,10 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             opened < issued.Challenge.StartUtc || opened >= issued.Challenge.EndUtc)
             throw Denied("Invalid issuance, observer or Windows principal.");
         CoreHlsCaptureEngineV1.ValidateScopedChallenge(issued.Challenge, issued.AppContainerSid);
+        using var policyMachine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        var approvalBytes = ReadGovernance(policyMachine, id);
+        governance = VerifyGovernance(approvalBytes, roles, issued, token);
+        governancePin = Hash(approvalBytes);
         using var observer = ECDsa.Create();
         observer.ImportSubjectPublicKeyInfo(issued.ObserverPublicKey, out int consumed);
         if (consumed != issued.ObserverPublicKey.Length || observer.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7")
@@ -224,6 +228,8 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
                 return 0;
             }
             var issuance = issuer ? CreateIssuance(roles, id, token) : null;
+            if (issuance is not null)
+                VerifyGovernance(ReadGovernance(machine, id), roles, Parse<Issued>(issuance), token);
             using var attempt = issuer ? CreateAttempt(machine, id) :
                 machine.OpenSubKey(path) ?? throw Denied("Attempt is not provisioned.");
             var host = new ScopedExecutionHost(id, attempt, ledger, roles, issuance, token);
@@ -351,9 +357,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
 
     private void Capture(CancellationToken token)
     {
-        using var lease = CoreHlsCaptureEngineV1.AcquireInputLease(issued.Challenge,
-            Read(issued.ManifestSha256, 2 * MiB, token), issued.ManifestSha256,
-            issued.ExecutorPath, issued.ProbePath, issued.CompilerPath, token);
+        using var lease = LeaseInputs(token);
         Live(token);
         if (Value("Observed") is not null || Value("Decision") is not null)
             throw Denied("Observation must begin after the input lease.");

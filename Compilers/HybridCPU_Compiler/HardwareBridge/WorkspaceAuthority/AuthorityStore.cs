@@ -28,7 +28,7 @@ internal sealed class AuthorityStore : IDisposable
         string? previousSecretFile = null, string? stateKeyFile = null,
         string? recoveryFile = null, AuthorityHead? expected = null,
         RemoteWorkspaceAuthority? journal = null, bool journalMode = false, bool recoverFromJournal = false, AuthorityHead? journalBaseline = null,
-        bool serving = false)
+        bool serving = false, bool backupPrimary = false)
     {
         if (!Digest(slot) || !Path.IsPathFullyQualified(directory) ||
             !Path.IsPathFullyQualified(secretFile) || !Directory.Exists(directory))
@@ -104,6 +104,12 @@ internal sealed class AuthorityStore : IDisposable
             }
             if ((serving || recoverFromJournal) && !journalMode && HasJournalRecords())
                 throw new InvalidDataException("Journal history cannot be served as a primary or standalone authority.");
+            if (backupPrimary)
+            {
+                if (journal is null || journalMode || HasJournalRecords() || RecordExists(path + ".advance"))
+                    throw new InvalidDataException("A primary backup requires a reconciled replicated authority.");
+                BindStorageRole(validateOnly: true);
+            }
             if (serving || recoverFromJournal || journalBaseline is not null)
                 BindStorageRole();
             if (recoverFromJournal)
@@ -397,10 +403,19 @@ internal sealed class AuthorityStore : IDisposable
 
     internal void Export(string destination)
     {
-        if (last is not { } head || ReadHead() != head || !Path.IsPathFullyQualified(destination))
-            throw new InvalidDataException("Export requires an active head and an absolute destination.");
-        WriteRecord(destination, Sign(new Backup(BackupSchema, slot, head), stateKey), false, syncDirectory: true);
-        Console.WriteLine($"{head.Generation} {head.Digest}");
+        lock (sync)
+        {
+            BindStorageRole(validateOnly: true);
+            if (journalMode || HasJournalRecords())
+                throw new InvalidDataException("A provisioned authority requires its configured recovery and export procedure.");
+            if (commitFailed || RecordExists(path + ".advance") ||
+                last is not { } head || ReadHead() != head || !Path.IsPathFullyQualified(destination))
+                throw new InvalidDataException("Export requires a reconciled active head and an absolute destination.");
+            if (journal is not null && journal.Read() != head)
+                throw new InvalidDataException("Export requires the independently confirmed head.");
+            WriteRecord(destination, Sign(new Backup(BackupSchema, slot, head), stateKey), false, syncDirectory: true);
+            Console.WriteLine($"{head.Generation} {head.Digest}");
+        }
     }
 
     internal void RekeyState(string newKeyFile)

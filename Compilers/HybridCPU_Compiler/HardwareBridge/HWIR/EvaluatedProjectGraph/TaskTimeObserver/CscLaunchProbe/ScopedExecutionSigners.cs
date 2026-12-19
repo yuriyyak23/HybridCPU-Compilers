@@ -229,9 +229,7 @@ internal sealed partial class ScopedExecutionHost
         byte[] plan = ApprovedPayload(roles, AwaitInbox(".plan.json", 96 * 1024, token));
         if (Hash(ProjectIssuance(roles, id, Parse<Plan>(plan), issued.Challenge.NonceSha256)) != issuedPin)
             throw Denied("Challenge differs from the signed execution plan.");
-        using var lease = CoreHlsCaptureEngineV1.AcquireInputLease(issued.Challenge,
-            Read(issued.ManifestSha256, 2 * MiB, token), issued.ManifestSha256,
-            issued.ExecutorPath, issued.ProbePath, issued.CompilerPath, token);
+        using var lease = LeaseInputs(token);
         Live(token);
         if (Value("Observed") is not null || Value("Decision") is not null || MarkerExists())
             throw Denied("Signing lease must precede the broker reservation.");

@@ -73,19 +73,25 @@ public sealed class CoreHlsExecutionEvidenceV1
         CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
+        VerifyDetached(statement, challenge.ObserverKeySha256, subjectPublicKeyInfo, signature);
+        token.ThrowIfCancellationRequested();
+        CheckFreshness();
+    }
+
+    internal static void VerifyDetached(ReadOnlySpan<byte> statement, string approvedKeySha256,
+        ReadOnlySpan<byte> subjectPublicKeyInfo, ReadOnlySpan<byte> signature)
+    {
         if (subjectPublicKeyInfo.Length is < 1 or > 1024 || signature.Length != 64)
             throw new InvalidDataException("Expected a bounded P-256 key and P1363 signature.");
         byte[] key = subjectPublicKeyInfo.ToArray();
-        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(key), Convert.FromHexString(challenge.ObserverKeySha256)))
-            throw new CryptographicException("Observer key differs from the external challenge.");
+        if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(key), Convert.FromHexString(approvedKeySha256)))
+            throw new CryptographicException("Signing key differs from the external approval.");
         using var verifier = ECDsa.Create();
         verifier.ImportSubjectPublicKeyInfo(key, out int count);
         if (count != key.Length || verifier.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7" ||
             !verifier.VerifyData(statement, signature, HashAlgorithmName.SHA256,
                 DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
-            throw new CryptographicException("Invalid observer signature.");
-        token.ThrowIfCancellationRequested();
-        CheckFreshness();
+            throw new CryptographicException("Invalid detached signature.");
     }
 
     /// <summary>One Host decision per statement. Signature-only review never enters this
@@ -138,7 +144,10 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("Isolation receipt pin mismatch.");
         var receipt = JsonSerializer.Deserialize<IsolationReceipt>(frozen, ObserverWire);
         if (receipt is null || receipt.Schema != IsolationReceiptSchema ||
-            binding.BuildRunId != challenge.BuildRunId || interval.ObservationStartedUtc >= interval.ObservationFinishedUtc ||
+            binding.BuildRunId != challenge.BuildRunId ||
+            interval.ObservationStartedUtc.Offset != TimeSpan.Zero || interval.ObservationFinishedUtc.Offset != TimeSpan.Zero ||
+            interval.ObservationStartedUtc < challenge.StartUtc || interval.ObservationFinishedUtc > challenge.EndUtc ||
+            interval.ObservationStartedUtc >= interval.ObservationFinishedUtc ||
             receipt.StartedUtc >= receipt.FinishedUtc || receipt.FinishedUtc > DateTimeOffset.UtcNow ||
             receipt.BuildRunId != challenge.BuildRunId || receipt.NonceSha256 != challenge.NonceSha256 ||
             receipt.ExecutorSha256 != challenge.ExecutorSha256 || receipt.SourceRoot != challenge.SourceRoot ||
@@ -362,6 +371,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         private int closed;
         internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
+        internal CoreHlsDeploymentApprovalV1? Approval { get; }
         internal readonly string Manifest, Compiler, Probe;
         internal readonly string RootProjectSha256, RootProject, SdkDirectory;
         internal readonly IReadOnlyDictionary<string, string> GlobalProperties;
@@ -371,8 +381,12 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal readonly DateTimeOffset StartedUtc = DateTimeOffset.UtcNow;
 
         internal InputLease(CoreHlsExecutionChallengeV1 challenge, ReadOnlyMemory<byte> manifest,
-            string manifestSha256, string executor, string probe, string compiler, CancellationToken token)
+            string manifestSha256, string executor, string probe, string compiler, CancellationToken token,
+            CoreHlsDeploymentApprovalV1? approval = null)
         {
+            ArgumentNullException.ThrowIfNull(challenge);
+            ValidateChallenge(challenge);
+            Approval = approval;
             Challenge = challenge;
             if (challenge.StartUtc.Offset != TimeSpan.Zero || challenge.EndUtc.Offset != TimeSpan.Zero ||
                 StartedUtc < challenge.StartUtc || StartedUtc >= challenge.EndUtc)
@@ -489,8 +503,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         // A read lease pins existing files, but cannot by itself rule out new
         // SDK entries. Enumerate only the approved SDK, never a path from a
         // supplied report. The host still owns continuous write exclusion.
-        internal Dictionary<string, string> CheckSdkMembership(CancellationToken token,
-            Dictionary<string, string>? expected = null)
+        internal HashSet<string> CheckSdkMembership(CancellationToken token)
         {
             CheckLive();
             string root = Path.TrimEndingDirectorySeparator(SdkDirectory);
@@ -501,7 +514,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                 .ToHashSet(StringComparer.Ordinal);
             if (pendingFiles.Count == 0 || !pendingFiles.Contains(Path.Combine(root, "Microsoft.Build.dll")))
                 throw new InvalidDataException("CWHLS3011: no leased evaluator in the approved SDK directory.");
-            var directories = new Dictionary<string, string>(StringComparer.Ordinal);
+            var directories = new HashSet<string>(StringComparer.Ordinal);
             var pending = new Stack<string>();
             pending.Push(root);
             int remaining = 40000;
@@ -510,7 +523,6 @@ public sealed partial class CoreHlsCaptureEngineV1
             {
                 token.ThrowIfCancellationRequested();
                 using var held = GeneratedOutputCapture.PinDirectoryIdentity(directory);
-                var entries = new List<string>();
                 foreach (string path in Directory.EnumerateFileSystemEntries(directory))
                 {
                     token.ThrowIfCancellationRequested();
@@ -521,24 +533,18 @@ public sealed partial class CoreHlsCaptureEngineV1
                         throw new InvalidDataException("CWHLS3011: redirected SDK entry: " + path);
                     if ((attributes & FileAttributes.Directory) != 0)
                     {
-                        if (expected is not null && !expected.ContainsKey(path))
-                            throw new InvalidDataException("CWHLS3011: unexpected SDK directory: " + path);
                         if (pending.Count + directories.Count + 1 >= 20000)
                             throw new InvalidDataException("CWHLS3011: SDK directory budget exceeded.");
                         pending.Push(path);
                     }
                     else if (!pendingFiles.Remove(path))
                         throw new InvalidDataException("CWHLS3011: unapproved SDK entry: " + path);
-                    entries.Add(path);
                 }
                 GeneratedOutputCapture.VerifyRoot(directory, held);
-                entries.Sort(PathComparer);
-                string digest = DirectoryDigest(entries);
-                if (!directories.TryAdd(directory, digest) ||
-                    expected is not null && expected.GetValueOrDefault(directory) != digest)
+                if (!directories.Add(directory))
                     throw new InvalidDataException("CWHLS3011: SDK membership changed: " + directory);
             }
-            if (pendingFiles.Count != 0 || expected is not null && expected.Count != directories.Count)
+            if (pendingFiles.Count != 0)
                 throw new InvalidDataException("CWHLS3011: missing leased SDK files or directories.");
             CheckLive();
             return directories;
@@ -574,7 +580,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             CheckLive();
         }
 
-        internal void CheckLive()
+        public void CheckLive()
         {
             if (Volatile.Read(ref closed) != 0) throw new ObjectDisposedException(nameof(InputLease));
             if (DateTimeOffset.UtcNow < Acquired || DateTimeOffset.UtcNow >= Challenge.EndUtc ||
@@ -1038,7 +1044,10 @@ public sealed partial class CoreHlsCaptureEngineV1
             !IsSha(scope.SessionSha256) || !scope.SessionSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("CWHLS3011: invalid invocation or request scope.");
         lease.CheckLive();
-        if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc)
+        if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc ||
+            lease.Approval is { } approval && (approval.SelectionSha256 != scope.SelectionSha256 ||
+                approval.ScalarRequestSha256 is { } scalar && scalar != requestSha256 ||
+                approval.AppContainerSid != scope.AppContainerSid))
             throw new InvalidDataException("CWHLS3011: missing interval input protection.");
         return PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256,
             requestSha256, challenge, interval, openByDigest, token, scope, lease, retain, exactNodes);
@@ -1159,9 +1168,6 @@ public sealed partial class CoreHlsCaptureEngineV1
                 var approved = manifest.RootElement;
                 ValidateManifest(approved);
                 lease?.CheckEvaluatorImages(closure.GetProperty("runtime"), token);
-                if (lease is not null)
-                    lease.CheckSdkMembership(token, closure.GetProperty("directoryMembership").EnumerateArray()
-                        .ToDictionary(row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.Ordinal));
                 if (Text(closure, "rootProject") != Text(approved, "rootProject") ||
                     Text(closure, "sdkDirectory") != Text(approved, "sdkDirectory") ||
                     !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), approved.GetProperty("globalProperties")) ||
@@ -1181,6 +1187,16 @@ public sealed partial class CoreHlsCaptureEngineV1
                             held != (actual.Length, actual.Sha)))
                         throw new InvalidDataException("CWHLS3011: evaluation input differs from approval or lease.");
                 }
+                // ValidateGraphClosure already authenticated each directory digest
+                // against this exact file inventory. Compare all names, including
+                // empty directories, without serializing every directory again.
+                if (lease is not null && (lease.Files.Count != approved.GetProperty("pins").GetArrayLength() ||
+                    !lease.CheckSdkMembership(token).SetEquals(closure.GetProperty("directoryMembership")
+                        .EnumerateArray().Select(row => Text(row, "path")))))
+                    throw new InvalidDataException("CWHLS3011: SDK membership differs from the leased evaluation.");
+                if (lease?.Approval is { } reviewed && DirectoryDigest(closure.GetProperty("directoryMembership")
+                    .EnumerateArray().Select(row => Text(row, "path")).Order(StringComparer.Ordinal)) != reviewed.SdkDirectoriesSha256)
+                    throw new InvalidDataException("CWHLS3011: SDK directories differ from deployment approval.");
             }, scope?.SnapshotSha256);
         // Core ReviewExecution bounds each raw row independently of the request transport.
         Read("capture", binding.CaptureSha256, Math.Min(CoreCSharpHlsRequestV2.MaxRequestBytes, 256 * MiB));

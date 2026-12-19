@@ -45,6 +45,17 @@ public sealed class CoreHlsPinConflictException : IOException
         => Current = current;
 }
 
+/// <summary>Do not replay the write. ReadProjectPin reconciles prepared bytes
+/// under the workspace lock. A later revision cannot prove this write's fate.</summary>
+public sealed class CoreHlsAdvanceUncertainException : IOException
+{
+    public long ProposedGeneration { get; }
+    public string ProposedLedgerSha256 { get; }
+    internal CoreHlsAdvanceUncertainException(long generation, string ledger, Exception cause)
+        : base("Workspace commit unconfirmed. Reconcile the authoritative revision before continuing.", cause)
+        => (ProposedGeneration, ProposedLedgerSha256) = (generation, ledger);
+}
+
 /// <summary>Cancellation uses OperationCanceledException. Authority outages and
 /// interrupted publications retain their original I/O errors for recovery.</summary>
 public sealed class CoreHlsReuseException : IOException
@@ -278,6 +289,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         ArgumentNullException.ThrowIfNull(transition);
         if (!IsSha(expectedTransitionSha256) || !expectedTransitionSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("CWHLS3001: expected an independently approved transition SHA-256.");
+        ArgumentNullException.ThrowIfNull(currentInputs);
+        if (currentInputs.Approval is { } deployment && deployment.TransitionRequestSha256 != expectedTransitionSha256)
+            throw new InvalidDataException("CWHLS3001: transition outside the approved deployment.");
         var scalar = ReopenProjectRequest(approvedRevision, approved, currentSelectionSha256, currentInputs,
             context, requireFreshCscEvidence, token);
         try
@@ -336,7 +350,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             approved.Configuration is not ("Debug" or "Release") ||
             approved.RuntimeIdentifier is { } rid && (string.IsNullOrWhiteSpace(rid) || rid.Length > 256 || rid.Any(char.IsControl)))
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Incompatible, "Incompatible project selection.");
-        if (approved.SelectionSha256 != currentSelectionSha256 || approved.ManifestSha256 != currentInputs.Manifest ||
+        if (currentInputs.Approval is { } deployment && (deployment.SelectionSha256 != currentSelectionSha256 ||
+                deployment.ScalarRequestSha256 != approved.RequestSha256) ||
+            approved.SelectionSha256 != currentSelectionSha256 || approved.ManifestSha256 != currentInputs.Manifest ||
             currentInputs.GlobalProperties.TryGetValue("TargetFramework", out var framework) && framework != approved.TargetFramework ||
             currentInputs.GlobalProperties.GetValueOrDefault("Configuration") != approved.Configuration ||
             approved.EnvironmentSha256 != currentInputs.Challenge.EnvironmentSha256 ||
@@ -346,11 +362,24 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                 "Stale selection, SDK manifest or environment. Fresh capture required.");
         var sdk = currentInputs.CheckSdkMembership(token);
+        if (currentInputs.Approval is { } reviewed &&
+            (DirectoryDigest(sdk.Order(StringComparer.Ordinal)) != reviewed.SdkDirectoriesSha256 ||
+             SourceWriteObservationV1.MeasureBaseline(currentInputs.Challenge.SourceRoot, token) !=
+                currentInputs.Challenge.BaselineSha256))
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
+                "Approved source tree or SDK directory inventory changed.");
+        currentInputs.CheckLive();
         var request = _snapshots.ReopenSelection(CreateRunId(), approved.Project, context, token, null,
             approved, currentInputs, revision);
         try
         {
-            currentInputs.CheckSdkMembership(token, sdk);
+            if (!sdk.SetEquals(currentInputs.CheckSdkMembership(token)))
+                throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale, "SDK directory membership changed during reopen.");
+            if (currentInputs.Approval is not null &&
+                SourceWriteObservationV1.MeasureBaseline(currentInputs.Challenge.SourceRoot, token) !=
+                    currentInputs.Challenge.BaselineSha256)
+                throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale, "Approved source tree changed during reopen.");
+            currentInputs.CheckLive();
             token.ThrowIfCancellationRequested();
             return request;
         }
@@ -368,7 +397,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     {
         token.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(restored);
-        if (restored.RequestSha256 != expectedTransitionSha256)
+        if (restored.RequestSha256 != expectedTransitionSha256 || expectedTransitionSha256 == restored.ScalarRequestSha256)
             throw new InvalidDataException("CWHLS3001: transition publication differs from approval.");
         return _snapshots.PublishReopenedTransition(expected, restored, requestPath, manifestPath, token);
     }
@@ -1567,7 +1596,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             string value = colon < 0 ? "" : argument[(colon + 1)..];
             switch (name)
             {
-                case "checked": case "checked+": case "unsafe": case "unsafe+":
+                case "checked": case "checked+":
+                case "unsafe": case "unsafe+":
                 case "features":
                     throw new InvalidDataException("Compiler switch is outside the pinned project profile: " + name);
                 case "define": case "d":
@@ -1581,6 +1611,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                         throw new InvalidDataException("CWHLS3011: missing documentation output path.");
                     break;
                 case "nostdlib": case "nostdlib+":
+                case "checked-": case "unsafe-":
                 case "optimize": case "optimize+": case "optimize-":
                 case "deterministic": case "deterministic+":
                     if (colon >= 0) throw new InvalidDataException("Malformed compiler flag: " + name);
@@ -1590,6 +1621,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 case "langversion": name = "languageVersion"; break;
                 case "nullable": name = "nullableMode"; if (colon < 0) value = "enable"; break;
                 case "nullable+": case "nullable-":
+                    if (colon >= 0) throw new InvalidDataException("Malformed nullable compiler flag.");
                     value = name.EndsWith('+') ? "enable" : "disable";
                     name = "nullableMode"; break;
                 case "out": name = "assemblyName"; value = Path.GetFileNameWithoutExtension(value); break;
@@ -1600,30 +1632,26 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
         if (settings.GetValueOrDefault("nostdlib") != "true")
             throw new InvalidDataException("CWHLS3011: explicit /nostdlib is required to exclude implicit standard library references.");
+        string expectedNullable = snapshot.TryGetProperty("nullableMode", out var nullableSetting)
+            ? nullableSetting.GetString() ?? "disable" : "disable";
+        if (!string.Equals(settings.GetValueOrDefault("nullableMode", "disable"), expectedNullable,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("CWHLS1017: nullable compiler context differs from the frozen node.");
         if (!symbols.SetEquals(snapshot.GetProperty("defines").EnumerateArray().Select(item => item.GetString()!)))
             throw new InvalidDataException("Csc defines differ from the frozen node.");
+        if (settings.GetValueOrDefault("languageVersion") !=
+                (snapshot.TryGetProperty("languageVersion", out var language) ? language.GetString() : "15.0") ||
+            !string.Equals(settings.GetValueOrDefault("outputType"),
+                snapshot.TryGetProperty("outputType", out var outputType) ? outputType.GetString() : "library",
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("CWHLS3011: compiler language or output type differs from the frozen node.");
         if (snapshot.TryGetProperty("generatorAttestation", out _) &&
             (settings.ContainsKey("doc") ||
              settings.GetValueOrDefault("deterministic") != "true" ||
-             settings.GetValueOrDefault("languageVersion") !=
-                (snapshot.TryGetProperty("languageVersion", out var language) ? language.GetString() : "15.0") ||
-             !string.Equals(settings.GetValueOrDefault("outputType"),
-                snapshot.TryGetProperty("outputType", out var outputType) ? outputType.GetString() : "library",
-                StringComparison.OrdinalIgnoreCase) ||
-             settings.GetValueOrDefault("optimize", "false") != (configuration == "Debug" ? "false" : "true") ||
-             !string.Equals(settings.GetValueOrDefault("nullableMode", "disable"),
-                snapshot.TryGetProperty("nullableMode", out var nullable) ? nullable.GetString() : "disable",
-                StringComparison.OrdinalIgnoreCase)))
+             settings.GetValueOrDefault("optimize", "false") != (configuration == "Debug" ? "false" : "true")))
             throw new InvalidDataException("CWHLS1017: Csc flags differ from the signed generator profile v3.");
-        foreach (string name in new[] { "assemblyName", "outputType", "languageVersion", "nullableMode" })
-        {
-            if (!snapshot.TryGetProperty(name, out _)) continue;
-            string? value = settings.GetValueOrDefault(name);
-            if (name == "nullableMode") value ??= "disable";
-            if (!string.Equals(Text(snapshot, name), value,
-                name == "assemblyName" ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Csc " + name + " differs from the frozen node.");
-        }
+        if (Text(snapshot, "assemblyName") != settings.GetValueOrDefault("assemblyName"))
+            throw new InvalidDataException("CWHLS3011: Csc assembly name differs from the frozen node.");
     }
 
     private static string BindProjectReferenceOutput(JsonElement parent, JsonElement child,

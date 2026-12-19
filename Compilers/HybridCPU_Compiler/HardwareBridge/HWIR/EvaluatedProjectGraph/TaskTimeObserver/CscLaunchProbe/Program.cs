@@ -134,8 +134,16 @@ internal static class Program
                 try
                 {
                     var restoredTransition = ReadTransition(options, json, cancellationToken);
-                    byte[] manifest = engine.PublishReopenedProject(expected, restored, options["--request-output"],
-                        options["--retention-manifest"], restoredTransition, cancellationToken);
+                    string scalarPin = options[restoredTransition is null
+                        ? "--expected-request-sha256" : "--expected-scalar-request-sha256"];
+                    if (restored.RequestSha256 != scalarPin)
+                        throw new InvalidDataException("CWHLS3001: reopened scalar differs from approval.");
+                    byte[] manifest = restoredTransition is null
+                        ? engine.PublishReopenedProject(expected, restored, options["--request-output"],
+                            options["--retention-manifest"], token: cancellationToken)
+                        : engine.PublishReopenedTransition(expected, restored.WithTransition(restoredTransition),
+                            options["--expected-request-sha256"], options["--request-output"],
+                            options["--retention-manifest"], cancellationToken);
                     published = true;
                     Console.WriteLine(System.Text.Encoding.UTF8.GetString(manifest));
                     return 0;
@@ -257,6 +265,16 @@ internal static class Program
             }
             return 0;
         }
+        catch (CoreHlsAdvanceUncertainException error)
+        {
+            Console.Error.WriteLine(JsonSerializer.Serialize(new
+            {
+                status = "AdvanceUncertain", proposedGeneration = error.ProposedGeneration,
+                proposedLedgerSha256 = error.ProposedLedgerSha256, published, pinCommitted,
+                automaticRetry = false, message = error.Message
+            }));
+            return 2;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or
             JsonException or ArgumentException or KeyNotFoundException or OperationCanceledException or
             NotSupportedException or OverflowException or InvalidOperationException or FormatException)
@@ -305,7 +323,16 @@ internal static class Program
         var required = new HashSet<string>(StringComparer.Ordinal) { "--semantic-context", "--capture-sha256" };
         if (persistent) required.UnionWith(["--workspace", "--authority-key-file", "--project-id"]);
         if (reopen)
-            required.UnionWith(["--snapshot-sha256", "--compiler-graph-sha256", "--retention-manifest"]);
+        {
+            required.UnionWith(["--snapshot-sha256", "--compiler-graph-sha256", "--retention-manifest",
+                "--expected-request-sha256"]);
+            if (parsed.ContainsKey("--transition")) required.Add("--expected-scalar-request-sha256");
+            if (required.Where(key => key.EndsWith("-sha256", StringComparison.Ordinal))
+                .Any(key => !parsed.TryGetValue(key, out var sha) || sha.Length != 64 || !sha.All(char.IsAsciiHexDigitLower)) ||
+                parsed.TryGetValue("--expected-scalar-request-sha256", out var scalar) &&
+                scalar == parsed.GetValueOrDefault("--expected-request-sha256"))
+                throw new InvalidDataException("CWHLS3001: expected independent lowercase reopen pins.");
+        }
         else
             required.UnionWith(["--csc-log", "--csc-log-sha256", "--target-input-receipt",
                 "--response-snapshot", "--evaluated-project-capture"]);

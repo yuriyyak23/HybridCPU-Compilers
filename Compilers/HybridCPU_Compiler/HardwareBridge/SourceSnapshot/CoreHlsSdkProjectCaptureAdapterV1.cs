@@ -1594,8 +1594,12 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
 {
     // Public DTOs and record copies are not proof that the store issued this
     // request for this run. Keep the association local, outside the wire digest.
+    private sealed record SnapshotSlice(int Start, int End, string Digest);
     private sealed record Pin(CoreHlsCaptureRunV1 Run, string Digest, CoreHlsRequestArtifactV2 Artifact, byte[] Bytes,
-        WeakReference<CoreHlsSnapshotStoreV1> Owner);
+        WeakReference<CoreHlsSnapshotStoreV1> Owner)
+    {
+        internal SnapshotSlice? Slice;
+    }
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CoreHlsCompilationRequestV1, Pin> IssuedOwners = new();
 
     internal static CoreHlsCompilationRequestV1 Issue(CoreHlsSnapshotStoreV1 owner, CoreHlsCaptureRunV1 run, byte[] bytes,
@@ -2069,7 +2073,29 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
     /// exact JSON value once by SHA-256. Neither paths nor lease authority cross the wire.
     /// </summary>
     public byte[] ExportSnapshotAddressed(Action<string, ReadOnlyMemory<byte>> retain,
-        CancellationToken token = default)
+        CancellationToken token = default) => ExportSnapshotCore(retain, null, token);
+
+    /// <summary>Host transport for an independently reviewed scalar. The Host
+    /// owns both leases until the consumer drains. A sink stores bytes only.</summary>
+    public byte[] ExportApprovedSnapshotAddressed(CoreHlsCaptureEngineV1.InputLease inputs,
+        Action<string, ReadOnlyMemory<byte>> retain, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(inputs);
+        token.ThrowIfCancellationRequested();
+        inputs.CheckLive();
+        RequireIssuedOwner();
+        if (inputs.Approval?.ScalarRequestSha256 != RequestSha256 ||
+            !IssuedOwners.TryGetValue(this, out var pin) || !pin.Owner.TryGetTarget(out var owner))
+            throw new InvalidDataException("CWHLS3001: missing approved scalar or snapshot lease.");
+        owner.CheckLiveOwner(Run);
+        var envelope = ExportSnapshotCore(retain, pin, token);
+        owner.CheckLiveOwner(Run);
+        inputs.CheckLive();
+        token.ThrowIfCancellationRequested();
+        return envelope;
+    }
+
+    private byte[] ExportSnapshotCore(Action<string, ReadOnlyMemory<byte>> retain, Pin? pin, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(retain);
         token.ThrowIfCancellationRequested();
@@ -2078,6 +2104,28 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             throw new InvalidDataException("Expected a canonical request SHA-256 pin.");
         byte[] owned = CopyPinned(RequestBytes, RequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes,
             "Core request", token);
+        // Only offsets and the raw transport digest survive. No mutable graph
+        // bytes or additional authority are retained by the cache.
+        var slice = pin is null ? null : Volatile.Read(ref pin.Slice);
+        if (slice is null)
+        {
+            slice = LocateSnapshot(owned, token);
+            if (pin is not null) Interlocked.CompareExchange(ref pin.Slice, slice, null);
+        }
+        byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "circuitweave.snapshot-addressed-request/v1",
+            requestSha256 = RequestSha256, graphSha256 = slice.Digest, graphBytes = slice.End - slice.Start,
+            prefix = owned.AsMemory(0, slice.Start), suffix = owned.AsMemory(slice.End)
+        });
+        token.ThrowIfCancellationRequested();
+        retain(slice.Digest, owned.AsMemory(slice.Start, slice.End - slice.Start));
+        token.ThrowIfCancellationRequested();
+        return envelope;
+    }
+
+    private static SnapshotSlice LocateSnapshot(byte[] owned, CancellationToken token)
+    {
         var reader = new Utf8JsonReader(owned, new JsonReaderOptions { MaxDepth = 32 });
         int start = -1, end = -1;
         while (reader.Read())
@@ -2104,17 +2152,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             token.ThrowIfCancellationRequested();
             hash.AppendData(graph.Span.Slice(offset, Math.Min(65536, graph.Length - offset)));
         }
-        string digest = Convert.ToHexStringLower(hash.GetHashAndReset());
-        byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            schema = "circuitweave.snapshot-addressed-request/v1",
-            requestSha256 = RequestSha256, graphSha256 = digest, graphBytes = graph.Length,
-            prefix = owned.AsMemory(0, start), suffix = owned.AsMemory(end)
-        });
-        token.ThrowIfCancellationRequested();
-        retain(digest, graph);
-        token.ThrowIfCancellationRequested();
-        return envelope;
+        return new(start, end, Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
     public CoreHlsCaptureBindingReceiptV1 CreateCaptureBindingReceipt() =>
         CoreHlsCaptureBindingReceiptV1.Create(this);
@@ -2376,7 +2414,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         ArgumentNullException.ThrowIfNull(restored);
         token.ThrowIfCancellationRequested();
         if (transition is not null)
-            return PublishReopenedTransition(expected, restored.WithTransition(transition), requestPath, manifestPath, token);
+            throw new InvalidDataException("CWHLS3001: use PublishReopenedTransition with an independent transition pin.");
         restored.RequireIssued(token);
         return PublishReopenedCore(expected, restored.Run, restored.RequestSha256, restored.RequestBytes,
             restored.RequestSha256, requestPath, manifestPath, token);
@@ -2665,7 +2703,10 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                     _contentSnapshots.Add(snapshot.CompilerGraphSha256, snapshot.FrozenCompilerInputs);
                 if (_workspace is null && evidence is not null) _acceptedBoundRuns.Add(runId);
             }
-            return CoreHlsCompilationRequestV1.Issue(this, run, binding.RequestBytes, binding.RequestSha256, binding.Artifact);
+            // Drop the temporary producer dictionary (including Base64 strings).
+            // Rebound and imported requests share the same frozen JSON graph.
+            return CoreHlsCompilationRequestV1.Issue(this, run, binding.RequestBytes, binding.RequestSha256,
+                binding.Artifact with { Snapshot = snapshot.FrozenCompilerInputs });
         }
         finally
         {
@@ -3342,19 +3383,29 @@ internal sealed class CaptureWorkspace : IDisposable
         if (data.Length > MaxLedger - 32) throw new InvalidOperationException("Authority budget exhausted.");
         File.Delete(Local("pending.v1"));
         byte[] bytes = [.. HMACSHA256.HashData(key, data), .. data];
-        Write(Prepared, bytes, replace: remote is null);
-        if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
-            throw new InvalidDataException("Machine authority changed during workspace commit.");
         byte[] nextHead = SHA256.HashData(bytes);
-        if (remote is not null)
+        var prior = remote is null ? null : ReadRecoveryFloor();
+        if (remote is not null && prior != remoteHead)
+            throw new InvalidDataException("Machine generation changed during commit.");
+        Write(Prepared, bytes, replace: remote is null);
+        try
         {
-            var prior = ReadRecoveryFloor();
-            if (prior != remoteHead) throw new InvalidDataException("Machine generation changed during commit.");
-            remoteHead = remote.Advance(remoteHead, nextHead);
-            PersistRecoveryFloor(remoteHead, prior);
+            if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
+                throw new InvalidDataException("Machine authority changed during workspace commit.");
+            if (remote is not null)
+            {
+                if (ReadRecoveryFloor() != prior) throw new InvalidDataException("Recovery floor changed during prepare.");
+                remoteHead = remote.Advance(remoteHead, nextHead);
+                PersistRecoveryFloor(remoteHead, prior);
+            }
+            InstallMachineHead(nextHead);
+            InstallFile(Local(Prepared), Local(Ledger), true);
         }
-        InstallMachineHead(nextHead);
-        InstallFile(Local(Prepared), Local(Ledger), true);
+        catch (Exception error) when (remote is not null &&
+            error is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
+        {
+            throw new CoreHlsAdvanceUncertainException(state.Generation, Convert.ToHexStringLower(nextHead), error);
+        }
     }
 
     private void InstallMachineHead(byte[] nextHead)

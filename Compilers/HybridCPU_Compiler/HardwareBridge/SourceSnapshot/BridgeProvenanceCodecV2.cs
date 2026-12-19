@@ -88,7 +88,7 @@ public static class BridgeProvenanceCodecV2
             CheckCandidateGraphCoherence(source, facts, cancellationToken);
 
         BridgeV2Transport transport = BridgeSegmentIndexV2.Write(source.Roots, inputs, cancellationToken);
-        var sourceRows = transport.Inputs.Where(x => x.Role == "source").ToArray();
+        var sourceRows = transport.Inputs.Where(x => x.Role is "source" or "generated-source").ToArray();
         if (sourceRows.Length != source.Documents.Count)
             throw new ArgumentException("HBINT03_V2_SOURCE: source inventory differs from v1 snapshot.");
         var documents = sourceRows.ToDictionary(row => row.Path, StringComparer.Ordinal);
@@ -148,7 +148,8 @@ public static class BridgeProvenanceCodecV2
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (roles[i] is null || roles[i].Path != sourceRows[i].Path ||
-                roles[i].Role is not ("original" or "working" or "generated"))
+                roles[i].Role is not ("original" or "working" or "generated") ||
+                (roles[i].Role == "generated") != (sourceRows[i].Role == "generated-source"))
                 throw new ArgumentException("HBINT03_V2_SOURCE_ROLE: unknown or missing source role.");
         }
         var payload = new BridgeV2ProvenancePayload(

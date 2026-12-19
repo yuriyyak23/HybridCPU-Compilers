@@ -119,7 +119,8 @@ internal static class ExactEvaluationV1
                 throw Refuse("SDK_CLOSURE_MISSING", "A required evaluator SDK assembly is missing.");
             byte[] loadedMsbuildBytes = ReadBounded(loadedMsbuildPath, MaximumInputBytes);
             byte[] pinnedMsbuildBytes = ReadBounded(pinnedMsbuildPath, MaximumInputBytes);
-            if (!Hash(loadedMsbuildBytes).Equals(Hash(pinnedMsbuildBytes), StringComparison.Ordinal))
+            string loadedMsbuildSha256 = Hash(loadedMsbuildBytes);
+            if (!loadedMsbuildBytes.AsSpan().SequenceEqual(pinnedMsbuildBytes))
                 throw Refuse("MSBUILD_BINARY_MISMATCH", "Loaded Microsoft.Build.dll bytes differ from the selected SDK binary.");
 
             var expectedPins = new Dictionary<string, Pin>(StringComparer.OrdinalIgnoreCase);
@@ -289,6 +290,7 @@ internal static class ExactEvaluationV1
             var generatorInputsByNode = new Dictionary<string, List<GeneratorInputIdentity>>(StringComparer.OrdinalIgnoreCase);
             var updatesByNode = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
             var packagesByNode = new Dictionary<string, IReadOnlyList<object>>(StringComparer.OrdinalIgnoreCase);
+            var unrepresentedCompilerItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool conditionalReferences = false;
             var graphNodes = graph.ProjectNodes.OrderBy(node => ProjectIdentity(node.ProjectInstance.FullPath,
                 node.ProjectInstance.GlobalProperties), StringComparer.OrdinalIgnoreCase).ToArray();
@@ -325,10 +327,14 @@ internal static class ExactEvaluationV1
                 if (IsUnder(outputRoot, Path.GetDirectoryName(project.FullPath)!))
                     throw Refuse("OUTPUT_IN_PROJECT", "Evidence destination lies inside a referenced project: " + project.FullPath);
                 if (!sdkMode) SdkImportClosureV1.VerifyCompilerEvaluation(project, node.ProjectInstance);
+                // VerifyCompilerEvaluation already checks compiler metadata. SDK
+                // ObserveItems also checks references and analyzer inputs.
                 if (!SameEvaluatedItems(project.GetItems("Compile"), node.ProjectInstance.GetItems("Compile")) ||
-                    project.GetPropertyValue("TargetFramework") != node.ProjectInstance.GetPropertyValue("TargetFramework") ||
-                    project.GetPropertyValue("Configuration") != node.ProjectInstance.GetPropertyValue("Configuration") ||
-                    project.GetPropertyValue("DefineConstants") != node.ProjectInstance.GetPropertyValue("DefineConstants"))
+                    !sdkMode && new[] { "ProjectReference", "PackageReference", "Analyzer",
+                        "AdditionalFiles", "AnalyzerConfigFiles" }.Any(type =>
+                            !SameEvaluatedItems(project.GetItems(type), node.ProjectInstance.GetItems(type))) ||
+                    new[] { "TargetFramework", "Configuration", "EnableDefaultItems", "EnableDefaultCompileItems" }
+                    .Any(name => project.GetPropertyValue(name) != node.ProjectInstance.GetPropertyValue(name)))
                     throw Refuse("PROJECT_EVALUATION_PARITY", "Repeated evaluation differs from the ProjectGraph node: " + identity);
 
                 AddInput(project.FullPath, "project", Path.GetFileName(project.FullPath), discovered.Count);
@@ -356,9 +362,10 @@ internal static class ExactEvaluationV1
                         (!string.IsNullOrEmpty(item.Condition) || !string.IsNullOrEmpty(item.Parent?.Condition) ||
                          item.Parent?.Parent is not ProjectRootElement))
                         conditionalReferences = true;
-                    if (!(item.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase) ||
-                          item.ItemType.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)) || string.IsNullOrEmpty(item.Update))
+                    if (string.IsNullOrEmpty(item.Update) || !UpdateKinds.Contains(item.ItemType))
                         continue;
+                    if (updateRows.Count >= MaximumInputs)
+                        throw Refuse("INPUT_LIMIT", "Too many Update declarations.");
                     updateRows.Add(new
                     {
                         status = "EvidenceUnavailable",
@@ -368,9 +375,12 @@ internal static class ExactEvaluationV1
                         update = item.Update,
                         condition = item.Condition,
                         source = item.ContainingProject.FullPath,
-                        line = item.Location.Line
+                        line = item.Location.Line,
+                        column = item.Location.Column,
+                        groupCondition = item.Parent?.Condition
                     });
                 }
+                if (updateRows.Count != 0) ObserveUpdateEffects(project, updateRows);
 
                 var compilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var item in node.ProjectInstance.GetItems("Compile"))
@@ -414,6 +424,16 @@ internal static class ExactEvaluationV1
                 }
                 generatorInputsByNode.Add(identity, generatorInputs);
 
+                // These evaluated items can affect Csc after target execution. The
+                // current exact-evaluation schema cannot represent their final
+                // compiler identities. Preserve the refusal even when the SDK
+                // evaluation itself succeeds.
+                foreach (string type in new[] { "GlobalAnalyzerConfigFiles", "EmbeddedResource",
+                    "CompilerVisibleProperty", "CompilerVisibleItemMetadata", "FrameworkReference",
+                    "Resource", "CompileBefore", "CompileAfter" })
+                    if (node.ProjectInstance.GetItems(type).Any())
+                        unrepresentedCompilerItems.Add(type);
+
                 string assetsPath = node.ProjectInstance.GetPropertyValue("ProjectAssetsFile");
                 if (!string.IsNullOrWhiteSpace(assetsPath))
                 {
@@ -448,7 +468,7 @@ internal static class ExactEvaluationV1
 
             bool missingUpdateTrace = updatesByNode.Values.Any(rows => rows.Count != 0);
             if (!sdkMode && missingUpdateTrace)
-                throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "ProjectReference or PackageReference Update was evaluated without an exact probe trace.");
+                throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "Compiler item Update lacks an exact probe trace.");
 
             var emptyAllowed = generatorInputsByNode.Values.SelectMany(items => items)
                 .GroupBy(item => Path.GetFullPath(item.Path), StringComparer.OrdinalIgnoreCase)
@@ -638,6 +658,8 @@ internal static class ExactEvaluationV1
                 missing.Add("Core-generator-item-metadata");
             if (packagesByNode.Values.Any(rows => rows.Count != 0)) missing.Add("Core-package-verifier");
             if (nodeRows.Any(n => n.compileItemsMode == "evaluated-sdk-defaults")) missing.Add("Core-SdkDefaults-reader");
+            if (unrepresentedCompilerItems.Count != 0)
+                missing.Add("compiler-target-inputs:" + string.Join(",", unrepresentedCompilerItems.Order(StringComparer.Ordinal)));
             var output = new
             {
                 schemaVersion = generatorLineageObserved ? OutputSchemaWithGeneratorInputs : OutputSchema,
@@ -664,7 +686,7 @@ internal static class ExactEvaluationV1
                     loadedMicrosoftBuild = new
                     {
                         path = loadedMsbuildPath,
-                        sha256 = Hash(loadedMsbuildBytes),
+                        sha256 = loadedMsbuildSha256,
                         matchesPinnedSdkBytes = true
                     },
                     globalProperties
@@ -920,6 +942,52 @@ internal static class ExactEvaluationV1
         FullPath(project) + "|" + string.Join(";", properties.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
             .Select(pair => pair.Key + "=" + pair.Value));
 
+    private static readonly HashSet<string> UpdateKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ProjectReference", "PackageReference", "PackageVersion", "Compile", "Reference",
+        "FrameworkReference", "Analyzer", "AdditionalFiles", "AnalyzerConfigFiles", "EditorConfigFiles",
+        "GlobalAnalyzerConfigFiles", "EmbeddedResource", "EmbeddedFiles", "CompilerVisibleProperty",
+        "CompilerVisibleItemMetadata"
+    };
+
+    // MSBuild exposes predecessors per surviving metadata slot. Their order
+    // is meaningful only within that slot. Never infer no-op matches, removed
+    // items or a global evaluation order from XML declaration order.
+    private static void ObserveUpdateEffects(Project project, List<object> rows)
+    {
+        foreach (string kind in UpdateKinds.Order(StringComparer.Ordinal))
+        {
+            int index = -1;
+            foreach (var item in project.GetItems(kind))
+            {
+                index++;
+                foreach (var metadata in item.Metadata.OrderBy(m => m.Name, StringComparer.Ordinal))
+                {
+                    if (metadata.Xml?.Parent is not ProjectItemElement && metadata.Predecessor is null) continue;
+                    var chain = new Stack<ProjectMetadata>();
+                    for (ProjectMetadata? step = metadata; step is not null; step = step.Predecessor)
+                    {
+                        if (chain.Count >= 128) throw Refuse("INPUT_LIMIT", "Update history exceeds bounds.");
+                        chain.Push(step);
+                    }
+                    int sequence = 0;
+                    foreach (var step in chain)
+                    {
+                        sequence++;
+                        if (step.Xml?.Parent is not ProjectItemElement owner || string.IsNullOrEmpty(owner.Update)) continue;
+                        if (rows.Count >= MaximumInputs) throw Refuse("INPUT_LIMIT", "Too many Update effects.");
+                        rows.Add(new { status = "ObservedMetadataPredecessor", itemType = kind,
+                            itemIndex = index, include = item.EvaluatedInclude, metadata = metadata.Name,
+                            sequence, before = step.Predecessor?.EvaluatedValue, after = step.EvaluatedValue,
+                            source = owner.ContainingProject.FullPath, line = owner.Location.Line,
+                            column = owner.Location.Column, update = owner.Update, condition = owner.Condition,
+                            metadataCondition = step.Xml.Condition, metadataLine = step.Xml.Location.Line });
+                    }
+                }
+            }
+        }
+    }
+
     private static bool SameEvaluatedItems(IEnumerable<ProjectItem> evaluated, IEnumerable<ProjectItemInstance> instance)
     {
         ProjectItem[] left = evaluated.ToArray();
@@ -927,7 +995,10 @@ internal static class ExactEvaluationV1
         if (left.Length != right.Length) return false;
         for (int index = 0; index < left.Length; index++)
             if (!left[index].EvaluatedInclude.Equals(right[index].EvaluatedInclude, StringComparison.Ordinal) ||
-                !left[index].GetMetadataValue("FullPath").Equals(right[index].GetMetadataValue("FullPath"), StringComparison.OrdinalIgnoreCase))
+                !left[index].GetMetadataValue("FullPath").Equals(right[index].GetMetadataValue("FullPath"), StringComparison.Ordinal) ||
+                !left[index].Metadata.Select(m => (m.Name, m.EvaluatedValue)).OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                    .SequenceEqual(right[index].Metadata.Select(m => (m.Name, m.EvaluatedValue))
+                        .OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase)))
                 return false;
         return true;
     }

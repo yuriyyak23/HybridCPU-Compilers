@@ -75,7 +75,7 @@ public static class BridgeV2OwnedWorkspacePublisher
                 Convert.ToHexString(ConcatenatedChunkBytes(chunks, cancellationToken)))
             Refuse(BridgeV2Refusal.InvalidPin, "Transport row/closure identity changed.");
 
-        var rows = canonical.Inputs.Where(x => x.Role == "source").ToArray();
+        var rows = canonical.Inputs.Where(x => x.Role is "source" or "generated-source").ToArray();
         if (rows.Length != liveSources.Count || rows.Length == 0)
             Refuse(BridgeV2Refusal.MissingInput, "Every source needs an exact current file pin.");
 
@@ -92,6 +92,8 @@ public static class BridgeV2OwnedWorkspacePublisher
             BridgeV2FileRow? row = rows.SingleOrDefault(x => x.Path == pin.Path);
             if (row is null)
                 Refuse(BridgeV2Refusal.MissingInput, "Live source not present in transport.");
+            if ((row.Role == "generated-source") != (pin.Origin == "generated"))
+                Refuse(BridgeV2Refusal.InvalidRole, "Generated source origin differs from the transport.");
             string full = ExistingFile(pin.AbsolutePath);
             bool inGolden = Inside(full, golden);
             if (pin.Origin is "original" or "working")

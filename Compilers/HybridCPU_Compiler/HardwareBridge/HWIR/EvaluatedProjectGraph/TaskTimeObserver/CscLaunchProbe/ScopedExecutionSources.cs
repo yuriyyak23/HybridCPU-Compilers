@@ -275,9 +275,7 @@ internal sealed partial class ScopedExecutionHost
         var plan = Parse<Plan>(ApprovedPayload(roles, AwaitInbox(".plan.json", 96 * 1024, token)));
         if (Hash(ProjectIssuance(roles, issued.AttemptId, plan, issued.Challenge.NonceSha256)) != issuedPin)
             throw Denied("Unapproved challenge.");
-        using var lease = CoreHlsCaptureEngineV1.AcquireInputLease(issued.Challenge,
-            Read(issued.ManifestSha256, 2 * MiB, token), issued.ManifestSha256,
-            issued.ExecutorPath, issued.ProbePath, issued.CompilerPath, token);
+        using var lease = LeaseInputs(token);
         Live(token);
         if (MarkerExists() || Value("Observed") is not null || Value("Decision") is not null)
             throw Denied("Source must start before reservation.");
