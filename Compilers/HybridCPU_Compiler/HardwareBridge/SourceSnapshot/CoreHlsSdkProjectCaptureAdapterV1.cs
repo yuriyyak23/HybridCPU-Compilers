@@ -3620,11 +3620,12 @@ internal sealed class CaptureWorkspace : IDisposable
             Commit(state);
             InstallFile(stagedReceipt!, receipt.Path, overwrite: false);
             stagedReceipt = null;
+            using var receiptLease = OpenMatchingOutput(receipt)
+                ?? throw new InvalidDataException("Published receipt differs before request installation.");
             InstallFile(stagedRequest!, request.Path, overwrite: false);
             stagedRequest = null;
             using var requestLease = OpenMatchingOutput(request);
-            using var receiptLease = OpenMatchingOutput(receipt);
-            if (requestLease is null || receiptLease is null)
+            if (requestLease is null)
                 throw new InvalidDataException("Publication changed before the workspace commit.");
             CommitPublication(state, intent);
         }
@@ -3743,13 +3744,18 @@ internal sealed class CaptureWorkspace : IDisposable
             Directory.Exists(Path.GetDirectoryName(intent.Receipt.Path)) ? PinPublicationDirectories(intent) : null;
         if (directories is not null && Available(intent.Receipt) && Available(intent.Request))
         {
-            foreach (var pin in new[] { intent.Receipt, intent.Request })
-                if (!File.Exists(pin.Path)) InstallFile(PublicationStage(intent, pin), pin.Path, overwrite: false);
-            using var requestLease = OpenMatchingOutput(intent.Request);
-            using var receiptLease = OpenMatchingOutput(intent.Receipt);
-            if (requestLease is null || receiptLease is null)
-                throw new InvalidDataException("Recovered publication differs from its durable intent.");
+            // Validate retained content before making either output visible.
             using var captureLease = OpenVerifiedBlob(state.Blobs[intent.Capture]);
+            using var receiptLease = Restore(intent.Receipt);
+            using var requestLease = Restore(intent.Request);
+
+            FileStream Restore(OutputPin pin)
+            {
+                if (!File.Exists(pin.Path))
+                    InstallFile(PublicationStage(intent, pin), pin.Path, overwrite: false);
+                return OpenMatchingOutput(pin)
+                    ?? throw new InvalidDataException("Recovered publication differs from its durable intent.");
+            }
             return CommitPublication(state, intent);
         }
         state = state with { Publication = null };
@@ -4175,8 +4181,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 pending.TryAdd(CoreCSharpHlsRequestV2.HashJson(artifact, token, MaxStageBytes), []);
                 continue;
             }
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(artifact);
-            string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            var (bytes, digest) = CoreCSharpHlsRequestV2.EncodeStage(artifact, MaxStageBytes, token);
             if (pending.ContainsKey(digest)) continue;
             if (bytes.Length > MaxStageBytes || bytes.Length > remaining)
                 throw new InvalidDataException("Stage batch exceeds the byte budget.");
@@ -4192,11 +4197,16 @@ internal sealed class CaptureWorkspace : IDisposable
             {
                 CheckCheckpointAddress(root, artifact.Payload);
                 if (root.Stage == "checkpoint") RememberCheckpoint(root.ArtifactSha256, artifact.Dependencies);
+
             }, dependencyOrder.Add);
         if (pending.Keys.Any(digest => !closure.Contains(digest)))
             throw new InvalidDataException("Stage batch contains an unreachable artifact.");
 
-        if (verifyOnly) return;
+        if (verifyOnly)
+        {
+            token.ThrowIfCancellationRequested();
+            return;
+        }
         var files = StageFiles(token).Take(MaxStageObjects + 1).ToDictionary(file => file.Digest, file => file.Length, StringComparer.Ordinal);
         // Persist dependencies before their users even for an unordered input batch.
         var missing = dependencyOrder.Where(id => pending.ContainsKey(id) && !files.ContainsKey(id))

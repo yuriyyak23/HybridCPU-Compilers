@@ -104,7 +104,7 @@ internal static class GeneratedOutputCapture
                 throw new IOException("Generated output tree changed during capture.");
             if (rootLease is not null) VerifyRoot(root, rootLease);
             byte[] receiptBytes = SerializeReceipt(probePid, childPid, executablePath, executableSha256,
-                arguments, responseSha256, root, finalCapture, files);
+                arguments, responseSha256, childExitCode, root, finalCapture, files);
             using (var stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                        65536, FileOptions.WriteThrough))
             {
@@ -163,7 +163,7 @@ internal static class GeneratedOutputCapture
     }
 
     internal static byte[] SerializeReceipt(int probePid, int childPid, string executablePath,
-        string executableSha256, string[] arguments, string? responseSha256, string root,
+        string executableSha256, string[] arguments, string? responseSha256, int childExitCode, string root,
         string finalCapture, IReadOnlyList<FilePin> files)
     {
         if (files.Count > MaxFiles || finalCapture.Length > 4096 ||
@@ -174,7 +174,7 @@ internal static class GeneratedOutputCapture
             schema = "hybridcpu.csc-generated-output-capture/v1",
             qualification = "DiagnosticOnly",
             admission = "NotAdmitted",
-            probePid, childPid, childExitCode = 0, executablePath, executableSha256, arguments,
+            probePid, childPid, childExitCode, executablePath, executableSha256, arguments,
             argvSha256 = Hash(JsonSerializer.SerializeToUtf8Bytes(arguments)),
             responseSha256,
             generatedFilesOutRoot = root,

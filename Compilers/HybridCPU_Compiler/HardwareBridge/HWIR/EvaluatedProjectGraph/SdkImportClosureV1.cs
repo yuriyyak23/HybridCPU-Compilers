@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Build.Evaluation;
 using Microsoft.Build.Graph;
+using Paket;
 
 // A verifier for independently approved file pins. It does not resolve packages,
 // execute targets, or confer compiler admission on evaluation observations.
@@ -299,6 +300,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 var declaredEdges = instance.GetItems("ProjectReference")
                     .Where(item => !item.GetMetadataValue("ReferenceOutputAssembly").Equals("false", StringComparison.OrdinalIgnoreCase))
                     .Select(item => Path.GetFullPath(item.GetMetadataValue("FullPath"))).ToHashSet(Paths);
+                var directProjects = new HashSet<string>(declaredEdges, Paths);
                 var graphEdges = node.ProjectReferences.Select(edge => edge.ProjectInstance.FullPath).ToHashSet(Paths);
                 foreach (var edge in restoreEdges.EnumerateObject())
                 {
@@ -414,7 +416,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 if (!selectedTargets.Any(target => target.Name == selectedTarget))
                     throw new InvalidDataException("Assets target graph does not match the evaluated framework.");
                 foreach (var target in selectedTargets)
-                    ValidateTargetPackages(target.Value, requestedPackages);
+                    ValidateTargetPackages(target.Value, requestedPackages, projectLibraries, directProjects);
                 foreach (var target in root.GetProperty("targets").EnumerateObject())
                 foreach (var entry in target.Value.EnumerateObject())
                 {
@@ -717,8 +719,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Invalid package asset path.");
     }
 
-    private static void ValidateTargetPackages(JsonElement target, Dictionary<string, JsonElement> requested)
+    private static void ValidateTargetPackages(JsonElement target, Dictionary<string, JsonElement> requested,
+        Dictionary<string, string> projectLibraries, HashSet<string> directProjects)
     {
+        var selectedProjects = new HashSet<string>(Paths);
         var entries = new Dictionary<string, (NuGet.Versioning.NuGetVersion Version, JsonElement Row)>(
             StringComparer.OrdinalIgnoreCase);
         var pending = new Queue<string>();
@@ -728,8 +732,17 @@ internal sealed class SdkImportClosureV1 : IDisposable
             if (slash <= 0 || !NuGet.Versioning.NuGetVersion.TryParse(entry.Name[(slash + 1)..], out var version) ||
                 !entries.TryAdd(entry.Name[..slash], (version, entry.Value)))
                 throw new InvalidDataException("Ambiguous target library: " + entry.Name);
-            if (entry.Value.GetProperty("type").ValueEquals("project")) pending.Enqueue(entry.Name[..slash]);
+            if (entry.Value.GetProperty("type").ValueEquals("project"))
+            {
+                if (!projectLibraries.TryGetValue(entry.Name, out var path) || !selectedProjects.Add(path))
+                    throw new InvalidDataException("Missing or ambiguous target project library: " + entry.Name);
+                // Only direct restore edges are roots. Transitive projects must
+                // be reached through dependencies of this specific TFM/RID.
+                if (directProjects.Contains(path)) pending.Enqueue(entry.Name[..slash]);
+            }
         }
+        if (!directProjects.IsSubsetOf(selectedProjects))
+            throw new InvalidDataException("Selected assets target omits a direct project library.");
         foreach (var (id, request) in requested)
         {
             if (!entries.TryGetValue(id, out var resolved) || !resolved.Row.GetProperty("type").ValueEquals("package") ||
@@ -756,7 +769,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
             }
         }
         if (reachable.Count != entries.Count)
-            throw new InvalidDataException("Unreachable package in target closure.");
+            throw new InvalidDataException("Unreachable project or package in target closure.");
     }
 
     private static FileStream OpenFile(string path)

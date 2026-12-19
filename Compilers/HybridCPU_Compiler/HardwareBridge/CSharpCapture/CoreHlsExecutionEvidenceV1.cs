@@ -29,11 +29,17 @@ public sealed class CoreHlsExecutionEvidenceV1
     private readonly byte[] statement;
     private readonly string expectedKey;
     private readonly DateTimeOffset expires;
-    internal CoreHlsExecutionEvidenceV1(byte[] bytes, string key, DateTimeOffset deadline, string schema)
+    private readonly DateTimeOffset issued;
+    private readonly long issuedTimestamp;
+    internal CoreHlsExecutionEvidenceV1(byte[] bytes, string key, DateTimeOffset observedUntil, DateTimeOffset deadline, string schema)
     {
         StatementSchema = schema;
         statement = bytes;
         expectedKey = key;
+        issuedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        issued = DateTimeOffset.UtcNow;
+        if (issued < observedUntil || issued >= deadline)
+            throw new InvalidDataException("Execution clock changed or challenge expired during final lease verification.");
         expires = deadline;
         Sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes));
     }
@@ -58,7 +64,10 @@ public sealed class CoreHlsExecutionEvidenceV1
                 DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
             throw new CryptographicException("Invalid observer signature.");
         token.ThrowIfCancellationRequested();
-        if (DateTimeOffset.UtcNow > expires) throw new InvalidDataException("Execution challenge expired.");
+        var now = DateTimeOffset.UtcNow;
+        if (now < issued || now >= expires ||
+            System.Diagnostics.Stopwatch.GetElapsedTime(issuedTimestamp) >= expires - issued)
+            throw new InvalidDataException("Execution clock changed or challenge expired.");
     }
 }
 
@@ -438,6 +447,8 @@ public sealed partial class CoreHlsCaptureEngineV1
         if (!string.Equals(Path.GetFullPath(challenge.SourceRoot), challenge.SourceRoot, StringComparison.Ordinal) ||
             challenge.SourceRoot.StartsWith(@"\\", StringComparison.Ordinal))
             throw new InvalidDataException("Expected a canonical local source root.");
+        if (string.IsNullOrWhiteSpace(challenge.BuildRunId) || challenge.BuildRunId.Length > 128 || challenge.BuildRunId.Any(char.IsControl))
+            throw new InvalidDataException("Invalid execution challenge build identity.");
         if (challenge.StartUtc.Offset != TimeSpan.Zero || challenge.EndUtc.Offset != TimeSpan.Zero ||
             challenge.StartUtc >= challenge.EndUtc || challenge.StartUtc > DateTimeOffset.UtcNow ||
             DateTimeOffset.UtcNow > challenge.EndUtc || string.IsNullOrWhiteSpace(challenge.Owner) ||
@@ -622,6 +633,22 @@ public sealed partial class CoreHlsCaptureEngineV1
                 Text(rows[2], "verifiedProbePath") != lease.Probe || Text(rows[2], "verifiedAppContainerSid") != scope.AppContainerSid ||
                 !Boolean(rows[2], "childProcessTreeExitConfirmed")))
                 throw new InvalidDataException("CWHLS3011: LPAC identity or process drain mismatch.");
+            // The v1 Core reader has a closed role set. Scoped evidence also
+            // requires the actual output bytes, in pinned launch log order.
+            if (scope is not null)
+            {
+                var outputs = rows[2].GetProperty("compilerOutputPins");
+                if (outputs.GetArrayLength() is < 1 or > 2)
+                    throw new InvalidDataException("CWHLS3011: missing or excessive Csc outputs.");
+                int ordinal = 0;
+                foreach (var output in outputs.EnumerateArray())
+                {
+                    string digest = Text(output, "sha256");
+                    Read(ordinal++ == 0 ? "compilerOutput0" : "compilerOutput1", digest, 128 * MiB, node.NodeKey);
+                    if (seen[digest] != Integer(output, "bytes"))
+                        throw new InvalidDataException("CWHLS3011: Csc output length mismatch: " + node.NodeKey);
+                }
+            }
             foreach (var row in rows)
             {
                 DateTimeOffset time = row.GetProperty("timestampUtc").GetDateTimeOffset();
@@ -645,6 +672,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("Execution statement exceeded size or time budget.");
         _snapshots.CheckObservedRequest(request, token);
         lease?.CheckLive();
-        return new(statement, challenge.ObserverKeySha256, challenge.EndUtc, schema);
+        token.ThrowIfCancellationRequested();
+        return new(statement, challenge.ObserverKeySha256, interval.ObservationFinishedUtc, challenge.EndUtc, schema);
     }
 }

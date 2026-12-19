@@ -874,7 +874,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             }
             byte[] document = GeneratedOutputCapture.SerializeReceipt(checked((int)Integer(launch, "probePid")),
                 checked((int)Integer(result, "childPid")), Text(launch, "targetExecutablePath"),
-                evidence.CompilerSha256, original, evidence.ResponseSha256, generatedRoot, directory, files);
+                evidence.CompilerSha256, original, evidence.ResponseSha256, checked((int)Integer(result, "childExitCode")),
+                generatedRoot, directory, files);
             if (Convert.ToHexStringLower(SHA256.HashData(document)) != Text(result, "generatedOutputReceiptSha256"))
                 throw new InvalidDataException("Generated receipt differs from the pinned launch and output inventory.");
         }

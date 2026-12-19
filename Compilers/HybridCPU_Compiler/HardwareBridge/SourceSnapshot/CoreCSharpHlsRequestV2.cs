@@ -341,6 +341,16 @@ public static class CoreCSharpHlsRequestV2
         return buffer.FinishDigest();
     }
 
+    internal static (byte[] Bytes, string Digest) EncodeStage(CoreHlsCompilerStageArtifactV1 artifact,
+        int limit, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var buffer = new RequestBuffer(token, limit);
+        // Keep default JSON options identical to HashJson and the persisted stage address.
+        JsonSerializer.Serialize(buffer, artifact);
+        return buffer.Finish();
+    }
+
     private sealed class RequestBuffer(CancellationToken token, int limit = MaxRequestBytes, bool digestOnly = false) : Stream
     {
         private const int ChunkSize = 64 * 1024;
