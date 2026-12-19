@@ -147,11 +147,11 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    internal AuthorityHead? Read()
+    internal AuthorityHead? Read(CancellationToken cancellationToken = default)
     {
         lock (headGate)
         {
-            var head = Exchange(null, null);
+            var head = Exchange(null, null, cancellationToken);
             if (observed is { } prior && (head is null || head.Generation < prior.Generation ||
                 head.Generation == prior.Generation && head.Digest != prior.Digest))
                 throw new InvalidDataException("Authority returned a missing, stale or conflicting generation.");
@@ -159,7 +159,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         }
     }
 
-    internal AuthorityHead Advance(AuthorityHead? previous, byte[] digest)
+    internal AuthorityHead Advance(AuthorityHead? previous, byte[] digest, CancellationToken cancellationToken = default)
     {
         if (digest.Length != 32 || previous is { } prior &&
             (prior.Generation <= 0 || !Digest(prior.Digest)))
@@ -172,7 +172,8 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             AuthorityHead? confirmed;
             try
             {
-                confirmed = Exchange(previous, expected.Digest);
+                cancellationToken.ThrowIfCancellationRequested();
+                confirmed = Exchange(previous, expected.Digest, cancellationToken);
             }
             catch (Exception failure) when (failure is IOException or InvalidDataException)
             {
@@ -197,7 +198,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         }
     }
 
-    private AuthorityHead? Exchange(AuthorityHead? previous, string? next)
+    private AuthorityHead? Exchange(AuthorityHead? previous, string? next, CancellationToken cancellationToken)
     {
         byte[] secret = Secret(secretFile);
         try
@@ -207,13 +208,18 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             {
                 Content = new ByteArrayContent(Sign(challenge, secret))
             };
-            using var response = client.Send(request);
+            using var response = client.Send(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
             if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 throw new IOException("External authority rejected the workspace operation.");
             var reply = Verify<AuthorityReply>(response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(), secret);
             if (reply.Request != challenge || reply.Head is { } head && (head.Generation <= 0 || !Digest(head.Digest)))
                 throw new InvalidDataException("External authority response differs from the requested operation.");
             return reply.Head;
+        }
+        catch (OperationCanceledException) when (next is null && cancellationToken.IsCancellationRequested)
+        {
+            // Reads have no ambiguous commit to reconcile.
+            throw;
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or System.Text.Json.JsonException)
         {

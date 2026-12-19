@@ -477,8 +477,39 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return result;
     }
 
-    private static void ValidateGraphClosure(JsonElement graph, JsonElement closure, CancellationToken token)
+    private sealed record EvaluationFile(string Path, long Length, string Sha);
+
+    private static Dictionary<string, EvaluationFile> ValidateGraphClosure(JsonElement graph, JsonElement closure, CancellationToken token)
     {
+        if (Text(graph, "schema") != "hardwarebridge.evaluated-project-graph/v2" ||
+            !IsSha(Text(closure, "environmentSha256")))
+            throw new InvalidDataException("CWHLS3011: unsupported evaluation schema or missing environment pin.");
+        var files = new Dictionary<string, EvaluationFile>(PathComparer);
+        var rows = closure.GetProperty("files");
+        if (rows.GetArrayLength() is < 1 or > 20000 || rows.GetArrayLength() != Integer(closure, "verifiedFileCount"))
+            throw new InvalidDataException("CWHLS3011: invalid evaluation inventory count.");
+        long remaining = 4L << 30;
+        foreach (var row in rows.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            var file = new EvaluationFile(Text(row, "path"), Integer(row, "byteLength"), Text(row, "sha256"));
+            if (file.Length is < 0 or > 128L * 1024 * 1024 || (remaining -= file.Length) < 0 ||
+                !IsSha(file.Sha) || !file.Sha.All(char.IsAsciiHexDigitLower) ||
+                !Path.IsPathFullyQualified(file.Path) || file.Path.Any(char.IsControl) ||
+                !PathComparer.Equals(Path.GetFullPath(file.Path), file.Path) || !files.TryAdd(file.Path, file))
+                throw new InvalidDataException("CWHLS3011: invalid or duplicate evaluation input.");
+        }
+        void Require(string path, string? digest = null, long? length = null)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!files.TryGetValue(path, out var file) || digest is not null && file.Sha != digest ||
+                length is not null && file.Length != length)
+                throw new InvalidDataException("CWHLS3011: evaluation inventory mismatch for " + path);
+        }
+        var runtime = closure.GetProperty("runtime");
+        Require(Text(runtime, "processPath"));
+        foreach (var image in runtime.GetProperty("assemblies").EnumerateArray())
+            Require(Text(image, "path"), Text(image, "sha256"));
         var nodes = graph.GetProperty("nodes");
         var proofNodes = closure.GetProperty("nodes");
         string root = Text(closure, "rootProject");
@@ -503,12 +534,30 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         {
             token.ThrowIfCancellationRequested();
             string path = Text(proof, "path");
+            Require(path, Text(proof, "projectSha256"));
+            foreach (string role in new[] { "projectAssets", "packageLock" })
+            {
+                var input = proof.GetProperty(role);
+                if (input.ValueKind != JsonValueKind.Null)
+                    Require(Text(input, "path"), Text(input, "sha256"), Integer(input, "byteLength"));
+            }
+            int order = 0;
+            foreach (var import in proof.GetProperty("imports").EnumerateArray())
+            {
+                if (Integer(import, "order") != order++)
+                    throw new InvalidDataException("CWHLS3011: non-contiguous import order.");
+                Require(Text(import, "owner"));
+                Require(Text(import, "path"));
+            }
             if (!seen.Add(path) || !projects.TryGetValue(path, out var node) || Text(node, "project") != path ||
+                !IsSha(Text(proof, "projectSha256")) ||
                 !JsonElement.DeepEquals(proof.GetProperty("globalProperties"), node.GetProperty("globalProperties")) ||
                 Text(proof, "configuration") != Text(node.GetProperty("properties"), "configuration") ||
                 Text(proof, "targetFramework") != Text(node.GetProperty("properties"), "targetFramework") ||
                 path == root && Text(proof, "projectSha256") != Text(graph, "rootProjectSha256"))
                 throw new InvalidDataException("CWHLS3011: inconsistent evaluated node identity.");
+            foreach (var source in node.GetProperty("compileFiles").EnumerateArray())
+                Require(source.GetString() ?? throw new InvalidDataException("CWHLS3011: missing Compile item path."));
             var globals = proof.GetProperty("globalProperties").EnumerateObject()
                 .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(p => p.Name + "=" + p.Value.GetString());
             if (Text(node, "id") != path + "|" + string.Join(";", globals))
@@ -533,6 +582,28 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
         if (!projects.TryGetValue(root, out var rootNode) || Text(rootNode, "project") != root)
             throw new InvalidDataException("CWHLS3011: evaluated graph omits its root.");
+        var selectedGlobals = graph.GetProperty("globalProperties");
+        var rootGlobals = rootNode.GetProperty("globalProperties");
+        var expectedGlobals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in selectedGlobals.EnumerateObject())
+            if (property.Value.ValueKind != JsonValueKind.String ||
+                !expectedGlobals.TryAdd(property.Name, property.Value.GetString()!))
+                throw new InvalidDataException("CWHLS3011: ambiguous selected globals.");
+        var seenGlobals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in rootGlobals.EnumerateObject())
+        {
+            if (!seenGlobals.Add(property.Name))
+                throw new InvalidDataException("CWHLS3011: duplicate incoming root global.");
+            // ProjectGraph may add this MSBuild-owned global to the entry point.
+            if (property.Name.Equals("IsGraphBuild", StringComparison.OrdinalIgnoreCase) &&
+                !expectedGlobals.ContainsKey(property.Name) && property.Value.ValueKind == JsonValueKind.String &&
+                string.Equals(property.Value.GetString(), "true", StringComparison.OrdinalIgnoreCase)) continue;
+            if (property.Value.ValueKind != JsonValueKind.String ||
+                !expectedGlobals.Remove(property.Name, out var value) || value != property.Value.GetString())
+                throw new InvalidDataException("CWHLS3011: root incoming globals differ from the selected evaluation.");
+        }
+        if (expectedGlobals.Count != 0)
+            throw new InvalidDataException("CWHLS3011: root omits selected globals.");
 
         // Both views may agree on an orphan or a cycle. Only the selected root's DAG is admissible.
         var active = new HashSet<string>(StringComparer.Ordinal);
@@ -551,6 +622,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         Visit(rootNode);
         if (visited.Count != projects.Count)
             throw new InvalidDataException("CWHLS3011: evaluated project is unreachable from the selected root.");
+        return files;
     }
 
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>
@@ -604,7 +676,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     private CoreHlsEvaluationBindingV1 BindEvaluationCore(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string expectedRequestSha256, string expectedBuildRunId, string? environmentPin, CancellationToken token,
-        Action<JsonElement, CoreHlsEvaluationBindingV1>? correlate = null, string? coreInputDigest = null)
+        Action<JsonElement, CoreHlsEvaluationBindingV1, Dictionary<string, EvaluationFile>>? correlate = null,
+        string? coreInputDigest = null)
     {
         var graph = _snapshots.CheckObservedRequest(request, token, coreInputDigest);
         var root = request.Run.Evidence!;
@@ -628,7 +701,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             Text(envelope, "rootProjectSha256") != root.ProjectSha256 || Text(envelope, "root") != root.ProjectPath)
             throw new InvalidDataException("CWHLS3011: incompatible evaluation identity.");
         var closure = envelope.GetProperty("sdkImportClosure");
-        ValidateGraphClosure(envelope, closure, token);
+        var inventory = ValidateGraphClosure(envelope, closure, token);
         if (environmentPin is not null && Text(closure, "environmentSha256") != environmentPin)
             throw new InvalidDataException("CWHLS3011: evaluation environment differs from the external challenge.");
         if (Text(closure, "manifestSha256") != Sha(manifestSha256, "manifest") ||
@@ -640,6 +713,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new InvalidDataException("CWHLS3011: evaluation and compiler node counts differ.");
         var pending = nodes.EnumerateArray().ToList();
         var evaluated = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        var evaluatedProjects = envelope.GetProperty("nodes").EnumerateArray()
+            .ToDictionary(n => Text(n, "project"), PathComparer);
         var result = new List<CoreHlsEvaluatedNodeV1>();
         void Join(string? id, CoreHlsCaptureRunEvidenceV1 evidence, HardwareBridgeCscFileIoObservationResultV2 io)
         {
@@ -669,6 +744,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         void CheckEdges(JsonElement snapshot, JsonElement parent)
         {
             token.ThrowIfCancellationRequested();
+            var properties = evaluatedProjects[Text(parent, "path")].GetProperty("properties");
+            if (Text(properties, "assemblyName") != Text(snapshot, "assemblyName") ||
+                !string.Equals(Text(properties, "enableInternalTestHooks"), "false", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("CWHLS3011: assembly identity or test-hook selection differs from the supported evaluation.");
             var edges = parent.GetProperty("references").EnumerateArray().ToList();
             if (snapshot.TryGetProperty("projectReferences", out var children))
                 foreach (var child in children.EnumerateArray())
@@ -703,7 +782,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var binding = new CoreHlsEvaluationBindingV1("hardwarebridge/evaluation-csc-binding/v1", expectedBuildRunId, evaluationSha256.ToLowerInvariant(),
             manifestSha256.ToLowerInvariant(), request.Run.CaptureSha256, request.Run.SnapshotSha256,
             request.RequestSha256, graph, request.Run.FileObservation!.RunManifestSha256, result.AsReadOnly());
-        correlate?.Invoke(closure, binding);
+        correlate?.Invoke(closure, binding, inventory);
         return binding;
     }
 
@@ -1052,6 +1131,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                             throw new InvalidDataException("Duplicate or invalid compiler define.");
                     continue;
                 case "target": case "t": name = "outputType"; break;
+                case "nostdlib": case "nostdlib+":
                 case "optimize": case "optimize+": case "optimize-":
                 case "deterministic": case "deterministic+":
                     if (colon >= 0) throw new InvalidDataException("Malformed compiler flag: " + name);
@@ -1069,10 +1149,17 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             if (string.IsNullOrWhiteSpace(value) || !settings.TryAdd(name, value))
                 throw new InvalidDataException("Ambiguous compiler setting for " + name);
         }
+        if (settings.GetValueOrDefault("nostdlib") != "true")
+            throw new InvalidDataException("CWHLS3011: explicit /nostdlib is required to exclude implicit standard library references.");
         if (!symbols.SetEquals(snapshot.GetProperty("defines").EnumerateArray().Select(item => item.GetString()!)))
             throw new InvalidDataException("Csc defines differ from the frozen node.");
         if (snapshot.TryGetProperty("generatorAttestation", out _) &&
-            (settings.GetValueOrDefault("deterministic") != "true" ||
+            (arguments.Any(arg => arg.StartsWith("/doc:", StringComparison.OrdinalIgnoreCase) ||
+                                  arg.StartsWith("-doc:", StringComparison.OrdinalIgnoreCase)) ||
+             settings.GetValueOrDefault("deterministic") != "true" ||
+             !snapshot.TryGetProperty("languageVersion", out _) && settings.GetValueOrDefault("languageVersion") != "15.0" ||
+             !snapshot.TryGetProperty("outputType", out _) &&
+                !string.Equals(settings.GetValueOrDefault("outputType"), "library", StringComparison.OrdinalIgnoreCase) ||
              settings.GetValueOrDefault("optimize", "false") != (configuration == "Debug" ? "false" : "true") ||
              !string.Equals(settings.GetValueOrDefault("nullableMode", "disable"), "disable", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("CWHLS1017: Csc flags differ from the signed generator profile v3.");

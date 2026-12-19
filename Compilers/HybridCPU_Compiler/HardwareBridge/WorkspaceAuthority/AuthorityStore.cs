@@ -16,6 +16,7 @@ internal sealed class AuthorityStore : IDisposable
     private const string BackupSchema = "circuitweave.workspace-authority.backup/v1";
     private readonly string slot;
     private readonly object sync = new();
+    private bool commitFailed;
     private AuthorityHead? last;
     private readonly RemoteWorkspaceAuthority? journal;
     private readonly bool journalMode;
@@ -332,8 +333,10 @@ internal sealed class AuthorityStore : IDisposable
             return;
         }
         if (journalMode)
+        {
             WriteRecord(RecordPath(next.Generation), Sign(new JournalRecord(slot, last, next), stateKey),
                 false, syncDirectory: true);
+        }
         WriteHead(next, true);
         last = next;
     }
@@ -352,6 +355,8 @@ internal sealed class AuthorityStore : IDisposable
             throw new InvalidDataException("Invalid slot or challenge.");
         lock (sync)
         {
+            if (commitFailed)
+                throw new IOException("An authority commit failed. Restart to reconcile durable state.");
             BindStorageRole(validateOnly: true);
             if (journal is null && RecordExists(path + ".advance"))
                 throw new InvalidDataException("Unexpected prepared primary advance.");
@@ -362,7 +367,14 @@ internal sealed class AuthorityStore : IDisposable
             {
                 if (!Digest(digest) || request.Expected != last) return null;
                 var next = new AuthorityHead(checked((last?.Generation ?? 0) + 1), digest);
-                CommitGeneration(next);
+                try { CommitGeneration(next); }
+                catch
+                {
+                    // A write or remote acknowledgement may have succeeded before
+                    // the failure. Reconstruct the durable state under the gate.
+                    commitFailed = true;
+                    throw;
+                }
             }
             return Sign(new AuthorityReply(request, last), signingKey);
         }

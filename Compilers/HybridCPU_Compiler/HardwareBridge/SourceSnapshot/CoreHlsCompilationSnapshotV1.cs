@@ -26,7 +26,9 @@ public sealed partial class CoreHlsSnapshotStoreV1
                 throw new InvalidDataException("Observation belongs to another capture lease.");
             var observed = run with { FileObservation = observation,
                 ReferencedNodeObservations = Array.AsReadOnly(nodes.ToArray()) };
-            var bound = request with { Run = observed };
+            request.RequireIssued();
+            var bound = CoreHlsCompilationRequestV1.Issue(observed, request.RequestBytes,
+                request.RequestSha256, request.Artifact);
             long bytes = observation.ReceiptByteLength + nodes.Sum(node => (long)node.Observation.ReceiptByteLength);
             long retained = checked(entry.Bytes + bytes);
             ReserveBytes(bytes);

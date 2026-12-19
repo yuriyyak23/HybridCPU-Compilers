@@ -188,7 +188,7 @@ public sealed partial class CoreHlsCaptureEngineV1
     // never establishes that the observer covered all processes or syscalls.
     private static void CheckIntervalIndex(byte[] bytes, CoreHlsExecutionChallengeV1 challenge,
         CoreHlsIntervalPinsV1 pins, CoreHlsEvaluationBindingV1 binding, CoreHlsCaptureRunV1 run,
-        JsonElement closure, CancellationToken token)
+        JsonElement closure, IReadOnlyDictionary<string, EvaluationFile> files, CancellationToken token)
     {
         var index = JsonSerializer.Deserialize<ObserverInterval>(bytes, ObserverWire);
         if (index is not { Schema: "hardwarebridge/observer-interval/v1", DroppedEvents: 0,
@@ -227,11 +227,6 @@ public sealed partial class CoreHlsCaptureEngineV1
             n.ParentProcessKey == index.EvaluatorProcessKey || children.Contains(n.ParentProcessKey)))
             throw new InvalidDataException("CWHLS3011: evaluation process reused as a compiler process.");
         var paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-        var files = closure.GetProperty("files").EnumerateArray().ToDictionary(
-            row => Text(row, "path"), row => Text(row, "sha256"), paths);
-        if (files.Count is < 1 or > 20000 || files.Count != Integer(closure, "verifiedFileCount") ||
-            files.Values.Any(sha => !IsSha(sha) || !sha.All(char.IsAsciiHexDigitLower)))
-            throw new InvalidDataException("CWHLS3011: invalid inventory count or digest.");
         var images = new HashSet<string>(paths);
         foreach (string path in index.LoadedImages)
             if (string.IsNullOrWhiteSpace(path) || !files.ContainsKey(path) || !images.Add(path))
@@ -239,7 +234,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         var runtime = closure.GetProperty("runtime");
         if (!images.Contains(Text(runtime, "processPath")) ||
             runtime.GetProperty("assemblies").EnumerateArray().Any(a =>
-                !images.Contains(Text(a, "path")) || files[Text(a, "path")] != Text(a, "sha256")))
+                !images.Contains(Text(a, "path"))))
             throw new InvalidDataException("CWHLS3011: missing evaluator runtime image.");
         var required = closure.GetProperty("ancestorProbes").EnumerateArray().ToDictionary(
             row => Text(row, "path"), row => Boolean(row, "exists"), paths);
@@ -250,9 +245,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             if (!required.ContainsKey(Path.Combine(directory.FullName, "packages.lock.json")))
                 throw new InvalidDataException("CWHLS3011: missing project package lock probe.");
             if (node.GetProperty("packageLock") is { ValueKind: JsonValueKind.Object } packageLock &&
-                (!required.GetValueOrDefault(Text(packageLock, "path")) ||
-                 !files.TryGetValue(Text(packageLock, "path"), out string? pinSha) ||
-                 pinSha != Text(packageLock, "sha256")))
+                !required.GetValueOrDefault(Text(packageLock, "path")))
                 throw new InvalidDataException("CWHLS3011: package lock differs from the observed inventory.");
             for (var parent = directory; parent is not null; parent = parent.Parent)
                 foreach (string name in new[] { "global.json", "Directory.Build.props", "Directory.Build.targets",
@@ -281,7 +274,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             {
                 ("Open", "Missing") => probe.Sha256 is null && !files.ContainsKey(probe.Path) &&
                     !directories.ContainsKey(probe.Path),
-                ("Open", "Present") => files.TryGetValue(probe.Path, out var pin) && probe.Sha256 == pin,
+                ("Open", "Present") => files.TryGetValue(probe.Path, out var pin) && probe.Sha256 == pin.Sha,
                 ("Enumerate", "Present") => directories.TryGetValue(probe.Path, out var digest) && probe.Sha256 == digest,
                 _ => false
             };
@@ -306,12 +299,9 @@ public sealed partial class CoreHlsCaptureEngineV1
             RequireOpen(Text(node, "path"), Text(node, "projectSha256"));
             var assets = node.GetProperty("projectAssets");
             RequireOpen(Text(assets, "path"), Text(assets, "sha256"));
-            int order = 0;
             foreach (var import in node.GetProperty("imports").EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
-                if (Integer(import, "order") != order++)
-                    throw new InvalidDataException("CWHLS3011: non-contiguous import order.");
                 RequireOpen(Text(import, "owner"));
                 RequireOpen(Text(import, "path"));
             }
@@ -580,11 +570,11 @@ public sealed partial class CoreHlsCaptureEngineV1
         const int MiB = 1024 * 1024;
         var binding = BindEvaluationCore(request, evaluation, evaluationSha256, manifestSha256,
             requestSha256, challenge.BuildRunId, challenge.EnvironmentSha256, token,
-            (closure, report) =>
+            (closure, report, inventory) =>
             {
                 CheckIntervalIndex(
                     Read("observerInterval", interval.ObserverIntervalSha256, 16 * MiB, keep: true),
-                    challenge, interval, report, request.Run, closure, token);
+                    challenge, interval, report, request.Run, closure, inventory, token);
                 Read("executor", challenge.ExecutorSha256, 256 * MiB);
                 Read("runManifest", report.RunManifestSha256, 16 * MiB);
                 using var manifest = JsonDocument.Parse(
@@ -592,31 +582,23 @@ public sealed partial class CoreHlsCaptureEngineV1
                     new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 32 });
                 var approved = manifest.RootElement;
                 ValidateManifest(approved);
-                var files = closure.GetProperty("files");
                 if (Text(closure, "rootProject") != Text(approved, "rootProject") ||
                     Text(closure, "sdkDirectory") != Text(approved, "sdkDirectory") ||
                     !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), approved.GetProperty("globalProperties")) ||
-                    files.GetArrayLength() != approved.GetProperty("pins").GetArrayLength())
+                    inventory.Count != approved.GetProperty("pins").GetArrayLength())
                     throw new InvalidDataException("CWHLS3011: evaluation differs from the approved invocation.");
-                var inventory = new Dictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
-                foreach (var file in files.EnumerateArray())
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (!inventory.TryAdd(Text(file, "path"), (Integer(file, "byteLength"), Text(file, "sha256"))))
-                        throw new InvalidDataException("CWHLS3011: duplicate evaluation input.");
-                }
                 if (!inventory.TryGetValue(Text(approved, "contractPath"), out var contract) ||
+                    contract.Path != Text(approved, "contractPath") ||
                     contract.Sha != Text(approved, "contractSha256"))
                     throw new InvalidDataException("CWHLS3011: normative contract differs from approval.");
-                long remaining = 4L << 30;
                 foreach (var pin in approved.GetProperty("pins").EnumerateArray())
                 {
                     token.ThrowIfCancellationRequested();
                     string path = Text(pin, "path");
-                    if (!inventory.Remove(path, out var actual) ||
-                        actual != (Integer(pin, "byteLength"), Text(pin, "sha256")) ||
-                        actual.Length is < 0 or > 128L * MiB || (remaining -= actual.Length) < 0 ||
-                        lease is not null && (!lease.Files.TryGetValue(path, out var held) || held != actual))
+                    if (!inventory.Remove(path, out var actual) || actual.Path != path ||
+                        (actual.Length, actual.Sha) != (Integer(pin, "byteLength"), Text(pin, "sha256")) ||
+                        lease is not null && (!lease.Files.TryGetValue(path, out var held) ||
+                            held != (actual.Length, actual.Sha)))
                         throw new InvalidDataException("CWHLS3011: evaluation input differs from approval or lease.");
                 }
             }, scope?.SnapshotSha256);
@@ -697,6 +679,10 @@ public sealed partial class CoreHlsCaptureEngineV1
             var log = Read("launchLog", node.CscLogSha256, 4 * MiB, node.NodeKey, keep: true);
             DateTimeOffset previous = interval.EvaluationFinishedUtc;
             var rows = ReadJsonLines(log, 3, "launch evidence");
+            if (Text(rows[2], "generatedOutputCaptureStatus") != "Captured" ||
+                Text(rows[2], "generatedOutputReceiptSha256") != generatedPin ||
+                Integer(rows[2], "childExitCode") != 0)
+                throw new InvalidDataException("CWHLS1017: generated output receipt is not bound to a successful Csc invocation: " + node.NodeKey);
             if (scope is not null && (Text(rows[0], "stdio") != "no-inherited-handles" ||
                 Text(rows[0], "environment") != "allowlist-private-temp" ||
                 Text(rows[0], "targetExecutablePath") != lease!.Compiler ||

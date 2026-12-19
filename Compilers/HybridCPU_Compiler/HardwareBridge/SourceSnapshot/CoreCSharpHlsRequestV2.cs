@@ -5,7 +5,11 @@ using System.Text.Json;
 namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
 /// <summary>One caller-supplied byte file for Core's ExplicitFilesOnly request.</summary>
-public sealed record CoreHlsFileV1(string Path, ReadOnlyMemory<byte> Bytes);
+public sealed record CoreHlsFileV1(string Path, ReadOnlyMemory<byte> Bytes)
+{
+    // Only the adapter owns these decoded arrays. Never cache caller-owned memory.
+    internal (ReadOnlyMemory<byte> Owned, string Sha256, string Base64)? Verified { get; init; }
+}
 public sealed record CoreHlsRootV1(string MetadataType, string Member,
     IReadOnlyList<string> ParameterTypes, string ReturnType, int GenericArity = 0);
 public sealed record CoreHlsIntentV1(string ModuleName, string SemanticId, int ResultWidth,
@@ -202,8 +206,12 @@ public static class CoreCSharpHlsRequestV2
         // An execution receipt belongs to one node even when two compilations
         // emit the same sources (including the empty manifest).
         var executionReceipts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var executionDocuments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (input.CaptureSha256 is not null && input.GeneratorAttestation is { } rootAttestation)
+        {
             executionReceipts.Add(rootAttestation.IsolationReceiptSha256);
+            executionDocuments.Add(rootAttestation.RequestDocumentSha256);
+        }
         // Bound the graph before recursive schema selection, including cyclic caller-owned lists.
         int remainingNodes = 64;
         void CheckShape(IReadOnlyList<CoreHlsProjectNodeInputV1> children, int depth)
@@ -213,6 +221,9 @@ public static class CoreCSharpHlsRequestV2
                 cancellationToken.ThrowIfCancellationRequested();
                 if (depth > 6 || --remainingNodes < 0 || child?.ProjectReferences is null)
                     throw new InvalidDataException("Invalid or excessive project-reference graph.");
+                if (input.CaptureSha256 is not null && child.GeneratorAttestation is { } signed &&
+                    !executionDocuments.Add(signed.RequestDocumentSha256))
+                    throw new InvalidDataException("CWHLS1017: generator request document reused across project nodes.");
                 CheckShape(child.ProjectReferences, depth + 1);
             }
         }
@@ -497,6 +508,16 @@ public static class CoreCSharpHlsRequestV2
                 throw new InvalidDataException("Generator inputs must be ordinal-sorted within each category.");
             if ((!allowEmpty && file.Bytes.IsEmpty) || file.Bytes.Length > maxFile || (total += file.Bytes.Length) > maxTotal)
                 throw new InvalidDataException("File bytes exceed per-file or aggregate request budget.");
+            if (file.Verified is { } verified && verified.Owned.Equals(file.Bytes))
+            {
+                // DecodeFiles checked canonical Base64, SHA-256 and source encoding
+                // before constructing this private row. Retain the immutable wire strings.
+                if (requireGlobalUsings && file.Path.StartsWith("sdk-generated/", StringComparison.Ordinal) &&
+                    file.Path.EndsWith("GlobalUsings.g.cs", StringComparison.Ordinal) &&
+                    file.Bytes.Span.IndexOf("global using "u8) >= 0) hasGlobalUsings = true;
+                result.Add(new WireFile(file.Path, verified.Sha256, verified.Base64));
+                continue;
+            }
             byte[] owned = file.Bytes.ToArray();
             if (requireUtf8Source)
             {
@@ -925,7 +946,8 @@ public static class CoreCSharpHlsRequestV2
             if (!file.Path.StartsWith("refs/netstandard2.0/", StringComparison.Ordinal))
                 throw new InvalidDataException("Framework reference closure contains a path outside refs/netstandard2.0/.");
             canonical.Append(file.Path).Append('\n')
-                .Append(Convert.ToHexString(SHA256.HashData(file.Bytes.Span)).ToLowerInvariant()).Append('\n');
+                .Append(file.Verified is { } pin && pin.Owned.Equals(file.Bytes)
+                    ? pin.Sha256 : Convert.ToHexStringLower(SHA256.HashData(file.Bytes.Span))).Append('\n');
         }
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()))).ToLowerInvariant();
     }

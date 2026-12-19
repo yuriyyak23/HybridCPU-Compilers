@@ -712,8 +712,14 @@ public static class CscCaptureHost
         internal static SafeFileHandle Create()
         {
             var job = CreateJobObjectW(0, 0);
-            // KILL_ON_JOB_CLOSE | ACTIVE_PROCESS, without breakaway permission.
-            var limits = new Limits { Flags = 0x2008, ActiveProcessLimit = 32 };
+            // Bound aggregate committed memory, including analyzer descendants.
+            // KILL_ON_JOB_CLOSE | JOB_MEMORY | ACTIVE_PROCESS, no breakaway.
+            var limits = new Limits
+            {
+                Flags = 0x2208,
+                ActiveProcessLimit = 32,
+                JobMemory = (nuint)(Environment.Is64BitProcess ? 4L << 30 : 2L << 30)
+            };
             if (!job.IsInvalid && SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<Limits>()))
                 return job;
             var error = new Win32Exception(Marshal.GetLastWin32Error());

@@ -10,6 +10,12 @@
 | Scoped evidence | `hardwarebridge/execution-evidence/v2` связывает scope, подписанные launch records и фактические compiler output bytes. Core и Host должны сверить отдельные snapshot identities HB и Core. Host утверждает signer, проверяет isolation и атомарно погашает nonce через реализацию `ICoreHlsExecutionAuthorityV2`. |
 | Actual8080 ADC | Проверка SDK imports и package inputs работает в пределах независимо закреплённых файлов. `sdkClosureComplete=false`. Для admission остаются доверенные SDK/import/package closure, compiler inputs, свежие Csc и generator observations и независимая attestation. |
 
+Для `ExportSnapshotAddressed`, сборки generator pins, переходного запроса и создания binding receipt используйте объект запроса, который вернул store или engine. Ручная сборка DTO и подмена Run, Artifact или request pin отклоняются с CWHLS3001. Эта локальная привязка не сериализуется. Для передачи между процессами сохраняйте точные bytes и независимые pins, для восстановления через workspace используйте Reopen с новым lease. При reopen Csc receipt недоступен. Форматы envelope и receipt остаются v1.
+
+В режиме привязки фактического запуска требуется явный `/nostdlib` или `/nostdlib+`. Генераторный профиль v3 с documentationMode=parse несовместим с `/doc:`. Для каждого узла с анализаторами нужны отдельные подписанные документы, включая нулевой результат. Windows Job для Csc ограничен 32 процессами и суммарной выделенной памятью 4 ГиБ в 64-битном хосте или 2 ГиБ в 32-битном. После неопределённой записи WorkspaceAuthority требует перезапуска для сверки журнала.
+
+`ExportCaptureBindingReceipt()` для scalar и transition возвращает точные camelCase bytes v1 (до 32 КиБ) и SHA-256 этих байтов. Внутренний `receiptSha256` вычисляется по PascalCase ReceiptContent, включая явный null для отсутствующего scalarRequestSha256. Studio получает внешний pin через независимый канал утверждения.
+
 Текущий HB scoped v2 с `compilerOutput0` / `compilerOutput1` требует согласования reader Core. В Core `ReviewExecution` отвергает лишние raw records. До согласования формата маршрут остаётся заблокирован, выводы об isolation и applied policy требуют независимого evidence.
 
 [Capture, restart и условия допуска](AD06-07-capture-retention-20261219.md) · [Контракт C# HLS](../architecture/csharp-hls.md) · [Совместимость и evidence](COMPATIBILITY.md)
