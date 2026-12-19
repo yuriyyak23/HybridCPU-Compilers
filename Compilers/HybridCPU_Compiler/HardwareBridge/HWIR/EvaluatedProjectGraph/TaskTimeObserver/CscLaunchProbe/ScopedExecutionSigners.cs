@@ -31,7 +31,7 @@ internal sealed partial class ScopedExecutionHost
             throw Denied("Missing local signer policy.");
         var s = Parse<Signers>(data);
         string[] ids = [roles.HostSid, roles.BrokerSid, roles.IssuerSid, s.ControllerSid, s.ObserverSid,
-            s.ControlSourceSid, s.WitnessSourceSid];
+            s.ControlSourceSid, s.WitnessSourceSid, roles.WorkerSid!];
         if (s.Schema != "hardwarebridge/execution-signers/v1" || ids.Distinct().Count() != ids.Length ||
             ids.Any(id => Admin(id) || new SecurityIdentifier(id).Value != id) ||
             string.Equals(s.ControllerKey, s.ObserverKey, StringComparison.OrdinalIgnoreCase) ||

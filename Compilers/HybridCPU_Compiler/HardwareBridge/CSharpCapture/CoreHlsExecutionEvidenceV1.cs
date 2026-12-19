@@ -364,7 +364,8 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
         internal readonly string Manifest, Compiler, Probe;
         internal readonly string RootProjectSha256, RootProject, SdkDirectory;
-        internal readonly string? RuntimeIdentifier;
+        internal readonly IReadOnlyDictionary<string, string> GlobalProperties;
+        internal string? RuntimeIdentifier => GlobalProperties.GetValueOrDefault("RuntimeIdentifier");
         internal readonly DateTimeOffset Acquired;
         internal readonly long StartedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         internal readonly DateTimeOffset StartedUtc = DateTimeOffset.UtcNow;
@@ -408,9 +409,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                 RootProjectSha256 = project.Sha;
                 RootProject = Text(root, "rootProject");
                 SdkDirectory = Text(root, "sdkDirectory");
-                foreach (var property in root.GetProperty("globalProperties").EnumerateObject())
-                    if (property.Name.Equals("RuntimeIdentifier", StringComparison.OrdinalIgnoreCase))
-                        RuntimeIdentifier = property.Value.GetString();
+                GlobalProperties = root.GetProperty("globalProperties").EnumerateObject().ToDictionary(
+                    property => property.Name, property => property.Value.GetString()!, StringComparer.OrdinalIgnoreCase);
                 Hold(executor, challenge.ExecutorSha256, null);
                 Hold(probe, challenge.ProbeSha256, null);
                 Hold(compiler, challenge.CompilerSha256, null);
@@ -751,6 +751,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long remaining = 4L << 30;
+        var compileInputs = new Dictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
         int order = 0, contracts = 0;
         foreach (var row in inputs.EnumerateArray())
         {
@@ -768,6 +769,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                     digest != Text(contract, "sha256")))
                 throw new InvalidDataException("CWHLS3011: invalid exact input role, ordering or identity: " + path);
             if (kind == "project") projects.Add(path);
+            if (kind == "compile-source" && !compileInputs.TryAdd(path, (length, digest)))
+                throw new InvalidDataException("CWHLS3011: repeated exact compile input.");
             if (relative != "inputs/" + name || name.Length == 0 || name.Contains(':') || name.EndsWith('.') ||
                 name.EndsWith(' ') || !names.Add(name) || !paths.Add(path) || length is < 0 or > 128L * 1024 * 1024 ||
                 length == 0 && Text(row, "kind") != "generator-input" || (remaining -= length) < 0 ||
@@ -777,10 +780,52 @@ public sealed partial class CoreHlsCaptureEngineV1
             (retained ?? temporary!).Hold(Path.Combine(root, "inputs", name), length, digest, token);
         }
         var nodes = graph.GetProperty("nodes").EnumerateArray().ToArray();
+        var instanceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var usedSources = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in nodes)
+        {
+            if (!instanceIds.Add(Text(node, "id")))
+                throw new InvalidDataException("CWHLS3011: duplicate exact project instance.");
+            int ordinal = 0;
+            var seenSources = new HashSet<string>(PathComparer);
+            foreach (var item in node.GetProperty("compileItems").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                string path = Text(item, "path");
+                if (!seenSources.Add(path) || Integer(item, "order") != ordinal++ ||
+                    !compileInputs.TryGetValue(path, out var input) ||
+                    input != (Integer(item, "byteLength"), Text(item, "sha256")))
+                    throw new InvalidDataException("CWHLS3001: exact Compile order, role or leased bytes differ: " + path);
+                usedSources.Add(path);
+            }
+        }
+        if (usedSources.Count != compileInputs.Count)
+            throw new InvalidDataException("CWHLS3011: unowned exact compile input.");
         var roots = nodes.Where(n => Text(n, "id") == Text(graph, "rootNodeId")).ToArray();
         if (sdk.Count != 0 || contracts != 1 || roots.Length != 1 || Text(roots[0], "projectInputId") != lease.RootProject ||
             !projects.SetEquals(nodes.Select(n => Text(n, "projectInputId"))))
             throw new InvalidDataException("CWHLS3011: exact SDK, contract or root project coverage differs.");
+        // The narrow evaluator and the SDK evaluation have separate manifests.
+        // Compare their shared selection, never substitute one manifest for the other.
+        var exactGlobals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in evaluator.GetProperty("globalProperties").EnumerateObject())
+            if (property.Value.ValueKind != JsonValueKind.String ||
+                !exactGlobals.TryAdd(property.Name, property.Value.GetString()!) ||
+                lease.GlobalProperties.TryGetValue(property.Name, out var selected) && selected != property.Value.GetString())
+                throw new InvalidDataException("CWHLS3011: ambiguous or conflicting exact global: " + property.Name);
+        if (Text(roots[0], "configuration") != lease.GlobalProperties.GetValueOrDefault("Configuration") ||
+            lease.GlobalProperties.TryGetValue("TargetFramework", out var tfm) && Text(roots[0], "targetFramework") != tfm ||
+            exactGlobals.GetValueOrDefault("RuntimeIdentifier") != lease.RuntimeIdentifier ||
+            exactGlobals.GetValueOrDefault("Platform") != lease.GlobalProperties.GetValueOrDefault("Platform"))
+            throw new InvalidDataException("CWHLS3011: exact project selection differs from the leased SDK instance.");
+        if (exactGlobals.TryGetValue("IsGraphBuild", out var graphBuild) && graphBuild != "true")
+            throw new InvalidDataException("CWHLS3011: invalid graph global.");
+        exactGlobals["IsGraphBuild"] = "true";
+        foreach (var property in roots[0].GetProperty("globalProperties").EnumerateObject())
+            if (!exactGlobals.Remove(property.Name, out var value) || property.Value.GetString() != value)
+                throw new InvalidDataException("CWHLS3011: unexpected exact root global: " + property.Name);
+        if (exactGlobals.Count != 0)
+            throw new InvalidDataException("CWHLS3011: missing incoming exact root globals.");
         lease.CheckLive();
         if (Directory.EnumerateFileSystemEntries(Path.Combine(root, "inputs")).Take(names.Count + 1).Count() != names.Count)
             throw new InvalidDataException("CWHLS3011: unexpected exact artifact membership.");
@@ -1076,13 +1121,22 @@ public sealed partial class CoreHlsCaptureEngineV1
                 if (outputs.GetArrayLength() is < 1 or > 2)
                     throw new InvalidDataException("CWHLS3011: missing or excessive Csc outputs.");
                 int ordinal = 0;
+                string? previousOutput = null;
+                var outputRoles = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var output in outputs.EnumerateArray())
                 {
+                    string role = Text(output, "role"), outputPath = Text(output, "path");
+                    if (role is not ("out" or "refout") || !outputRoles.Add(role) ||
+                        string.CompareOrdinal(previousOutput, outputPath) >= 0)
+                        throw new InvalidDataException("CWHLS3011: Csc output identity or order mismatch: " + node.NodeKey);
+                    previousOutput = outputPath;
                     string digest = Text(output, "sha256");
                     Read(ScopedCompilerOutputRoles[ordinal++], digest, 128 * MiB, node.NodeKey);
                     if (seen[digest] != Integer(output, "bytes"))
                         throw new InvalidDataException("CWHLS3011: Csc output length mismatch: " + node.NodeKey);
                 }
+                if (!outputRoles.Contains("out"))
+                    throw new InvalidDataException("CWHLS3011: missing primary compiler output.");
             }
             foreach (var row in rows)
             {

@@ -18,6 +18,10 @@ internal sealed class AuthorityStore : IDisposable
     private AuthorityHead? last;
     private readonly RemoteWorkspaceAuthority? journal;
     private readonly bool journalMode;
+    // Per slot. ReadRecord bounds each authenticated record to 4096 bytes.
+    // Never prune history to make space or infer a new trusted baseline.
+    private const int MaxJournalRecords = 1 << 20;
+    private int journalRecords;
     private sealed record JournalRecord(string Slot, AuthorityHead? Previous, AuthorityHead Head);
 
     internal AuthorityStore(string slot, string directory, string secretFile, bool initialize,
@@ -240,7 +244,8 @@ internal sealed class AuthorityStore : IDisposable
                     throw new InvalidDataException("Journal history exceeds the recoverable head or has an invalid record name.");
                 first = Math.Min(first, number);
                 highest = Math.Max(highest, number);
-                count++;
+                if (++count > MaxJournalRecords)
+                    throw new InvalidDataException("Independent journal exceeds its recovery inventory limit.");
             }
             // Seeded journals can start above generation one. Only the seed
             // (or the first normal commit) has no predecessor.
@@ -258,6 +263,7 @@ internal sealed class AuthorityStore : IDisposable
                     throw new InvalidDataException("Journal record has a stale or foreign predecessor.");
                 previousHead = record.Head;
             }
+            journalRecords = checked((int)count);
         }
         if (last is { } local && ReadJournalRecord(local.Generation).Head != local)
             throw new InvalidDataException("Journal head differs from its committed record.");
@@ -269,6 +275,8 @@ internal sealed class AuthorityStore : IDisposable
         if (pending is null) return;
         if (pending.Previous != last)
             throw new InvalidDataException("Journal record does not extend the current head.");
+        if (!checkArchive && ++journalRecords > MaxJournalRecords)
+            throw new InvalidDataException("Unexpected journal record beyond the recovery limit.");
         commitFailed = true;
         WriteHead(pending.Head, true);
         last = pending.Head;
@@ -287,7 +295,7 @@ internal sealed class AuthorityStore : IDisposable
         return intent;
     }
 
-    private void ReconcileJournal()
+    private void ReconcileJournal(bool freshlyPrepared = false)
     {
         var confirmed = journal!.Read();
         string intentPath = path + ".advance";
@@ -302,8 +310,15 @@ internal sealed class AuthorityStore : IDisposable
         // From here a failed acknowledgement, rename or directory flush
         // requires reopening the durable journal before serving another call.
         commitFailed = true;
+        // A previous head cannot prove that the original request is no longer
+        // in flight. Preserve the intent for explicit recovery instead of
+        // issuing the trusted operation a second time.
         if (confirmed == intent.Previous && last == intent.Previous)
+        {
+            if (!freshlyPrepared)
+                throw new IOException("Prepared advance is unconfirmed; independent recovery is required.");
             confirmed = journal.Advance(intent.Previous, Convert.FromHexString(intent.Head.Digest));
+        }
         if (confirmed != intent.Head) throw new InvalidDataException("Independent journal differs from the prepared primary advance.");
         if (last != confirmed)
         {
@@ -320,13 +335,14 @@ internal sealed class AuthorityStore : IDisposable
         if (journal is not null)
         {
             WriteRecord(path + ".advance", Sign(new JournalRecord(slot, last, next), stateKey), false, syncDirectory: true);
-            ReconcileJournal();
+            ReconcileJournal(freshlyPrepared: true);
             return;
         }
         if (journalMode)
         {
             WriteRecord(RecordPath(next.Generation), Sign(new JournalRecord(slot, last, next), stateKey),
                 false, syncDirectory: true);
+            journalRecords++;
         }
         WriteHead(next, true);
         last = next;
@@ -362,6 +378,8 @@ internal sealed class AuthorityStore : IDisposable
             if (request.Next is { } digest)
             {
                 if (!Digest(digest) || request.Expected != last) return null;
+                if (journalMode && journalRecords >= MaxJournalRecords)
+                    throw new IOException("Journal capacity exhausted. Preserve history and provision a trusted successor.");
                 var next = new AuthorityHead(checked((last?.Generation ?? 0) + 1), digest);
                 try { CommitGeneration(next); }
                 catch

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Security.Principal;
 using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 using Microsoft.Win32;
@@ -64,7 +65,7 @@ internal sealed partial class ScopedExecutionHost
     }
 
     private sealed record Sample(int ParentPid, long ParentCreated, int ChildPid, long ChildCreated,
-        DateTimeOffset SeenUtc, string Image, string ImageSha256);
+        DateTimeOffset SeenUtc, string Image, string ImageSha256, string WorkerSid);
 
     [DllImport("ntdll.dll")]
     private static extern int NtQueryInformationProcess(SafeProcessHandle process, int kind,
@@ -106,8 +107,21 @@ internal sealed partial class ScopedExecutionHost
             !GetProcessTimes(handle, out long created, out _, out _, out _) ||
             parentTime > created || created > now.ToFileTime() ||
             WaitForSingleObject(parent, 0) != waitTimeout || WaitForSingleObject(handle, 0) != waitTimeout) return null;
+        // Verify the live probe token independently of the worker's own checks.
+        length = 32768;
+        var probe = new StringBuilder(length);
+        if (!QueryFullProcessImageName(parent, 0, probe, ref length) ||
+            !string.Equals(probe.ToString(), issued.ProbePath, StringComparison.OrdinalIgnoreCase) ||
+            !OpenProcessToken(parent, 8, out var parentToken)) return null;
+        string? workerSid;
+        using (parentToken)
+        using (var principal = new WindowsIdentity(parentToken.DangerousGetHandle()))
+            workerSid = principal.User?.Value;
+        if (workerSid != issued.WorkerSid) return null;
+        if (WaitForSingleObject(parent, 0) != waitTimeout || WaitForSingleObject(handle, 0) != waitTimeout) return null;
         // The image at this path is held and hashed by the independent input lease.
-        return new(parentId, parentTime, child.Id, created, now, path.ToString(), issued.Challenge.CompilerSha256);
+        return new(parentId, parentTime, child.Id, created, now, path.ToString(), issued.Challenge.CompilerSha256,
+            workerSid);
     }
 
     private sealed record Telemetry(string Digest, string Files, KernelEvents Events, Sample[] Samples,
@@ -127,7 +141,7 @@ internal sealed partial class ScopedExecutionHost
             !GetProcessTimes(launcher, out long executorCreated, out _, out _, out _) ||
             WaitForSingleObject(launcher, 0) != 258)
             throw Denied("Executor process does not match the pinned path.");
-        using var events = new KernelEvents(pid);
+        using var events = new KernelEvents(pid, issued.Challenge.SourceRoot);
         // Keep the process handle open throughout collection so this PID cannot
         // identify a replacement process while its descendants are observed.
         if (WaitForSingleObject(launcher, 0) != 258)
@@ -239,7 +253,7 @@ internal sealed partial class ScopedExecutionHost
             var interval = new CoreHlsIntervalPinsV1(input.ObservationStartedUtc, input.EvaluationStartedUtc,
                 input.EvaluationFinishedUtc, input.ObservationFinishedUtc, trace.Files, trace.Digest, digest,
                 input.IsolationReceiptSha256, input.SourceObservationSha256, input.GeneratorRequestPinsSha256);
-            MatchSamples(trace, input.Capture.ObservationPinsSha256, input.Capture.ReferencedNodesSha256, interval, token);
+            MatchSamples(trace, input.Capture, interval, token);
             var scope = new CoreHlsExecutionScopeV2(issued.AttemptId, issued.SessionSha256, issued.SelectionSha256,
                 input.Capture.RequestSha256, input.CoreSnapshotSha256, issued.AppContainerSid);
             var evidence = engine.PrepareScopedExecutionEvidence(request, evaluation, input.EvaluationSha256,
@@ -306,7 +320,8 @@ internal sealed partial class ScopedExecutionHost
             throw Denied("Observation outside ETW telemetry.");
         trace.Events.Review(Read(row.Interval.ObserverIntervalSha256, 16 * MiB, token),
             row.Interval.EvaluationStartedUtc, row.Interval.EvaluationFinishedUtc);
-        MatchSamples(trace, row.ObservationPinsSha256, row.ReferencedNodesSha256, row.Interval, token);
+        // ProjectIndex already checked this exact immutable capture and interval.
+        if (projected is null) MatchSamples(trace, CapturePins(row), row.Interval, token);
         var (evidence, _) = Reconstruct(row, lease, token);
         if (projected is { } expected && expected.Statement != evidence.Sha256)
             throw Denied("Approved statement differs from telemetry projection.");
@@ -320,20 +335,34 @@ internal sealed partial class ScopedExecutionHost
             admission = "NotAdmitted" });
     }
 
-    private void MatchSamples(Telemetry trace, string rootPins, string? referencedNodes,
+    private void MatchSamples(Telemetry trace, CaptureInputs capture,
         CoreHlsIntervalPinsV1 interval, CancellationToken token)
     {
-        var pins = new List<HardwareBridgeCscFileIoExpectedPinsV2>
+        var pins = new List<(HardwareBridgeCscFileIoExpectedPinsV2 Pins, byte[] Log)>
         {
-            Parse<HardwareBridgeCscFileIoExpectedPinsV2>(Read(rootPins, MiB, token))
+            (Parse<HardwareBridgeCscFileIoExpectedPinsV2>(Read(capture.ObservationPinsSha256, MiB, token)),
+                Read(capture.LogSha256, 4 * MiB, token))
         };
-        if (referencedNodes is { } nodes)
-            pins.AddRange(Parse<CoreHlsNodeObservationInputV1[]>(Read(nodes, 64 * MiB, token))
-                .Select(n => n?.Pins ?? throw Denied("Missing node pins.")));
+        if (capture.ReferencedNodesSha256 is { } nodes)
+            foreach (var node in Parse<CoreHlsNodeObservationInputV1[]>(Read(nodes, 64 * MiB, token)))
+            {
+                if (pins.Count >= 65 || node?.Pins is null || node.HostLog is not { Length: > 0 and <= 4 * MiB } ||
+                    Hash(node.HostLog) != node.HostLogSha256) throw Denied("Invalid node launch inventory.");
+                pins.Add((node.Pins, node.HostLog));
+            }
         var remaining = trace.Samples.ToDictionary(x => (x.ChildPid, x.ChildCreated));
         var compilerKeys = new HashSet<ulong>();
-        foreach (var pin in pins)
+        foreach (var (pin, log) in pins)
         {
+            token.ThrowIfCancellationRequested();
+            int newline = Array.IndexOf(log, (byte)'\n');
+            if (newline <= 0) throw Denied("Missing compiler launch record.");
+            using var launch = JsonDocument.Parse(log.AsMemory(0, newline),
+                new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 16 });
+            string cwd = launch.RootElement.GetProperty("workingDirectory").GetString()!;
+            if (!Path.IsPathFullyQualified(cwd) || pin.RunId != issued.Challenge.BuildRunId ||
+                pin.Inputs.Count is < 1 or > HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount)
+                throw Denied("Compiler input scope differs from the issued run.");
             if (!compilerKeys.Add(pin.ChildProcessKey) ||
                 !remaining.Remove((pin.ChildProcessId, pin.ChildCreationFileTimeUtc), out var sample) ||
                 sample.ParentPid != pin.ParentProcessId || sample.ParentCreated != pin.ParentCreationFileTimeUtc ||
@@ -342,9 +371,20 @@ internal sealed partial class ScopedExecutionHost
                 !string.Equals(sample.Image, pin.ChildImagePath, StringComparison.OrdinalIgnoreCase) ||
                 sample.ImageSha256 != pin.ChildImageSha256)
                 throw Denied("Missing or conflicting live process evidence.");
+            var argv = launch.RootElement.GetProperty("arguments");
+            if (argv.GetArrayLength() is < 1 or > 8192)
+                throw Denied("Invalid compiler command argument count.");
+            string commandPin = CoreHlsCaptureEngineV1.ScopedCommandSha256(issued.CompilerPath,
+                argv.EnumerateArray().Select(a => a.GetString() ?? throw Denied("Missing compiler argument.")).ToArray());
             trace.Events.Match(pin.ChildProcessId, pin.ChildProcessKey, pin.ParentProcessId,
-                pin.ParentProcessKey, pin.ChildImagePath, issued.ProbePath, sample.SeenUtc,
+                pin.ParentProcessKey, pin.ChildImagePath, issued.ProbePath, commandPin, sample.SeenUtc,
                 interval.ObservationStartedUtc, interval.ObservationFinishedUtc);
+            string original = launch.RootElement.GetProperty("responseFilePath").GetString()!;
+            string logical = CscCaptureHost.ResponseObservationPath(cwd, original,
+                launch.RootElement.GetProperty("responseCopyPath").GetString()!, true);
+            if (pin.Inputs.Single(i => i.Kind == "responseFile").RelativePath.Replace('\\', '/') != logical)
+                throw Denied("Compiler response observation differs from the original argument.");
+            trace.Events.RequireInputReads(pin.ChildProcessKey, cwd, original, pin.Inputs, token);
         }
         if (remaining.Count != 0) throw Denied("Unassigned compiler process.");
         trace.Events.RequireCompilerCoverage(issued.CompilerPath, compilerKeys);

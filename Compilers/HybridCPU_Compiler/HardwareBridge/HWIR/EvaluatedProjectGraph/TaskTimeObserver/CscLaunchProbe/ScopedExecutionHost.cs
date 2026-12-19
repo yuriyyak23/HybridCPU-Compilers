@@ -35,7 +35,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
     private sealed record Issued(string Schema, Guid AttemptId, string HostSid, string BrokerSid,
         string HostAssemblySha256, CoreHlsExecutionChallengeV1 Challenge, string SessionSha256,
         string SelectionSha256, string AppContainerSid, byte[] ObserverPublicKey, string ManifestSha256,
-        string ExecutorPath, string ProbePath, string CompilerPath, string RawRoot, string EvidenceRoot);
+        string ExecutorPath, string ProbePath, string CompilerPath, string RawRoot, string EvidenceRoot, string WorkerSid);
     private sealed record Observed(string Schema, string IssuedSha256, string LeaseTicket,
         CoreHlsExecutionScopeV2 Scope, CoreHlsIntervalPinsV1 Interval, string SemanticContextSha256,
         string CaptureSha256, string LogSha256, string TargetReceiptSha256, string ResponseSha256,
@@ -75,7 +75,8 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         byte[] bytes = issuance ?? Value("Issued") ?? throw Denied("No independent machine challenge.");
         issuedPin = Hash(bytes);
         issued = Parse<Issued>(bytes);
-        if (issued.Schema != "hardwarebridge/execution-issuance/v1" || issued.AttemptId != id ||
+        if (issued.Schema != "hardwarebridge/execution-issuance/v2" || issued.AttemptId != id ||
+            issued.WorkerSid != roles.WorkerSid ||
             issued.HostSid != roles.HostSid || issued.BrokerSid != roles.BrokerSid ||
             issued.HostAssemblySha256 != roles.HostAssemblySha256 || issued.Challenge.Deployment != roles.Deployment ||
             !issued.ObserverPublicKey.AsSpan().SequenceEqual(roles.ObserverPublicKey) ||
@@ -111,7 +112,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             var signers = ReadSigners(machine, roles);
             excluded.UnionWith([signers.ControllerSid, signers.ObserverSid, signers.ControlSourceSid, signers.WitnessSourceSid]);
         }
-        if (identity.User is not { } user || Admin(user.Value) || excluded.Contains(user.Value) ||
+        if (identity.User is not { } user || user.Value != roles.WorkerSid || Admin(user.Value) || excluded.Contains(user.Value) ||
             identity.Groups is not { } groups || groups.Any(g => Admin(g.Value) || excluded.Contains(g.Value)))
             throw Denied("MSBuild compiler worker must be separate from execution authority roles.");
         using var deployment = CoreHlsCaptureEngineV1.AcquireDeploymentLease(roles.Deployment, token);
@@ -146,6 +147,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
                 entry.GetValue("Reservation") is not byte[] { Length: 32 } pin ||
                 entry.GetValueKind("Reservation") != RegistryValueKind.Binary)
                 throw Denied("Missing, closed or consumed compiler reservation.");
+            host.CheckWorkerBinding(entry, pin);
             return pin;
         }
         // This worker cannot consume the ticket. Host and broker independently
@@ -598,6 +600,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         RequireLivePeer(hostPeer);
         using var reservation = Reserve(Convert.ToHexStringLower(ticket));
         Live(token);
+        RequireLivePeer(hostPeer);
         pipe.WriteAsync(ticket, token).AsTask().GetAwaiter().GetResult();
         byte[] request = new byte[64];
         pipe.ReadExactlyAsync(request, token).AsTask().GetAwaiter().GetResult();
@@ -622,6 +625,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         if (RegFlushKey(reservation.Handle) != 0) throw Denied("Nonce consumption outcome uncertain.");
         CheckReservation(row.LeaseTicket, request);
         Recheck(token);
+        RequireLivePeer(hostPeer);
         pipe.WriteAsync(SHA256.HashData(request), token).AsTask().GetAwaiter().GetResult();
         // Keep the server handle alive until the client has read the reply.
         byte[] confirmation = new byte[1];

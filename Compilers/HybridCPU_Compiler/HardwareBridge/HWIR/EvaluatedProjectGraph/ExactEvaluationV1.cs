@@ -77,8 +77,12 @@ internal static class ExactEvaluationV1
             string sdkVersion = Path.GetFileName(sdkDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
             var globalProperties = ReadStringMap(manifest.GetProperty("globalProperties"));
-            if (globalProperties.Keys.Any(key => key is not ("Configuration" or "TargetFramework" or "DefineConstants" or "LangVersion" or "Nullable" or "UseSdkRoslynForCompanion")))
+            if (globalProperties.Keys.Any(key => key is not ("Configuration" or "Platform" or "TargetFramework" or "RuntimeIdentifier" or "DefineConstants" or "LangVersion" or "Nullable" or "UseSdkRoslynForCompanion")))
                 throw Refuse("GLOBAL_PROPERTY_UNSUPPORTED", "Candidate fixture profile has an unknown global property.");
+            foreach (string key in new[] { "Configuration", "Platform", "TargetFramework", "RuntimeIdentifier" })
+                if (globalProperties.TryGetValue(key, out string? value) &&
+                    (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', '|', '\r', '\n', '\0']) >= 0))
+                    throw Refuse("GLOBAL_SELECTION_AMBIGUOUS", "Expected one literal selection for " + key + ".");
             if (globalProperties.TryGetValue("UseSdkRoslynForCompanion", out string? useSdkRoslynGlobal) &&
                 !useSdkRoslynGlobal.Equals("false", StringComparison.OrdinalIgnoreCase))
                 throw Refuse("SDK_ROSLYN_IMPORT_ACTIVE", "The pinned SdkRoslynHost.targets import requires UseSdkRoslynForCompanion=false.");
@@ -260,6 +264,12 @@ internal static class ExactEvaluationV1
             var updateRows = new List<object>();
             var graphNodes = graph.ProjectNodes.OrderBy(node => ProjectIdentity(node.ProjectInstance.FullPath,
                 node.ProjectInstance.GlobalProperties), StringComparer.OrdinalIgnoreCase).ToArray();
+            if (graphNodes.Any(n => n.ProjectInstance.FullPath.Contains('|') ||
+                n.ProjectInstance.GlobalProperties.Any(p => p.Key.IndexOfAny(['|', ';', '=']) >= 0 ||
+                    p.Value.IndexOfAny(['|', ';']) >= 0)) ||
+                graphNodes.Select(n => ProjectIdentity(n.ProjectInstance.FullPath, n.ProjectInstance.GlobalProperties))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Count() != graphNodes.Length)
+                throw Refuse("GRAPH_ID_AMBIGUOUS", "Exact graph instance identities cannot be represented unambiguously.");
 
             void AddInput(string path, string kind, string logicalPath, int order)
             {
@@ -284,6 +294,7 @@ internal static class ExactEvaluationV1
                 using var nodeCollection = new ProjectCollection(
                     new Dictionary<string, string>(node.ProjectInstance.GlobalProperties, StringComparer.OrdinalIgnoreCase));
                 Project project = nodeCollection.LoadProject(node.ProjectInstance.FullPath);
+                SdkImportClosureV1.VerifyCompilerEvaluation(project, node.ProjectInstance);
                 if (!SameEvaluatedItems(project.GetItems("Compile"), node.ProjectInstance.GetItems("Compile")) ||
                     project.GetPropertyValue("TargetFramework") != node.ProjectInstance.GetPropertyValue("TargetFramework") ||
                     project.GetPropertyValue("Configuration") != node.ProjectInstance.GetPropertyValue("Configuration") ||
@@ -521,8 +532,12 @@ internal static class ExactEvaluationV1
             var edgeRows = graphNodes.SelectMany(node => node.ProjectReferences.Select((reference, order) =>
             {
                 string path = FullPath(reference.ProjectInstance.FullPath);
-                ProjectItemInstance item = node.ProjectInstance.GetItems("ProjectReference").Single(candidate =>
-                    SamePath(candidate.GetMetadataValue("FullPath"), path));
+                ProjectItemInstance[] candidates = node.ProjectInstance.GetItems("ProjectReference").Where(candidate =>
+                    SamePath(candidate.GetMetadataValue("FullPath"), path)).ToArray();
+                if (candidates.Length != 1)
+                    throw Refuse("GRAPH_EDGE_AMBIGUOUS", "Cannot associate graph edge with a unique evaluated ProjectReference: " +
+                        ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties) + " -> " + path);
+                ProjectItemInstance item = candidates[0];
                 var metadata = item.Metadata.ToDictionary(value => value.Name, value => value.EvaluatedValue, StringComparer.Ordinal);
                 return new
                 {
@@ -537,9 +552,10 @@ internal static class ExactEvaluationV1
             if (edgeRows.Any(edge => !nodeIds.Contains(edge.toNodeId)))
                 throw Refuse("GRAPH_EDGE_UNRESOLVED", "An evaluated ProjectReference edge has no captured graph node.");
 
-            ProjectGraphNode rootNode = graphNodes.Single(node => SamePath(node.ProjectInstance.FullPath, rootProject) &&
-                globalProperties.All(pair => node.ProjectInstance.GlobalProperties.TryGetValue(pair.Key, out string? value) && value == pair.Value))
-                ;
+            ProjectGraphNode rootNode = graph.EntryPointNodes.Single();
+            if (!SamePath(rootNode.ProjectInstance.FullPath, rootProject) ||
+                !globalProperties.All(pair => rootNode.ProjectInstance.GlobalProperties.TryGetValue(pair.Key, out string? value) && value == pair.Value))
+                throw Refuse("ROOT_IDENTITY_MISMATCH", "The graph entry point does not match the requested project and global properties.");
             string rootNodeId = ProjectIdentity(rootNode.ProjectInstance.FullPath, rootNode.ProjectInstance.GlobalProperties);
 
             var output = new
@@ -674,7 +690,7 @@ internal static class ExactEvaluationV1
                     throw Refuse("PROPERTY_CONDITION_UNSUPPORTED", "Candidate fixture profile refuses conditioned properties/groups.");
                 foreach (ProjectPropertyElement property in propertyGroup.Properties)
                 {
-                    if (property.Name is not ("Configuration" or "TargetFramework" or "DefineConstants" or "LangVersion" or
+                    if (property.Name is not ("Configuration" or "Platform" or "TargetFramework" or "RuntimeIdentifier" or "DefineConstants" or "LangVersion" or
                         "Nullable" or "AssemblyName" or "OutputType" or "EnableDefaultCompileItems" or "ProjectAssetsFile"))
                         throw Refuse("PROPERTY_UNSUPPORTED", "Candidate fixture has an unsupported project property: " + property.Name);
                     bool assetsPath = property.Name == "ProjectAssetsFile" &&

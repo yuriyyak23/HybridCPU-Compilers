@@ -232,7 +232,13 @@ if (closure is not null)
     closure.CheckSolutionSelection(graph);
     if (buildRunId is not null)
     {
+        if (graph.EntryPointNodes.Count != 1)
+            throw new InvalidDataException("CWHLS3011: build correlation requires exactly one project entry point.");
         var root = graph.EntryPointNodes.Single().ProjectInstance;
+        if (globals.Any(pair => !root.GlobalProperties.TryGetValue(pair.Key, out var actual) ||
+            actual != pair.Value) || globals.TryGetValue("Platform", out var platform) &&
+            (string.IsNullOrWhiteSpace(platform) || platform != root.GetPropertyValue("Platform")))
+            throw new InvalidDataException("CWHLS3011: evaluated entry point differs from the selected platform or globals.");
         string tfm = root.GetPropertyValue("TargetFramework");
         if (string.IsNullOrWhiteSpace(tfm) || tfm.Contains(';') ||
             globals.TryGetValue("TargetFramework", out var selected) && selected != tfm ||

@@ -221,8 +221,12 @@ public static class CscCaptureHost
             if (responseCaptureFailure is not null)
                 throw new InvalidOperationException(responseCaptureFailure);
 
+            using var responseDirectoryLease = launchParent is not null && responsePath is not null
+                ? GeneratedOutputCapture.PinDirectoryIdentity(Path.GetDirectoryName(responsePath)!) : null;
             if (responsePath is not null)
             {
+                if (launchParent is not null)
+                    _ = ResponseObservationPath(cwd, responsePath, responseCopyPath!, true);
                 TargetInputCapture.RejectReparsePath(responsePath);
                 var attributes = File.GetAttributes(responsePath);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
@@ -844,7 +848,10 @@ public static class CscCaptureHost
         if (assembly is null || outputs.Select(output => output.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() != outputs.Count)
             throw new InvalidDataException("Csc must identify one output and at most one distinct reference output.");
         if (!switches.Contains("pdb")) CheckDestination(Path.ChangeExtension(assembly, ".pdb"));
-        return outputs;
+        // Core assigns compilerOutput0/1 by result ordinal. Preserve the v1
+        // relative-path order through both lease acquisition and serialization.
+        return outputs.OrderBy(output => Path.GetRelativePath(outputRoot, output.Path).Replace('\\', '/'),
+            StringComparer.Ordinal).ToList();
     }
 
     private static CompilerOutputPin[] CaptureCompilerOutputs(string cwd, string outputRoot, string[] arguments,
@@ -870,7 +877,7 @@ public static class CscCaptureHost
             pins.Add(new(role, relative, stream.Length,
                 Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult())));
         }
-        return pins.OrderBy(pin => pin.Path, StringComparer.Ordinal).ToArray();
+        return pins.ToArray();
     }
 
     // Keep the response's local compiler inputs open without write/delete sharing
@@ -893,6 +900,26 @@ public static class CscCaptureHost
             string hash = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
             inputs.Add(new(kind, relative, length, hash));
         }
+    }
+
+    /// <summary>Logical receipt path only. The actual argv path stays in the launch log.
+    /// An external MSBuild response must be a sibling of the private retained copy.</summary>
+    public static string ResponseObservationPath(string cwd, string original, string copy, bool scoped)
+    {
+        if (!Path.IsPathFullyQualified(cwd) || !Path.IsPathFullyQualified(original) ||
+            Path.GetFullPath(original) != original || original.Any(char.IsControl))
+            throw new InvalidDataException("Noncanonical compiler response location.");
+        string local = Path.GetRelativePath(cwd, original).Replace('\\', '/');
+        if (!Path.IsPathRooted(local) && local is not ("." or "..") && !local.StartsWith("../", StringComparison.Ordinal))
+            return local;
+        if (!scoped || !Path.IsPathFullyQualified(copy) || Path.GetFullPath(copy) != copy ||
+            !string.Equals(Path.GetDirectoryName(original), Path.GetDirectoryName(copy), StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(original, copy, StringComparison.OrdinalIgnoreCase) ||
+            Path.GetFileName(original).IndexOfAny([':', '/', '\\']) >= 0 ||
+            original.EndsWith('.') || original.EndsWith(' '))
+            throw new InvalidDataException("External response requires the isolated response directory.");
+        return "external-response/" + Convert.ToHexStringLower(SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(original))) + ".rsp";
     }
 
     internal static string[] ExpandResponse(string cwd, string[] arguments, string responsePath, byte[] response)

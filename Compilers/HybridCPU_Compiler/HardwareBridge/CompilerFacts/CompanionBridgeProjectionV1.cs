@@ -1,6 +1,9 @@
 // Typed projection of the existing Roslyn Companion/CIL body world. Built only in the opt-in Companion project.
 #if HARDWAREBRIDGE_COMPANION
 using System.Security.Cryptography;
+using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.PortableExecutable;
 using HybridCPU.Compiler.Cil;
 using HybridCPU.Compiler.Roslyn;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
@@ -155,6 +158,7 @@ public static class CompanionBridgeProjectionV1
                                        !methods.ContainsKey(e.CalleeIdentity)))
             return Fail("HB2007", "Call graph is not closed over its declared method identities.");
         var boundRoots = new HashSet<string>(StringComparer.Ordinal);
+        var primaryRoots = new List<(BridgeRootSelectorV1 Selector, ManagedMethodIdentityV1 Identity)>();
         foreach (BridgeRootSelectorV1 root in snapshot.Roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -168,6 +172,16 @@ public static class CompanionBridgeProjectionV1
             if (!string.Equals(methods[matches[0].StableIdentity].Import.Provenance?.PeSha256,
                     source.ArtifactIdentity.PeSha256, StringComparison.OrdinalIgnoreCase))
                 return Fail("HB2008", "A source root must belong to the emitted Companion PE.");
+            primaryRoots.Add((root, matches[0]));
+        }
+        try
+        {
+            if (!MatchesPrimary(source.Pe, snapshot.AssemblyName, primaryRoots, cancellationToken))
+                return Fail("HB2008", "Primary assembly, module, MethodDef or generic arity differs, or the name is ambiguous. Supply an exact MethodDef for overloads.");
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or ArgumentException or InvalidOperationException)
+        {
+            return Fail("HB2008", "Malformed primary module or MethodDef metadata.");
         }
         string primary = source.ArtifactIdentity.PeSha256;
         var owned = snapshot.References.Where(r => r.Role == "owned-body")
@@ -241,6 +255,58 @@ public static class CompanionBridgeProjectionV1
             Array.AsReadOnly(diagnostics.OrderBy(d => d.Layer, StringComparer.Ordinal)
                 .ThenBy(d => d.Code, StringComparer.Ordinal).ThenBy(d => d.Message, StringComparer.Ordinal).ToArray()));
 
+    }
+
+    // The PE digest commits to the MVID. Read the very same image without
+    // loading code or resolving an assembly by name on the host.
+    private static bool MatchesPrimary(byte[] image, string assemblyName,
+        List<(BridgeRootSelectorV1 Selector, ManagedMethodIdentityV1 Identity)> roots, CancellationToken token)
+    {
+        using var pe = new PEReader(new MemoryStream(image, writable: false));
+        if (!pe.HasMetadata) return false;
+        var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
+        if (!reader.IsAssembly) return false;
+        var assembly = reader.GetAssemblyDefinition();
+        var module = reader.GetModuleDefinition();
+        if (reader.GetGuid(module.Mvid) == Guid.Empty || reader.GetString(assembly.Name) != assemblyName)
+            return false;
+        // Same assembly descriptor as RestrictedCilImporterV1.
+        string identity = string.Join(',', assemblyName, assembly.Version,
+            assembly.Culture.IsNil ? "neutral" : reader.GetString(assembly.Culture),
+            assembly.PublicKey.IsNil ? "none" : Convert.ToHexStringLower(SHA256.HashData(reader.GetBlobBytes(assembly.PublicKey))));
+        string moduleName = reader.GetString(module.Name);
+        var counts = roots.Where(r => r.Selector.MetadataToken is null)
+            .Select(r => (r.Selector.TypeName, r.Selector.MethodName)).Distinct().ToDictionary(k => k, _ => 0);
+        string TypeName(TypeDefinition type) => type.Namespace.IsNil ? reader.GetString(type.Name) :
+            reader.GetString(type.Namespace) + "." + reader.GetString(type.Name);
+        if (counts.Count != 0)
+        {
+            foreach (var handle in reader.TypeDefinitions)
+            {
+                token.ThrowIfCancellationRequested();
+                var type = reader.GetTypeDefinition(handle);
+                string name = TypeName(type);
+                foreach (var method in type.GetMethods())
+                {
+                    var key = (name, reader.GetString(reader.GetMethodDefinition(method).Name));
+                    if (counts.TryGetValue(key, out int seen)) counts[key] = seen + 1;
+                }
+            }
+            if (counts.Values.Any(n => n != 1)) return false;
+        }
+        foreach (var (selector, id) in roots)
+        {
+            token.ThrowIfCancellationRequested();
+            if (id.AssemblyIdentity != identity || id.ModuleName != moduleName ||
+                id.MetadataToken is <= 0x06000000 or > 0x06ffffff) return false;
+            var handle = MetadataTokens.MethodDefinitionHandle(id.MetadataToken & 0x00ffffff);
+            var method = reader.GetMethodDefinition(handle);
+            var type = reader.GetTypeDefinition(method.GetDeclaringType());
+            if (TypeName(type) != selector.TypeName || reader.GetString(method.Name) != selector.MethodName ||
+                type.GetGenericParameters().Count != selector.TypeArguments.Count ||
+                method.GetGenericParameters().Count != selector.MethodArguments.Count) return false;
+        }
+        return true;
     }
 
     private static bool IsSha(string value) =>

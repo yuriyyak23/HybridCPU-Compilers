@@ -32,6 +32,19 @@ public sealed record CoreHlsProjectReusePinsV1(CoreHlsProjectRetentionV1 Project
 
 public enum CoreHlsReuseRefusalV1 { Stale, Missing, Untrusted, Incompatible, FreshRunRequired }
 
+/// <summary>Authenticated ledger revision observed under the workspace lock.
+/// Generation is absent for machine-only authority. The digest covers the entire ledger.</summary>
+public sealed record CoreHlsProjectPinV1(string Schema, string ProjectId, string LedgerSha256,
+    long? Generation, CoreHlsProjectRetentionV1? Retention);
+
+public sealed class CoreHlsPinConflictException : IOException
+{
+    public CoreHlsProjectPinV1 Current { get; }
+    internal CoreHlsPinConflictException(CoreHlsProjectPinV1 current)
+        : base("Workspace revision changed. Review the current project pin before replacing or releasing it.")
+        => Current = current;
+}
+
 /// <summary>Cancellation uses OperationCanceledException. Authority outages and
 /// interrupted publications retain their original I/O errors for recovery.</summary>
 public sealed class CoreHlsReuseException : IOException
@@ -199,6 +212,28 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public CoreHlsProjectRetentionV1 GetProjectRetention(string projectId) =>
         _snapshots.GetProjectRetention(projectId);
 
+    public const string ProjectPinSchema = "hardwarebridge/project-pin/v1";
+
+    public CoreHlsProjectPinV1 ReadProjectPin(string projectId, CancellationToken token = default) =>
+        _snapshots.ProjectPin(projectId, null, null, token);
+
+    /// <summary>Call after acquiring the replacement lease and reviewing the current pin.
+    /// Any intervening ledger commit requires a new decision.</summary>
+    public CoreHlsProjectPinV1 ReplaceProjectPin(CoreHlsProjectPinV1 expected, CoreHlsCaptureRunV1 replacement,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(replacement);
+        return _snapshots.ProjectPin(expected.ProjectId, expected, replacement, token);
+    }
+
+    public CoreHlsProjectPinV1 ReleaseProjectPin(CoreHlsProjectPinV1 expected, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        if (expected.Retention is null) throw new InvalidDataException("Release requires an existing project pin.");
+        return _snapshots.ProjectPin(expected.ProjectId, expected, null, token);
+    }
+
     /// <summary>Open the retained project with a new lease and no inherited Csc evidence.</summary>
     public CoreHlsCompilationRequestV1 ReopenProject(CoreHlsProjectRetentionV1 expected,
         CoreHlsRequestInputV2 context, CancellationToken token = default) =>
@@ -247,6 +282,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             approved.RuntimeIdentifier is { } rid && (string.IsNullOrWhiteSpace(rid) || rid.Length > 256 || rid.Any(char.IsControl)))
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Incompatible, "Incompatible project selection.");
         if (approved.SelectionSha256 != currentSelectionSha256 || approved.ManifestSha256 != currentInputs.Manifest ||
+            currentInputs.GlobalProperties.TryGetValue("TargetFramework", out var framework) && framework != approved.TargetFramework ||
+            currentInputs.GlobalProperties.GetValueOrDefault("Configuration") != approved.Configuration ||
             approved.EnvironmentSha256 != currentInputs.Challenge.EnvironmentSha256 ||
             approved.RuntimeIdentifier != currentInputs.RuntimeIdentifier ||
             context.Configuration != "ExplicitFilesOnly" && context.Configuration != approved.Configuration ||
@@ -453,6 +490,16 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public void CollectUnleasedCaptures(CancellationToken token) => _snapshots.CollectUnleasedCaptures(token);
 
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();
+
+    /// <summary>Expected UTF-16LE command pin for the scoped Windows CreateProcess call.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static string ScopedCommandSha256(string image, IReadOnlyList<string> arguments)
+    {
+        if (!Path.IsPathFullyQualified(image) || arguments.Count is < 1 or > 8192)
+            throw new InvalidDataException("Invalid scoped compiler invocation.");
+        string command = WindowsAppContainerV1.CommandLine(image, arguments);
+        return Convert.ToHexStringLower(SHA256.HashData(System.Runtime.InteropServices.MemoryMarshal.AsBytes(command.AsSpan())));
+    }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static void VerifyLiveCompilerToken(Microsoft.Win32.SafeHandles.SafeProcessHandle process, string profile)
@@ -895,7 +942,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var nodes = closure.GetProperty("nodes");
         if (nodes.GetArrayLength() != request.Run.ReferencedNodeObservations.Count + 1)
             throw new InvalidDataException("CWHLS3011: evaluation and compiler node counts differ.");
-        var pending = nodes.EnumerateArray().ToList();
+        // v2 refuses multiple instances at a path in ValidateGraphClosure.
+        // Consume each validated instance exactly once, in observation order.
+        var pending = nodes.EnumerateArray().ToDictionary(n => Text(n, "path"), StringComparer.Ordinal);
         var evaluated = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         var evaluatedProjects = envelope.GetProperty("nodes").EnumerateArray()
             .ToDictionary(n => Text(n, "project"), PathComparer);
@@ -903,22 +952,21 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         void Join(string? id, CoreHlsCaptureRunEvidenceV1 evidence, HardwareBridgeCscFileIoObservationResultV2 io)
         {
             token.ThrowIfCancellationRequested();
-            var matches = pending.Where(n => Text(n, "path") == evidence.ProjectPath &&
-                Text(n, "projectSha256") == evidence.ProjectSha256 &&
-                Text(n, "configuration") == evidence.Configuration &&
-                Text(n, "targetFramework") == evidence.TargetFramework &&
-                Text(n, "sdkVersion") == evidence.SdkVersion).ToArray();
-            if (matches.Length != 1 || !evidence.ResponseBytesRechecked || !evidence.TreeExitConfirmed ||
+            if (evidence.ProjectPath is null || !pending.Remove(evidence.ProjectPath, out var match) ||
+                Text(match, "projectSha256") != evidence.ProjectSha256 ||
+                Text(match, "configuration") != evidence.Configuration ||
+                Text(match, "targetFramework") != evidence.TargetFramework ||
+                Text(match, "sdkVersion") != evidence.SdkVersion ||
+                !evidence.ResponseBytesRechecked || !evidence.TreeExitConfirmed ||
                 evidence.BuildRunId != expectedBuildRunId || io.ProjectNodeId != evidence.NodeKey ||
                 io.RunId != expectedBuildRunId || io.ResponseSha256 != evidence.ResponseSha256 ||
                 io.ProjectCaptureSha256 != request.Run.CaptureSha256)
                 throw new InvalidDataException("CWHLS3011: ambiguous or mismatched Csc node " + evidence.NodeKey);
-            var assets = matches[0].GetProperty("projectAssets");
+            var assets = match.GetProperty("projectAssets");
             if (assets.ValueKind != JsonValueKind.Object || Text(assets, "path") != evidence.AssetsPath ||
                 Text(assets, "sha256") != evidence.AssetsSha256)
                 throw new InvalidDataException("CWHLS3011: target assets differ for " + evidence.NodeKey);
-            pending.Remove(matches[0]);
-            evaluated.Add(id ?? string.Empty, matches[0]);
+            evaluated.Add(id ?? string.Empty, match);
             result.Add(new(id, evidence.NodeKey, evidence.ProjectSha256, evidence.AssetsSha256!,
                 evidence.RunId, evidence.CompilerSha256, evidence.ResponseSha256, evidence.CscLogSha256,
                 evidence.TargetInputReceiptSha256, io.ReceiptSha256, io.CscInputsSha256));
@@ -928,10 +976,37 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         void CheckEdges(JsonElement snapshot, JsonElement parent)
         {
             token.ThrowIfCancellationRequested();
-            var properties = evaluatedProjects[Text(parent, "path")].GetProperty("properties");
+            string projectPath = Text(parent, "path");
+            var evaluatedNode = evaluatedProjects[projectPath];
+            var properties = evaluatedNode.GetProperty("properties");
             if (Text(properties, "assemblyName") != Text(snapshot, "assemblyName") ||
                 !string.Equals(Text(properties, "enableInternalTestHooks"), "false", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("CWHLS3011: assembly identity or test-hook selection differs from the supported evaluation.");
+            // v2 compileFiles is sorted for inventory, while the actual response
+            // order is checked by ValidateCompilerInventory. Target-generated
+            // sources may be additional, but cannot replace an evaluated source.
+            string sourceRoot = Text(snapshot, "sourceRoot");
+            if (!Path.IsPathFullyQualified(sourceRoot) ||
+                !PathComparer.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceRoot)),
+                    Path.GetDirectoryName(projectPath)))
+                throw new InvalidDataException("CWHLS3001: source root differs from the evaluated project directory.");
+            var captured = new Dictionary<string, string>(PathComparer);
+            foreach (var source in snapshot.GetProperty("sources").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                if (!captured.TryAdd(Path.GetFullPath(Text(source, "path"), sourceRoot), Text(source, "sha256")))
+                    throw new InvalidDataException("CWHLS3001: ambiguous captured source path.");
+            }
+            if (snapshot.TryGetProperty("generatedSources", out var generated))
+                foreach (var output in generated.EnumerateArray())
+                    captured.Remove(Path.GetFullPath(Text(output, "path"), sourceRoot));
+            foreach (var item in evaluatedNode.GetProperty("compileFiles").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                string path = item.GetString()!;
+                if (!captured.Remove(path, out string? digest) || inventory[path].Sha != digest)
+                    throw new InvalidDataException("CWHLS3001: evaluated Compile input absent, repeated or stale: " + path);
+            }
             var edges = parent.GetProperty("references").EnumerateArray().ToList();
             if (snapshot.TryGetProperty("projectReferences", out var children))
                 foreach (var child in children.EnumerateArray())
@@ -1073,11 +1148,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             parentTime != expected.ParentCreationFileTimeUtc || childTime != expected.ChildCreationFileTimeUtc)
             throw new InvalidDataException("Observation process identities differ from the captured launch.");
         var staged = new List<HardwareBridgeCscFileIoExpectedInputV2>();
-        string responsePath = Path.GetRelativePath(Text(launch, "workingDirectory"),
-            Text(records[1], "responseFilePath")).Replace('\\', '/');
-        if (Path.IsPathRooted(responsePath) || responsePath == ".." ||
-            responsePath.StartsWith("../", StringComparison.Ordinal))
-            throw new InvalidDataException("Csc response is outside the captured working directory.");
+        string responsePath = global::HardwareBridge.CscLaunchProbe.CscCaptureHost.ResponseObservationPath(
+            Text(launch, "workingDirectory"), Text(records[1], "responseFilePath"), Text(records[1], "responseCopyPath"),
+            result.TryGetProperty("verifiedAppContainerSid", out var sid) && WindowsAppContainerV1.IsProfileSid(sid.GetString()));
         staged.Add(new("responseFile", responsePath, evidence.ResponseSha256, responseBytes.Length));
         if (!string.Equals(Text(launch, "targetExecutablePath"), expected.ChildImagePath,
                 OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ||
@@ -1173,10 +1246,13 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 string encoded = Text(file, "base64");
                 int padding = encoded.EndsWith("==", StringComparison.Ordinal) ? 2 : encoded.EndsWith('=') ? 1 : 0;
                 long length = encoded.Length / 4L * 3 - padding;
+                if (encoded.Length % 4 != 0 || length < 0 || !IsSha(sha))
+                    throw new InvalidDataException("Malformed frozen compiler input.");
                 if (kind == "source" && generated.TryGetValue(path, out string? outputSha))
                 {
                     if (outputSha != sha || !retainedOutputs.TryAdd(path, (sha, length)))
                         throw new InvalidDataException("Generated source does not match the retained source bytes.");
+                    VerifyProjectReferenceBytes(encoded, length, sha, cancellationToken);
                     continue;
                 }
                 staged.Add(new(kind, path, sha, length));
@@ -1377,11 +1453,15 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         if (snapshot.TryGetProperty("generatorAttestation", out _) &&
             (settings.ContainsKey("doc") ||
              settings.GetValueOrDefault("deterministic") != "true" ||
-             !snapshot.TryGetProperty("languageVersion", out _) && settings.GetValueOrDefault("languageVersion") != "15.0" ||
-             !snapshot.TryGetProperty("outputType", out _) &&
-                !string.Equals(settings.GetValueOrDefault("outputType"), "library", StringComparison.OrdinalIgnoreCase) ||
+             settings.GetValueOrDefault("languageVersion") !=
+                (snapshot.TryGetProperty("languageVersion", out var language) ? language.GetString() : "15.0") ||
+             !string.Equals(settings.GetValueOrDefault("outputType"),
+                snapshot.TryGetProperty("outputType", out var outputType) ? outputType.GetString() : "library",
+                StringComparison.OrdinalIgnoreCase) ||
              settings.GetValueOrDefault("optimize", "false") != (configuration == "Debug" ? "false" : "true") ||
-             !string.Equals(settings.GetValueOrDefault("nullableMode", "disable"), "disable", StringComparison.OrdinalIgnoreCase)))
+             !string.Equals(settings.GetValueOrDefault("nullableMode", "disable"),
+                snapshot.TryGetProperty("nullableMode", out var nullable) ? nullable.GetString() : "disable",
+                StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("CWHLS1017: Csc flags differ from the signed generator profile v3.");
         foreach (string name in new[] { "assemblyName", "outputType", "languageVersion", "nullableMode" })
         {
@@ -1467,7 +1547,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
         if (length != expectedBytes ||
             !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(expectedSha)))
-            throw new InvalidDataException("Captured parent reference bytes differ from the child compiler output.");
+            throw new InvalidDataException("Captured compiler input bytes differ from their pinned identity.");
     }
 
     private static bool TryReadDigest(JsonElement element, string property, out string digest)

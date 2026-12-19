@@ -13,7 +13,7 @@ internal sealed partial class ScopedExecutionHost
     // from a plan, project, arbitrary CLI path or a worker's environment.
     private sealed record Principals(string Schema, string IssuerSid, string HostSid, string BrokerSid,
         byte[] ControllerPublicKey, byte[] ObserverPublicKey, string HostAssemblySha256,
-        CoreHlsDeploymentPinsV1 Deployment, string Inbox, string NonceRoot);
+        CoreHlsDeploymentPinsV1 Deployment, string Inbox, string NonceRoot, string? WorkerSid = null);
     private readonly Principals roles;
     private const string Attempts = Policy + @"\Attempts";
     private const string Spent = Policy + @"\Spent";
@@ -93,9 +93,10 @@ internal sealed partial class ScopedExecutionHost
             root.GetValueKind("Principals") != RegistryValueKind.Binary)
             throw Denied("Missing execution principals.");
         var policy = Parse<Principals>(data);
-        string[] sids = [policy.HostSid, policy.BrokerSid, policy.IssuerSid];
-        if (policy.Schema != "hardwarebridge/execution-principals/v1" || !Pin(policy.HostAssemblySha256) ||
-            sids.Distinct(StringComparer.Ordinal).Count() != 3 ||
+        if (policy.Schema != "hardwarebridge/execution-principals/v2" || string.IsNullOrWhiteSpace(policy.WorkerSid))
+            throw Denied("Scoped execution requires machine execution-principals/v2 with a pinned workerSid.");
+        string[] sids = [policy.HostSid, policy.BrokerSid, policy.IssuerSid, policy.WorkerSid];
+        if (!Pin(policy.HostAssemblySha256) || sids.Distinct(StringComparer.Ordinal).Count() != sids.Length ||
             sids.Any(s => Admin(s) || new SecurityIdentifier(s).Value != s) ||
             policy.ControllerPublicKey.Length is < 1 or > 1024 || policy.ObserverPublicKey.Length is < 1 or > 1024 ||
             !CanonicalKey(policy.ControllerPublicKey) || !CanonicalKey(policy.ObserverPublicKey) ||
@@ -185,6 +186,23 @@ internal sealed partial class ScopedExecutionHost
             issued.Challenge.NonceSha256, issuedSha256 = issuedPin, leaseTicket = ticket
         }, Wire));
 
+    // Broker-authored projection for the unprivileged worker. It never needs
+    // the lease ticket or read access to the independent marker.
+    private byte[] WorkerBinding(byte[] reservation) =>
+        SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            domain = "hardwarebridge/execution-worker-binding/v1", issued.AttemptId,
+            issued.WorkerSid, issuedSha256 = issuedPin, reservation
+        }, Wire));
+
+    private void CheckWorkerBinding(RegistryKey entry, byte[] reservation)
+    {
+        if (entry.GetValue("WorkerBinding") is not byte[] { Length: 32 } binding ||
+            entry.GetValueKind("WorkerBinding") != RegistryValueKind.Binary ||
+            !CryptographicOperations.FixedTimeEquals(binding, WorkerBinding(reservation)))
+            throw Denied("Broker reservation differs from the issued attempt or worker.");
+    }
+
     private FileStream CreateMarker()
     {
         var acl = new FileSecurity();
@@ -231,6 +249,7 @@ internal sealed partial class ScopedExecutionHost
         {
             CheckRegistry(entry, roles.BrokerSid, true);
             entry.SetValue("Reservation", reservation, RegistryValueKind.Binary);
+            entry.SetValue("WorkerBinding", WorkerBinding(reservation), RegistryValueKind.Binary);
             if (RegFlushKey(entry.Handle) != 0) throw Denied("Nonce reservation outcome uncertain.");
             CheckReservation(ticket);
             return entry;
@@ -251,6 +270,7 @@ internal sealed partial class ScopedExecutionHost
         using var entry = ledger.OpenSubKey(issued.Challenge.NonceSha256) ?? throw Denied("Missing nonce reservation.");
         CheckRegistry(entry, roles.BrokerSid, true);
         var committed = entry.GetValue("Commitment", null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        CheckWorkerBinding(entry, expected);
         if (entry.GetValueKind("Reservation") != RegistryValueKind.Binary ||
             entry.GetValue("Reservation") is not byte[] found || !found.AsSpan().SequenceEqual(expected) ||
             !marker.AsSpan().SequenceEqual(expected) ||

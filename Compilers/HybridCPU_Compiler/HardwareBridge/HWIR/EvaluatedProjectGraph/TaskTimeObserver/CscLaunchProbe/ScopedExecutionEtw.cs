@@ -15,6 +15,7 @@ internal sealed partial class ScopedExecutionHost
         private sealed record Lifetime(int Pid, int Parent, ulong Key, DateTimeOffset Start)
         {
             public DateTimeOffset? End { get; set; }
+            public string? CommandLineSha256 { get; init; }
         }
         private sealed record Image(ulong Key, DateTimeOffset Time, string Path);
         private sealed record Io(ulong Key, DateTimeOffset Time, string Operation, string Path,
@@ -37,7 +38,7 @@ internal sealed partial class ScopedExecutionHost
         private bool stopped;
         private static DateTimeOffset Utc(TraceEvent e) => new(e.TimeStamp.ToUniversalTime());
 
-        public KernelEvents(int launcher)
+        public KernelEvents(int launcher, string sourceRoot)
         {
             this.launcher = launcher;
             session = new TraceEventSession("HB-" + Guid.NewGuid().ToString("N"),
@@ -60,7 +61,14 @@ internal sealed partial class ScopedExecutionHost
                     if (tree.Count >= 512 || e.UniqueProcessKey == 0 || !keys.Add(e.UniqueProcessKey) ||
                         tree.TryGetValue(e.ParentID, out var parent) && (parent.End != null || Utc(e) < parent.Start))
                         throw Denied("Ambiguous ETW process tree.");
-                    tree.Add(e.ProcessID, new(e.ProcessID, e.ParentID, e.UniqueProcessKey, Utc(e)));
+                    // Keep the actual kernel command pin, without publishing command
+                    // text for unrelated descendants in the executor's process tree.
+                    string? command = e.CommandLine;
+                    tree.Add(e.ProcessID, new(e.ProcessID, e.ParentID, e.UniqueProcessKey, Utc(e))
+                    {
+                        CommandLineSha256 = command is { Length: > 0 and <= 32766 }
+                            ? Hash(MemoryMarshal.AsBytes(command.AsSpan())) : null
+                    });
                 };
                 k.ProcessStop += e =>
                 {
@@ -78,6 +86,24 @@ internal sealed partial class ScopedExecutionHost
                 };
                 k.FileIOCreate += e => Begin(e, e.IrpPtr, e.FileObject, "Open", e.FileName);
                 k.FileIORead += e => Begin(e, e.IrpPtr, e.FileObject, "Read", e.FileName, e.Offset, e.IoSize);
+                // Boundary hashes miss a transient write followed by restoration.
+                // Refuse even a write attempt from the executor or a descendant.
+                // This guard does not establish absence of other mutations.
+                k.FileIOWrite += e =>
+                {
+                    if (e.ProcessID != launcher && !tree.ContainsKey(e.ProcessID)) return;
+                    string path = e.FileName;
+                    if (string.IsNullOrEmpty(path) && tree.TryGetValue(e.ProcessID, out var process))
+                        path = names.GetValueOrDefault((process.Key, e.FileObject), "");
+                    Charge(path);
+                    if (!Path.IsPathFullyQualified(path) || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
+                        path.AsSpan(2).Contains(':'))
+                        throw Denied("Unresolved executor write scope.");
+                    string relative = Path.GetRelativePath(sourceRoot, path);
+                    if (!Path.IsPathRooted(relative) && relative != ".." &&
+                        !relative.StartsWith(@"..\", StringComparison.Ordinal))
+                        throw Denied("Observed executor write under the protected source root: " + relative);
+                };
                 k.FileIODirEnum += e => Begin(e, e.IrpPtr, e.FileObject, "Enumerate", e.DirectoryName);
                 k.FileIOClose += e =>
                 {
@@ -172,7 +198,7 @@ internal sealed partial class ScopedExecutionHost
                 RequireLifetime(process, file.Time);
             }
             stopped = true;
-            var runtime = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v1",
+            var runtime = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v2",
                 header, droppedEvents = 0, processes = tree.Values, images, samples }, Wire);
             var io = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-files/v1",
                 header, droppedEvents = 0, files }, Wire);
@@ -180,10 +206,11 @@ internal sealed partial class ScopedExecutionHost
             return (runtime, io);
         }
 
-        public void Match(int pid, ulong key, int parent, ulong parentKey, string image, string probePath,
+        public void Match(int pid, ulong key, int parent, ulong parentKey, string image, string probePath, string commandPin,
             DateTimeOffset seen, DateTimeOffset observationStart, DateTimeOffset observationEnd)
         {
             if (!stopped || !tree.TryGetValue(pid, out var child) || child.Key != key || child.Parent != parent ||
+                child.CommandLineSha256 != commandPin ||
                 !tree.TryGetValue(parent, out var probe) || probe.Key != parentKey ||
                 child.End is not { } exit || probe.End is not { } probeExit ||
                 child.Start > seen || exit < seen || probe.Start > child.Start || probeExit < exit ||
@@ -194,7 +221,32 @@ internal sealed partial class ScopedExecutionHost
                     string.Equals(i.Path, image, StringComparison.OrdinalIgnoreCase)) ||
                 !files.Any(f => f.Request.Key == key && f.Request.Operation == "Read" &&
                     f.Status == 0 && f.Information > 0))
-                throw Denied("Compiler process keys, image or reads absent from ETW.");
+                throw Denied("Compiler process keys, command, image or reads absent from ETW.");
+        }
+
+        // Only completed reads on this child count. Do not equate opening an
+        // image or reading a different input with coverage of the response.
+        public void RequireInputReads(ulong key, string cwd, string originalResponse,
+            IReadOnlyList<HybridCPU.Compiler.HardwareBridge.SourceSnapshot.HardwareBridgeCscFileIoExpectedInputV2> inputs,
+            CancellationToken token)
+        {
+            var remaining = inputs.ToDictionary(i => i.Kind == "responseFile" ? originalResponse : Path.GetFullPath(i.RelativePath, cwd),
+                i => i.ByteLength, StringComparer.OrdinalIgnoreCase);
+            var covered = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (var read in files.Where(f => f.Request.Key == key && f.Request.Operation == "Read" &&
+                         f.Status == 0 && f.Information > 0 && remaining.ContainsKey(f.Request.Path))
+                     .OrderBy(f => f.Request.Offset))
+            {
+                token.ThrowIfCancellationRequested();
+                string path = read.Request.Path;
+                long offset = read.Request.Offset, length = remaining[path];
+                long prefix = covered.GetValueOrDefault(path);
+                if (offset < 0 || offset > prefix || offset > length || read.Information > (ulong)(length - offset))
+                    throw Denied("Compiler read has a gap or exceeds the leased file.");
+                covered[path] = Math.Max(prefix, offset + (long)read.Information);
+            }
+            if (remaining.Any(p => p.Value <= 0 || covered.GetValueOrDefault(p.Key) != p.Value))
+                throw Denied("Incomplete ETW read coverage for the leased compiler inputs.");
         }
 
         public void RequireCompilerCoverage(string compiler, HashSet<ulong> matched)

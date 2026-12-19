@@ -155,6 +155,35 @@ internal static class WindowsAppContainerV1
             uint.TryParse(part, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture,
                 out var number) && number.ToString(System.Globalization.CultureInfo.InvariantCulture) == part);
 
+    internal static string CommandLine(string image, IEnumerable<string> arguments)
+    {
+        static string Quote(string value)
+        {
+            var result = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (char c in value)
+            {
+                if (c == '\\') { slashes++; continue; }
+                if (c == '"') result.Append('\\', slashes * 2 + 1);
+                else result.Append('\\', slashes);
+                result.Append(c);
+                slashes = 0;
+            }
+            return result.Append('\\', slashes * 2).Append('"').ToString();
+        }
+
+        var command = new StringBuilder();
+        foreach (var value in new[] { image }.Concat(arguments))
+        {
+            if (value is null || value.Length > 32766 || value.Contains('\0'))
+                throw new InvalidDataException("Invalid Windows command argument.");
+            if (command.Length != 0) command.Append(' ');
+            command.Append(Quote(value));
+            if (command.Length > 32766) throw new InvalidDataException("Command line exceeds Windows limit.");
+        }
+        return command.ToString();
+    }
+
     public static SuspendedChild Start(ProcessStartInfo start, string appContainerSid)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
@@ -185,23 +214,8 @@ internal static class WindowsAppContainerV1
             Marshal.StructureToPtr(new SecurityCapabilities { Sid = sid }, caps, false);
             if (!UpdateProcThreadAttribute(list, 0, 0x00020009, caps,
                 (nuint)Marshal.SizeOf<SecurityCapabilities>(), 0, 0)) throw new Win32Exception();
-            static string Quote(string value)
-            {
-                var result = new StringBuilder("\"");
-                int slashes = 0;
-                foreach (char c in value)
-                {
-                    if (c == '\\') { slashes++; continue; }
-                    if (c == '"') result.Append('\\', slashes * 2 + 1);
-                    else result.Append('\\', slashes);
-                    result.Append(c);
-                    slashes = 0;
-                }
-                return result.Append('\\', slashes * 2).Append('"').ToString();
-            }
             if (start.Arguments.Length != 0) throw new InvalidDataException("ArgumentList required.");
-            var command = new StringBuilder(string.Join(" ", new[] { start.FileName }.Concat(start.ArgumentList).Select(Quote)));
-            if (command.Length > 32766) throw new InvalidDataException("Command line exceeds Windows limit.");
+            var command = new StringBuilder(CommandLine(start.FileName, start.ArgumentList));
             string environment = string.Join("\0", start.Environment.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(p => p.Key + "=" + p.Value)) + "\0\0";
             env = Marshal.StringToHGlobalUni(environment);

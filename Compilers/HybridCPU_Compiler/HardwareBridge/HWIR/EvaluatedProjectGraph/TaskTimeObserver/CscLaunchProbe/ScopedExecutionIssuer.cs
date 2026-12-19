@@ -83,12 +83,13 @@ internal sealed partial class ScopedExecutionHost
         foreach (var root in new[] { plan.RawRoot, plan.EvidenceRoot, plan.SourceRoot })
             if (Overlap(root, policy.NonceRoot) || Overlap(root, policy.Inbox))
                 throw Denied("Execution data overlaps issuer or nonce storage.");
-        if (Overlap(plan.EvidenceRoot, plan.SourceRoot) || Overlap(plan.EvidenceRoot, plan.RawRoot))
-            throw Denied("Evidence output overlaps its inputs.");
-        return JsonSerializer.SerializeToUtf8Bytes(new Issued("hardwarebridge/execution-issuance/v1", id,
+        if (Overlap(plan.EvidenceRoot, plan.SourceRoot) || Overlap(plan.EvidenceRoot, plan.RawRoot) ||
+            Overlap(plan.RawRoot, plan.SourceRoot))
+            throw Denied("Raw and evidence outputs must be disjoint from each other and the source tree.");
+        return JsonSerializer.SerializeToUtf8Bytes(new Issued("hardwarebridge/execution-issuance/v2", id,
             policy.HostSid, policy.BrokerSid, policy.HostAssemblySha256, challenge, plan.SessionSha256,
             plan.SelectionSha256, plan.AppContainerSid, policy.ObserverPublicKey, plan.ManifestSha256,
-            plan.ExecutorPath, plan.ProbePath, plan.CompilerPath, plan.RawRoot, plan.EvidenceRoot), Wire);
+            plan.ExecutorPath, plan.ProbePath, plan.CompilerPath, plan.RawRoot, plan.EvidenceRoot, policy.WorkerSid!), Wire);
     }
 
     private byte[] AwaitInbox(string suffix, int limit, CancellationToken token)

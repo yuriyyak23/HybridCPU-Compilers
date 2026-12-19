@@ -23,6 +23,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
     // Preflight probes are local stability guards. They are not observed MSBuild lookups.
     private readonly Dictionary<string, bool> generatedImportProbes = new(Paths);
     private readonly HashSet<string> preflightProjects = new(Paths);
+    private readonly HashSet<string> preflightImports = new(Paths);
     private readonly string environmentIdentity = EnvironmentDigest();
     private string[]? verifiedAssemblySet;
 
@@ -210,7 +211,19 @@ internal sealed class SdkImportClosureV1 : IDisposable
         var active = new HashSet<string>(Paths);
         var visited = preflightProjects;
         var importsActive = new HashSet<string>(Paths);
-        var importsVisited = new HashSet<string>(Paths);
+        var importsVisited = preflightImports;
+        var redirects = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DirectoryBuildPropsPath", "DirectoryBuildTargetsPath", "DirectoryPackagesPropsPath",
+            "CustomBeforeMicrosoftCommonProps", "CustomAfterMicrosoftCommonProps",
+            "CustomBeforeMicrosoftCommonTargets", "CustomAfterMicrosoftCommonTargets",
+            "CustomBeforeMicrosoftCSharpTargets", "CustomAfterMicrosoftCSharpTargets"
+        };
+        if (globals.Keys.Any(redirects.Contains) ||
+            globals.Keys.Any(key => key.Equals("ImportDirectoryBuildProps", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("ImportDirectoryBuildTargets", StringComparison.OrdinalIgnoreCase) ||
+                key.Equals("ImportDirectoryPackagesProps", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("CWHLS3011: redirected implicit imports require observed evaluation.");
         void VisitImports(ProjectRootElement xml, string path, int depth)
         {
             if (importsActive.Contains(path)) throw new InvalidDataException("Cyclic explicit import: " + path);
@@ -222,6 +235,14 @@ internal sealed class SdkImportClosureV1 : IDisposable
             importsActive.Add(path);
             if (xml.RawXml.Contains("$([", StringComparison.Ordinal))
                 throw new InvalidDataException("Project property functions require separately observed evaluation inputs: " + path);
+            foreach (var property in xml.Properties)
+                if (redirects.Contains(property.Name) ||
+                    property.Name.Equals("ImportDirectoryBuildProps", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("ImportDirectoryBuildTargets", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("ImportDirectoryPackagesProps", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("MSBuildProjectExtensionsPath", StringComparison.OrdinalIgnoreCase) ||
+                    property.Name.Equals("BaseIntermediateOutputPath", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("CWHLS3011: implicit import location cannot be established before evaluation: " + path);
             if (xml.Children.OfType<ProjectSdkElement>().Any() ||
                 !string.IsNullOrEmpty(xml.Sdk) && xml.Sdk is not ("Microsoft.NET.Sdk" or
                 "Microsoft.NET.Sdk.Web" or "Microsoft.NET.Sdk.Worker" or "Microsoft.NET.Sdk.Razor"))
@@ -255,6 +276,17 @@ internal sealed class SdkImportClosureV1 : IDisposable
             active.Add(path);
             var xml = ProjectRootElement.Open(path, collection);
             string directory = Path.GetDirectoryName(path)!;
+            // These implicit imports can themselves introduce property functions,
+            // imports and project edges before ProjectGraph returns. A file hash
+            // alone does not establish a literal import closure.
+            foreach (string name in new[] { "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props" })
+                for (var parent = new DirectoryInfo(directory); parent is not null; parent = parent.Parent)
+                {
+                    string candidate = Path.Combine(parent.FullName, name);
+                    if (!ancestorProbes[candidate]) continue;
+                    VisitImports(ProjectRootElement.Open(candidate, collection), candidate, 1);
+                    break;
+                }
             string extensions = globals.GetValueOrDefault("MSBuildProjectExtensionsPath") ??
                 globals.GetValueOrDefault("BaseIntermediateOutputPath") ?? "obj";
             if (string.IsNullOrWhiteSpace(extensions) || extensions.IndexOfAny(['$', '@', '%', '*', '?', ';']) >= 0)
@@ -266,7 +298,11 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 if (generatedImportProbes.TryGetValue(generated, out bool prior) && prior != exists)
                     throw new InvalidDataException("Generated NuGet import changed: " + generated);
                 generatedImportProbes[generated] = exists;
-                if (exists) Require(generated);
+                if (exists)
+                {
+                    Require(generated);
+                    VisitImports(ProjectRootElement.Open(generated, collection), generated, 1);
+                }
             }
             VisitImports(xml, path, 0);
             foreach (var item in xml.Items.Where(i => i.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
@@ -368,6 +404,11 @@ internal sealed class SdkImportClosureV1 : IDisposable
             {
                 Require(import.ImportedProject.FullPath);
                 Require(import.ImportingElement.ContainingProject.FullPath);
+                string imported = import.ImportedProject.FullPath;
+                string relative = Path.GetRelativePath(sdk, imported);
+                if (!preflightImports.Contains(imported) && (Path.IsPathRooted(relative) || relative == ".." ||
+                    relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
+                    throw new InvalidDataException("CWHLS3011: import outside the preflighted project and SDK closure: " + imported);
                 return new { order, path = import.ImportedProject.FullPath,
                     owner = import.ImportingElement.ContainingProject.FullPath,
                     condition = import.ImportingElement.Condition, sdk = import.ImportingElement.Sdk };
@@ -715,9 +756,12 @@ internal sealed class SdkImportClosureV1 : IDisposable
     }
     // These are consistency checks between two evaluations. The actual values
     // consumed by Csc still require the launch/response and file observations.
-    private static void VerifyCompilerEvaluation(Project project, Microsoft.Build.Execution.ProjectInstance instance)
+    internal static void VerifyCompilerEvaluation(Project project, Microsoft.Build.Execution.ProjectInstance instance)
     {
         foreach (string name in new[] { "Platform", "PlatformTarget", "RuntimeIdentifier", "ProjectAssetsFile",
+            "MSBuildProjectExtensionsPath", "BaseIntermediateOutputPath", "BaseOutputPath", "OutputPath",
+            "TargetPath", "TargetRefPath", "TargetFrameworkIdentifier", "TargetFrameworkVersion",
+            "TargetPlatformIdentifier", "TargetPlatformVersion", "SelfContained", "RuntimeFrameworkVersion",
             "AssemblyName", "OutputType", "LangVersion", "DefineConstants", "Nullable", "Optimize",
             "CheckForOverflowUnderflow", "AllowUnsafeBlocks", "Deterministic", "PathMap", "DebugType",
             "WarningsAsErrors", "WarningsNotAsErrors", "TreatWarningsAsErrors", "NoWarn", "WarningLevel",

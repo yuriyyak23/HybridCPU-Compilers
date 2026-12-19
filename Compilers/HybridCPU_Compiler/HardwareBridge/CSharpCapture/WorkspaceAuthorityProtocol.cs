@@ -21,7 +21,10 @@ internal static class WorkspaceAuthorityProtocol
 
     internal static void SyncDirectory(string destination)
     {
-        if (!OperatingSystem.IsLinux()) return;
+        // Windows InstallRecord uses MOVEFILE_WRITE_THROUGH.
+        if (OperatingSystem.IsWindows()) return;
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Durable authority directory synchronization is unavailable.");
         const int readOnly = 0;
         using var directory = new SafeFileHandle((IntPtr)OpenDirectory(Path.GetDirectoryName(destination)!, readOnly), true);
         if (directory.IsInvalid) throw new IOException("Cannot open authority state directory for synchronization.");
@@ -38,7 +41,8 @@ internal static class WorkspaceAuthorityProtocol
                 throw new IOException("Cannot durably install authority record.",
                     new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
         }
-        else File.Move(source, destination, replace);
+        else if (OperatingSystem.IsLinux()) File.Move(source, destination, replace);
+        else throw new PlatformNotSupportedException("Durable authority installation is unavailable.");
     }
 
     private static readonly JsonSerializerOptions Wire = new()

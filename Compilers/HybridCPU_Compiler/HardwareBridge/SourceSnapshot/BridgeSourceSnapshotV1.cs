@@ -131,13 +131,13 @@ public sealed record BridgeSourceSnapshotV1(
             if (image.IsEmpty || image.Length > MaxReferenceBytes ||
                 (totalBytes += image.Length) > MaxTotalBytes)
                 throw new ArgumentException("Empty or oversized reference image.");
-            // Copy before hashing; never retain caller-owned reference buffers.
-            byte[] bytes = image.ToArray();
-            string hash = Hash(bytes);
+            // Hash synchronously without retaining the caller's memory. Companion
+            // compares this digest with a second pass over its owned buffers.
+            string hash = Hash(image.Span);
             if (!seenImages.Add(hash))
                 throw new ArgumentException("Ambiguous duplicate reference image, including across body/metadata roles.");
             string role = body.Contains(i) ? "owned-body" : metadata.Contains(i) ? "metadata-only" : "unselected";
-            references.Add(new(i, hash, bytes.Length, role));
+            references.Add(new(i, hash, image.Length, role));
         }
 
         var roots = new List<BridgeRootSelectorV1>(input.Roots.Count);
@@ -203,8 +203,9 @@ public sealed record BridgeSourceSnapshotV1(
             !string.IsNullOrWhiteSpace(value) && value.Length <= 256 && !value.Any(char.IsControl);
         return root is { TypeArguments.Count: <= 8, MethodArguments.Count: <= 8 } &&
             Identity(root.TypeName) && Identity(root.MethodName) &&
-            (root.MetadataToken is > 0x06000000 and <= 0x06ffffff ||
-             root.MetadataToken is null && root.TypeArguments.Count == 0 && root.MethodArguments.Count == 0) &&
+            // A name-only selector can carry a closed instantiation. Uniqueness
+            // and arity are properties of the emitted PE, unavailable here.
+            (root.MetadataToken is null or > 0x06000000 and <= 0x06ffffff) &&
             root.TypeArguments.All(Identity) && root.MethodArguments.All(Identity);
     }
 

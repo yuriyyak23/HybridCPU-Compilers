@@ -20,6 +20,9 @@ public sealed partial class CoreHlsSnapshotStoreV1
             token.ThrowIfCancellationRequested();
             var run = request.Run;
             request.RequireIssued();
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(request.RequestBytes)),
+                    request.RequestSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("CWHLS3001: issued request bytes changed.");
             var entry = ResolveEntry(run);
             if (run.FileObservation is not null || run.Evidence is not { } evidence ||
                 evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
@@ -33,7 +36,7 @@ public sealed partial class CoreHlsSnapshotStoreV1
                 throw new InvalidDataException("CWHLS3011: inconsistent referenced compiler observation.");
             var observed = run with { FileObservation = observation,
                 ReferencedNodeObservations = Array.AsReadOnly(retainedNodes) };
-            var bound = CoreHlsCompilationRequestV1.Issue(observed, request.RequestBytes,
+            var bound = CoreHlsCompilationRequestV1.Issue(this, observed, request.RequestBytes,
                 request.RequestSha256, request.Artifact);
             long bytes = observation.ReceiptByteLength + retainedNodes.Sum(node => (long)node.Observation.ReceiptByteLength);
             long retained = checked(entry.Bytes + bytes);
@@ -77,6 +80,19 @@ public static class CoreHlsCscObservationBindingV1
         {
             observation = null;
             error = "Observation belongs to a different project capture.";
+            return false;
+        }
+        try
+        {
+            request.RequireIssued();
+            if (!string.Equals(Convert.ToHexString(SHA256.HashData(request.RequestBytes)),
+                    request.RequestSha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("CWHLS3001: issued request bytes changed.");
+        }
+        catch (InvalidDataException ex)
+        {
+            observation = null;
+            error = ex.Message;
             return false;
         }
         return TryBindNode(run.Evidence, receipt, expected, stagedInputs, out observation, out error);
