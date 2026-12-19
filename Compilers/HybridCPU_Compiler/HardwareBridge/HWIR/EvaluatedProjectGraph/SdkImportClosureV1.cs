@@ -21,7 +21,6 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private readonly Dictionary<string, string> directoryMembership = new(Paths);
     private readonly Dictionary<string, bool> ancestorProbes = new(Paths);
     // Preflight probes are local stability guards. They are not observed MSBuild lookups.
-    private readonly Dictionary<string, bool> generatedImportProbes = new(Paths);
     private readonly HashSet<string> preflightProjects = new(Paths);
     private readonly HashSet<string> preflightImports = new(Paths);
     private readonly string environmentIdentity = EnvironmentDigest();
@@ -295,9 +294,11 @@ internal sealed class SdkImportClosureV1 : IDisposable
             {
                 string generated = Path.Combine(Path.GetFullPath(extensions, directory), Path.GetFileName(path) + suffix);
                 bool exists = ProbeFile(generated);
-                if (generatedImportProbes.TryGetValue(generated, out bool prior) && prior != exists)
+                // Include absent generated imports in the same ordered probe
+                // inventory that the independent observer and Core consume.
+                if (ancestorProbes.TryGetValue(generated, out bool prior) && prior != exists)
                     throw new InvalidDataException("Generated NuGet import changed: " + generated);
-                generatedImportProbes[generated] = exists;
+                ancestorProbes[generated] = exists;
                 if (exists)
                 {
                     Require(generated);
@@ -368,7 +369,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
         }
     }
 
-    internal object Verify(ProjectGraph graph)
+    internal object Verify(ProjectGraph graph, Action<ProjectGraphNode, Project, IReadOnlyList<object>>? captureExact = null)
     {
         if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
         foreach (var node in graph.ProjectNodes)
@@ -688,6 +689,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     .Select(n => new { path = n.ProjectInstance.FullPath, globalProperties = n.ProjectInstance.GlobalProperties }).ToArray(),
                 items = ObserveItems(evaluated, instance),
                 imports, projectAssets = assetIdentity, packageLock = lockIdentity, packages, projectTargets });
+            // Use the very instance whose imports and item provenance were checked.
+            // The callback must finish before the node collection is disposed.
+            captureExact?.Invoke(node, evaluated, packages);
         }
         var assemblies = AppDomain.CurrentDomain.GetAssemblies()
             .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
@@ -712,7 +716,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
         verifiedAssemblySet = LoadedAssemblyIdentity();
         if (EnvironmentDigest() != environmentIdentity || !verifiedAssemblySet.SequenceEqual(assemblies.Select(a => a.identity + "|" + a.mvid + "|" + Path.GetFullPath(a.path)).Order(StringComparer.Ordinal), StringComparer.Ordinal))
             throw new InvalidDataException("Evaluation environment or loaded assembly set changed.");
-        foreach (var probe in ancestorProbes.Concat(generatedImportProbes))
+        foreach (var probe in ancestorProbes)
             if (ProbeFile(probe.Key) != probe.Value)
                 throw new InvalidDataException("Filesystem probe changed during evaluation: " + probe.Key);
         return new { manifestSha256 = manifestSha, rootProject = project, sdkDirectory = sdk,
@@ -737,7 +741,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
         if (verifiedAssemblySet is null || EnvironmentDigest() != environmentIdentity ||
             !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
             throw new InvalidDataException("Evaluation environment or loaded assembly set changed before serialization completed.");
-        foreach (var probe in ancestorProbes.Concat(generatedImportProbes))
+        foreach (var probe in ancestorProbes)
             if (ProbeFile(probe.Key) != probe.Value)
                 throw new InvalidDataException("Filesystem probe changed before serialization completed: " + probe.Key);
         foreach (var probe in packageSearch)

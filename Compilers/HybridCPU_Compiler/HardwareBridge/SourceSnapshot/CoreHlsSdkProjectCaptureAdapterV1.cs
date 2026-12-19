@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
@@ -1830,7 +1832,8 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             token.ThrowIfCancellationRequested();
             // Both inputs are independently pinned. Compare the canonical Base64
             // to the already verified file without allocating a second decoded image.
-            if (!JsonElement.DeepEquals(expected.GetProperty("sha256"), blob.GetProperty("sha256")) ||
+            if (blob.GetPropertyCount() != 4 ||
+                !JsonElement.DeepEquals(expected.GetProperty("sha256"), blob.GetProperty("sha256")) ||
                 !JsonElement.DeepEquals(expected.GetProperty("base64"), blob.GetProperty("bytes")))
                 throw new InvalidDataException(error + role);
         }
@@ -1840,6 +1843,23 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             foreach (var file in outputs.EnumerateArray())
                 if (!generated.Add(PathOf(file))) throw new InvalidDataException(error + "generated sources");
         var dependencies = new SortedDictionary<string, JsonElement>(StringComparer.Ordinal);
+        // Core's AddProjectReferenceImages appends one emitted image for every
+        // descendant of this node, ordered by ProjectId, after metadataReferences.
+        // These are observer inputs, never a substitute for captured Csc outputs.
+        var projects = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        void CollectProjects(JsonElement parent)
+        {
+            if (!parent.TryGetProperty("projectReferences", out var children)) return;
+            foreach (var child in children.EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                if (projects.Count >= 64 || !projects.TryAdd(child.GetProperty("projectId").GetString()!,
+                        child.GetProperty("assemblyName").GetString()!))
+                    throw new InvalidDataException(error + "project reference graph");
+                CollectProjects(child);
+            }
+        }
+        CollectProjects(node);
         foreach (string kind in new[] { "sources", "references" })
         {
             var files = node.GetProperty(kind == "sources" ? "sources" : "metadataReferences");
@@ -1856,13 +1876,33 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
                 if (kind == "references" && path.StartsWith("refs/packages/", StringComparison.Ordinal))
                     dependencies.Add("analyzer-dependencies/" + path[5..], file);
             }
-            foreach (var blob in sandbox.GetProperty(kind).EnumerateArray())
+            var blobs = sandbox.GetProperty(kind);
+            int ordinary = remaining.Count;
+            long imageBudget = 128L * 1024 * 1024;
+            if (blobs.GetArrayLength() != ordinary + (kind == "references" ? projects.Count : 0))
+                throw new InvalidDataException(error + kind + " count");
+            int ordinal = 0;
+            var inventory = blobs.EnumerateArray();
+            while (ordinal < ordinary && inventory.MoveNext())
             {
+                var blob = inventory.Current;
                 if (!aliases.TryGetValue(blob.GetProperty("virtualPath").GetString()!, out var file) ||
                     !remaining.Remove(PathOf(file))) throw new InvalidDataException(error + kind);
+                if (!blob.GetProperty("sandboxRelativePath").ValueEquals(kind + "/" + PathOf(file)))
+                    throw new InvalidDataException(error + kind + " sandbox path");
                 MatchBytes(file, blob, kind);
+                ordinal++;
             }
             if (remaining.Count != 0 || generated.Count != 0) throw new InvalidDataException(error + kind);
+            if (kind == "references")
+                foreach (var (id, assembly) in projects)
+                {
+                    token.ThrowIfCancellationRequested();
+                    string path = "references/project-references/" + id + ".dll";
+                    if (aliases.ContainsKey(path) || !inventory.MoveNext())
+                        throw new InvalidDataException(error + "ambiguous project image " + id);
+                    imageBudget -= MatchProjectImage(inventory.Current, path, assembly, imageBudget, token);
+                }
         }
         if (inputs.TryGetProperty("analyzerDependencies", out var captured))
             foreach (var file in captured.EnumerateArray())
@@ -1873,7 +1913,8 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         foreach (var (path, file) in dependencies)
         {
             var blob = observed[index++];
-            if (!blob.GetProperty("sandboxRelativePath").ValueEquals(path))
+            if (!blob.GetProperty("sandboxRelativePath").ValueEquals(path) ||
+                !blob.GetProperty("virtualPath").ValueEquals(path))
                 throw new InvalidDataException(error + "dependency order");
             MatchBytes(file, blob, "dependency");
         }
@@ -1894,10 +1935,43 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         }
     }
 
+    private static int MatchProjectImage(JsonElement blob, string path, string assembly, long remaining, CancellationToken token)
+    {
+        // Same per-image and aggregate limits as Core BuildProjectGraph.
+        int limit = (int)Math.Min(remaining, 32 * 1024 * 1024);
+        const string error = "CWHLS1017: invalid pinned generator project image ";
+        var encoded = blob.GetProperty("bytes");
+        if (blob.GetPropertyCount() != 4 || !blob.GetProperty("sandboxRelativePath").ValueEquals(path) ||
+            !blob.GetProperty("virtualPath").ValueEquals(path) ||
+            !encoded.TryGetBytesFromBase64(out var image) || image.Length == 0 || image.Length > limit)
+            throw new InvalidDataException(error + path);
+        using var stream = new MemoryStream(image, writable: false);
+        var digest = SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult();
+        if (!blob.GetProperty("sha256").ValueEquals(Convert.ToHexStringLower(digest)))
+            throw new InvalidDataException(error + path);
+        stream.Position = 0;
+        try
+        {
+            using var pe = new PEReader(stream);
+            var metadata = pe.GetMetadataReader();
+            if (!metadata.IsAssembly || metadata.GetString(metadata.GetAssemblyDefinition().Name) != assembly ||
+                metadata.GetGuid(metadata.GetModuleDefinition().Mvid) == Guid.Empty)
+                throw new InvalidDataException(error + path);
+        }
+        catch (BadImageFormatException ex) { throw new InvalidDataException(error + path, ex); }
+        return image.Length;
+    }
+
     private static void MatchGeneratorProfile(JsonElement node, JsonElement blob, string configuration)
     {
         const string error = "CWHLS1017: generator compiler profile differs from the frozen project.";
-        if (!blob.GetProperty("bytes").TryGetBytesFromBase64(out var bytes) ||
+        // The current Core manifest reader only admits disable. Do not bind a
+        // disable profile to a nullable-enabled compilation even if signed.
+        if (node.TryGetProperty("nullableMode", out var nullable) && !nullable.ValueEquals("disable"))
+            throw new InvalidDataException("CWHLS1017: the Core generator manifest reader requires nullableMode=disable.");
+        if (blob.GetPropertyCount() != 4 || !blob.GetProperty("sandboxRelativePath").ValueEquals("profile/csc.json") ||
+            !blob.GetProperty("virtualPath").ValueEquals("profile/csc.json") ||
+            !blob.GetProperty("bytes").TryGetBytesFromBase64(out var bytes) ||
             Convert.ToHexStringLower(SHA256.HashData(bytes)) != blob.GetProperty("sha256").GetString())
             throw new InvalidDataException(error);
         using var document = JsonDocument.Parse(bytes,
@@ -1932,6 +2006,7 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             !header.Read() || header.TokenType != JsonTokenType.PropertyName || !header.ValueTextEquals("requestDigest"u8) ||
             !header.Read() || header.TokenType != JsonTokenType.String || !header.ValueTextEquals(digest))
             throw new InvalidDataException("CWHLS1017: incompatible sandbox document or digest.");
+        long remaining = 512L << 20;
         foreach (string field in new[] { "profile", "sources", "references", "analyzers", "analyzerDependencies",
                      "additionalFiles", "analyzerConfigs", "embeddedFiles", "roslyn", "runtime", "driver", "limits" })
         {
@@ -1941,11 +2016,52 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             if (!header.Read() || header.TokenType != JsonTokenType.PropertyName || !header.ValueTextEquals(field) ||
                 !header.Read() || header.TokenType != kind)
                 throw new InvalidDataException($"CWHLS1017: missing or incompatible sandbox field {field}.");
-            header.Skip();
+            if (field == "profile") CheckBlob(ref header, 1, ref remaining);
+            else if (kind == JsonTokenType.StartArray)
+            {
+                var (maxCount, maxMiB) = field switch
+                {
+                    "sources" => (2048, 16), "references" => (2048, 64),
+                    "analyzers" => (256, 64), "analyzerDependencies" => (2048, 32),
+                    "analyzerConfigs" => (256, 4), "additionalFiles" => (2048, 16),
+                    "embeddedFiles" => (256, 16), _ => throw new InvalidDataException(field)
+                };
+                int count = 0;
+                while (header.Read() && header.TokenType != JsonTokenType.EndArray)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (++count > maxCount || header.TokenType != JsonTokenType.StartObject)
+                        throw new InvalidDataException("CWHLS1017: invalid sandbox collection " + field);
+                    CheckBlob(ref header, maxMiB, ref remaining);
+                }
+                if (header.TokenType != JsonTokenType.EndArray || count == 0 && field is ("sources" or "references"))
+                    throw new InvalidDataException("CWHLS1017: incomplete sandbox collection " + field);
+            }
+            else header.Skip();
         }
         if (!header.Read() || header.TokenType != JsonTokenType.EndObject || header.Read())
             throw new InvalidDataException("CWHLS1017: unexpected sandbox document fields.");
         token.ThrowIfCancellationRequested();
+
+        // Bound canonical v2 blobs before allocating a DOM or decoding PE data.
+        static void CheckBlob(ref Utf8JsonReader reader, int maxMiB, ref long remaining)
+        {
+            ReadField(ref reader, "sandboxRelativePath"u8);
+            ReadField(ref reader, "virtualPath"u8);
+            ReadField(ref reader, "sha256"u8);
+            ReadField(ref reader, "bytes"u8);
+            if (reader.ValueIsEscaped || !System.Buffers.Text.Base64.IsValid(reader.ValueSpan, out int length) ||
+                length > (maxMiB << 20) || (remaining -= length) < 0 ||
+                !reader.Read() || reader.TokenType != JsonTokenType.EndObject)
+                throw new InvalidDataException("CWHLS1017: malformed or oversized sandbox blob.");
+        }
+
+        static void ReadField(ref Utf8JsonReader reader, ReadOnlySpan<byte> name)
+        {
+            if (!reader.Read() || reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals(name) ||
+                !reader.Read() || reader.TokenType != JsonTokenType.String)
+                throw new InvalidDataException("CWHLS1017: incompatible canonical sandbox blob fields.");
+        }
     }
 
     /// <summary>
@@ -2203,14 +2319,15 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     internal CoreHlsCompilationRequestV1 ReopenSelection(string runId, CoreHlsProjectRetentionV1 expected,
         CoreHlsRequestInputV2 context, CancellationToken token, CoreHlsVariantRetentionV1? selection,
-        CoreHlsProjectReusePinsV1? approved = null, string? rootProjectSha256 = null, CoreHlsProjectPinV1? revision = null)
+        CoreHlsProjectReusePinsV1? approved = null, CoreHlsCaptureEngineV1.InputLease? currentInputs = null,
+        CoreHlsProjectPinV1? revision = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
         token.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(expected.SnapshotSha256);
         return ImportCore(runId, default, expected.CaptureSha256, context, null, token,
             reopenSnapshot: expected.SnapshotSha256, project: expected, selection: selection, approved: approved,
-            rootProjectSha256: rootProjectSha256, revision: revision);
+            currentInputs: currentInputs, revision: revision);
     }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
@@ -2471,7 +2588,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         string expectedCaptureSha256, CoreHlsRequestInputV2 context,
         CoreHlsCaptureRunEvidenceV1? evidence, CancellationToken cancellationToken, string? reopenSnapshot = null,
         CoreHlsProjectRetentionV1? project = null, CoreHlsVariantRetentionV1? selection = null,
-        CoreHlsProjectReusePinsV1? approved = null, string? rootProjectSha256 = null, CoreHlsProjectPinV1? revision = null)
+        CoreHlsProjectReusePinsV1? approved = null, CoreHlsCaptureEngineV1.InputLease? currentInputs = null,
+        CoreHlsProjectPinV1? revision = null)
     {
         if (string.IsNullOrWhiteSpace(runId) || runId.Length > 128 || runId.Any(char.IsControl) ||
             evidence is not null && !StringComparer.Ordinal.Equals(runId, evidence.RunId))
@@ -2512,11 +2630,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             var binding = CoreHlsSdkProjectCaptureAdapterV1.AdaptVerifiedCapture(frozenCapture, expectedCaptureSha256,
                 context, cancellationToken);
             if (approved is not null && (reopenedBytes is null || approved.Project != project ||
-                binding.RequestSha256 != approved.RequestSha256 || binding.Snapshot.ProjectSha256 != rootProjectSha256 ||
+                binding.RequestSha256 != approved.RequestSha256 || currentInputs is null ||
+                binding.Snapshot.ProjectSha256 != currentInputs.RootProjectSha256 ||
                 binding.Snapshot.Configuration != approved.Configuration ||
                 binding.Snapshot.FrozenCompilerInputs.GetProperty("targetFramework").GetString() != approved.TargetFramework))
                 throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                     "Stale scalar request, project, configuration or target framework.");
+            if (approved is not null)
+                currentInputs!.CheckProjectInstances(binding.Snapshot.FrozenCompilerInputs, cancellationToken);
             var importedSnapshot = evidence is null ? binding.Snapshot : binding.Snapshot.BindCaptureRunEvidence(evidence);
             CoreHlsCompilationSnapshotV1 snapshot;
             // The request envelope is a conservative retained-size bound for its cloned JSON graph.

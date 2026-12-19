@@ -31,8 +31,13 @@ internal static class ExactEvaluationV1
         string? stagingRoot = null;
         try
         {
-            if (args.Length != 3 || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[2]))
-                throw Refuse("USAGE", "Expected absolute manifest.json, expected manifest SHA-256 and new evidence-pack directory.");
+            const string sdkManifest = "--input-pin-manifest=";
+            const string sdkDigest = "--input-pin-manifest-sha256=";
+            bool sdkMode = args.Length == 5;
+            if (args.Length is not (3 or 5) || !Path.IsPathFullyQualified(args[0]) || !Path.IsPathFullyQualified(args[2]) ||
+                sdkMode && (!args[3].StartsWith(sdkManifest, StringComparison.Ordinal) ||
+                    !args[4].StartsWith(sdkDigest, StringComparison.Ordinal)))
+                throw Refuse("USAGE", "Expected exact manifest, SHA-256, new pack directory and optionally --input-pin-manifest=PATH --input-pin-manifest-sha256=SHA256.");
 
             string manifestPath = Path.GetFullPath(args[0]);
             string expectedManifestSha256 = args[1];
@@ -77,8 +82,13 @@ internal static class ExactEvaluationV1
             string sdkVersion = Path.GetFileName(sdkDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
             var globalProperties = ReadStringMap(manifest.GetProperty("globalProperties"));
-            if (globalProperties.Keys.Any(key => key is not ("Configuration" or "Platform" or "TargetFramework" or "RuntimeIdentifier" or "DefineConstants" or "LangVersion" or "Nullable" or "UseSdkRoslynForCompanion")))
-                throw Refuse("GLOBAL_PROPERTY_UNSUPPORTED", "Candidate fixture profile has an unknown global property.");
+            if (globalProperties.Keys.Any(key => key is not ("Configuration" or "Platform" or "TargetFramework" or "RuntimeIdentifier" or "DefineConstants" or "LangVersion" or "Nullable" or "UseSdkRoslynForCompanion") &&
+                (!sdkMode || key is not ("EnableInternalTestHooks" or "SolutionPath" or "BaseIntermediateOutputPath" or
+                    "MSBuildProjectExtensionsPath" or "BaseOutputPath" or "OutputPath" or "IntermediateOutputPath" or "ProjectAssetsFile"))))
+                throw Refuse("GLOBAL_PROPERTY_UNSUPPORTED", "Unknown global property for this exact evaluation route.");
+            if (sdkMode && (!string.Equals(globalProperties.GetValueOrDefault("EnableInternalTestHooks"), "false", StringComparison.OrdinalIgnoreCase) ||
+                !rootProject.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase)))
+                throw Refuse("SDK_SELECTION", "SDK evaluation requires a selected C# project and EnableInternalTestHooks=false.");
             foreach (string key in new[] { "Configuration", "Platform", "TargetFramework", "RuntimeIdentifier" })
                 if (globalProperties.TryGetValue(key, out string? value) &&
                     (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', '|', '\r', '\n', '\0']) >= 0))
@@ -134,7 +144,9 @@ internal static class ExactEvaluationV1
                     throw Refuse("FILE_CHANGED", "File length changed during read: " + path);
                 return new(path, length, Convert.ToHexStringLower(hash.GetHashAndReset()));
             }
-            foreach (Pin pin in pins)
+            // SDK mode authenticates the full manifest and holds its handles
+            // through publication. The smaller manifest authorizes no extra reads.
+            if (!sdkMode) foreach (Pin pin in pins)
             {
                 if (Observe(pin.Path, pin.ByteLength == 0) != pin)
                     throw Refuse("PREFLIGHT_PIN_MISMATCH", "A manifest pin differs before evaluation: " + pin.Path);
@@ -245,23 +257,39 @@ internal static class ExactEvaluationV1
                         throw Refuse("ASSETS_UNPINNED", "Project assets file is absent from preflight pins: " + assetsPath);
                 }
             }
-            PreflightProject(rootProject, 0);
+            if (!sdkMode) PreflightProject(rootProject, 0);
 
             Environment.SetEnvironmentVariable("MSBuildSDKsPath", Path.Combine(sdkRoot, "Sdks"));
             Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdkRoot, "MSBuild.dll"));
+            using var closure = sdkMode ? SdkImportClosureV1.Open(FullPath(args[3][sdkManifest.Length..]),
+                args[4][sdkDigest.Length..], rootProject, sdkRoot, globalProperties) : null;
+            if (closure is not null)
+            {
+                foreach (var pin in pins)
+                    if (closure.PinnedFile(pin.Path) != (pin.ByteLength, pin.Sha256))
+                        throw Refuse("SDK_PIN_MISMATCH", "Exact input differs from the leased SDK manifest: " + pin.Path);
+                if (globalProperties.TryGetValue("SolutionPath", out var solution))
+                {
+                    if (!SdkImportClosureV1.IsSolution(solution) || closure.PinnedFile(FullPath(solution)).Length is < 1 or > 16 * 1024 * 1024 ||
+                        !globalProperties.ContainsKey("Platform") || IsUnder(outputRoot, Path.GetDirectoryName(solution)!))
+                        throw Refuse("SDK_SOLUTION", "Expected pinned solution, platform and output outside the solution tree.");
+                }
+            }
             using var collection = new ProjectCollection(globalProperties);
             var graph = new ProjectGraph(new ProjectGraphEntryPoint(rootProject, globalProperties), collection);
             if (graph.ProjectNodes.Count is < 1 or > 100)
                 throw Refuse("GRAPH_LIMIT", "Project graph node count is outside supported limits.");
             if (graph.EntryPointNodes.Count != 1 || !SamePath(graph.EntryPointNodes.Single().ProjectInstance.FullPath, rootProject) ||
-                !preflightedProjects.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                !sdkMode && !preflightedProjects.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase)
                     .SetEquals(graph.ProjectNodes.Select(n => n.ProjectInstance.FullPath)))
                 throw Refuse("GRAPH_PARITY", "Evaluated projects differ from the preflighted root and reference closure.");
 
             var discovered = new Dictionary<string, (string Kind, int Order, string LogicalPath)>(StringComparer.OrdinalIgnoreCase);
             var importRows = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
             var generatorInputsByNode = new Dictionary<string, List<GeneratorInputIdentity>>(StringComparer.OrdinalIgnoreCase);
-            var updateRows = new List<object>();
+            var updatesByNode = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+            var packagesByNode = new Dictionary<string, IReadOnlyList<object>>(StringComparer.OrdinalIgnoreCase);
+            bool conditionalReferences = false;
             var graphNodes = graph.ProjectNodes.OrderBy(node => ProjectIdentity(node.ProjectInstance.FullPath,
                 node.ProjectInstance.GlobalProperties), StringComparer.OrdinalIgnoreCase).ToArray();
             if (graphNodes.Any(n => n.ProjectInstance.FullPath.Contains('|') ||
@@ -288,13 +316,15 @@ internal static class ExactEvaluationV1
             foreach (string sdkFile in sdkFiles) AddInput(sdkFile, "evaluator-sdk", Path.GetFileName(sdkFile), discovered.Count);
             if (!SamePath(loadedMsbuildPath, pinnedMsbuildPath))
                 AddInput(loadedMsbuildPath, "evaluator-loaded-msbuild", Path.GetFileName(loadedMsbuildPath), discovered.Count);
-            foreach (ProjectGraphNode node in graphNodes)
+            void CaptureNode(ProjectGraphNode node, Project project, IReadOnlyList<object> packages)
             {
                 string identity = ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties);
-                using var nodeCollection = new ProjectCollection(
-                    new Dictionary<string, string>(node.ProjectInstance.GlobalProperties, StringComparer.OrdinalIgnoreCase));
-                Project project = nodeCollection.LoadProject(node.ProjectInstance.FullPath);
-                SdkImportClosureV1.VerifyCompilerEvaluation(project, node.ProjectInstance);
+                packagesByNode.Add(identity, packages);
+                var updateRows = new List<object>();
+                updatesByNode.Add(identity, updateRows);
+                if (IsUnder(outputRoot, Path.GetDirectoryName(project.FullPath)!))
+                    throw Refuse("OUTPUT_IN_PROJECT", "Evidence destination lies inside a referenced project: " + project.FullPath);
+                if (!sdkMode) SdkImportClosureV1.VerifyCompilerEvaluation(project, node.ProjectInstance);
                 if (!SameEvaluatedItems(project.GetItems("Compile"), node.ProjectInstance.GetItems("Compile")) ||
                     project.GetPropertyValue("TargetFramework") != node.ProjectInstance.GetPropertyValue("TargetFramework") ||
                     project.GetPropertyValue("Configuration") != node.ProjectInstance.GetPropertyValue("Configuration") ||
@@ -302,17 +332,17 @@ internal static class ExactEvaluationV1
                     throw Refuse("PROJECT_EVALUATION_PARITY", "Repeated evaluation differs from the ProjectGraph node: " + identity);
 
                 AddInput(project.FullPath, "project", Path.GetFileName(project.FullPath), discovered.Count);
-                var imports = project.Imports.Select((item, index) => new
+                var imports = (sdkMode ? project.ImportsIncludingDuplicates : project.Imports).Select((item, index) => new
                 {
                     order = index,
                     path = FullPath(item.ImportedProject.FullPath),
                     owner = FullPath(item.ImportingElement.ContainingProject.FullPath),
                     condition = item.ImportingElement.Condition
                 }).ToArray();
-                string? expectedImport = preflightImports[project.FullPath];
-                if ((expectedImport is null && imports.Length != 0) ||
+                string? expectedImport = sdkMode ? null : preflightImports[project.FullPath];
+                if (!sdkMode && ((expectedImport is null && imports.Length != 0) ||
                     (expectedImport is not null && (imports.Length != 1 || !SamePath(imports[0].path, expectedImport) ||
-                        !SamePath(imports[0].owner, project.FullPath) || imports[0].condition.Length != 0)))
+                        !SamePath(imports[0].owner, project.FullPath) || imports[0].condition.Length != 0))))
                     throw Refuse("IMPORT_EVALUATION_PARITY", "Evaluated imports differ from the preflighted literal import closure: " + project.FullPath);
                 importRows[identity] = imports.Cast<object>().ToArray();
                 foreach (var import in imports)
@@ -322,7 +352,12 @@ internal static class ExactEvaluationV1
                     .Append(project.Xml).Distinct().ToArray();
                 foreach (ProjectItemElement item in roots.SelectMany(root => root.Items))
                 {
-                    if (item.ItemType is not ("ProjectReference" or "PackageReference") || string.IsNullOrEmpty(item.Update))
+                    if (item.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase) &&
+                        (!string.IsNullOrEmpty(item.Condition) || !string.IsNullOrEmpty(item.Parent?.Condition) ||
+                         item.Parent?.Parent is not ProjectRootElement))
+                        conditionalReferences = true;
+                    if (!(item.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase) ||
+                          item.ItemType.Equals("PackageReference", StringComparison.OrdinalIgnoreCase)) || string.IsNullOrEmpty(item.Update))
                         continue;
                     updateRows.Add(new
                     {
@@ -347,7 +382,7 @@ internal static class ExactEvaluationV1
                 }
                 foreach (var item in node.ProjectInstance.GetItems("Reference"))
                 {
-                    string referencePath = item.GetMetadataValue("FullPath");
+                    string referencePath = ReferencePath(node.ProjectInstance, item);
                     if (string.IsNullOrWhiteSpace(referencePath) || !File.Exists(referencePath))
                         throw Refuse("REFERENCE_UNRESOLVED", "Evaluated Reference item has no exact file path: " + item.EvaluatedInclude);
                     AddInput(referencePath, "metadata-reference", Path.GetFileName(referencePath), discovered.Count);
@@ -387,11 +422,32 @@ internal static class ExactEvaluationV1
                     AddInput(assetsPath, "project-assets", Path.GetFileName(assetsPath), discovered.Count);
                 }
 
-                if (node.ProjectInstance.GetItems("PackageReference").Any())
+                if (!sdkMode && node.ProjectInstance.GetItems("PackageReference").Any())
                     throw Refuse("PACKAGE_ASSETS_UNSUPPORTED", "PackageReference requires independently resolved package asset identities in this candidate route.");
             }
 
-            if (updateRows.Count != 0)
+            if (closure is not null)
+            {
+                closure.CheckSolutionSelection(graph);
+                var selected = graph.EntryPointNodes.Single().ProjectInstance;
+                string framework = selected.GetPropertyValue("TargetFramework");
+                if (string.IsNullOrWhiteSpace(framework) || framework.Contains(';') ||
+                    new[] { "Configuration", "Platform", "TargetFramework", "RuntimeIdentifier" }.Any(name =>
+                        globalProperties.TryGetValue(name, out var value) && selected.GetPropertyValue(name) != value) ||
+                    graphNodes.Any(n => !n.ProjectInstance.GetPropertyValue("EnableInternalTestHooks")
+                        .Equals("false", StringComparison.OrdinalIgnoreCase)))
+                    throw Refuse("SDK_SELECTION", "SDK selection differs from the approved configuration, framework or hook policy.");
+                closure.Verify(graph, CaptureNode);
+            }
+            else foreach (var node in graphNodes)
+            {
+                using var nodeCollection = new ProjectCollection(
+                    new Dictionary<string, string>(node.ProjectInstance.GlobalProperties, StringComparer.OrdinalIgnoreCase));
+                CaptureNode(node, nodeCollection.LoadProject(node.ProjectInstance.FullPath), []);
+            }
+
+            bool missingUpdateTrace = updatesByNode.Values.Any(rows => rows.Count != 0);
+            if (!sdkMode && missingUpdateTrace)
                 throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "ProjectReference or PackageReference Update was evaluated without an exact probe trace.");
 
             var emptyAllowed = generatorInputsByNode.Values.SelectMany(items => items)
@@ -402,10 +458,11 @@ internal static class ExactEvaluationV1
             var actualPins = new List<Pin>();
             foreach ((string path, var identity) in discovered.OrderBy(pair => pair.Value.Order))
             {
-                if (!File.Exists(path)) throw Refuse("INPUT_MISSING", "A discovered exact input is missing: " + path);
-                var actual = Observe(path, emptyAllowed.Contains(path));
-                if (!expectedPins.TryGetValue(path, out Pin? expected) || expected.ByteLength != actual.ByteLength ||
-                    !expected.Sha256.Equals(actual.Sha256, StringComparison.Ordinal))
+                if (!expectedPins.TryGetValue(path, out Pin? expected) || expected.Path != path ||
+                    expected.ByteLength == 0 && !emptyAllowed.Contains(path))
+                    throw Refuse("INPUT_PIN_MISMATCH", "Missing or noncanonical exact input pin: " + path);
+                var actual = closure is null ? Observe(path, emptyAllowed.Contains(path)) : expected;
+                if (expected != actual)
                     throw Refuse("INPUT_PIN_MISMATCH", "A discovered dependency is absent from or differs from the independent pin set: " + path);
                 actualPins.Add(actual);
             }
@@ -438,7 +495,9 @@ internal static class ExactEvaluationV1
                     pin.ByteLength, pin.Sha256, relative));
             }
 
-            foreach (Pin pin in actualPins)
+            // The SDK route rechecks every held handle and path at the final
+            // serialization boundary, including the complete exact subset.
+            if (closure is null) foreach (Pin pin in actualPins)
             {
                 if (Observe(pin.Path, emptyAllowed.Contains(pin.Path)) != pin)
                     throw Refuse("INPUT_CHANGED_AFTER_COPY", "Input changed after its evidence-pack copy: " + pin.Path);
@@ -459,7 +518,7 @@ internal static class ExactEvaluationV1
                 }).ToArray();
                 var references = instance.GetItems("Reference").Select(item =>
                 {
-                    string path = FullPath(item.GetMetadataValue("FullPath"));
+                    string path = FullPath(ReferencePath(instance, item));
                     Pin input = byPath[Path.GetFullPath(path)];
                     return (object)new { identity = item.EvaluatedInclude, path, inputId = input.Path,
                         sha256 = input.Sha256, byteLength = input.ByteLength };
@@ -524,15 +583,18 @@ internal static class ExactEvaluationV1
                     targetFramework = instance.GetPropertyValue("TargetFramework"),
                     configuration = instance.GetPropertyValue("Configuration"),
                     defineConstants = instance.GetPropertyValue("DefineConstants"),
-                    compileItemsMode = "evaluated-explicit-items",
+                    compileItemsMode = sdkMode && instance.GetPropertyValue("EnableDefaultCompileItems")
+                        .Equals("true", StringComparison.OrdinalIgnoreCase) &&
+                        !instance.GetPropertyValue("EnableDefaultItems").Equals("false", StringComparison.OrdinalIgnoreCase)
+                        ? "evaluated-sdk-defaults" : "evaluated-explicit-items",
                     compileItems,
                     references,
                     generatorLineage,
-                    packageIdentities = Array.Empty<object>(),
+                    packageIdentities = packagesByNode[identity],
                     assetsInputId = assetsId,
                     projectReferences,
                     orderedImports = importRows[identity],
-                    updateProvenance = Array.Empty<object>()
+                    updateProvenance = updatesByNode[identity]
                 };
             }).ToArray();
 
@@ -566,6 +628,16 @@ internal static class ExactEvaluationV1
                 throw Refuse("ROOT_IDENTITY_MISMATCH", "The graph entry point does not match the requested project and global properties.");
             string rootNodeId = ProjectIdentity(rootNode.ProjectInstance.FullPath, rootNode.ProjectInstance.GlobalProperties);
 
+            // Preserve a diagnostic pack when discovery succeeds but the current
+            // reader cannot admit the evaluated semantics. Never label SDK globs
+            // as explicit includes, or an Update declaration as an observed match.
+            var missing = new List<string>();
+            if (missingUpdateTrace) missing.Add("ordered-update-match-trace");
+            if (conditionalReferences) missing.Add("Core-conditional-project-reference-verifier");
+            if (sdkMode && generatorInputsByNode.Values.SelectMany(rows => rows).Any(row => row.EvaluatedMetadata.Count != 0))
+                missing.Add("Core-generator-item-metadata");
+            if (packagesByNode.Values.Any(rows => rows.Count != 0)) missing.Add("Core-package-verifier");
+            if (nodeRows.Any(n => n.compileItemsMode == "evaluated-sdk-defaults")) missing.Add("Core-SdkDefaults-reader");
             var output = new
             {
                 schemaVersion = generatorLineageObserved ? OutputSchemaWithGeneratorInputs : OutputSchema,
@@ -600,13 +672,13 @@ internal static class ExactEvaluationV1
                 inputs = outputInputs,
                 graph = new { rootNodeId, nodes = nodeRows, edges = edgeRows },
                 disposition = "CandidateOnly",
-                unknownDependencies = Array.Empty<string>(),
+                unknownDependencies = missing,
                 limits = new { arbitraryTargetsExecuted = false, arbitraryTasksExecuted = false,
                     evaluationOnly = true,
                     sdkClosureComplete = false,
                     packageAssetsEvidence = "EvidenceUnavailable",
                     updateEvidence = "EvidenceUnavailable",
-                    projectGraphMode = "unconditional-literal-projectreferences",
+                    projectGraphMode = conditionalReferences ? "conditional-literal-projectreferences" : "unconditional-literal-projectreferences",
                     packageAssetsSupported = false,
                     updateProbeSupported = false }
             };
@@ -629,14 +701,18 @@ internal static class ExactEvaluationV1
                 if (copied.ByteLength != input.ByteLength || copied.Sha256 != input.Sha256)
                     throw Refuse("INPUT_CHANGED_BEFORE_PUBLISH", "Evidence-pack input changed before atomic publish: " + input.ArtifactPath);
             }
+            closure?.VerifySerializationBoundary();
             if (Directory.Exists(outputRoot) || File.Exists(outputRoot))
                 throw Refuse("OUTPUT_RACE", "Evidence-pack destination was created during capture.");
             Directory.Move(stagingRoot, outputRoot);
             stagingRoot = null;
+            if (missing.Count != 0)
+                throw Refuse("CWHLS3011", "DiagnosticOnly exact pack written. Missing: " + string.Join(", ", missing));
             Console.WriteLine("Candidate exact evaluation sidecar written. No target, restore, build or task was executed.");
             return 0;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException or
+            Microsoft.Build.Exceptions.InvalidProjectFileException or NotSupportedException or KeyNotFoundException or
             ArgumentException or JsonException or FormatException or OverflowException or InvalidOperationException)
         {
             Console.Error.WriteLine("REFUSED: " + exception.Message +
@@ -817,6 +893,16 @@ internal static class ExactEvaluationV1
         if (!string.Equals(full, value, StringComparison.OrdinalIgnoreCase))
             throw Refuse("PATH_NOT_CANONICAL", "Path must be canonical: " + value);
         return full;
+    }
+
+    private static string ReferencePath(ProjectInstance instance, ProjectItemInstance item)
+    {
+        string hint = item.GetMetadataValue("HintPath");
+        if (!string.IsNullOrWhiteSpace(hint))
+            return Path.GetFullPath(hint, Path.GetDirectoryName(instance.FullPath)!);
+        if (!Path.IsPathFullyQualified(item.EvaluatedInclude) && item.EvaluatedInclude.IndexOfAny(['/', '\\']) < 0)
+            throw Refuse("REFERENCE_UNRESOLVED", "Assembly-name references require observed target resolution: " + item.EvaluatedInclude);
+        return item.GetMetadataValue("FullPath");
     }
 
     private static string RequiredItemPath(ProjectItemInstance item)

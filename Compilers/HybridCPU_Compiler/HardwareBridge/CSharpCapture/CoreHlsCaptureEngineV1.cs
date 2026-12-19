@@ -345,11 +345,12 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             context.TargetFramework != "unspecified" && context.TargetFramework != approved.TargetFramework)
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                 "Stale selection, SDK manifest or environment. Fresh capture required.");
+        var sdk = currentInputs.CheckSdkMembership(token);
         var request = _snapshots.ReopenSelection(CreateRunId(), approved.Project, context, token, null,
-            approved, currentInputs.RootProjectSha256, revision);
+            approved, currentInputs, revision);
         try
         {
-            currentInputs.CheckLive();
+            currentInputs.CheckSdkMembership(token, sdk);
             token.ThrowIfCancellationRequested();
             return request;
         }
@@ -1183,7 +1184,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var binding = new CoreHlsEvaluationBindingV1("hardwarebridge/evaluation-csc-binding/v1", expectedBuildRunId, evaluationSha256.ToLowerInvariant(),
             manifestSha256.ToLowerInvariant(), request.Run.CaptureSha256, request.Run.SnapshotSha256,
             request.RequestSha256, graph, request.Run.FileObservation!.RunManifestSha256, result.AsReadOnly());
-        correlate?.Invoke(closure, binding, inventory);
+        correlate?.Invoke(envelope, binding, inventory);
         return binding;
     }
 
@@ -1540,10 +1541,18 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (var (path, digest) in directories)
         {
             token.ThrowIfCancellationRequested();
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(children[path].Order(PathComparer).ToArray());
-            if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
+            if (DirectoryDigest(children[path].Order(PathComparer)) != digest)
                 throw new InvalidDataException("CWHLS3011: SDK inventory differs from directory membership: " + path);
         }
+    }
+
+    private static string DirectoryDigest(IEnumerable<string> sortedPaths)
+    {
+        using var sha = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, sha, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(sink, sortedPaths);
+        sink.FlushFinalBlock();
+        return Convert.ToHexStringLower(sha.Hash!);
     }
 
     private static void ValidateTaskOptions(JsonElement snapshot, string[] arguments, string configuration)

@@ -454,6 +454,96 @@ public sealed partial class CoreHlsCaptureEngineV1
             }
         }
 
+        // A project hash alone does not distinguish identical project files in
+        // different directories. Match only leased files, without probing disk.
+        internal void CheckProjectInstances(JsonElement snapshot, CancellationToken token)
+        {
+            CheckLive();
+            var candidates = new Dictionary<string, string?>(PathComparer);
+            foreach (var (path, file) in Files)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || PathComparer.Equals(path, RootProject))
+                    continue;
+                string key = Path.Combine(Path.GetDirectoryName(path)!, file.Sha);
+                if (!candidates.TryAdd(key, path)) candidates[key] = null;
+            }
+            void Match(JsonElement node, bool root)
+            {
+                token.ThrowIfCancellationRequested();
+                string source = Text(node, "sourceRoot");
+                string sha = Text(node, "projectSha256");
+                if (!Path.IsPathFullyQualified(source) || Path.GetFullPath(source) != source ||
+                    (root ? !PathComparer.Equals(Path.TrimEndingDirectorySeparator(source), Path.GetDirectoryName(RootProject)) ||
+                            sha != RootProjectSha256
+                          : !candidates.Remove(Path.Combine(source, sha), out var path) || path is null))
+                    throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
+                        "CWHLS3001: missing or ambiguous leased project for " + source);
+                if (node.TryGetProperty("projectReferences", out var children))
+                    foreach (var child in children.EnumerateArray()) Match(child, false);
+            }
+            Match(snapshot, true);
+            CheckLive();
+        }
+
+        // A read lease pins existing files, but cannot by itself rule out new
+        // SDK entries. Enumerate only the approved SDK, never a path from a
+        // supplied report. The host still owns continuous write exclusion.
+        internal Dictionary<string, string> CheckSdkMembership(CancellationToken token,
+            Dictionary<string, string>? expected = null)
+        {
+            CheckLive();
+            string root = Path.TrimEndingDirectorySeparator(SdkDirectory);
+            if (Path.GetDirectoryName(root) is null)
+                throw new InvalidDataException("CWHLS3011: SDK membership cannot cover a volume root.");
+            string prefix = root + Path.DirectorySeparatorChar;
+            var pendingFiles = Files.Keys.Where(path => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.Ordinal);
+            if (pendingFiles.Count == 0 || !pendingFiles.Contains(Path.Combine(root, "Microsoft.Build.dll")))
+                throw new InvalidDataException("CWHLS3011: no leased evaluator in the approved SDK directory.");
+            var directories = new Dictionary<string, string>(StringComparer.Ordinal);
+            var pending = new Stack<string>();
+            pending.Push(root);
+            int remaining = 40000;
+            long pathBudget = 64L << 20; // Same upper bound as the serialized evaluation graph.
+            while (pending.TryPop(out string? directory))
+            {
+                token.ThrowIfCancellationRequested();
+                using var held = GeneratedOutputCapture.PinDirectoryIdentity(directory);
+                var entries = new List<string>();
+                foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (--remaining < 0 || (pathBudget -= System.Text.Encoding.UTF8.GetByteCount(path)) < 0)
+                        throw new InvalidDataException("CWHLS3011: SDK membership exceeds the closure budget.");
+                    var attributes = File.GetAttributes(path);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0)
+                        throw new InvalidDataException("CWHLS3011: redirected SDK entry: " + path);
+                    if ((attributes & FileAttributes.Directory) != 0)
+                    {
+                        if (expected is not null && !expected.ContainsKey(path))
+                            throw new InvalidDataException("CWHLS3011: unexpected SDK directory: " + path);
+                        if (pending.Count + directories.Count + 1 >= 20000)
+                            throw new InvalidDataException("CWHLS3011: SDK directory budget exceeded.");
+                        pending.Push(path);
+                    }
+                    else if (!pendingFiles.Remove(path))
+                        throw new InvalidDataException("CWHLS3011: unapproved SDK entry: " + path);
+                    entries.Add(path);
+                }
+                GeneratedOutputCapture.VerifyRoot(directory, held);
+                entries.Sort(PathComparer);
+                string digest = DirectoryDigest(entries);
+                if (!directories.TryAdd(directory, digest) ||
+                    expected is not null && expected.GetValueOrDefault(directory) != digest)
+                    throw new InvalidDataException("CWHLS3011: SDK membership changed: " + directory);
+            }
+            if (pendingFiles.Count != 0 || expected is not null && expected.Count != directories.Count)
+                throw new InvalidDataException("CWHLS3011: missing leased SDK files or directories.");
+            CheckLive();
+            return directories;
+        }
+
         // Inspect only the original manifest handles. An evaluation document
         // cannot authorize opening an additional path or loading an assembly.
         internal void CheckEvaluatorImages(JsonElement runtime, CancellationToken token)
@@ -555,7 +645,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("CWHLS3011: expected an unextended exact evaluation pack.");
         using var exactFiles = new ExportFiles();
         using var rawFiles = new ExportFiles();
-        ValidateExactInputs(sidecar, evidenceRoot, exactEvaluationSha256, lease, token, exactFiles);
+        var exactNodes = ValidateExactInputs(sidecar, evidenceRoot, exactEvaluationSha256, lease, token, exactFiles);
 
         string staging = Path.Combine(evidenceRoot, ".execution-" + Guid.NewGuid().ToString("N"));
         if (!GeneratedOutputCapture.CreateLeaf(staging, 0))
@@ -615,7 +705,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             Write("capture-binding.json", receipt.Bytes, captureReceiptSha256);
             var evidence = PrepareScoped(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
                 challenge, interval, scope, lease, openByDigest,
-                digest => Create(Path.Combine(evidenceRoot, digest)), token);
+                digest => Create(Path.Combine(evidenceRoot, digest)), token, exactNodes);
             WritePinned("request.json", request.RequestBytes, requestSha256);
             WritePinned("sdk-import-closure.json", evaluation, evaluationSha256);
             transports.Hold(Path.Combine(staging, "request.json"), request.RequestBytes.Length, requestSha256, token);
@@ -707,7 +797,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         ValidateExactInputs(sidecar, root, exactEvaluationSha256, lease, token);
     }
 
-    private static void ValidateExactInputs(Stream sidecar, string root, string exactEvaluationSha256,
+    private static JsonElement? ValidateExactInputs(Stream sidecar, string root, string exactEvaluationSha256,
         InputLease lease, CancellationToken token, ExportFiles? retained = null)
     {
         lease.CheckLive();
@@ -752,6 +842,8 @@ public sealed partial class CoreHlsCaptureEngineV1
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long remaining = 4L << 30;
         var compileInputs = new Dictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
+        var generatorInputs = new Dictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
+        var usedGeneratorInputs = new HashSet<string>(StringComparer.Ordinal);
         int order = 0, contracts = 0;
         foreach (var row in inputs.EnumerateArray())
         {
@@ -769,6 +861,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                     digest != Text(contract, "sha256")))
                 throw new InvalidDataException("CWHLS3011: invalid exact input role, ordering or identity: " + path);
             if (kind == "project") projects.Add(path);
+            if (kind == "generator-input" && !generatorInputs.TryAdd(path, (length, digest)))
+                throw new InvalidDataException("CWHLS1017: duplicate exact generator input.");
             if (kind == "compile-source" && !compileInputs.TryAdd(path, (length, digest)))
                 throw new InvalidDataException("CWHLS3011: repeated exact compile input.");
             if (relative != "inputs/" + name || name.Length == 0 || name.Contains(':') || name.Contains('\\') || name.EndsWith('.') ||
@@ -786,6 +880,41 @@ public sealed partial class CoreHlsCaptureEngineV1
         {
             if (!instanceIds.Add(Text(node, "id")))
                 throw new InvalidDataException("CWHLS3011: duplicate exact project instance.");
+            var lineage = node.GetProperty("generatorLineage");
+            if (Text(exact, "schemaVersion").EndsWith("/v2", StringComparison.Ordinal))
+            {
+                var rows = lineage.GetProperty("inputs");
+                if (Text(lineage, "schema") != "hardwarebridge.csharp-hls-generator-lineage/v1" ||
+                    Text(lineage, "inputStatus") != (rows.GetArrayLength() == 0 ? "NoInputsObserved" : "Pinned"))
+                    throw new InvalidDataException("CWHLS1017: incompatible generator lineage.");
+                var orders = new Dictionary<string, int>(StringComparer.Ordinal);
+                var owned = new HashSet<(string, string)>();
+                foreach (var row in rows.EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    string path = Text(row, "path"), type = Text(row, "itemType");
+                    string role = type switch
+                    {
+                        "Analyzer" => "analyzer", "AdditionalFiles" => "additional-file",
+                        "AnalyzerConfigFiles" or "EditorConfigFiles" => "analyzer-config",
+                        "EmbeddedFiles" => "embedded-file",
+                        _ => throw new InvalidDataException("CWHLS1017: unsupported generator input role.")
+                    };
+                    int next = orders.GetValueOrDefault(type);
+                    if (Text(row, "kind") != role || Text(row, "inputId") != path || Integer(row, "order") != next ||
+                        !owned.Add((type, path)) || !generatorInputs.TryGetValue(path, out var file) ||
+                        file != (Integer(row, "byteLength"), Text(row, "sha256")) || type == "Analyzer" && file.Length == 0)
+                        throw new InvalidDataException("CWHLS1017: inconsistent generator input or order: " + path);
+                    orders[type] = next + 1;
+                    usedGeneratorInputs.Add(path);
+                }
+                string status = orders.ContainsKey("Analyzer") ? "EvidenceUnavailable" : "NotApplicable";
+                if (Text(lineage.GetProperty("generatedOutputs"), "status") != status ||
+                    Text(lineage.GetProperty("zeroOutputObservation"), "status") != status)
+                    throw new InvalidDataException("CWHLS1017: evaluation cannot assert generator execution.");
+            }
+            else if (lineage.ValueKind != JsonValueKind.Array || lineage.GetArrayLength() != 0)
+                throw new InvalidDataException("CWHLS1017: unexpected generator lineage in v1.");
             int ordinal = 0;
             var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in node.GetProperty("compileItems").EnumerateArray())
@@ -799,6 +928,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                 usedSources.Add(path);
             }
         }
+        if (usedGeneratorInputs.Count != generatorInputs.Count)
+            throw new InvalidDataException("CWHLS1017: unowned exact generator input.");
         if (usedSources.Count != compileInputs.Count)
             throw new InvalidDataException("CWHLS3011: unowned exact compile input.");
         var roots = nodes.Where(n => Text(n, "id") == Text(graph, "rootNodeId")).ToArray();
@@ -829,13 +960,71 @@ public sealed partial class CoreHlsCaptureEngineV1
         lease.CheckLive();
         if (Directory.EnumerateFileSystemEntries(Path.Combine(root, "inputs")).Take(names.Count + 1).Count() != names.Count)
             throw new InvalidDataException("CWHLS3011: unexpected exact artifact membership.");
+        return retained is null ? null : graph.GetProperty("nodes").Clone();
+    }
+
+    // Both inventories are pinned separately. Agreement on individual file
+    // hashes cannot establish which instance consumed a file or imported it.
+    private static void MatchExactNodes(JsonElement exact, JsonElement evaluation, CancellationToken token)
+    {
+        var closure = evaluation.GetProperty("sdkImportClosure").GetProperty("nodes");
+        if (exact.GetArrayLength() != closure.GetArrayLength())
+            throw new InvalidDataException("CWHLS3011: exact and SDK project counts differ.");
+        var pending = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        foreach (var node in exact.EnumerateArray())
+            if (!pending.TryAdd(Text(node, "projectInputId"), node))
+                throw new InvalidDataException("CWHLS3011: ambiguous exact project instance.");
+        var graph = evaluation.GetProperty("nodes").EnumerateArray()
+            .ToDictionary(n => Text(n, "project"), StringComparer.Ordinal);
+        foreach (var sdk in closure.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string path = Text(sdk, "path");
+            if (!pending.Remove(path, out var node) ||
+                Text(node, "configuration") != Text(sdk, "configuration") ||
+                Text(node, "targetFramework") != Text(sdk, "targetFramework") ||
+                !JsonElement.DeepEquals(node.GetProperty("globalProperties"), sdk.GetProperty("globalProperties")))
+                throw new InvalidDataException("CWHLS3011: exact project instance differs from SDK: " + path);
+            var sourcePaths = node.GetProperty("compileItems").EnumerateArray()
+                .Select(item => Text(item, "path")).Order(StringComparer.OrdinalIgnoreCase);
+            if (!sourcePaths.SequenceEqual(graph[path].GetProperty("compileFiles").EnumerateArray().Select(p => p.GetString())))
+                throw new InvalidDataException("CWHLS3011: exact Compile inventory differs from SDK: " + path);
+            var edges = sdk.GetProperty("references").EnumerateArray().Select(e => Text(e, "path"))
+                .ToHashSet(StringComparer.Ordinal);
+            foreach (var edge in node.GetProperty("projectReferences").EnumerateArray())
+                if (!edges.Remove(Text(edge, "path")))
+                    throw new InvalidDataException("CWHLS3011: duplicated or foreign exact reference: " + path);
+            if (edges.Count != 0) throw new InvalidDataException("CWHLS3011: omitted exact reference: " + path);
+            var imports = sdk.GetProperty("imports");
+            int index = 0;
+            foreach (var item in node.GetProperty("orderedImports").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                if (index >= imports.GetArrayLength() || Integer(item, "order") != index ||
+                    Text(item, "path") != Text(imports[index], "path") ||
+                    Text(item, "owner") != Text(imports[index], "owner") ||
+                    Text(item, "condition") != Text(imports[index], "condition"))
+                    throw new InvalidDataException("CWHLS3011: exact import order or provenance differs: " + path);
+                index++;
+            }
+            if (index != imports.GetArrayLength())
+                throw new InvalidDataException("CWHLS3011: omitted SDK imports: " + path);
+            var assets = sdk.GetProperty("projectAssets");
+            if (node.GetProperty("assetsInputId").GetString() !=
+                (assets.ValueKind == JsonValueKind.Null ? null : Text(assets, "path")))
+                throw new InvalidDataException("CWHLS3011: exact project assets differ: " + path);
+            static (string, string, string) Key(JsonElement p) => (Text(p, "id"), Text(p, "version"), Text(p, "target"));
+            var packages = sdk.GetProperty("packages").EnumerateArray().Select(Key).ToHashSet();
+            if (node.GetProperty("packageIdentities").EnumerateArray().Any(p => !packages.Remove(Key(p))) || packages.Count != 0)
+                throw new InvalidDataException("CWHLS3011: exact package identities differ: " + path);
+        }
     }
 
     private CoreHlsExecutionEvidenceV1 PrepareScoped(CoreHlsCompilationRequestV1 request,
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
         CoreHlsExecutionScopeV2 scope, InputLease lease, Func<string, CancellationToken, Stream> openByDigest,
-        Func<string, FileStream>? retain, CancellationToken token)
+        Func<string, FileStream>? retain, CancellationToken token, JsonElement? exactNodes = null)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(request);
@@ -852,7 +1041,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc)
             throw new InvalidDataException("CWHLS3011: missing interval input protection.");
         return PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256,
-            requestSha256, challenge, interval, openByDigest, token, scope, lease, retain);
+            requestSha256, challenge, interval, openByDigest, token, scope, lease, retain, exactNodes);
     }
 
     /// <summary>Reject malformed host approvals before signaling the observer to start.</summary>
@@ -888,7 +1077,8 @@ public sealed partial class CoreHlsCaptureEngineV1
         ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
         Func<string, CancellationToken, Stream> openByDigest, CancellationToken token,
-        CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null, Func<string, FileStream>? retain = null)
+        CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null, Func<string, FileStream>? retain = null,
+        JsonElement? exactNodes = null)
     {
         long clockTimestamp = lease?.StartedTimestamp ?? System.Diagnostics.Stopwatch.GetTimestamp();
         DateTimeOffset clockStart = lease?.StartedUtc ?? DateTimeOffset.UtcNow;
@@ -954,8 +1144,10 @@ public sealed partial class CoreHlsCaptureEngineV1
         const int MiB = 1024 * 1024;
         var binding = BindEvaluationCore(request, evaluation, evaluationSha256, manifestSha256,
             requestSha256, challenge.BuildRunId, challenge.EnvironmentSha256, token,
-            (closure, report, inventory) =>
+            (envelope, report, inventory) =>
             {
+                var closure = envelope.GetProperty("sdkImportClosure");
+                if (exactNodes is { } exact) MatchExactNodes(exact, envelope, token);
                 CheckIntervalIndex(
                     Read("observerInterval", interval.ObserverIntervalSha256, 16 * MiB, keep: true),
                     challenge, interval, report, request.Run, closure, inventory, token);
@@ -967,6 +1159,9 @@ public sealed partial class CoreHlsCaptureEngineV1
                 var approved = manifest.RootElement;
                 ValidateManifest(approved);
                 lease?.CheckEvaluatorImages(closure.GetProperty("runtime"), token);
+                if (lease is not null)
+                    lease.CheckSdkMembership(token, closure.GetProperty("directoryMembership").EnumerateArray()
+                        .ToDictionary(row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.Ordinal));
                 if (Text(closure, "rootProject") != Text(approved, "rootProject") ||
                     Text(closure, "sdkDirectory") != Text(approved, "sdkDirectory") ||
                     !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), approved.GetProperty("globalProperties")) ||
