@@ -275,6 +275,11 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.FreshRunRequired,
                 "A reopened lease cannot establish fresh compiler execution.");
         try { return ReopenApprovedProject(approved, currentSelectionSha256, currentInputs, context, token, revision); }
+        catch (CoreHlsPinConflictException error) when (revision is null)
+        {
+            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
+                "Workspace changed during project reopen. Review the current pin.", error);
+        }
         catch (FileNotFoundException error)
         {
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Missing, "Required workspace file is missing.", error);

@@ -787,7 +787,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             if (!instanceIds.Add(Text(node, "id")))
                 throw new InvalidDataException("CWHLS3011: duplicate exact project instance.");
             int ordinal = 0;
-            var seenSources = new HashSet<string>(PathComparer);
+            var seenSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var item in node.GetProperty("compileItems").EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();

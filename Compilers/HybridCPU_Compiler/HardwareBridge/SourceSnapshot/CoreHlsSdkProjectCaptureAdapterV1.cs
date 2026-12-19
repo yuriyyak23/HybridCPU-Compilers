@@ -2444,7 +2444,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 // gate through reservation so concurrent reopens cannot overbook.
                 reopenedBytes = (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                     .Reopen(reopenSnapshot, expectedCaptureSha256, project, cancellationToken, selection,
-                        approved is not null, (length, active) =>
+                        approved is not null, ref revision, (length, active) =>
                         {
                             if (length > _maxRetainedBytes - _retainedBytes - _reservedBytes)
                                 ForgetExpired(active.ToHashSet());
@@ -3300,11 +3300,20 @@ internal sealed class CaptureWorkspace : IDisposable
 
     internal byte[] Reopen(string snapshot, string capture, CoreHlsProjectRetentionV1? project,
         CancellationToken token, CoreHlsVariantRetentionV1? selection, bool requireSource,
-        Action<int, IEnumerable<Guid>> checkCapacity)
+        ref CoreHlsProjectPinV1? revision, Action<int, IEnumerable<Guid>> checkCapacity)
     {
         using var gate = Lock();
         var state = Load(token: token);
-        if (requireSource) CheckSourceProject(state, project);
+        // A caller-approved revision must fail as a conflict even when the
+        // old project has disappeared. Avoid reading a stale capture first.
+        CheckRevision(state, revision);
+        if (requireSource)
+        {
+            CheckSourceProject(state, project);
+            // Legacy callers approve the retention only. Fence adaptation
+            // against concurrent changes without claiming prior approval.
+            revision ??= CurrentProjectPin(state, project!.ProjectId);
+        }
         if (!state.Blobs.TryGetValue(capture, out var blob) || blob.Snapshot != snapshot)
             throw new InvalidDataException("Unknown snapshot and capture pair.");
         if (project is not null && Project(state, project.ProjectId) != project)
@@ -3427,11 +3436,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         using var gate = Lock();
         var state = Load(token: token);
-        if (revision is not null)
-        {
-            var current = CurrentProjectPin(state, revision.ProjectId);
-            if (current != revision) throw new CoreHlsPinConflictException(current);
-        }
+        CheckRevision(state, revision);
         string id = RunKey(run.RunId);
         RemoveOrphans(state, token);
         // Adaptation runs outside the workspace lock. Recheck the project edge
@@ -3775,6 +3780,14 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         var state = Load(token: token);
         ChangePinLocked(state, projectId, snapshot, capture, run, expected, token, publication);
+    }
+
+    private void CheckRevision(State state, CoreHlsProjectPinV1? revision)
+    {
+        if (revision is null) return;
+        ValidateProjectId(revision.ProjectId);
+        var current = CurrentProjectPin(state, revision.ProjectId);
+        if (current != revision) throw new CoreHlsPinConflictException(current);
     }
 
     private CoreHlsProjectPinV1 CurrentProjectPin(State state, string projectId) =>
