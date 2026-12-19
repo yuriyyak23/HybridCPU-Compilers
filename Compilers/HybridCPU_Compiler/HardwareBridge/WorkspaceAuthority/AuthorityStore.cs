@@ -284,8 +284,10 @@ internal sealed class AuthorityStore : IDisposable
         if (pending is null) return;
         if (pending.Previous != last)
             throw new InvalidDataException("Journal record does not extend the current head.");
+        commitFailed = true;
         WriteHead(pending.Head, true);
         last = pending.Head;
+        commitFailed = false;
     }
 
     private JournalRecord? ReadAdvance()
@@ -312,6 +314,9 @@ internal sealed class AuthorityStore : IDisposable
         }
         if (last != intent.Previous && last != intent.Head)
             throw new InvalidDataException("Invalid prepared primary advance.");
+        // From here a failed acknowledgement, rename or directory flush
+        // requires reopening the durable journal before serving another call.
+        commitFailed = true;
         if (confirmed == intent.Previous && last == intent.Previous)
             confirmed = journal.Advance(intent.Previous, Convert.FromHexString(intent.Head.Digest));
         if (confirmed != intent.Head) throw new InvalidDataException("Independent journal differs from the prepared primary advance.");
@@ -322,6 +327,7 @@ internal sealed class AuthorityStore : IDisposable
         }
         File.Delete(intentPath);
         SyncDirectory(intentPath);
+        commitFailed = false;
     }
 
     private void CommitGeneration(AuthorityHead next)
@@ -341,8 +347,9 @@ internal sealed class AuthorityStore : IDisposable
         last = next;
     }
 
-    internal byte[]? Exchange(byte[] body)
+    internal byte[]? Exchange(byte[] body, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         byte[] signingKey = secret;
         AuthorityRequest request;
         try { request = Verify<AuthorityRequest>(body, signingKey); }
@@ -353,8 +360,10 @@ internal sealed class AuthorityStore : IDisposable
         }
         if (request.Slot != slot || !Digest(request.Nonce))
             throw new InvalidDataException("Invalid slot or challenge.");
-        lock (sync)
+        while (!Monitor.TryEnter(sync, 50)) token.ThrowIfCancellationRequested();
+        try
         {
+            token.ThrowIfCancellationRequested();
             if (commitFailed)
                 throw new IOException("An authority commit failed. Restart to reconcile durable state.");
             BindStorageRole(validateOnly: true);
@@ -363,6 +372,8 @@ internal sealed class AuthorityStore : IDisposable
             if (ReadHead() != last) throw new IOException("Authority changed outside this service. Restart to reconcile.");
             if (journalMode) RecoverJournal();
             if (journal is not null) ReconcileJournal();
+            // Once a new commit begins, complete it even after disconnection.
+            token.ThrowIfCancellationRequested();
             if (request.Next is { } digest)
             {
                 if (!Digest(digest) || request.Expected != last) return null;
@@ -378,6 +389,7 @@ internal sealed class AuthorityStore : IDisposable
             }
             return Sign(new AuthorityReply(request, last), signingKey);
         }
+        finally { Monitor.Exit(sync); }
     }
 
     internal void Export(string destination)

@@ -9,7 +9,17 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="ScopedExecutionHost.cs" />
+    <Compile Include="ScopedExecutionIssuer.cs" />
+    <Compile Include="ScopedExecutionSigners.cs" />
+    <Compile Include="ScopedExecutionSources.cs" />
+    <Compile Include="ScopedExecutionEtw.cs" />
+    <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="[3.0.2]" />
+    <Compile Include="ScopedExecutionStore.cs" />
     <None Update="CscTargetInputCapture.targets" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <ProjectReference Include="..\..\..\..\CSharpCapture\HardwareBridge.CSharpCapture.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(SkipResolvePackageAssets)' == 'true'">
+    <Reference Include="Microsoft.Diagnostics.Tracing.TraceEvent" HintPath="$(NuGetPackageRoot)microsoft.diagnostics.tracing.traceevent/3.0.2/lib/netstandard1.6/Microsoft.Diagnostics.Tracing.TraceEvent.dll" />
   </ItemGroup>
 </Project>

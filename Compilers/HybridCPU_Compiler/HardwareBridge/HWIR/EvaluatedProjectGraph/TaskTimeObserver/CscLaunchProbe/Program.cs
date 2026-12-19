@@ -24,6 +24,18 @@ internal static class Program
         Console.CancelKeyPress += cancelHandler;
         try
         {
+            if (args is ["--capture-scoped-hls" or "--serve-scoped-hls" or "--issue-scoped-hls" or
+                "--plan-scoped-hls" or "--control-scoped-hls" or "--observe-scoped-hls" or
+                "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls", ..])
+            {
+                if (!OperatingSystem.IsWindows() || args.Length != 2 ||
+                    !Guid.TryParseExact(args[1], "D", out var attempt) || attempt == Guid.Empty)
+                {
+                    Console.Error.WriteLine("CWHLS2010: Windows and a machine-issued attempt ID are required.");
+                    return 2;
+                }
+                return ScopedExecutionHost.Run(attempt, args[0], cancellation.Token);
+            }
             // The trusted launcher supplies this prefix, never the project response file.
             if (args is ["--appcontainer-csc", ..])
             {
@@ -104,9 +116,6 @@ internal static class Program
             byte[] targetReceipt = ReadBounded(options["--target-input-receipt"], 2 * 1024 * 1024, cancellationToken);
             byte[] response = ReadBounded(options["--response-snapshot"], 2 * 1024 * 1024, cancellationToken);
             byte[] capture = ReadBounded(options["--evaluated-project-capture"], CoreCSharpHlsRequestV2.MaxRequestBytes, cancellationToken);
-            CoreHlsCaptureBindingReceiptV1 receipt;
-            byte[] requestBytes;
-            string requestSha256;
             CoreHlsCaptureRunV1 run;
             CoreHlsCompilationRequestV1 scalar;
             if (options.TryGetValue("--observation", out string? observationPath))
@@ -142,32 +151,43 @@ internal static class Program
                 return 0;
             }
             var observation = run.FileObservation;
-            if (ReadTransition(options, json, cancellationToken) is { } transition)
+            var bound = ReadTransition(options, json, cancellationToken) is { } transition
+                ? scalar.WithTransition(transition) : null;
+            var (receiptBytes, receiptSha256) = bound is null
+                ? scalar.ExportCaptureBindingReceipt() : bound.ExportCaptureBindingReceipt();
+            byte[] requestBytes = bound?.RequestBytes ?? scalar.RequestBytes;
+            string requestSha256 = bound?.RequestSha256 ?? scalar.RequestSha256;
+            // A first issuance reports pins. On independently pinned transfers
+            // compare both identities before either output becomes visible.
+            bool pinned = options.TryGetValue("--expected-request-sha256", out string? approvedRequest);
+            if (!persistent && pinned)
             {
-                var bound = scalar.WithTransition(transition);
-                receipt = bound.CreateCaptureBindingReceipt();
-                requestBytes = bound.RequestBytes;
-                requestSha256 = bound.RequestSha256;
+                string approvedReceipt = options["--expected-capture-receipt-sha256"];
+                if (bound is null)
+                    CoreHlsCaptureBindingReceiptV1.VerifyTransfer(scalar, requestBytes, approvedRequest!,
+                        receiptBytes, approvedReceipt);
+                else
+                    CoreHlsCaptureBindingReceiptV1.VerifyTransfer(bound, requestBytes, approvedRequest!,
+                        receiptBytes, approvedReceipt, options["--expected-scalar-request-sha256"]);
             }
-            else
-            {
-                receipt = scalar.CreateCaptureBindingReceipt();
-                requestBytes = scalar.RequestBytes;
-                requestSha256 = scalar.RequestSha256;
-            }
-
-            byte[] receiptBytes = JsonSerializer.SerializeToUtf8Bytes(receipt, new JsonSerializerOptions
-            {
-                PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-                DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.Never
-            });
+            using var receiptDocument = JsonDocument.Parse(receiptBytes);
+            var receipt = receiptDocument.RootElement;
             cancellationToken.ThrowIfCancellationRequested();
             CoreHlsProjectRetentionV1? committed = null;
             if (persistent)
             {
-                committed = engine.PublishProjectBinding(options["--project-id"], run,
-                    options["--request-output"], requestBytes, options["--capture-receipt"], receiptBytes,
-                    expectedPin, cancellationToken);
+                string project = options["--project-id"], outputPath = options["--request-output"],
+                    receiptPath = options["--capture-receipt"];
+                if (!pinned)
+                    committed = engine.PublishProjectBinding(project, run, outputPath, requestBytes, receiptPath,
+                        receiptBytes, expectedPin, cancellationToken);
+                else if (bound is null)
+                    committed = engine.PublishProjectBinding(project, scalar, outputPath, requestBytes, approvedRequest!,
+                        receiptPath, receiptBytes, options["--expected-capture-receipt-sha256"], expectedPin, cancellationToken);
+                else
+                    committed = engine.PublishProjectBinding(project, bound, outputPath, requestBytes, approvedRequest!,
+                        receiptPath, receiptBytes, options["--expected-capture-receipt-sha256"],
+                        options["--expected-scalar-request-sha256"], expectedPin, cancellationToken);
                 pinCommitted = true;
             }
             else
@@ -186,13 +206,14 @@ internal static class Program
                         node.Evidence.ProjectSha256, node.Evidence.ResponseSha256, node.Observation.ReceiptSha256,
                         node.Observation.ChildProcessKey, node.Observation.CscConsumption
                     }),
-                    run.CaptureSha256, run.SnapshotSha256, receipt.CscLogSha256, receipt.ReceiptSha256,
+                    run.CaptureSha256, run.SnapshotSha256, CscLogSha256 = run.Evidence!.CscLogSha256,
+                    ReceiptSha256 = receipt.GetProperty("receiptSha256").GetString(),
                     metadataReferenceCount = observation.Inputs.Count(input => input.Kind == "metadataReference"),
                     analyzerDependencyCount = observation.Inputs.Count(input => input.Kind == "analyzerDependency"),
                     semanticConsumption = observation.CscConsumption,
                     observation
                 },
-                captureReceiptSha256 = Convert.ToHexStringLower(SHA256.HashData(receiptBytes)),
+                captureReceiptSha256 = receiptSha256,
                 captureReceipt = Path.GetFullPath(options["--capture-receipt"]),
                 request = Path.GetFullPath(options["--request-output"])
             };
@@ -262,6 +283,16 @@ internal static class Program
         if (!retain && !reopen) required.Add("--capture-receipt");
         var allowed = new HashSet<string>(required, StringComparer.Ordinal);
         if (!retain) allowed.Add("--transition");
+        if (!retain && !reopen && parsed.ContainsKey("--expected-request-sha256"))
+        {
+            string[] pins = parsed.ContainsKey("--transition")
+                ? ["--expected-request-sha256", "--expected-capture-receipt-sha256", "--expected-scalar-request-sha256"]
+                : ["--expected-request-sha256", "--expected-capture-receipt-sha256"];
+            if (pins.Any(name => !parsed.TryGetValue(name, out var pin) || pin.Length != 64 ||
+                !pin.All(char.IsAsciiHexDigitLower)))
+                throw new InvalidDataException("CWHLS3001: expected complete lowercase request and receipt pins.");
+            allowed.UnionWith(pins);
+        }
         if (!reopen) allowed.UnionWith(["--observation", "--observation-pins", "--node-observations"]);
         if (persistent && !reopen) allowed.UnionWith(["--collect-unleased", "--initialize", "--previous-snapshot-sha256", "--previous-capture-sha256"]);
         if (required.Any(key => !parsed.ContainsKey(key)) ||

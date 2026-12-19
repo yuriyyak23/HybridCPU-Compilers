@@ -147,16 +147,26 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         catch (DirectoryNotFoundException) { return null; }
     }
 
+    // Reentrant for the independent read after a lost advance acknowledgement.
+    private void EnterHeadGate(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        while (!Monitor.TryEnter(headGate, 50)) token.ThrowIfCancellationRequested();
+    }
+
     internal AuthorityHead? Read(CancellationToken cancellationToken = default)
     {
-        lock (headGate)
+        EnterHeadGate(cancellationToken);
+        try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var head = Exchange(null, null, cancellationToken);
             if (observed is { } prior && (head is null || head.Generation < prior.Generation ||
                 head.Generation == prior.Generation && head.Digest != prior.Digest))
                 throw new InvalidDataException("Authority returned a missing, stale or conflicting generation.");
             return observed = head;
         }
+        finally { Monitor.Exit(headGate); }
     }
 
     internal AuthorityHead Advance(AuthorityHead? previous, byte[] digest, CancellationToken cancellationToken = default)
@@ -165,7 +175,8 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             (prior.Generation <= 0 || !Digest(prior.Digest)))
             throw new InvalidDataException("Invalid authority advance identity.");
         var expected = new AuthorityHead(checked((previous?.Generation ?? 0) + 1), Convert.ToHexStringLower(digest));
-        lock (headGate)
+        EnterHeadGate(cancellationToken);
+        try
         {
             if (observed is not null && observed != previous)
                 throw new InvalidDataException("Authority advance differs from the observed predecessor.");
@@ -196,6 +207,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             observed = expected;
             return expected;
         }
+        finally { Monitor.Exit(headGate); }
     }
 
     private AuthorityHead? Exchange(AuthorityHead? previous, string? next, CancellationToken cancellationToken)
@@ -211,7 +223,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             using var response = client.Send(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
             if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 throw new IOException("External authority rejected the workspace operation.");
-            var reply = Verify<AuthorityReply>(response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(), secret);
+            var reply = Verify<AuthorityReply>(response.Content.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult(), secret);
             if (reply.Request != challenge || reply.Head is { } head && (head.Generation <= 0 || !Digest(head.Digest)))
                 throw new InvalidDataException("External authority response differs from the requested operation.");
             return reply.Head;

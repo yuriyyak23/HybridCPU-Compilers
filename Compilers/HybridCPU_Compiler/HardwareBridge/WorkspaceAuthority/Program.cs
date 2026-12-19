@@ -155,7 +155,7 @@ app.MapPost("/authority/", async (HttpContext context) =>
     {
         await input.Body.ReadExactlyAsync(body, timeout.Token);
         timeout.Token.ThrowIfCancellationRequested();
-        byte[]? result = store.Exchange(body);
+        byte[]? result = store.Exchange(body, timeout.Token);
         return result is null ? Results.Conflict() : Results.Bytes(result, "application/octet-stream");
     }
     catch (IOException)

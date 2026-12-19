@@ -363,6 +363,31 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         _snapshots.RetainProject(projectId, run, expected, token,
             new CapturePublication(requestPath, request, receiptPath, receipt));
 
+    /// <summary>Publish only the transport bytes checked against independent host pins.
+    /// Keep the owned copies through the conditional retention commit.</summary>
+    public CoreHlsProjectRetentionV1 PublishProjectBinding(string projectId, CoreHlsCompilationRequestV1 issued,
+        string requestPath, byte[] request, string requestPin, string receiptPath, byte[] receipt, string receiptPin,
+        (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        issued.RequireIssued();
+        var publication = new CapturePublication(requestPath, request, receiptPath, receipt);
+        CoreHlsCaptureBindingReceiptV1.VerifyTransfer(issued, publication.Request, requestPin, publication.Receipt, receiptPin);
+        return _snapshots.RetainProject(projectId, issued.Run, expected, token, publication);
+    }
+
+    public CoreHlsProjectRetentionV1 PublishProjectBinding(string projectId, CoreHlsTransitionRequestV1 issued,
+        string requestPath, byte[] request, string requestPin, string receiptPath, byte[] receipt, string receiptPin,
+        string scalarRequestPin, (string Snapshot, string Capture)? expected = null, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        issued.RequireIssued();
+        var publication = new CapturePublication(requestPath, request, receiptPath, receipt);
+        CoreHlsCaptureBindingReceiptV1.VerifyTransfer(issued, publication.Request, requestPin, publication.Receipt, receiptPin,
+            scalarRequestPin);
+        return _snapshots.RetainProject(projectId, issued.Run, expected, token, publication);
+    }
+
     /// <summary>Read Host stage roots for the exact retained capture and compiler graph.</summary>
     public IReadOnlyList<CoreHlsCompilerStageRootV1> GetCompilerStageRoots(CoreHlsProjectRetentionV1 expected,
         CancellationToken token = default) => _snapshots.CompilerStageRoots(expected, null, token);
@@ -419,13 +444,32 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     public static string CreateRunId() => CoreHlsCaptureRunIdentityV1.Create();
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static void VerifyLiveCompilerToken(Microsoft.Win32.SafeHandles.SafeProcessHandle process, string profile)
+        => WindowsAppContainerV1.VerifyLiveToken(process, profile);
+
     /// <summary>Read a bounded local capture input. Content approval is checked by the consuming operation.</summary>
     public static byte[] ReadCaptureInput(string path, int maximumBytes, CancellationToken token = default)
+        => ReadCaptureInput(path, maximumBytes, null, token);
+
+    /// <summary>Inspect the security descriptor of the same pinned file whose bytes are read.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static byte[] ReadAuthorityInput(string path, int maximumBytes,
+        Action<System.Security.AccessControl.FileSecurity> checkAccess, CancellationToken token = default)
+        => ReadCaptureInput(path, maximumBytes, checkAccess ?? throw new ArgumentNullException(nameof(checkAccess)), token);
+
+    private static byte[] ReadCaptureInput(string path, int maximumBytes,
+        Action<System.Security.AccessControl.FileSecurity>? checkAccess, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         if (maximumBytes is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
             throw new ArgumentOutOfRangeException(nameof(maximumBytes));
         using var stream = GeneratedOutputCapture.OpenPinnedRead(Path.GetFullPath(path));
+        if (checkAccess is not null)
+        {
+            if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+            checkAccess(stream.GetAccessControl());
+        }
         long length = stream.Length;
         if (length < 1 || length > maximumBytes)
             throw new InvalidDataException("A bound input file is empty or exceeds its size limit.");
@@ -438,6 +482,19 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         if (stream.ReadByte() != -1) throw new InvalidDataException("Input file changed while being read.");
         token.ThrowIfCancellationRequested();
         return bytes;
+    }
+
+    /// <summary>Open a local content-addressed input without allocating the whole file.
+    /// The evidence reader verifies its exact length and digest while streaming.</summary>
+    public static Stream OpenExecutionInput(string directory, string digest, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(directory) ||
+            directory.StartsWith(@"\\", StringComparison.Ordinal) || directory != Path.GetFullPath(directory) ||
+            new DriveInfo(Path.GetPathRoot(directory)!).DriveType != DriveType.Fixed ||
+            digest is not { Length: 64 } || !digest.All(char.IsAsciiHexDigitLower))
+            throw new InvalidDataException("CWHLS3011: expected local immutable inventory and lowercase digest.");
+        return GeneratedOutputCapture.OpenPinnedRead(Path.Combine(directory, digest));
     }
 
     /// <summary>Host supplies the approved, provisioned AppContainer SID independently of project inputs.</summary>
@@ -508,8 +565,16 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         }
         var runtime = closure.GetProperty("runtime");
         Require(Text(runtime, "processPath"));
+        var identities = new HashSet<string>(StringComparer.Ordinal);
         foreach (var image in runtime.GetProperty("assemblies").EnumerateArray())
+        {
             Require(Text(image, "path"), Text(image, "sha256"));
+            if (!identities.Add(Text(image, "identity")) ||
+                !Guid.TryParseExact(Text(image, "mvid"), "D", out var mvid) || mvid == Guid.Empty)
+                throw new InvalidDataException("CWHLS3011: ambiguous evaluator assembly identity.");
+        }
+        if (identities.Count == 0) throw new InvalidDataException("CWHLS3011: missing evaluator assemblies.");
+        ValidateSdkDirectories(closure, files, token);
         var nodes = graph.GetProperty("nodes");
         var proofNodes = closure.GetProperty("nodes");
         string root = Text(closure, "rootProject");
@@ -542,12 +607,32 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                     Require(Text(input, "path"), Text(input, "sha256"), Integer(input, "byteLength"));
             }
             int order = 0;
+            var owners = new HashSet<string>(PathComparer) { path };
             foreach (var import in proof.GetProperty("imports").EnumerateArray())
             {
-                if (Integer(import, "order") != order++)
-                    throw new InvalidDataException("CWHLS3011: non-contiguous import order.");
+                if (Integer(import, "order") != order++ || !owners.Contains(Text(import, "owner")))
+                    throw new InvalidDataException("CWHLS3011: import order or owner differs from the project import chain.");
                 Require(Text(import, "owner"));
                 Require(Text(import, "path"));
+                owners.Add(Text(import, "path"));
+            }
+            foreach (var item in proof.GetProperty("items").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                if (!owners.Contains(Text(item, "definingProject")))
+                    throw new InvalidDataException("CWHLS3011: item definition is outside the node import chain.");
+                if (item.GetProperty("path").ValueKind != JsonValueKind.Null) Require(Text(item, "path"));
+                foreach (var history in item.GetProperty("metadataHistory").EnumerateArray())
+                    foreach (var change in history.EnumerateArray())
+                        if (!owners.Contains(Text(change, "owner")))
+                            throw new InvalidDataException("CWHLS3011: metadata owner is outside the node import chain.");
+            }
+            foreach (var target in proof.GetProperty("projectTargets").EnumerateArray())
+            {
+                string library = Text(target, "path");
+                Require(library, Text(target, "sha256"));
+                if (PathComparer.Equals(path, library) || !projects.ContainsKey(library))
+                    throw new InvalidDataException("CWHLS3011: restored project target is outside the graph.");
             }
             if (!seen.Add(path) || !projects.TryGetValue(path, out var node) || Text(node, "project") != path ||
                 !IsSha(Text(proof, "projectSha256")) ||
@@ -1110,6 +1195,37 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return compilerOutputs;
     }
 
+    private static void ValidateSdkDirectories(JsonElement closure, Dictionary<string, EvaluationFile> files,
+        CancellationToken token)
+    {
+        string sdk = Text(closure, "sdkDirectory");
+        if (!Path.IsPathFullyQualified(sdk) || Path.GetFullPath(sdk) != sdk)
+            throw new InvalidDataException("CWHLS3011: invalid SDK directory.");
+        string prefix = Path.TrimEndingDirectorySeparator(sdk) + Path.DirectorySeparatorChar;
+        bool Under(string path) => path.Length > prefix.Length && PathComparer.Equals(path[..prefix.Length], prefix);
+        var directories = new Dictionary<string, string>(PathComparer);
+        foreach (var row in closure.GetProperty("directoryMembership").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string path = Text(row, "path");
+            if (directories.Count >= 20000 || Path.GetFullPath(path) != path ||
+                !PathComparer.Equals(path, sdk) && !Under(path) || files.ContainsKey(path) ||
+                !directories.TryAdd(path, Text(row, "sha256")))
+                throw new InvalidDataException("CWHLS3011: invalid SDK directory membership.");
+        }
+        var children = files.Keys.Where(Under).Concat(directories.Keys.Where(path => !PathComparer.Equals(path, sdk)))
+            .ToLookup(path => Path.GetDirectoryName(path)!, PathComparer);
+        if (!directories.ContainsKey(sdk) || children.Any(group => !directories.ContainsKey(group.Key)))
+            throw new InvalidDataException("CWHLS3011: missing SDK directory or parent.");
+        foreach (var (path, digest) in directories)
+        {
+            token.ThrowIfCancellationRequested();
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(children[path].Order(PathComparer).ToArray());
+            if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != digest)
+                throw new InvalidDataException("CWHLS3011: SDK inventory differs from directory membership: " + path);
+        }
+    }
+
     private static void ValidateTaskOptions(JsonElement snapshot, string[] arguments, string configuration)
     {
         var symbols = new HashSet<string>(StringComparer.Ordinal);
@@ -1131,6 +1247,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                             throw new InvalidDataException("Duplicate or invalid compiler define.");
                     continue;
                 case "target": case "t": name = "outputType"; break;
+                case "doc":
+                    if (colon < 0 || string.IsNullOrWhiteSpace(value) || value.Any(char.IsControl))
+                        throw new InvalidDataException("CWHLS3011: missing documentation output path.");
+                    break;
                 case "nostdlib": case "nostdlib+":
                 case "optimize": case "optimize+": case "optimize-":
                 case "deterministic": case "deterministic+":
@@ -1154,8 +1274,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         if (!symbols.SetEquals(snapshot.GetProperty("defines").EnumerateArray().Select(item => item.GetString()!)))
             throw new InvalidDataException("Csc defines differ from the frozen node.");
         if (snapshot.TryGetProperty("generatorAttestation", out _) &&
-            (arguments.Any(arg => arg.StartsWith("/doc:", StringComparison.OrdinalIgnoreCase) ||
-                                  arg.StartsWith("-doc:", StringComparison.OrdinalIgnoreCase)) ||
+            (settings.ContainsKey("doc") ||
              settings.GetValueOrDefault("deterministic") != "true" ||
              !snapshot.TryGetProperty("languageVersion", out _) && settings.GetValueOrDefault("languageVersion") != "15.0" ||
              !snapshot.TryGetProperty("outputType", out _) &&

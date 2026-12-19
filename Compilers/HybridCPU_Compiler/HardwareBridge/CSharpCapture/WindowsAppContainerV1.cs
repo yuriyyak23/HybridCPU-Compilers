@@ -66,6 +66,23 @@ internal static class WindowsAppContainerV1
     [DllImport("advapi32.dll")]
     private static extern bool EqualSid(nint first, nint second);
 
+    internal static void VerifyLiveToken(SafeProcessHandle process, string profile)
+    {
+        if (!IsProfileSid(profile) || !ConvertStringSidToSid(profile, out nint sid))
+            throw new InvalidDataException("Invalid telemetry profile.");
+        bool held = false;
+        try
+        {
+            process.DangerousAddRef(ref held);
+            VerifyToken(process.DangerousGetHandle(), sid);
+        }
+        finally
+        {
+            if (held) process.DangerousRelease();
+            LocalFree(sid);
+        }
+    }
+
     private static void VerifyToken(nint process, nint expectedSid)
     {
         using var borrowed = new SafeProcessHandle(process, false);

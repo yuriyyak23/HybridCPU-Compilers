@@ -1973,6 +1973,31 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
     public bool Verify(CoreHlsTransitionRequestV1 request) =>
         request is not null && Equals(Create(request));
 
+    // The consumer supplies independent transport pins. Compare the entire
+    // canonical wire, including property order, nulls and the inner digest.
+    public static void VerifyTransfer(CoreHlsCompilationRequestV1 issued, ReadOnlySpan<byte> request,
+        string requestPin, ReadOnlySpan<byte> receipt, string receiptPin)
+        => VerifyTransferCore(Create(issued), request, requestPin, receipt, receiptPin);
+
+    public static void VerifyTransfer(CoreHlsTransitionRequestV1 issued, ReadOnlySpan<byte> request,
+        string requestPin, ReadOnlySpan<byte> receipt, string receiptPin, string scalarRequestPin)
+    {
+        var expected = Create(issued);
+        if (expected.ScalarRequestSha256 != scalarRequestPin)
+            throw new InvalidDataException("CWHLS3001: transition scalar request pin differs.");
+        VerifyTransferCore(expected, request, requestPin, receipt, receiptPin);
+    }
+
+    private static void VerifyTransferCore(CoreHlsCaptureBindingReceiptV1 expected, ReadOnlySpan<byte> request,
+        string requestPin, ReadOnlySpan<byte> receipt, string receiptPin)
+    {
+        var wire = expected.ExportWire();
+        if (request.Length is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes ||
+            requestPin != expected.RequestSha256 || receiptPin != wire.Sha256 ||
+            !receipt.SequenceEqual(wire.Bytes) || Convert.ToHexStringLower(SHA256.HashData(request)) != requestPin)
+            throw new InvalidDataException("CWHLS3001: request or capture binding receipt differs from the issued transfer.");
+    }
+
     internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCaptureRunV1 run,
         byte[] requestBytes, string requestSha256, string? scalarRequestSha256)
     {
@@ -2127,6 +2152,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         {
             token.ThrowIfCancellationRequested();
             var run = restored.Run;
+            restored.RequireIssued();
             var entry = ResolveEntry(run, checkWorkspace: false);
             if (run.Evidence is not null || run.FileObservation is not null || run.ReferencedNodeObservations.Count != 0 ||
                 entry.Snapshot.InitialRequestSha256 != restored.RequestSha256 ||
@@ -4081,8 +4107,11 @@ internal sealed class CaptureWorkspace : IDisposable
         // closure by address under the same ledger lock, once per shared node.
         _ = WalkStages(matches.Select(root => root.ArtifactSha256), Edges, token, out shared);
         foreach (var root in matches)
+        {
+            CheckAncestorOrder(fresh[root.ArtifactSha256], address => fresh[address]);
             if (checkpointEdges.ContainsKey(root.ArtifactSha256) && !IncludesRequired(fresh[root.ArtifactSha256]))
                 throw new InvalidDataException("Checkpoint index disagrees with its addressed dependencies.");
+        }
         foreach (var root in roots)
         {
             if (fresh.TryGetValue(root.ArtifactSha256, out var edges))
@@ -4116,7 +4145,13 @@ internal sealed class CaptureWorkspace : IDisposable
         var root = state.StageRoots?.GetValueOrDefault(expected.ProjectId)?.SingleOrDefault(item =>
             item.WorkspaceOwned && item.Stage == "checkpoint" && item.StageKeySha256 == manifest);
         if (root is null) return false;
-        var payload = ReadReachableStage([root.ArtifactSha256], root.ArtifactSha256, token).Payload;
+        var order = new List<string>();
+        CoreHlsCompilerStageArtifactV1? checkpoint = null;
+        _ = MarkStages([root.ArtifactSha256], token, select: root.ArtifactSha256,
+            found: artifact => checkpoint = artifact, completed: order.Add);
+        if (checkpoint is null) throw new InvalidDataException("Missing retained checkpoint.");
+        CheckCheckpointOrder(checkpoint.Dependencies, order);
+        var payload = checkpoint.Payload;
         CheckCheckpointAddress(root, payload);
         token.ThrowIfCancellationRequested();
         use(payload);
@@ -4143,6 +4178,24 @@ internal sealed class CaptureWorkspace : IDisposable
         CoreHlsCompilerStageArtifactV1? selected = null;
         _ = MarkStages(roots, token, select: digest, found: artifact => selected = artifact);
         return selected ?? throw new InvalidDataException("Stage artifact is outside the retained workspace graph.");
+    }
+
+    // Core CommitRetained writes every stage address exactly once, parents first.
+    // A DFS over that list must complete in the same order, followed by the envelope.
+    private static void CheckCheckpointOrder(string[] addresses, List<string> completed)
+    {
+        if (addresses.Length == 0 || completed.Count != addresses.Length + 1 ||
+            !addresses.SequenceEqual(completed.Take(addresses.Length), StringComparer.Ordinal))
+            throw new InvalidDataException("Checkpoint must list its complete stage graph in dependency order.");
+    }
+
+    private static void CheckAncestorOrder(string[] addresses, Func<string, string[]> edges)
+    {
+        var prior = new HashSet<string>(StringComparer.Ordinal);
+        if (addresses.Length == 0) throw new InvalidDataException("Empty checkpoint graph.");
+        foreach (string address in addresses)
+            if (!edges(address).All(prior.Contains) || !prior.Add(address))
+                throw new InvalidDataException("Missing, repeated or out-of-order checkpoint ancestor.");
     }
 
     private static void CheckCheckpointAddress(CoreHlsCompilerStageRootV1 root, byte[] payload)
@@ -4310,13 +4363,19 @@ internal sealed class CaptureWorkspace : IDisposable
         // Idempotent publication must validate both the retained closure and the supplied batch.
         if (supplied != artifacts.Count) throw new InvalidDataException("Stage batch count changed during publication.");
         var dependencyOrder = new List<string>();
+        string[]? checkpointAddresses = null;
         var closure = MarkStages([root.ArtifactSha256], token, verifyOnly ? null : pending,
             root.ArtifactSha256, artifact =>
             {
                 CheckCheckpointAddress(root, artifact.Payload);
-                if (root.Stage == "checkpoint") RememberCheckpoint(root.ArtifactSha256, artifact.Dependencies);
+                if (root.Stage == "checkpoint") checkpointAddresses = artifact.Dependencies;
 
             }, dependencyOrder.Add);
+        if (checkpointAddresses is not null)
+        {
+            CheckCheckpointOrder(checkpointAddresses, dependencyOrder);
+            RememberCheckpoint(root.ArtifactSha256, checkpointAddresses);
+        }
         if (pending.Keys.Any(digest => !closure.Contains(digest)))
             throw new InvalidDataException("Stage batch contains an unreachable artifact.");
 

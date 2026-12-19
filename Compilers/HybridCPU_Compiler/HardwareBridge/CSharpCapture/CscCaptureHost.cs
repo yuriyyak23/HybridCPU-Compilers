@@ -704,6 +704,8 @@ public static class CscCaptureHost
         private static extern bool SetInformationJobObject(SafeFileHandle job, int kind, ref Limits limits, int size);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting info, int size, nint returned);
+        [DllImport("kernel32.dll", EntryPoint = "QueryInformationJobObject", SetLastError = true)]
+        private static extern bool QueryJobLimits(SafeFileHandle job, int kind, out Limits info, int size, nint returned);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle process);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -720,8 +722,16 @@ public static class CscCaptureHost
                 ActiveProcessLimit = 32,
                 JobMemory = (nuint)(Environment.Is64BitProcess ? 4L << 30 : 2L << 30)
             };
-            if (!job.IsInvalid && SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<Limits>()))
-                return job;
+            if (!job.IsInvalid && SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<Limits>()) &&
+                QueryJobLimits(job, 9, out var applied, Marshal.SizeOf<Limits>(), 0))
+            {
+                const uint breakaway = 0x0800 | 0x1000;
+                if ((applied.Flags & (limits.Flags | breakaway)) == limits.Flags &&
+                    applied.ActiveProcessLimit == limits.ActiveProcessLimit && applied.JobMemory == limits.JobMemory)
+                    return job;
+                job.Dispose();
+                throw new InvalidDataException("CWHLS3011: applied compiler job limits differ from the requested isolation.");
+            }
             var error = new Win32Exception(Marshal.GetLastWin32Error());
             job.Dispose();
             throw error;

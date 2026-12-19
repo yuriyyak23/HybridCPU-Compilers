@@ -106,12 +106,31 @@ internal static class ExactEvaluationV1
             if (!Hash(loadedMsbuildBytes).Equals(Hash(pinnedMsbuildBytes), StringComparison.Ordinal))
                 throw Refuse("MSBUILD_BINARY_MISMATCH", "Loaded Microsoft.Build.dll bytes differ from the selected SDK binary.");
 
-            var expectedPins = pins.ToDictionary(pin => pin.Path, StringComparer.OrdinalIgnoreCase);
-            if (expectedPins.Count != pins.Count) throw Refuse("PIN_DUPLICATE", "Input pins contain duplicate paths.");
+            var expectedPins = new Dictionary<string, Pin>(StringComparer.OrdinalIgnoreCase);
+            foreach (Pin pin in pins)
+                if (!expectedPins.TryAdd(pin.Path, pin))
+                    throw Refuse("PIN_DUPLICATE", "Input pins contain duplicate paths.");
+            byte[] buffer = new byte[65536];
+            Pin Observe(string path, bool allowEmpty, Stream? copy = null)
+            {
+                using var source = OpenBounded(path, MaximumInputBytes, allowEmpty);
+                long length = source.Length;
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                for (long left = length; left > 0;)
+                {
+                    var block = buffer.AsSpan(0, (int)Math.Min(left, buffer.Length));
+                    source.ReadExactly(block);
+                    hash.AppendData(block);
+                    copy?.Write(block);
+                    left -= block.Length;
+                }
+                if (source.ReadByte() != -1 || source.Length != length)
+                    throw Refuse("FILE_CHANGED", "File length changed during read: " + path);
+                return new(path, length, Convert.ToHexStringLower(hash.GetHashAndReset()));
+            }
             foreach (Pin pin in pins)
             {
-                byte[] pinnedBytes = ReadBounded(pin.Path, MaximumInputBytes, allowEmpty: pin.ByteLength == 0);
-                if (pin.ByteLength != pinnedBytes.LongLength || !pin.Sha256.Equals(Hash(pinnedBytes), StringComparison.Ordinal))
+                if (Observe(pin.Path, pin.ByteLength == 0) != pin)
                     throw Refuse("PREFLIGHT_PIN_MISMATCH", "A manifest pin differs before evaluation: " + pin.Path);
             }
             if (!expectedPins.ContainsKey(rootProject))
@@ -348,22 +367,16 @@ internal static class ExactEvaluationV1
             if (updateRows.Count != 0)
                 throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "ProjectReference or PackageReference Update was evaluated without an exact probe trace.");
 
-            bool CanBeEmptyGeneratorInput(string path)
-            {
-                GeneratorInputIdentity[] identities = generatorInputsByNode.Values.SelectMany(items => items)
-                    .Where(item => SamePath(item.Path, path)).ToArray();
-                return identities.Length != 0 && identities.All(item => item.ItemType != "Analyzer");
-            }
+            var emptyAllowed = generatorInputsByNode.Values.SelectMany(items => items)
+                .GroupBy(item => Path.GetFullPath(item.Path), StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.All(item => item.ItemType != "Analyzer"))
+                .Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             var actualPins = new List<Pin>();
             foreach ((string path, var identity) in discovered.OrderBy(pair => pair.Value.Order))
             {
                 if (!File.Exists(path)) throw Refuse("INPUT_MISSING", "A discovered exact input is missing: " + path);
-                bool allowEmpty = CanBeEmptyGeneratorInput(path);
-                byte[] bytes = ReadBounded(path, MaximumInputBytes, allowEmpty);
-                if (bytes.Length == 0 && !allowEmpty)
-                    throw Refuse("INPUT_EMPTY", "Only a non-analyzer generator input may be empty: " + path);
-                var actual = new Pin(path, bytes.LongLength, Hash(bytes));
+                var actual = Observe(path, emptyAllowed.Contains(path));
                 if (!expectedPins.TryGetValue(path, out Pin? expected) || expected.ByteLength != actual.ByteLength ||
                     !expected.Sha256.Equals(actual.Sha256, StringComparison.Ordinal))
                     throw Refuse("INPUT_PIN_MISMATCH", "A discovered dependency is absent from or differs from the independent pin set: " + path);
@@ -371,6 +384,7 @@ internal static class ExactEvaluationV1
             }
             if (actualPins.Count != expectedPins.Count)
                 throw Refuse("UNUSED_PIN", "The exact pin set contains bytes not observed by this evaluation.");
+            var byPath = actualPins.ToDictionary(pin => pin.Path, StringComparer.OrdinalIgnoreCase);
 
             stagingRoot = Path.Combine(outputParent, "." + Path.GetFileName(outputRoot) + ".staging-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingRoot);
@@ -380,16 +394,17 @@ internal static class ExactEvaluationV1
             for (int index = 0; index < actualPins.Count; index++)
             {
                 Pin pin = actualPins[index];
-                byte[] bytes = ReadBounded(pin.Path, MaximumInputBytes, CanBeEmptyGeneratorInput(pin.Path));
-                if (bytes.LongLength != pin.ByteLength || !Hash(bytes).Equals(pin.Sha256, StringComparison.Ordinal))
-                    throw Refuse("INPUT_CHANGED", "Input changed after evaluation: " + pin.Path);
                 string relative = "inputs/" + index.ToString("D5", System.Globalization.CultureInfo.InvariantCulture) + "-" +
                     Sanitize(Path.GetFileName(pin.Path));
                 string destination = Path.Combine(stagingRoot, relative.Replace('/', Path.DirectorySeparatorChar));
                 using (var stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    stream.Write(bytes);
-                byte[] copied = ReadBounded(destination, MaximumInputBytes, CanBeEmptyGeneratorInput(pin.Path));
-                if (copied.LongLength != pin.ByteLength || !Hash(copied).Equals(pin.Sha256, StringComparison.Ordinal))
+                {
+                    if (Observe(pin.Path, emptyAllowed.Contains(pin.Path), stream) != pin)
+                        throw Refuse("INPUT_CHANGED", "Input changed after evaluation: " + pin.Path);
+                    stream.Flush(true);
+                }
+                var copied = Observe(destination, emptyAllowed.Contains(pin.Path));
+                if (copied.ByteLength != pin.ByteLength || copied.Sha256 != pin.Sha256)
                     throw Refuse("COPY_VERIFY_FAILED", "Evidence-pack copy differs from pinned input: " + pin.Path);
                 var detail = discovered[pin.Path];
                 outputInputs.Add(new Input(pin.Path, detail.LogicalPath, detail.Kind, detail.Order,
@@ -398,8 +413,7 @@ internal static class ExactEvaluationV1
 
             foreach (Pin pin in actualPins)
             {
-                byte[] sourceAfterCopy = ReadBounded(pin.Path, MaximumInputBytes, CanBeEmptyGeneratorInput(pin.Path));
-                if (sourceAfterCopy.LongLength != pin.ByteLength || !Hash(sourceAfterCopy).Equals(pin.Sha256, StringComparison.Ordinal))
+                if (Observe(pin.Path, emptyAllowed.Contains(pin.Path)) != pin)
                     throw Refuse("INPUT_CHANGED_AFTER_COPY", "Input changed after its evidence-pack copy: " + pin.Path);
             }
 
@@ -411,13 +425,13 @@ internal static class ExactEvaluationV1
                 var compileItems = instance.GetItems("Compile").Select((item, order) =>
                 {
                     string path = RequiredItemPath(item);
-                    Pin input = actualPins.Single(pin => SamePath(pin.Path, path));
+                    Pin input = byPath[Path.GetFullPath(path)];
                     return new { path, sha256 = input.Sha256, byteLength = input.ByteLength, order };
                 }).ToArray();
                 var references = instance.GetItems("Reference").Select(item =>
                 {
                     string path = FullPath(item.GetMetadataValue("FullPath"));
-                    Pin input = actualPins.Single(pin => SamePath(pin.Path, path));
+                    Pin input = byPath[Path.GetFullPath(path)];
                     return (object)new { identity = item.EvaluatedInclude, path, inputId = input.Path,
                         sha256 = input.Sha256, byteLength = input.ByteLength };
                 }).ToArray();
@@ -432,7 +446,7 @@ internal static class ExactEvaluationV1
                 GeneratorInputIdentity[] generatorInputs = generatorInputsByNode[identity].ToArray();
                 var generatorInputRows = generatorInputs.Select(generatorInput =>
                 {
-                    Pin input = actualPins.Single(pin => SamePath(pin.Path, generatorInput.Path));
+                    Pin input = byPath[Path.GetFullPath(generatorInput.Path)];
                     return new
                     {
                         kind = generatorInput.Kind,
@@ -538,8 +552,8 @@ internal static class ExactEvaluationV1
                     sdkFiles = sdkFiles.Select(path => new
                     {
                         path,
-                        sha256 = actualPins.Single(pin => SamePath(pin.Path, path)).Sha256,
-                        byteLength = actualPins.Single(pin => SamePath(pin.Path, path)).ByteLength
+                        sha256 = byPath[Path.GetFullPath(path)].Sha256,
+                        byteLength = byPath[Path.GetFullPath(path)].ByteLength
                     }).ToArray(),
                     loadedMicrosoftBuild = new
                     {
@@ -573,9 +587,9 @@ internal static class ExactEvaluationV1
             foreach (Input input in outputInputs)
             {
                 string copiedPath = Path.Combine(stagingRoot, input.ArtifactPath.Replace('/', Path.DirectorySeparatorChar));
-                byte[] copied = ReadBounded(copiedPath, MaximumInputBytes,
+                var copied = Observe(copiedPath,
                     allowEmpty: input.Kind == "generator-input" && input.ByteLength == 0);
-                if (copied.LongLength != input.ByteLength || !Hash(copied).Equals(input.Sha256, StringComparison.Ordinal))
+                if (copied.ByteLength != input.ByteLength || copied.Sha256 != input.Sha256)
                     throw Refuse("INPUT_CHANGED_BEFORE_PUBLISH", "Evidence-pack input changed before atomic publish: " + input.ArtifactPath);
             }
             if (Directory.Exists(outputRoot) || File.Exists(outputRoot))
@@ -598,15 +612,29 @@ internal static class ExactEvaluationV1
 
     private static byte[] ReadBounded(string path, long limit, bool allowEmpty = false)
     {
+        using var stream = OpenBounded(path, limit, allowEmpty);
+        byte[] bytes = new byte[checked((int)stream.Length)];
+        stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1 || stream.Length != bytes.Length)
+            throw Refuse("FILE_CHANGED", "File length changed during read: " + path);
+        return bytes;
+    }
+
+    private static FileStream OpenBounded(string path, long limit, bool allowEmpty)
+    {
         var info = new FileInfo(path);
         if (!info.Exists || info.Length < (allowEmpty ? 0 : 1) || info.Length > limit || (info.Attributes & FileAttributes.ReparsePoint) != 0)
             throw Refuse("FILE_BOUNDS", "File is missing, linked, empty or oversized: " + path);
         for (DirectoryInfo? directory = info.Directory; directory is not null; directory = directory.Parent)
             if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw Refuse("LINKED_ANCESTOR", "File has a linked ancestor: " + path);
-        byte[] bytes = File.ReadAllBytes(path);
-        if (bytes.LongLength != info.Length) throw Refuse("FILE_CHANGED", "File length changed during read: " + path);
-        return bytes;
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (stream.Length != info.Length) throw Refuse("FILE_CHANGED", "File length changed during open: " + path);
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
     }
 
     private static List<Pin> ReadPins(JsonElement element)

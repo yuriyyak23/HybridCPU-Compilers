@@ -19,17 +19,23 @@ public sealed partial class CoreHlsSnapshotStoreV1
         {
             token.ThrowIfCancellationRequested();
             var run = request.Run;
+            request.RequireIssued();
             var entry = ResolveEntry(run);
             if (run.FileObservation is not null || run.Evidence is not { } evidence ||
                 evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
                 evidence.ResponseSha256 != observation.ResponseSha256 || run.CaptureSha256 != observation.ProjectCaptureSha256)
                 throw new InvalidDataException("Observation belongs to another capture lease.");
+            var retainedNodes = nodes.Take(65).ToArray();
+            if (retainedNodes.Length > 64 || retainedNodes.Length != nodes.Count ||
+                retainedNodes.Any(n => n.Observation.RunManifestSha256 != observation.RunManifestSha256 ||
+                    n.Observation.RunId != observation.RunId || n.Observation.ProjectCaptureSha256 != run.CaptureSha256 ||
+                    n.Evidence.NodeKey != n.Observation.ProjectNodeId || n.Evidence.ResponseSha256 != n.Observation.ResponseSha256))
+                throw new InvalidDataException("CWHLS3011: inconsistent referenced compiler observation.");
             var observed = run with { FileObservation = observation,
-                ReferencedNodeObservations = Array.AsReadOnly(nodes.ToArray()) };
-            request.RequireIssued();
+                ReferencedNodeObservations = Array.AsReadOnly(retainedNodes) };
             var bound = CoreHlsCompilationRequestV1.Issue(observed, request.RequestBytes,
                 request.RequestSha256, request.Artifact);
-            long bytes = observation.ReceiptByteLength + nodes.Sum(node => (long)node.Observation.ReceiptByteLength);
+            long bytes = observation.ReceiptByteLength + retainedNodes.Sum(node => (long)node.Observation.ReceiptByteLength);
             long retained = checked(entry.Bytes + bytes);
             ReserveBytes(bytes);
             _reservedBytes -= bytes;

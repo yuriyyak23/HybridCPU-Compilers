@@ -633,7 +633,7 @@ public static class CoreCSharpHlsRequestV2
         if (observation is not null && (outputs.Length != 0 || observation.GeneratedSourceCount != 0 ||
             !Digest(observation.InputSnapshotSha256) || !Digest(observation.SandboxRequestSha256) ||
             observation.Evidence != "StructuralOnly" || observation.Execution != "NotEstablished"))
-            throw new InvalidDataException("Generator observation is reserved for a zero-output execution.");
+            throw new InvalidDataException("CWHLS1017: generator observation is reserved for a zero-output execution.");
         var inputs = fields.GetValueOrDefault("generatorInputs") as Dictionary<string, object?>;
         var analyzerRows = inputs?.GetValueOrDefault("analyzers") as List<WireFile>;
         if (pinnedCapture && (outputs.Length != 0 || observation is not null) && analyzerRows is not { Count: > 0 })
@@ -643,9 +643,9 @@ public static class CoreCSharpHlsRequestV2
         if (pinnedCapture && analyzerRows is { Count: > 0 } && attestation is null)
             throw new InvalidDataException($"CWHLS1017: {fields["assemblyName"]} requires its own signed generator manifest, including for zero outputs.");
         string? snapshot = observation?.InputSnapshotSha256, request = observation?.SandboxRequestSha256;
+        var byPath = outputs.Length == 0 ? null : sources.ToDictionary(file => file.Path, StringComparer.Ordinal);
         if (outputs.Length != 0)
         {
-            var hashes = sources.ToDictionary(file => file.Path, file => file.Sha256, StringComparer.Ordinal);
             var analyzers = analyzerRows?.ToDictionary(
                 file => file.Path, file => file.Sha256, StringComparer.Ordinal);
             string? previous = null;
@@ -656,7 +656,8 @@ public static class CoreCSharpHlsRequestV2
                     row.HintName is not { Length: > 0 and <= 1024 } || row.HintName.Any(char.IsControl) ||
                     row.GeneratorTypeIdentity is not { Length: > 0 and <= 1024 } || row.GeneratorTypeIdentity.Any(char.IsControl) ||
                     !SafePath(row.AnalyzerPath) || !row.AnalyzerPath.StartsWith("analyzers/", StringComparison.Ordinal) ||
-                    !Digest(row.AnalyzerSha256) || !Digest(row.Sha256) || hashes.GetValueOrDefault(row.Path) != row.Sha256 ||
+                    !Digest(row.AnalyzerSha256) || !Digest(row.Sha256) ||
+                    !byPath!.TryGetValue(row.Path, out var source) || source.Sha256 != row.Sha256 ||
                     analyzers is not null && analyzers.GetValueOrDefault(row.AnalyzerPath) != row.AnalyzerSha256 ||
                     !Digest(row.InputSnapshotSha256) || !Digest(row.SandboxRequestSha256) ||
                     row.Evidence != "StructuralOnly" || row.Execution != "NotEstablished" ||
@@ -665,7 +666,7 @@ public static class CoreCSharpHlsRequestV2
                     row.Path != "generated/" + row.AnalyzerSha256[..16] + "/" +
                         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(row.GeneratorTypeIdentity)))[..16] +
                         "/" + row.HintName)
-                    throw new InvalidDataException("Generated source does not bind the node's bytes, generator or execution.");
+                    throw new InvalidDataException("CWHLS1017: generated source does not bind the node's bytes, generator or execution.");
                 previous = row.Path;
                 snapshot = row.InputSnapshotSha256;
                 request = row.SandboxRequestSha256;
@@ -693,7 +694,6 @@ public static class CoreCSharpHlsRequestV2
 
         // Same preimage as Core's CSharpHlsGeneratedSourceManifestV1. This is a
         // content check only. Key custody, freshness and signature verification stay in Core.
-        var byPath = sources.ToDictionary(file => file.Path, StringComparer.Ordinal);
         var manifest = new
         {
             Schema = "circuitweave.csharp-hls-generated-source-manifest/v1",
@@ -702,7 +702,7 @@ public static class CoreCSharpHlsRequestV2
             Sources = outputs.Select(row =>
             {
                 token.ThrowIfCancellationRequested();
-                string encoded = byPath[row.Path].Base64;
+                string encoded = byPath![row.Path].Base64;
                 int padding = encoded.EndsWith("==", StringComparison.Ordinal) ? 2 : encoded.EndsWith('=') ? 1 : 0;
                 if (encoded.Length / 4 * 3 - padding > 2 * 1024 * 1024)
                     throw new InvalidDataException("Generated source exceeds the Core manifest limit.");

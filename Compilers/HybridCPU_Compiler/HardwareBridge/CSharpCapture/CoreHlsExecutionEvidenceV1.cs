@@ -332,7 +332,8 @@ public sealed partial class CoreHlsCaptureEngineV1
     {
         string project = Text(root, "rootProject");
         string sdk = Text(root, "sdkDirectory");
-        if (Text(root, "schema") != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
+        if (root.EnumerateObject().Count() != 10 ||
+            Text(root, "schema") != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
             Text(root, "contractVersion") != "1.0.0-rc.1" || Text(root, "owner") != "HardwareBridge" ||
             Text(root, "approvalStatus") != "pending-owner-review" ||
             !Path.IsPathFullyQualified(project) || Path.GetFullPath(project) != project ||
@@ -340,6 +341,9 @@ public sealed partial class CoreHlsCaptureEngineV1
             root.GetProperty("pins").GetArrayLength() is < 1 or > 20000 ||
             root.GetProperty("globalProperties").ValueKind != JsonValueKind.Object)
             throw new InvalidDataException("CWHLS3011: unsupported SDK manifest.");
+        foreach (var row in root.GetProperty("pins").EnumerateArray())
+            if (row.EnumerateObject().Count() != 3)
+                throw new InvalidDataException("CWHLS3011: unsupported SDK file pin shape.");
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var property in root.GetProperty("globalProperties").EnumerateObject())
             if (string.IsNullOrWhiteSpace(property.Name) || !names.Add(property.Name) ||
@@ -470,6 +474,195 @@ public sealed partial class CoreHlsCaptureEngineV1
         string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
         CoreHlsExecutionScopeV2 scope, InputLease lease, Func<string, CancellationToken, Stream> openByDigest,
         CancellationToken token = default)
+        => PrepareScoped(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
+            challenge, interval, scope, lease, openByDigest, null, token);
+
+    /// <summary>Extend a private, exclusively host-owned exact evaluation pack once.
+    /// The host signs the exact statement and supplies an independent nonce ledger.
+    /// Only the execution directory marks a completed export. Discard the pack on
+    /// failure, including a lost reply after consumption. Core still decides admission.</summary>
+    public (string StatementSha256, string BindingSha256) ExportScopedExecutionEvidence(
+        CoreHlsCompilationRequestV1 request, ReadOnlyMemory<byte> evaluation, string evaluationSha256,
+        string manifestSha256, string requestSha256, CoreHlsExecutionChallengeV1 challenge,
+        CoreHlsIntervalPinsV1 interval, CoreHlsExecutionScopeV2 scope, InputLease lease,
+        Func<string, CancellationToken, Stream> openByDigest, string evidenceRoot,
+        string exactEvaluationSha256, string captureReceiptSha256,
+        ICoreHlsExecutionAuthorityV2 authority, ReadOnlySpan<byte> observerPublicKey,
+        Func<Stream, CancellationToken, byte[]> signStatement, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(authority);
+        ArgumentNullException.ThrowIfNull(challenge);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(signStatement);
+        ArgumentNullException.ThrowIfNull(lease);
+        ArgumentNullException.ThrowIfNull(scope);
+        lease.CheckLive();
+        if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || scope.RequestSha256 != requestSha256)
+            throw new InvalidDataException("CWHLS3011: export does not match the live lease or request.");
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        if (!Path.IsPathFullyQualified(evidenceRoot) || evidenceRoot.StartsWith(@"\\", StringComparison.Ordinal) ||
+            new DriveInfo(Path.GetPathRoot(evidenceRoot)!).DriveType != DriveType.Fixed ||
+            Path.GetFullPath(evidenceRoot) != evidenceRoot || observerPublicKey.Length is < 1 or > 1024)
+            throw new InvalidDataException("CWHLS3011: expected local evidence pack and bounded observer key.");
+        string relative = Path.GetRelativePath(challenge.SourceRoot, evidenceRoot);
+        if (!Path.IsPathRooted(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new InvalidDataException("CWHLS3011: evidence destination overlaps the observed source tree.");
+        byte[] key = observerPublicKey.ToArray();
+        if (Convert.ToHexStringLower(SHA256.HashData(key)) != challenge.ObserverKeySha256)
+            throw new InvalidDataException("CWHLS2010: observer key differs from authority pin.");
+        using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(evidenceRoot);
+        using var inputLease = GeneratedOutputCapture.PinDirectoryIdentity(Path.Combine(evidenceRoot, "inputs"));
+        using var sidecar = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(evidenceRoot, "evaluation.json"));
+        if (Directory.EnumerateFileSystemEntries(evidenceRoot).Take(3).Count() != 2)
+            throw new InvalidDataException("CWHLS3011: expected an unextended exact evaluation pack.");
+        ValidateExactInputs(sidecar, evidenceRoot, exactEvaluationSha256, lease, token);
+
+        string staging = Path.Combine(evidenceRoot, ".execution-" + Guid.NewGuid().ToString("N"));
+        if (!GeneratedOutputCapture.CreateLeaf(staging, 0))
+            throw new IOException("Cannot reserve a private execution staging directory.");
+        var owned = new List<string>();
+        FileStream Create(string path)
+        {
+            var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            owned.Add(path);
+            return file;
+        }
+        void Write(string name, byte[] bytes)
+        {
+            using var file = Create(Path.Combine(staging, name));
+            file.Write(bytes);
+            file.Flush(true);
+        }
+        // Core receives these transports separately from the raw inventory.
+        // Copy each block before hashing so the persisted bytes, not a mutable
+        // caller buffer, are the ones checked against the independent pin.
+        void WritePinned(string name, ReadOnlyMemory<byte> bytes, string pin)
+        {
+            using var file = Create(Path.Combine(staging, name));
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buffer = new byte[65536];
+            for (int offset = 0; offset < bytes.Length; offset += buffer.Length)
+            {
+                token.ThrowIfCancellationRequested();
+                var block = buffer.AsSpan(0, Math.Min(buffer.Length, bytes.Length - offset));
+                bytes.Span.Slice(offset, block.Length).CopyTo(block);
+                hash.AppendData(block);
+                file.Write(block);
+            }
+            if (Convert.ToHexStringLower(hash.GetHashAndReset()) != pin)
+                throw new InvalidDataException("CWHLS3011: execution transport changed during export: " + name);
+            file.Flush(true);
+        }
+        try
+        {
+            var receipt = request.ExportCaptureBindingReceipt();
+            if (receipt.Sha256 != captureReceiptSha256 || request.RequestSha256 != requestSha256)
+                throw new InvalidDataException("CWHLS3001: request or receipt differs from independent pins.");
+            Write("capture-binding.json", receipt.Bytes);
+            var evidence = PrepareScoped(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
+                challenge, interval, scope, lease, openByDigest,
+                digest => Create(Path.Combine(evidenceRoot, digest)), token);
+            WritePinned("request.json", request.RequestBytes, requestSha256);
+            WritePinned("sdk-import-closure.json", evaluation, evaluationSha256);
+            using var statement = evidence.OpenStatement();
+            using var document = JsonDocument.Parse(statement);
+            var root = document.RootElement;
+            byte[] binding = System.Text.Encoding.UTF8.GetBytes(root.GetProperty("binding").GetRawText());
+            string bindingPin = Convert.ToHexStringLower(SHA256.HashData(binding));
+            if (bindingPin != Text(root, "bindingSha256"))
+                throw new InvalidDataException("CWHLS3011: execution binding serialization differs.");
+            statement.Position = 0;
+            using (var output = Create(Path.Combine(staging, "statement.json")))
+            {
+                statement.CopyTo(output);
+                output.Flush(true);
+            }
+            Write("binding.json", binding);
+            Write("observer.spki", key);
+            token.ThrowIfCancellationRequested();
+            using var toSign = evidence.OpenStatement();
+            var signed = signStatement(toSign, token);
+            if (signed is not { Length: 64 }) throw new CryptographicException("Expected a P1363 signature.");
+            byte[] signature = signed.ToArray();
+            Write("observer.sig", signature);
+            lease.CheckLive();
+            _snapshots.CheckObservedRequest(request, token, scope.SnapshotSha256);
+            evidence.VerifyAndConsumeScopedEvidence(authority, challenge, scope, key, signature, token);
+            lease.CheckLive();
+            token.ThrowIfCancellationRequested();
+            Directory.Move(staging, Path.Combine(evidenceRoot, "execution"));
+            return (evidence.Sha256, bindingPin);
+        }
+        catch
+        {
+            foreach (string path in owned)
+                try { File.Delete(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            try { Directory.Delete(staging); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+    }
+
+    /// <summary>Review the pinned evaluation and its artifacts during signing.
+    /// The exporter may already be staging separate raw records alongside inputs.</summary>
+    public static void ReviewScopedEvaluation(string root, string exactEvaluationSha256,
+        InputLease lease, CancellationToken token = default)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(root) || Path.GetFullPath(root) != root ||
+            root.StartsWith(@"\\", StringComparison.Ordinal) || new DriveInfo(Path.GetPathRoot(root)!).DriveType != DriveType.Fixed)
+            throw new InvalidDataException("CWHLS3011: expected a local exact evaluation pack.");
+        using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
+        using var inputs = GeneratedOutputCapture.PinDirectoryIdentity(Path.Combine(root, "inputs"));
+        using var sidecar = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(root, "evaluation.json"));
+        ValidateExactInputs(sidecar, root, exactEvaluationSha256, lease, token);
+    }
+
+    private static void ValidateExactInputs(Stream sidecar, string root, string exactEvaluationSha256,
+        InputLease lease, CancellationToken token)
+    {
+        lease.CheckLive();
+        if (sidecar.Length is < 1 or > 64 * 1024 * 1024 ||
+            Convert.ToHexStringLower(SHA256.HashDataAsync(sidecar, token).GetAwaiter().GetResult()) != exactEvaluationSha256)
+            throw new InvalidDataException("CWHLS3011: exact evaluation pin mismatch.");
+        sidecar.Position = 0;
+        using var doc = JsonDocument.Parse(sidecar, new JsonDocumentOptions { AllowDuplicateProperties = false });
+        var exact = doc.RootElement;
+        var inputs = exact.GetProperty("inputs");
+        if (Text(exact, "schemaVersion") is not ("hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v1" or
+                "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v2") ||
+            Text(exact, "disposition") != "CandidateOnly" || !Boolean(exact.GetProperty("limits"), "evaluationOnly") ||
+            Boolean(exact.GetProperty("limits"), "sdkClosureComplete") || inputs.GetArrayLength() is < 1 or > 20000)
+            throw new InvalidDataException("CWHLS3011: unsupported exact evaluation pack.");
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long remaining = 4L << 30;
+        foreach (var row in inputs.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string relative = Text(row, "artifactPath"), path = Text(row, "path"), digest = Text(row, "sha256");
+            string name = Path.GetFileName(relative);
+            long length = Integer(row, "byteLength");
+            if (relative != "inputs/" + name || name.Length == 0 || name.Contains(':') || name.EndsWith('.') ||
+                name.EndsWith(' ') || !names.Add(name) || !paths.Add(path) || length is < 0 or > 128L * 1024 * 1024 ||
+                length == 0 && Text(row, "kind") != "generator-input" || (remaining -= length) < 0 ||
+                !lease.Files.TryGetValue(path, out var pin) || pin != (length, digest))
+                throw new InvalidDataException("CWHLS3011: exact artifact differs from leased inventory.");
+            using var input = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(root, "inputs", name));
+            if (input.Length != length || Convert.ToHexStringLower(SHA256.HashDataAsync(input, token)
+                .GetAwaiter().GetResult()) != digest || input.Position != length)
+                throw new InvalidDataException("CWHLS3011: exact artifact bytes differ from evaluation.");
+        }
+        if (Directory.EnumerateFileSystemEntries(Path.Combine(root, "inputs")).Take(names.Count + 1).Count() != names.Count)
+            throw new InvalidDataException("CWHLS3011: unexpected exact artifact membership.");
+    }
+
+    private CoreHlsExecutionEvidenceV1 PrepareScoped(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
+        CoreHlsExecutionScopeV2 scope, InputLease lease, Func<string, CancellationToken, Stream> openByDigest,
+        Func<string, FileStream>? retain, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(scope);
         ArgumentNullException.ThrowIfNull(request);
@@ -486,23 +679,20 @@ public sealed partial class CoreHlsCaptureEngineV1
         if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc)
             throw new InvalidDataException("CWHLS3011: missing interval input protection.");
         return PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256,
-            requestSha256, challenge, interval, openByDigest, token, scope, lease);
+            requestSha256, challenge, interval, openByDigest, token, scope, lease, retain);
     }
 
-    private CoreHlsExecutionEvidenceV1 PrepareEvidenceCore(CoreHlsCompilationRequestV1 request,
-        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
-        string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
-        Func<string, CancellationToken, Stream> openByDigest, CancellationToken token,
-        CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null)
+    /// <summary>Reject malformed host approvals before signaling the observer to start.</summary>
+    public static void ValidateScopedChallenge(CoreHlsExecutionChallengeV1 challenge, string appContainerSid)
     {
-        long clockTimestamp = lease?.StartedTimestamp ?? System.Diagnostics.Stopwatch.GetTimestamp();
-        DateTimeOffset clockStart = lease?.StartedUtc ?? DateTimeOffset.UtcNow;
         ArgumentNullException.ThrowIfNull(challenge);
-        ArgumentNullException.ThrowIfNull(interval);
-        ArgumentNullException.ThrowIfNull(openByDigest);
-        token.ThrowIfCancellationRequested();
-        if (!OperatingSystem.IsWindows())
-            throw new PlatformNotSupportedException("No qualified Linux execution observer is configured.");
+        if (!WindowsAppContainerV1.IsProfileSid(appContainerSid))
+            throw new InvalidDataException("CWHLS3011: invalid approved AppContainer SID.");
+        ValidateChallenge(challenge);
+    }
+
+    private static void ValidateChallenge(CoreHlsExecutionChallengeV1 challenge)
+    {
         if (!string.Equals(Path.GetFullPath(challenge.SourceRoot), challenge.SourceRoot, StringComparison.Ordinal) ||
             challenge.SourceRoot.StartsWith(@"\\", StringComparison.Ordinal))
             throw new InvalidDataException("Expected a canonical local source root.");
@@ -519,6 +709,23 @@ public sealed partial class CoreHlsCaptureEngineV1
                      challenge.Deployment.AssemblySha256, challenge.Deployment.CoreLibSha256, challenge.Deployment.ProcessImageSha256 })
             if (!IsSha(digest) || !digest.All(char.IsAsciiHexDigitLower))
                 throw new InvalidDataException("Independent challenge requires lowercase SHA-256 pins.");
+    }
+
+    private CoreHlsExecutionEvidenceV1 PrepareEvidenceCore(CoreHlsCompilationRequestV1 request,
+        ReadOnlyMemory<byte> evaluation, string evaluationSha256, string manifestSha256,
+        string requestSha256, CoreHlsExecutionChallengeV1 challenge, CoreHlsIntervalPinsV1 interval,
+        Func<string, CancellationToken, Stream> openByDigest, CancellationToken token,
+        CoreHlsExecutionScopeV2? scope = null, InputLease? lease = null, Func<string, FileStream>? retain = null)
+    {
+        long clockTimestamp = lease?.StartedTimestamp ?? System.Diagnostics.Stopwatch.GetTimestamp();
+        DateTimeOffset clockStart = lease?.StartedUtc ?? DateTimeOffset.UtcNow;
+        ArgumentNullException.ThrowIfNull(challenge);
+        ArgumentNullException.ThrowIfNull(interval);
+        ArgumentNullException.ThrowIfNull(openByDigest);
+        token.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("No qualified Linux execution observer is configured.");
+        ValidateChallenge(challenge);
         if (interval.ObservationStartedUtc.Offset != TimeSpan.Zero || interval.ObservationFinishedUtc.Offset != TimeSpan.Zero ||
             interval.EvaluationStartedUtc.Offset != TimeSpan.Zero || interval.EvaluationFinishedUtc.Offset != TimeSpan.Zero ||
             interval.ObservationStartedUtc < challenge.StartUtc || interval.EvaluationStartedUtc < interval.ObservationStartedUtc ||
@@ -528,6 +735,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("Invalid evaluation or observer interval.");
         if (scope is null) VerifyDeployment(challenge.Deployment, token);
         var raw = new List<object>();
+        var scratch = new byte[65536];
         long budget = 1024L * 1024 * 1024;
         var seen = new Dictionary<string, long>(StringComparer.Ordinal);
         byte[] Read(string role, string digest, int limit, string? node = null, bool keep = false)
@@ -550,18 +758,21 @@ public sealed partial class CoreHlsCaptureEngineV1
             if (length < 1 || length > limit || (repeated ? length != previousLength : length > budget))
                 throw new InvalidDataException("Raw evidence exceeds budget for " + role);
             if (!repeated) budget -= length;
+            using var output = repeated ? null : retain?.Invoke(digest);
             using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            byte[] data = new byte[keep ? checked((int)length) : 65536];
+            byte[] data = keep ? new byte[checked((int)length)] : scratch;
             for (int offset = 0; offset < length; offset += 65536)
             {
                 token.ThrowIfCancellationRequested();
                 var block = data.AsSpan(keep ? offset : 0, (int)Math.Min(65536, length - offset));
                 input.ReadExactly(block);
                 hash.AppendData(block);
+                output?.Write(block);
             }
             if (input.ReadByte() != -1 || input.Length != length ||
                 !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(digest)))
                 throw new InvalidDataException("Raw artifact differs from pin: " + role);
+            output?.Flush(true);
             seen[digest] = length;
             raw.Add(new { nodeKey = node, role, sha256 = digest, byteLength = length });
             return keep ? data : [];
@@ -638,11 +849,11 @@ public sealed partial class CoreHlsCaptureEngineV1
         }
 
         var launches = request.Run.ReferencedNodeObservations.ToDictionary(row => row.Evidence.NodeKey,
-            row => row.Evidence, StringComparer.Ordinal);
-        launches.Add(request.Run.Evidence!.NodeKey, request.Run.Evidence);
+            row => (row.Evidence, row.Observation), StringComparer.Ordinal);
+        launches.Add(request.Run.Evidence!.NodeKey, (request.Run.Evidence, request.Run.FileObservation!));
         foreach (var node in binding.Nodes)
         {
-            var evidence = launches[node.NodeKey];
+            var (evidence, observation) = launches[node.NodeKey];
             string relative = Path.GetRelativePath(challenge.SourceRoot, evidence.ProjectPath!);
             if (Path.IsPathRooted(relative) || relative == ".." ||
                 relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
@@ -658,9 +869,11 @@ public sealed partial class CoreHlsCaptureEngineV1
             Read("response", node.ResponseSha256, 2 * MiB, node.NodeKey);
             var target = Read("targetReceipt", node.TargetInputReceiptSha256, 2 * MiB, node.NodeKey, keep: true);
             using var receipt = JsonDocument.Parse(target, new JsonDocumentOptions { AllowDuplicateProperties = false });
-            void CheckArtifact(JsonElement artifact)
+            void CheckArtifact(JsonElement artifact, string? expected = null)
             {
                 string pin = Text(artifact, "sha256");
+                if (expected is not null && expected != pin)
+                    throw new InvalidDataException("CWHLS3011: target receipt differs from node: " + node.NodeKey);
                 if (!seen.ContainsKey(pin))
                     Read("targetArtifact", pin, 128 * MiB, node.NodeKey);
                 if (seen[pin] != Integer(artifact, "byteLength"))
@@ -668,14 +881,14 @@ public sealed partial class CoreHlsCaptureEngineV1
             }
             var boundary = receipt.RootElement;
             CheckArtifact(boundary.GetProperty("producerIdentity"));
-            CheckArtifact(boundary.GetProperty("project"));
-            CheckArtifact(boundary.GetProperty("projectAssets"));
+            CheckArtifact(boundary.GetProperty("project"), node.ProjectSha256);
+            CheckArtifact(boundary.GetProperty("projectAssets"), node.AssetsSha256);
             foreach (var phase in boundary.GetProperty("targets").EnumerateArray())
                 foreach (var artifact in phase.GetProperty("items").EnumerateArray()) CheckArtifact(artifact);
             foreach (var analyzer in boundary.GetProperty("cscInvocation").GetProperty("analyzerRoots").EnumerateArray())
                 CheckArtifact(analyzer);
-            Read("observation", node.ObservationSha256, 2 * MiB, node.NodeKey);
-            Read("generatedReceipt", generatedPin, 32 * MiB, node.NodeKey);
+            var observedBytes = Read("observation", node.ObservationSha256, 2 * MiB, node.NodeKey, keep: scope is not null);
+            var generatedBytes = Read("generatedReceipt", generatedPin, 32 * MiB, node.NodeKey, keep: scope is not null);
             var log = Read("launchLog", node.CscLogSha256, 4 * MiB, node.NodeKey, keep: true);
             DateTimeOffset previous = interval.EvaluationFinishedUtc;
             var rows = ReadJsonLines(log, 3, "launch evidence");
@@ -693,6 +906,43 @@ public sealed partial class CoreHlsCaptureEngineV1
             // requires the actual output bytes, in pinned launch log order.
             if (scope is not null)
             {
+                var strict = new JsonDocumentOptions { AllowDuplicateProperties = false };
+                using var observed = JsonDocument.Parse(observedBytes, strict);
+                var run = observed.RootElement.GetProperty("run");
+                var child = observed.RootElement.GetProperty("child");
+                if (Text(run, "runId") != challenge.BuildRunId ||
+                    Text(run, "manifestSha256") != binding.RunManifestSha256 ||
+                    Text(run, "projectNodeId") != node.NodeKey ||
+                    Text(run, "projectCaptureSha256") != binding.CaptureSha256 ||
+                    Text(run, "cscInputsSha256") != node.CscInputsSha256 ||
+                    Text(run, "responseSha256") != node.ResponseSha256 ||
+                    observed.RootElement.GetProperty("parent").GetProperty("processKey").GetUInt64() != observation.ParentProcessKey ||
+                    child.GetProperty("parentProcessKey").GetUInt64() != observation.ParentProcessKey ||
+                    child.GetProperty("processKey").GetUInt64() != observation.ChildProcessKey ||
+                    Text(child, "imagePath") != Text(rows[0], "targetExecutablePath") ||
+                    Text(child, "imageSha256") != node.CompilerSha256 || Integer(child, "exitCode") != 0)
+                    throw new InvalidDataException("CWHLS3011: raw observation differs from the leased launch: " + node.NodeKey);
+                using var generated = JsonDocument.Parse(generatedBytes, strict);
+                var document = generated.RootElement;
+                if (Text(document, "schema") != "hybridcpu.csc-generated-output-capture/v1" ||
+                    Text(document, "qualification") != "DiagnosticOnly" || Text(document, "admission") != "NotAdmitted" ||
+                    Integer(document, "probePid") != Integer(rows[0], "probePid") ||
+                    Integer(document, "childPid") != Integer(rows[2], "childPid") || Integer(document, "childExitCode") != 0 ||
+                    Text(document, "executablePath") != Text(child, "imagePath") ||
+                    Text(document, "executableSha256") != node.CompilerSha256 ||
+                    Text(document, "responseSha256") != node.ResponseSha256 ||
+                    document.GetProperty("files").GetArrayLength() != rows[2].GetProperty("generatedOutputPins").GetArrayLength())
+                    throw new InvalidDataException("CWHLS1017: generated receipt differs from the compiler launch: " + node.NodeKey);
+                var generatedPins = rows[2].GetProperty("generatedOutputPins");
+                int fileIndex = 0;
+                foreach (var file in document.GetProperty("files").EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    var pin = generatedPins[fileIndex++];
+                    if (Text(file, "path").Replace('\\', '/') != Text(pin, "path") ||
+                        Integer(file, "bytes") != Integer(pin, "bytes") || Text(file, "sha256") != Text(pin, "sha256"))
+                        throw new InvalidDataException("CWHLS1017: generated file inventory differs from Csc.");
+                }
                 var outputs = rows[2].GetProperty("compilerOutputPins");
                 if (outputs.GetArrayLength() is < 1 or > 2)
                     throw new InvalidDataException("CWHLS3011: missing or excessive Csc outputs.");

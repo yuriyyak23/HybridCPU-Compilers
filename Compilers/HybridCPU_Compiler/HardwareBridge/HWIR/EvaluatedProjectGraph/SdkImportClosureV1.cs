@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using Microsoft.Build.Evaluation;
 using Microsoft.Build.Graph;
 
@@ -126,7 +128,8 @@ internal sealed class SdkImportClosureV1 : IDisposable
             return path;
         }
         string contractPath = ManifestPath(root, "contractPath");
-        if (root.GetProperty("schema").GetString() != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
+        if (root.EnumerateObject().Count() != 10 ||
+            root.GetProperty("schema").GetString() != "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation-contract/v1" ||
             root.GetProperty("contractVersion").GetString() != "1.0.0-rc.1" ||
             root.GetProperty("owner").GetString() != "HardwareBridge" ||
             root.GetProperty("approvalStatus").GetString() != "pending-owner-review" ||
@@ -143,9 +146,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
             long total = 0;
             foreach (var pin in root.GetProperty("pins").EnumerateArray())
             {
-                if (result.pins.Count >= MaximumFiles) throw new InvalidDataException("Input pin count exceeded.");
+                if (result.pins.Count >= MaximumFiles || pin.EnumerateObject().Count() != 3)
+                    throw new InvalidDataException("Invalid SDK pin shape or inventory count.");
                 string path = pin.GetProperty("path").GetString()!;
-                if (!Path.IsPathFullyQualified(path) || !Paths.Equals(Path.GetFullPath(path), path))
+                if (!Path.IsPathFullyQualified(path) || path.Any(char.IsControl) || Path.GetFullPath(path) != path)
                     throw new InvalidDataException("Pin path must be canonical and absolute.");
                 long length = pin.GetProperty("byteLength").GetInt64();
                 string digest = pin.GetProperty("sha256").GetString()!;
@@ -179,7 +183,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 if (result.pins[assembly.Location].Sha != result.pins[selected].Sha)
                     throw new InvalidDataException("Loaded evaluation dependency differs from the selected SDK: " + selected);
             }
-            if (Environment.ProcessPath is { } process) result.Require(process);
+            result.Require(Environment.ProcessPath ?? throw new InvalidDataException("Missing evaluator image path."));
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
                     result.Require(assembly.Location);
@@ -311,7 +315,22 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 var libraries = root.GetProperty("libraries");
                 var packageFiles = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
                 var restoredProject = root.GetProperty("project");
-                string? restoredPath = restoredProject.GetProperty("restore").GetProperty("projectPath").GetString();
+                var restore = restoredProject.GetProperty("restore");
+                string? restoredPath = restore.GetProperty("projectPath").GetString();
+                // NuGet can use machine and user configuration outside the ancestor
+                // chain. Bind the actual ordered restore inputs when recorded.
+                if (restore.TryGetProperty("configFilePaths", out var configs))
+                {
+                    var seenConfigs = new HashSet<string>(Paths);
+                    foreach (var config in configs.EnumerateArray())
+                    {
+                        string? configPath = config.GetString();
+                        if (string.IsNullOrWhiteSpace(configPath) || !Path.IsPathFullyQualified(configPath) ||
+                            Path.GetFullPath(configPath) != configPath || !seenConfigs.Add(configPath))
+                            throw new InvalidDataException("Ambiguous NuGet restore configuration path.");
+                        Require(configPath);
+                    }
+                }
                 if (restoredPath is null || !Path.IsPathFullyQualified(restoredPath) ||
                     !Paths.Equals(Path.GetFullPath(restoredPath), instance.FullPath))
                     throw new InvalidDataException("Assets belong to a different project. A fresh approved restore is required.");
@@ -464,7 +483,17 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     var roles = entry.Value.EnumerateObject()
                         .Where(p => p.Value.ValueKind == JsonValueKind.Object && p.Name != "dependencies")
                         .Select(p => new { role = p.Name, assets = p.Value.EnumerateObject()
-                            .Select(a => a.Name).Order(StringComparer.Ordinal).ToArray() }).ToArray();
+                            .Select(a => a.Name.Replace('\\', '/')).Order(StringComparer.Ordinal).ToArray() }).ToArray();
+                    foreach (var role in roles)
+                    {
+                        var unique = new HashSet<string>(Paths);
+                        foreach (string asset in role.assets)
+                        {
+                            ValidatePackagePath(asset);
+                            if (!unique.Add(asset))
+                                throw new InvalidDataException("Ambiguous package asset: " + asset);
+                        }
+                    }
                     foreach (var role in roles)
                         if (role.role is "compile" or "runtime" or "native" or "resource" or "runtimeTargets" or
                             "contentFiles" or "build" or "buildMultiTargeting" or "buildTransitive" or "analyzers")
@@ -528,6 +557,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
             .OrderBy(a => a.Location, Paths).Select(a =>
             {
                 Require(a.Location);
+                var image = pins[a.Location].Lease;
+                using var pe = new PEReader(image, PEStreamOptions.LeaveOpen);
+                var metadata = pe.GetMetadataReader();
+                var mvid = metadata.GetGuid(metadata.GetModuleDefinition().Mvid);
+                if (mvid == Guid.Empty || mvid != a.ManifestModule.ModuleVersionId ||
+                    !metadata.IsAssembly || metadata.GetString(metadata.GetAssemblyDefinition().Name) != a.GetName().Name)
+                    throw new InvalidDataException("Loaded module differs from pinned evaluator image: " + a.Location);
                 return new { identity = a.FullName, mvid = a.ManifestModule.ModuleVersionId,
                     path = a.Location, sha256 = pins[a.Location].Sha };
             }).ToArray();
@@ -570,15 +606,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
         foreach (var probe in packageSearch)
             if (ProbeDirectory(probe.Key) != probe.Value)
                 throw new InvalidDataException("Package search changed before publication: " + probe.Key);
-        foreach (var membership in directoryMembership)
-        {
-            RejectLinks(membership.Key);
-            _ = DirectoryEntries(membership.Key, out string digest);
-            if (digest != membership.Value)
-                throw new InvalidDataException("Directory membership changed before publication: " + membership.Key);
-        }
         foreach (string path in pins.Keys) Check(path);
-        foreach (string file in Files(sdk)) Require(file);
+        // Files recomputes each directory digest. Check coverage as well so
+        // a missing subtree cannot disappear between inventory and publication.
+        int visited = 0;
+        foreach (string file in Files(sdk, () => visited++)) Require(file);
+        if (visited != directoryMembership.Count)
+            throw new InvalidDataException("SDK directory coverage changed before publication.");
         if (EnvironmentDigest() != environmentIdentity ||
             !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
             throw new InvalidDataException("Runtime changed while finalizing evaluation.");
@@ -704,23 +738,29 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Approved input path binding changed: " + path);
     }
 
-    private IEnumerable<string> Files(string root)
+    private IEnumerable<string> Files(string root, Action? visit = null)
     {
         var pending = new Stack<string>();
         pending.Push(root);
         int count = 0;
         while (pending.TryPop(out var directory))
         {
+            count++;
             RejectLinks(directory);
+            visit?.Invoke();
             var entries = DirectoryEntries(directory, out string digest);
             if (directoryMembership.TryGetValue(directory, out var previous) && previous != digest)
                 throw new InvalidDataException("SDK directory membership changed: " + directory);
             directoryMembership[directory] = digest;
             foreach (string path in entries)
             {
-                if (++count > MaximumFiles) throw new InvalidDataException("SDK directory inventory exceeds bounds.");
                 RejectLinks(path);
-                if (Directory.Exists(path)) pending.Push(path);
+                if (Directory.Exists(path))
+                {
+                    if (pending.Count + count >= MaximumFiles)
+                        throw new InvalidDataException("SDK directory inventory exceeds bounds.");
+                    pending.Push(path);
+                }
                 else yield return path;
             }
         }
@@ -728,8 +768,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
 
     private static string[] DirectoryEntries(string directory, out string digest)
     {
-        var entries = Directory.EnumerateFileSystemEntries(directory).Take(MaximumFiles + 1).Order(Paths).ToArray();
-        if (entries.Length > MaximumFiles) throw new InvalidDataException("Directory membership exceeds bounds.");
+        // A directory can contain both files and subdirectories. Only files
+        // count against the independently pinned file inventory.
+        var entries = Directory.EnumerateFileSystemEntries(directory).Take(2 * MaximumFiles + 1).Order(Paths).ToArray();
+        if (entries.Length > 2 * MaximumFiles) throw new InvalidDataException("Directory membership exceeds bounds.");
         digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(entries)));
         return entries;
     }
