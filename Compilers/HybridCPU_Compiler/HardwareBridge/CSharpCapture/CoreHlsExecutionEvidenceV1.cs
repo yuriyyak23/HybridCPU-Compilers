@@ -169,12 +169,13 @@ public sealed partial class CoreHlsCaptureEngineV1
         if (index.Nodes.Any(n => n.ChildProcessKey == index.EvaluatorProcessKey ||
             n.ParentProcessKey == index.EvaluatorProcessKey || children.Contains(n.ParentProcessKey)))
             throw new InvalidDataException("CWHLS3011: evaluation process reused as a compiler process.");
+        var paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
         var files = closure.GetProperty("files").EnumerateArray().ToDictionary(
-            row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.OrdinalIgnoreCase);
+            row => Text(row, "path"), row => Text(row, "sha256"), paths);
         if (files.Count is < 1 or > 20000 || files.Count != Integer(closure, "verifiedFileCount") ||
             files.Values.Any(sha => !IsSha(sha) || !sha.All(char.IsAsciiHexDigitLower)))
             throw new InvalidDataException("CWHLS3011: invalid inventory count or digest.");
-        var images = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var images = new HashSet<string>(paths);
         foreach (string path in index.LoadedImages)
             if (string.IsNullOrWhiteSpace(path) || !files.ContainsKey(path) || !images.Add(path))
                 throw new InvalidDataException("CWHLS3011: duplicate or unpinned evaluator image.");
@@ -184,7 +185,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                 !images.Contains(Text(a, "path")) || files[Text(a, "path")] != Text(a, "sha256")))
             throw new InvalidDataException("CWHLS3011: missing evaluator runtime image.");
         var required = closure.GetProperty("ancestorProbes").EnumerateArray().ToDictionary(
-            row => Text(row, "path"), row => Boolean(row, "exists"), StringComparer.OrdinalIgnoreCase);
+            row => Text(row, "path"), row => Boolean(row, "exists"), paths);
         foreach (var node in closure.GetProperty("nodes").EnumerateArray())
         {
             var directory = new FileInfo(Text(node, "path")).Directory
@@ -203,9 +204,9 @@ public sealed partial class CoreHlsCaptureEngineV1
                         throw new InvalidDataException("CWHLS3011: missing ancestor probe for " + name);
         }
         var directories = closure.GetProperty("directoryMembership").EnumerateArray().ToDictionary(
-            row => Text(row, "path"), row => Text(row, "sha256"), StringComparer.OrdinalIgnoreCase);
-        var results = new Dictionary<string, (string Result, string? Sha)>(StringComparer.OrdinalIgnoreCase);
-        var enumerated = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            row => Text(row, "path"), row => Text(row, "sha256"), paths);
+        var results = new Dictionary<string, (string Result, string? Sha)>(paths);
+        var enumerated = new HashSet<string>(paths);
         long sequence = -1;
         DateTimeOffset previous = pins.EvaluationStartedUtc;
         foreach (var probe in index.Probes)
@@ -318,7 +319,8 @@ public sealed partial class CoreHlsCaptureEngineV1
             Compiler = compiler;
             Probe = probe;
             var parents = new HashSet<string>(StringComparer.Ordinal);
-            var held = new Dictionary<string, (string Path, string Sha)>(StringComparer.OrdinalIgnoreCase);
+            var held = new Dictionary<string, (string Path, string Sha)>(
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
             long remaining = 4L << 30;
             try
             {
@@ -579,7 +581,9 @@ public sealed partial class CoreHlsCaptureEngineV1
         {
             var evidence = launches[node.NodeKey];
             string relative = Path.GetRelativePath(challenge.SourceRoot, evidence.ProjectPath!);
-            if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(@"..\", StringComparison.Ordinal))
+            if (Path.IsPathRooted(relative) || relative == ".." ||
+                relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) ||
+                relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal))
                 throw new InvalidDataException("Csc project outside observed source root: " + node.NodeKey);
             if (evidence.ProbeSha256 != challenge.ProbeSha256 || node.CompilerSha256 != challenge.CompilerSha256 ||
                 evidence.GeneratedReceiptSha256 is not { } generatedPin)

@@ -252,6 +252,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 !evaluated.GetItems("Compile").Select(i => i.EvaluatedInclude)
                     .SequenceEqual(instance.GetItems("Compile").Select(i => i.EvaluatedInclude), Paths))
                 throw new InvalidDataException("Graph and import evaluation differ.");
+            VerifyCompilerEvaluation(evaluated, instance);
             var imports = evaluated.ImportsIncludingDuplicates.Select((import, order) =>
             {
                 Require(import.ImportedProject.FullPath);
@@ -291,6 +292,25 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 string framework = instance.GetPropertyValue("TargetFramework");
                 if (string.IsNullOrEmpty(framework) || !targetFrameworks.TryGetProperty(framework, out var frameworkRecord))
                     throw new InvalidDataException("Assets do not contain the evaluated target framework.");
+                // Restore must describe this node's direct edges, not merely
+                // point at some other pinned project in the same graph.
+                var restoreEdges = restoredProject.GetProperty("restore").GetProperty("frameworks")
+                    .GetProperty(framework).GetProperty("projectReferences");
+                var declaredEdges = instance.GetItems("ProjectReference")
+                    .Where(item => !item.GetMetadataValue("ReferenceOutputAssembly").Equals("false", StringComparison.OrdinalIgnoreCase))
+                    .Select(item => Path.GetFullPath(item.GetMetadataValue("FullPath"))).ToHashSet(Paths);
+                var graphEdges = node.ProjectReferences.Select(edge => edge.ProjectInstance.FullPath).ToHashSet(Paths);
+                foreach (var edge in restoreEdges.EnumerateObject())
+                {
+                    string? path = edge.Value.GetProperty("projectPath").GetString();
+                    if (path is null || !Path.IsPathFullyQualified(path) || !Path.IsPathFullyQualified(edge.Name) ||
+                        !Paths.Equals(Path.GetFullPath(edge.Name), Path.GetFullPath(path)) ||
+                        !graphEdges.Contains(Path.GetFullPath(path)) || !declaredEdges.Remove(Path.GetFullPath(path)))
+                        throw new InvalidDataException("Restored project edge differs from the evaluated graph: " + edge.Name);
+                    Require(path);
+                }
+                if (declaredEdges.Count != 0)
+                    throw new InvalidDataException("Restored target omits an evaluated project reference.");
                 var requestedPackages = frameworkRecord.TryGetProperty("dependencies", out var frameworkDependencies)
                     ? frameworkDependencies.EnumerateObject()
                         .ToDictionary(p => p.Name, p => p.Value, StringComparer.OrdinalIgnoreCase)
@@ -301,7 +321,27 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     string id = packageReference.EvaluatedInclude;
                     if (!direct.Add(id) || !requestedPackages.TryGetValue(id, out var requested))
                         throw new InvalidDataException("Evaluated package reference is absent from target assets: " + id);
-                    string requestedVersion = packageReference.GetMetadataValue("Version");
+                    // NuGet gives VersionOverride precedence over Version when
+                    // central package management permits overrides.
+                    string requestedVersion = packageReference.GetMetadataValue("VersionOverride");
+                    if (!string.IsNullOrWhiteSpace(requestedVersion) &&
+                        (!instance.GetPropertyValue("ManagePackageVersionsCentrally").Equals("true", StringComparison.OrdinalIgnoreCase) ||
+                         instance.GetPropertyValue("CentralPackageVersionOverrideEnabled").Equals("false", StringComparison.OrdinalIgnoreCase)))
+                        throw new InvalidDataException("Unapproved package version override: " + id);
+                    if (string.IsNullOrWhiteSpace(requestedVersion))
+                        requestedVersion = packageReference.GetMetadataValue("Version");
+                    if (string.IsNullOrWhiteSpace(requestedVersion) &&
+                        instance.GetPropertyValue("ManagePackageVersionsCentrally").Equals("true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var centralVersions = instance.GetItems("PackageVersion")
+                            .Where(item => StringComparer.OrdinalIgnoreCase.Equals(item.EvaluatedInclude, id))
+                            .Take(2).ToArray();
+                        if (centralVersions.Length != 1)
+                            throw new InvalidDataException("Missing or ambiguous central package version: " + id);
+                        requestedVersion = centralVersions[0].GetMetadataValue("Version");
+                        if (string.IsNullOrWhiteSpace(requestedVersion))
+                            throw new InvalidDataException("Empty central package version: " + id);
+                    }
                     if (!string.IsNullOrWhiteSpace(requestedVersion) &&
                         (!requested.TryGetProperty("version", out var assetVersion) ||
                          !NuGet.Versioning.VersionRange.TryParse(requestedVersion, out var evaluatedRange) ||
@@ -369,7 +409,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 }
                 var selectedTargets = root.GetProperty("targets").EnumerateObject()
                     .Where(p => p.Name == framework || p.Name.StartsWith(framework + "/", StringComparison.Ordinal)).ToArray();
-                if (selectedTargets.Length == 0)
+                string rid = instance.GetPropertyValue("RuntimeIdentifier");
+                string selectedTarget = string.IsNullOrEmpty(rid) ? framework : framework + "/" + rid;
+                if (!selectedTargets.Any(target => target.Name == selectedTarget))
                     throw new InvalidDataException("Assets target graph does not match the evaluated framework.");
                 foreach (var target in selectedTargets)
                     ValidateTargetPackages(target.Value, requestedPackages);
@@ -513,6 +555,39 @@ internal sealed class SdkImportClosureV1 : IDisposable
             !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
             throw new InvalidDataException("Runtime changed while finalizing evaluation.");
     }
+    // These are consistency checks between two evaluations. The actual values
+    // consumed by Csc still require the launch/response and file observations.
+    private static void VerifyCompilerEvaluation(Project project, Microsoft.Build.Execution.ProjectInstance instance)
+    {
+        foreach (string name in new[] { "Platform", "PlatformTarget", "RuntimeIdentifier", "ProjectAssetsFile",
+            "AssemblyName", "OutputType", "LangVersion", "DefineConstants", "Nullable", "Optimize",
+            "CheckForOverflowUnderflow", "AllowUnsafeBlocks", "Deterministic", "PathMap", "DebugType",
+            "WarningsAsErrors", "WarningsNotAsErrors", "TreatWarningsAsErrors", "NoWarn", "WarningLevel",
+            "Features", "CscToolPath", "CscToolExe", "RoslynTargetsPath", "MSBuildSDKsPath",
+            "ManagePackageVersionsCentrally", "CentralPackageVersionOverrideEnabled" })
+            if (project.GetPropertyValue(name) != instance.GetPropertyValue(name))
+                throw new InvalidDataException("Compiler property changed during evaluation: " + name);
+
+        foreach (string kind in new[] { "Compile", "Reference", "FrameworkReference", "PackageVersion",
+            "EditorConfigFiles", "GlobalAnalyzerConfigFiles", "EmbeddedResource", "CompilerVisibleProperty",
+            "CompilerVisibleItemMetadata" })
+        {
+            var graphItems = instance.GetItems(kind).ToArray();
+            int index = 0;
+            foreach (var item in project.GetItems(kind))
+            {
+                if (index >= graphItems.Length || item.EvaluatedInclude != graphItems[index].EvaluatedInclude ||
+                    !item.Metadata.Select(m => (m.Name, m.EvaluatedValue)).OrderBy(m => m.Name, StringComparer.Ordinal)
+                        .SequenceEqual(graphItems[index].Metadata.Select(m => (m.Name, m.EvaluatedValue))
+                            .OrderBy(m => m.Name, StringComparer.Ordinal)))
+                    throw new InvalidDataException("Compiler input changed during evaluation: " + kind);
+                index++;
+            }
+            if (index != graphItems.Length)
+                throw new InvalidDataException("Compiler input count changed during evaluation: " + kind);
+        }
+    }
+
     private object[] ObserveItems(Project evaluated, Microsoft.Build.Execution.ProjectInstance instance)
     {
         var result = new List<object>();
@@ -671,8 +746,12 @@ internal sealed class SdkImportClosureV1 : IDisposable
             if (!reachable.Add(id) || !entries[id].Row.TryGetProperty("dependencies", out var dependencies)) continue;
             foreach (var dependency in dependencies.EnumerateObject())
             {
-                if (!entries.ContainsKey(dependency.Name))
-                    throw new InvalidDataException("Missing target dependency: " + dependency.Name);
+                if (!entries.TryGetValue(dependency.Name, out var child) ||
+                    dependency.Value.ValueKind != JsonValueKind.String ||
+                    dependency.Value.GetString() is not string dependencyRange ||
+                    !NuGet.Versioning.VersionRange.TryParse(dependencyRange, out var required) ||
+                    !required.Satisfies(child.Version))
+                    throw new InvalidDataException("Missing or unsatisfied target dependency: " + id + " -> " + dependency.Name);
                 pending.Enqueue(dependency.Name);
             }
         }

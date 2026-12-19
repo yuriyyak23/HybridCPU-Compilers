@@ -1,5 +1,7 @@
 # HardwareBridge · текущее состояние
 
+[Срез 19.12.2026 · capture, reuse, retention и границы проверки](AD06-07-capture-retention-20261219.md)
+
 Срез 18.12.2026 по `d700cb3` и локальному изменению `SdkImportClosureV1`.
 
 - `CoreHlsCaptureEngineV1` и `CoreHlsSdkProjectCaptureAdapterV1` закрепляют compiler inputs, проверяют request/graph/snapshot identity и открывают root-specific запросы из удерживаемого snapshot. Актуальную матрицу wire-версий ведёт [COMPATIBILITY](COMPATIBILITY.md).

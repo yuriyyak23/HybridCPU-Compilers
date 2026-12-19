@@ -2329,13 +2329,30 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     public CoreHlsCompilationRequestV1 CreateRequest(CoreHlsCaptureRunV1 run, CoreHlsRootV1 root,
         CoreHlsIntentV1 intent, CoreHlsTargetV1 target, ReadOnlyMemory<byte> canonicalCompanionJson,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        CreateRequestCore(run, root, intent, target, canonicalCompanionJson, cancellationToken, null, null);
+
+    internal CoreHlsCompilationRequestV1 CreateRequestCore(CoreHlsCaptureRunV1 run, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent, CoreHlsTargetV1 target, ReadOnlyMemory<byte> canonicalCompanionJson,
+        CancellationToken cancellationToken, CoreHlsProjectRetentionV1? project, string? expectedRequestSha256)
     {
+        SnapshotEntry CheckSelection()
+        {
+            if (project is null) return ResolveEntry(run);
+            var active = ResolveEntry(run, checkWorkspace: false);
+            if (active.Snapshot.CompilerGraphSha256 != project.CompilerGraphSha256 ||
+                project.CaptureSha256 != run.CaptureSha256 || project.SnapshotSha256 != run.SnapshotSha256)
+                throw new InvalidDataException("Selected project differs from the leased compiler inputs.");
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .Check(run, release: false, project);
+            cancellationToken.ThrowIfCancellationRequested();
+            return active;
+        }
         cancellationToken.ThrowIfCancellationRequested();
         SnapshotEntry entry;
         lock (_gate)
         {
-            entry = ResolveEntry(run);
+            entry = CheckSelection();
             entry.Readers++;
         }
         try
@@ -2344,7 +2361,9 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             lock (_gate)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                ResolveEntry(run);
+                CheckSelection();
+                if (project is not null && request.Sha256 != expectedRequestSha256)
+                    throw new InvalidDataException("Architecture reuse requires the pinned scalar request.");
             }
             return new(run, request.RequestBytes, request.Sha256, request.Artifact);
         }
@@ -3246,7 +3265,7 @@ internal sealed class CaptureWorkspace : IDisposable
         return new DateTimeOffset(until, TimeSpan.Zero);
     }
 
-    internal void Check(CoreHlsCaptureRunV1 run, bool release)
+    internal void Check(CoreHlsCaptureRunV1 run, bool release, CoreHlsProjectRetentionV1? project = null)
     {
         using var gate = Lock();
         var state = Load();
@@ -3258,6 +3277,8 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Expired or foreign workspace lease.");
         }
         RequireLiveLease(state, lease);
+        if (project is not null && Project(state, project.ProjectId) != project)
+            throw new InvalidDataException("Project pin changed during compiler input reuse.");
         if (release) { state.Active.Remove(id); Commit(state); Interlocked.Increment(ref releases); }
     }
 

@@ -47,6 +47,12 @@ def git_blob(data):
     return hashlib.sha1(b'blob ' + str(len(data)).encode('ascii') + b'\x00' + data).hexdigest()
 
 
+def git_text_bytes(data):
+    # The repository declares * text=auto. C# Git blobs use LF while Windows
+    # working trees may use CRLF. Preserve every other byte, including a BOM.
+    return data.replace(b'\r\n', b'\n')
+
+
 def captured_bytes(path):
     require(not any(part.is_symlink() for part in (path, *path.parents)) and path.is_file(),
             'SOURCE_MISSING_OR_SYMLINK')
@@ -121,14 +127,19 @@ def audit(hwir, require_history=False):
                 c.get('commit') == new['auditedHead'] and
                 HEX40.fullmatch(str(c.get('gitBlobSha1', ''))) is not None and
                 type(c.get('bytes')) is int and c['bytes'] > 0, 'BASELINE_PIN_DRIFT')
-        actual = captured_bytes(path)
+        actual = git_text_bytes(captured_bytes(path))
         require(len(actual) == c['bytes'], 'CURRENT_SOURCE_SIZE_DRIFT')
         require(git_blob(actual) == c['gitBlobSha1'], 'CURRENT_SOURCE_BLOB_DRIFT')
         changed_here = b['gitBlobSha1'] != c['gitBlobSha1']
         changed += changed_here
-        require(row.get('deltaDisposition') == (
-            'source-delta-inspected-declaration-typing-only-not-semantic-proof'
-            if changed_here else 'unchanged'), 'REVIEW_DISPOSITION_DRIFT')
+        if path.name == 'BridgeHwirWordDispatch.cs':
+            require(changed_here and c['gitBlobSha1'] == '2ccac38731b16a3c89ce4b6bb46a04bf8a650ec9',
+                    'SIGNED_COMPARE_REVIEW_DRIFT')
+            disposition = 'signed-compare-bitcasts-inspected-not-semantic-proof'
+        else:
+            disposition = ('source-delta-inspected-declaration-typing-only-not-semantic-proof'
+                           if changed_here else 'unchanged')
+        require(row.get('deltaDisposition') == disposition, 'REVIEW_DISPOSITION_DRIFT')
         require(row.get('semanticEquivalence') == 'Blocked' and
                 row.get('nativeReceipt') == 'NotRun' and
                 row.get('processorAcceptance') == 'Blocked' and
@@ -144,7 +155,7 @@ def audit(hwir, require_history=False):
                     b['bytes'], 'HISTORICAL_SIZE_DRIFT')
             require(git_blob(git_show(root, new['auditedHead'], relative)) ==
                     c['gitBlobSha1'], 'AUDITED_GIT_BLOB_DRIFT')
-    require(changed == new.get('changedSourceFiles') == 20, 'REVIEW_CHANGE_COUNT')
+    require(changed == new.get('changedSourceFiles') == 21, 'REVIEW_CHANGE_COUNT')
     return {'status': 'Blocked', 'inventory': 'SourceBytesPinned',
             'files': len(entries), 'reviewedDeltas': changed,
             'historicalGitVerified': history, 'semanticEquivalence': 'Blocked',

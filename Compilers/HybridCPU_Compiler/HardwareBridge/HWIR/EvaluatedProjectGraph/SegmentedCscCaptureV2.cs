@@ -17,9 +17,12 @@ internal static class SegmentedCscCaptureV2
     private const string ObservationSchema = "hybridcpu.hardwarebridge.csc-observation/v2";
     private const int ChunkSize = 1024 * 1024;
     private const long MaxFile = 128L * ChunkSize;
-    private const int MaxFiles = 20_000;
-    private const long MaxBytes = 8L * 1024 * ChunkSize;
-    private const int MaxIndex = 16 * ChunkSize;
+    // Match HardwareBridgeCscCaptureImporterV2 consumer budgets.
+    private const int MaxFiles = 8192;
+    private const int MaxChunks = 8192;
+    private const int MaxCommands = 100;
+    private const long MaxBytes = 512L * ChunkSize;
+    private const int MaxIndex = 4 * ChunkSize;
     private const int MaxGraph = 4 * ChunkSize;
     private const int MaxObservation = 8 * ChunkSize;
     private static readonly HashSet<string> InputKinds = new(StringComparer.Ordinal)
@@ -88,6 +91,7 @@ internal static class SegmentedCscCaptureV2
                     if (total > MaxFile) throw new InvalidDataException("Oversized compiler input while copying: " + entry.Path);
                     ReadOnlySpan<byte> bytes = buffer.AsSpan(0, read);
                     fileHash.AppendData(bytes);
+                    if (chunkNumber >= MaxChunks) throw new InvalidDataException("Capture exceeds importer chunk budget.");
                     string name = $"chunk-{chunkNumber:D8}.bin";
                     string destination = Path.Combine(output, name);
                     using (FileStream sink = new(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -175,7 +179,7 @@ internal static class SegmentedCscCaptureV2
             Text(observation, "graphSha256") != Sha(graphBytes))
             throw new InvalidDataException("Graph/observation schema or graph hash mismatch.");
         JsonElement nodesElement = graph.GetProperty("nodes");
-        if (nodesElement.ValueKind != JsonValueKind.Array || nodesElement.GetArrayLength() is < 1 or > 100)
+        if (nodesElement.ValueKind != JsonValueKind.Array || nodesElement.GetArrayLength() is < 1 or > MaxCommands)
             throw new InvalidDataException("Evaluated graph is empty or oversized.");
         string rootProject = Text(graph, "root");
         var nodes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
@@ -287,7 +291,7 @@ internal static class SegmentedCscCaptureV2
             commands.Add(new(nodeId, role, argvSha, argv.Clone(), globalProperties.Clone(), cwd, generatorDir));
         }
         if (seenNodes.Count != nodes.Count) throw new InvalidDataException("Csc observations omit graph nodes.");
-        if (entries.Count > MaxFiles || entries.Sum(x => x.Bytes) > MaxBytes)
+        if (commands.Count > MaxCommands || entries.Count > MaxFiles || entries.Sum(x => x.Bytes) > MaxBytes)
             throw new InvalidDataException("Source closure exceeds file or byte budget.");
         entries.Sort((a, b) => ComparePythonStrings((a.NodeId, a.Kind, a.LogicalPath),
             (b.NodeId, b.Kind, b.LogicalPath)));

@@ -1136,6 +1136,20 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         ReadOnlyMemory<byte> canonicalCompanionJson, CancellationToken cancellationToken = default) =>
         _snapshots.CreateRequest(run, root, intent, target, canonicalCompanionJson, cancellationToken);
 
+    /// <summary>Reissue the same scalar input for a different downstream architecture.
+    /// The caller retains the lease. No new capture, observation or admission is created.</summary>
+    public CoreHlsCompilationRequestV1 ReuseProjectRequest(CoreHlsProjectRetentionV1 expected,
+        CoreHlsCaptureRunV1 run, string expectedScalarRequestSha256, CoreHlsRootV1 root,
+        CoreHlsIntentV1 intent, CoreHlsTargetV1 target, ReadOnlyMemory<byte> canonicalCompanionJson,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        if (!IsSha(expectedScalarRequestSha256))
+            throw new InvalidDataException("Missing or invalid scalar request address.");
+        return _snapshots.CreateRequestCore(run, root, intent, target, canonicalCompanionJson,
+            cancellationToken, expected, expectedScalarRequestSha256);
+    }
+
     public void Release(CoreHlsCaptureRunV1 run) => _snapshots.Release(run);
 
     public void Dispose() => _snapshots.Dispose();

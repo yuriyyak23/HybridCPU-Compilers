@@ -66,11 +66,7 @@ public sealed record BridgeSourceSnapshotV1(
                 r.Role != (BodyReferenceIndices.Contains(i) ? "owned-body" :
                            MetadataReferenceIndices.Contains(i) ? "metadata-only" : "unselected")).Any() ||
             References.Select(r => r.Sha256).Distinct(StringComparer.Ordinal).Count() != References.Count ||
-            Roots.Any(r => r is null || string.IsNullOrWhiteSpace(r.TypeName) ||
-                string.IsNullOrWhiteSpace(r.MethodName) || r.TypeArguments is null ||
-                r.MethodArguments is null || r.TypeArguments.Count > 8 || r.MethodArguments.Count > 8 ||
-                r.MetadataToken is <= 0x06000000 or > 0x06ffffff ||
-                r.MetadataToken is null && (r.TypeArguments.Count != 0 || r.MethodArguments.Count != 0)) ||
+            Roots.Any(r => !ValidRoot(r)) ||
             Roots.Select(r => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(r))))
                 .Distinct(StringComparer.Ordinal).Count() != Roots.Count ||
             Documents.Sum(d => (long)d.Utf8Bytes) + References.Sum(r => (long)r.Bytes) > MaxTotalBytes)
@@ -150,23 +146,22 @@ public sealed record BridgeSourceSnapshotV1(
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (root is null) throw new ArgumentException("Null root.");
-            RequireIdentity(root.TypeName, "root type");
-            RequireIdentity(root.MethodName, "root method");
-            if (root.MetadataToken is <= 0x06000000 or > 0x06ffffff || root.TypeArguments is null || root.MethodArguments is null ||
-                root.TypeArguments.Count > 8 || root.MethodArguments.Count > 8 ||
-                root.MetadataToken is null && (root.TypeArguments.Count != 0 || root.MethodArguments.Count != 0))
-                throw new ArgumentException("Invalid root token or generic-argument budget.");
-            string[] types = root.TypeArguments.ToArray(), methods = root.MethodArguments.ToArray();
-            if (types.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || v.Any(char.IsControl)) ||
-                methods.Any(v => string.IsNullOrWhiteSpace(v) || v.Length > 256 || v.Any(char.IsControl)))
-                throw new ArgumentException("Empty exact generic type identity.");
+            if (roots.Count == MaxRoots || root.TypeArguments is null || root.MethodArguments is null ||
+                root.TypeArguments.Count > 8 || root.MethodArguments.Count > 8)
+                throw new ArgumentException("Invalid root or generic-argument budget.");
             BridgeRootSelectorV1 copy = new(root.TypeName, root.MethodName, root.MetadataToken,
-                Array.AsReadOnly(types), Array.AsReadOnly(methods));
+                Array.AsReadOnly(root.TypeArguments.Take(9).ToArray()),
+                Array.AsReadOnly(root.MethodArguments.Take(9).ToArray()));
+            if (!ValidRoot(copy) || copy.TypeArguments.Count != root.TypeArguments.Count ||
+                copy.MethodArguments.Count != root.MethodArguments.Count)
+                throw new ArgumentException("Invalid exact root selector or generic arguments.");
             if (!rootKeys.Add(Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(copy)))))
                 throw new ArgumentException("Duplicate exact root selector.");
             roots.Add(copy);
         }
 
+        if (roots.Count == 0 || roots.Count != input.Roots.Count)
+            throw new ArgumentException("Root selection changed during capture.");
         var sourceRows = Array.AsReadOnly(documents.ToArray());
         var refRows = Array.AsReadOnly(references.ToArray());
         var rootRows = Array.AsReadOnly(roots.ToArray());
@@ -200,6 +195,17 @@ public sealed record BridgeSourceSnapshotV1(
         string[] parts = value.Split('/');
         return parts.All(p => p.Length > 0 && p != "." && p != ".." &&
             !p.StartsWith(' ') && !p.EndsWith(' '));
+    }
+
+    private static bool ValidRoot(BridgeRootSelectorV1? root)
+    {
+        static bool Identity(string? value) =>
+            !string.IsNullOrWhiteSpace(value) && value.Length <= 256 && !value.Any(char.IsControl);
+        return root is { TypeArguments.Count: <= 8, MethodArguments.Count: <= 8 } &&
+            Identity(root.TypeName) && Identity(root.MethodName) &&
+            (root.MetadataToken is > 0x06000000 and <= 0x06ffffff ||
+             root.MetadataToken is null && root.TypeArguments.Count == 0 && root.MethodArguments.Count == 0) &&
+            root.TypeArguments.All(Identity) && root.MethodArguments.All(Identity);
     }
 
     private static void RequireIdentity(string? value, string name)

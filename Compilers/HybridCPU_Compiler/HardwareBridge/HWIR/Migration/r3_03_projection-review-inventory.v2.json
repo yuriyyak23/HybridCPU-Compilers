@@ -4,14 +4,14 @@
   "repo": "yuriyyak23/HybridCPU-Compilers",
   "historicalInventory": "projection-inventory.v1.json",
   "historicalHead": "94f59223b36659c9162620224f91349ac79fb896",
-  "auditedHead": "9befee4f3971b4945c553cf3162ed84af94134e4",
-  "sourceDiff": "https://github.com/yuriyyak23/HybridCPU-Compilers/compare/94f59223b36659c9162620224f91349ac79fb896...9befee4f3971b4945c553cf3162ed84af94134e4",
-  "auditScope": "Git blob identity/size, declaration-typing-only patch inspection; NOT Golden semantic or Core parity",
+  "auditedHead": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
+  "sourceDiff": "git diff 94f59223b36659c9162620224f91349ac79fb896 3ad2eeec5c51aae6db152a3624da6f9cabf90c13 -- Compilers/HybridCPU_Compiler/HardwareBridge/HWIR/BridgeHwir*.cs",
+  "auditScope": "Git blob identity/size, declaration typing and signed comparison operand inspection; NOT Golden semantic or Core parity",
   "entriesCount": 60,
-  "changedSourceFiles": 20,
+  "changedSourceFiles": 21,
   "notes": [
     "v1 is an immutable historical inventory. v2 records exact head Git blob identities, never silently rewrites historical pins.",
-    "20 changed source files have been inspected in Git compare; their patch changes local declaration typing. This is not an independent equivalence proof.",
+    "20 previously reviewed files change local declaration typing. BridgeHwirWordDispatch.cs additionally introduces signed bitcasts before slt64 in register, immediate and min/max projections. Equivalence remains unverified.",
     "No actual Golden vectors, verified Csc, Core generic source-derived HWIR, or native ToolBridge receipt is present.",
     "Do not infer Processor top, fourth Rank slot, lane6 ownership or cross-cycle semantics from these projection filenames."
   ],
@@ -24,7 +24,7 @@
         "bytes": 6620
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "de302d2c47daa2bffb93230862268a8dcc654513",
         "bytes": 6620
       },
@@ -47,7 +47,7 @@
         "bytes": 21408
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "01254ea87694d95812eadbdd162e7194e183d5f7",
         "bytes": 21408
       },
@@ -70,7 +70,7 @@
         "bytes": 21665
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "ab9c7a01b96b7a60cd79b9708aeb0ed307793788",
         "bytes": 21665
       },
@@ -93,7 +93,7 @@
         "bytes": 19861
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "d7ed7910901551f46acb6f9b3714412afe968454",
         "bytes": 19861
       },
@@ -116,7 +116,7 @@
         "bytes": 71564
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "d94d0ed925ca905964de08465247b1afa2933a74",
         "bytes": 71564
       },
@@ -139,7 +139,7 @@
         "bytes": 22618
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "21e5bcdf6194bc1e234e0837ebff4c35e451acbc",
         "bytes": 22618
       },
@@ -162,7 +162,7 @@
         "bytes": 11431
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "65975969b3274719a62822b628a1e2d2777cfaf1",
         "bytes": 11431
       },
@@ -185,7 +185,7 @@
         "bytes": 11983
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "fc06af2f1b86fbeefe007435568fae72f4d6295e",
         "bytes": 11986
       },
@@ -208,7 +208,7 @@
         "bytes": 9585
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "b5437cca6f2de1440acacc69dc54c2d29f0c6250",
         "bytes": 9591
       },
@@ -231,7 +231,7 @@
         "bytes": 9453
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "29731a9dda2d04e9e2bcb2216c2105e7a19c9dee",
         "bytes": 9460
       },
@@ -254,7 +254,7 @@
         "bytes": 6394
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "4b0dbbbf8a3210d3f7c6b702b591904f03870015",
         "bytes": 6394
       },
@@ -277,7 +277,7 @@
         "bytes": 14951
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "49a5ae1d43c1ecf57574709263c9621f142046d5",
         "bytes": 14951
       },
@@ -300,7 +300,7 @@
         "bytes": 8145
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "ec838214c63cbcaa2c9093f2f9624535b6f1dd7c",
         "bytes": 8145
       },
@@ -323,7 +323,7 @@
         "bytes": 21335
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "4982133880c0cf08cf8c1ea5684c239ac9887def",
         "bytes": 21335
       },
@@ -346,7 +346,7 @@
         "bytes": 21506
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "b44f6af0baf240affa495c1ed17673f38c6bc960",
         "bytes": 21512
       },
@@ -369,7 +369,7 @@
         "bytes": 16476
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "20212cae0f22e70841f7601bfec70f8a655debb3",
         "bytes": 16602
       },
@@ -392,7 +392,7 @@
         "bytes": 14318
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "c44f96f6827041043623671e67f03d3d1252c01b",
         "bytes": 14327
       },
@@ -415,7 +415,7 @@
         "bytes": 30771
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "bc60b6d81dd424271bd08b01043fc0b497986adc",
         "bytes": 30771
       },
@@ -438,7 +438,7 @@
         "bytes": 29324
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "d86fbb356e0ccf629e0be079cf553e6fe8d003af",
         "bytes": 29324
       },
@@ -461,7 +461,7 @@
         "bytes": 19888
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "b10a9f61c68ec8251041af89a0316131f2a75bb1",
         "bytes": 19893
       },
@@ -484,7 +484,7 @@
         "bytes": 9526
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "de6ff9d3ace66f0024d8cab2989472a6f22e9e09",
         "bytes": 9526
       },
@@ -507,7 +507,7 @@
         "bytes": 7384
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "147a1ab3ac95519b1460c3249e1fae928956750d",
         "bytes": 7384
       },
@@ -530,7 +530,7 @@
         "bytes": 19518
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "672573ce7ca669851ed135d88e6f8c7cf58ff29b",
         "bytes": 19518
       },
@@ -553,7 +553,7 @@
         "bytes": 5748
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "0bbfb5df23c8307651cd81ed3e6e86bf925f3ec9",
         "bytes": 5748
       },
@@ -576,7 +576,7 @@
         "bytes": 11154
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "cc2bd818890289e2db4220fa9fce05fc37e054af",
         "bytes": 11160
       },
@@ -599,7 +599,7 @@
         "bytes": 12791
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "84cf83a156e55b1e6fd88adef571a1e2486ee11d",
         "bytes": 12791
       },
@@ -622,7 +622,7 @@
         "bytes": 6158
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "6a867037ce66447385e9999e6e193aadd2b90d8c",
         "bytes": 6175
       },
@@ -645,7 +645,7 @@
         "bytes": 15925
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "d8172921a5d452d5721b5265cd19db3aab92ef64",
         "bytes": 15928
       },
@@ -668,7 +668,7 @@
         "bytes": 6565
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "e175d3062b4051e756fb2f90e5a107361247c3ef",
         "bytes": 6578
       },
@@ -691,7 +691,7 @@
         "bytes": 13695
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "b50729514bc0557803347a14a8439af228211fa7",
         "bytes": 13695
       },
@@ -714,7 +714,7 @@
         "bytes": 6394
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "5837e4a0c142b4ed5f96742f800cb99e97acc1bb",
         "bytes": 6394
       },
@@ -737,7 +737,7 @@
         "bytes": 16005
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "9c587fd0db5565862724005756927b0dcba0028e",
         "bytes": 16005
       },
@@ -760,7 +760,7 @@
         "bytes": 11448
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "61230c6a85d105b860a7d14e8bd4a6e0c53fca68",
         "bytes": 11448
       },
@@ -783,7 +783,7 @@
         "bytes": 7943
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "7c9a70c0278229ed5dcb93ddd18e9adad1c9aa48",
         "bytes": 7943
       },
@@ -806,7 +806,7 @@
         "bytes": 8345
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "22f1338bfb1119105a85112ba11a08cc5b8e6dfe",
         "bytes": 8349
       },
@@ -829,7 +829,7 @@
         "bytes": 35763
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "f3acee833bedd479283f23711b60ceae2d079de8",
         "bytes": 35763
       },
@@ -852,7 +852,7 @@
         "bytes": 27849
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "3eca31aec7ff520147bff9ca3b4877680a915f2b",
         "bytes": 27903
       },
@@ -875,7 +875,7 @@
         "bytes": 9158
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "578942a8b620f235240fbe3225cf5059ba5dff16",
         "bytes": 9164
       },
@@ -898,7 +898,7 @@
         "bytes": 8113
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "6ff555522129a612c01a6db2c9b8add211dfd53e",
         "bytes": 8113
       },
@@ -921,7 +921,7 @@
         "bytes": 18433
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "32062cf5e9a6b7dbda17ae5619e858827f27ec66",
         "bytes": 18433
       },
@@ -944,7 +944,7 @@
         "bytes": 22555
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "2d8c274c1180c9b7acacd41f97d693e0d22ec6f2",
         "bytes": 22555
       },
@@ -967,7 +967,7 @@
         "bytes": 18073
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "25970cfb6e9acf20e2cffcdcc1362eacfcb764e4",
         "bytes": 18202
       },
@@ -990,7 +990,7 @@
         "bytes": 7822
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "e30fdffca4c42259e9b2c0e4255242d27dac4eb3",
         "bytes": 7822
       },
@@ -1013,7 +1013,7 @@
         "bytes": 6066
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "c6d481ee50c5e17567e3752eaa5c9c2988926af1",
         "bytes": 6069
       },
@@ -1036,7 +1036,7 @@
         "bytes": 9737
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "bbc928c936e83c17c021d8ed34b909d8bad51862",
         "bytes": 9737
       },
@@ -1059,7 +1059,7 @@
         "bytes": 12365
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "45891915061e4919eecf2165efe8b9cc7cf3e508",
         "bytes": 12365
       },
@@ -1082,7 +1082,7 @@
         "bytes": 9676
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "f46d6cb87a33bb38fd4773cc22ef70d3ce985dfd",
         "bytes": 9676
       },
@@ -1105,7 +1105,7 @@
         "bytes": 11841
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "7e26d700ed1314e78f2e93a55a88325acaa38c0d",
         "bytes": 11841
       },
@@ -1128,7 +1128,7 @@
         "bytes": 31367
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "5b0cabfe7a950ca3f02f796abe49383efe3927e5",
         "bytes": 31370
       },
@@ -1151,7 +1151,7 @@
         "bytes": 22770
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "2a1d661f0077cbdfae48ec856963ad29ffbbd45e",
         "bytes": 22774
       },
@@ -1174,7 +1174,7 @@
         "bytes": 12656
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "51c63a527d33bf70ee305a672c34d114f7195ef4",
         "bytes": 12656
       },
@@ -1197,7 +1197,7 @@
         "bytes": 12943
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "b8d9eca90d294205a06f74d47a9fa301f53ec406",
         "bytes": 12943
       },
@@ -1220,7 +1220,7 @@
         "bytes": 35105
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "cce4f13cf1bcecc39049d91b97ef997aed078945",
         "bytes": 35105
       },
@@ -1243,7 +1243,7 @@
         "bytes": 40057
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "dca7d3df6c7740177f3ec9ace45c21999f9f6803",
         "bytes": 40076
       },
@@ -1266,7 +1266,7 @@
         "bytes": 20697
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "0b7630b0afa0973ec6a896d65cb67bf401c2efff",
         "bytes": 20700
       },
@@ -1289,7 +1289,7 @@
         "bytes": 19320
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "7899a40a191e8fade33d34d93978e87723b66ffd",
         "bytes": 19320
       },
@@ -1312,7 +1312,7 @@
         "bytes": 11319
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "a75043d5d50e251b62f02b837883c39484d809ee",
         "bytes": 11319
       },
@@ -1335,7 +1335,7 @@
         "bytes": 21740
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "415a70bf5a2a8ab06e2097b8813253c9db24419d",
         "bytes": 21740
       },
@@ -1358,7 +1358,7 @@
         "bytes": 6767
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
         "gitBlobSha1": "706d4a51b04e282754a79dd22fa7f0a60436ddaf",
         "bytes": 6767
       },
@@ -1381,11 +1381,11 @@
         "bytes": 68443
       },
       "reviewedHead": {
-        "commit": "9befee4f3971b4945c553cf3162ed84af94134e4",
-        "gitBlobSha1": "693af8037f1b0d8a43282aa867baa44b11382339",
-        "bytes": 68443
+        "commit": "3ad2eeec5c51aae6db152a3624da6f9cabf90c13",
+        "gitBlobSha1": "2ccac38731b16a3c89ce4b6bb46a04bf8a650ec9",
+        "bytes": 70397
       },
-      "deltaDisposition": "unchanged",
+      "deltaDisposition": "signed-compare-bitcasts-inspected-not-semantic-proof",
       "sourceWitness": null,
       "exactGoldenSourceIdentity": null,
       "targetCoreRule": "CW-INT-06 exact typed lowering; CW-INT-13 if stateful",

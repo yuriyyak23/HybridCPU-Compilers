@@ -206,7 +206,24 @@ if (globals.TryGetValue("SolutionPath", out var solutionPath))
 using var collection = new ProjectCollection();
 var graph = new ProjectGraph(new ProjectGraphEntryPoint(project, globals), collection);
 if (graph.ProjectNodes.Count > 100) throw new InvalidDataException("Project graph exceeds limit.");
-closure?.CheckSolutionSelection(graph);
+if (closure is not null)
+{
+    if (graph.ProjectNodes.Select(Identity).Distinct(StringComparer.OrdinalIgnoreCase).Count() != graph.ProjectNodes.Count)
+        throw new InvalidDataException("Ambiguous project/global property identity in pinned graph.");
+    closure.CheckSolutionSelection(graph);
+    if (buildRunId is not null)
+    {
+        var root = graph.EntryPointNodes.Single().ProjectInstance;
+        string tfm = root.GetPropertyValue("TargetFramework");
+        if (string.IsNullOrWhiteSpace(tfm) || tfm.Contains(';') ||
+            globals.TryGetValue("TargetFramework", out var selected) && selected != tfm ||
+            string.IsNullOrWhiteSpace(globals["Configuration"]) ||
+            root.GetPropertyValue("Configuration") != globals["Configuration"] ||
+            graph.ProjectNodes.Any(n => !n.ProjectInstance.GetPropertyValue("EnableInternalTestHooks")
+                .Equals("false", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("Build correlation requires a single selected framework, configuration and disabled hooks on every node.");
+    }
+}
 (long Length, string Sha) ObserveFile(string path)
 {
     if (closure is not null) return closure.PinnedFile(path);
