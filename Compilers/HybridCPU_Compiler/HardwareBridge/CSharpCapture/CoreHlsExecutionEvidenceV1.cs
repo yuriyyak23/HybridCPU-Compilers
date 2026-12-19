@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Text.Json;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 
@@ -356,11 +358,12 @@ public sealed partial class CoreHlsCaptureEngineV1
     public sealed class InputLease : IDisposable
     {
         private readonly Stack<IDisposable> handles = new();
+        private readonly Dictionary<string, FileStream> inputs = new(StringComparer.Ordinal);
         private int closed;
         internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
         internal readonly string Manifest, Compiler, Probe;
-        internal readonly string RootProjectSha256;
+        internal readonly string RootProjectSha256, RootProject, SdkDirectory;
         internal readonly string? RuntimeIdentifier;
         internal readonly DateTimeOffset Acquired;
         internal readonly long StartedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -403,6 +406,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                     contract.Sha != Text(root, "contractSha256"))
                     throw new InvalidDataException("CWHLS3011: missing approved project or contract pin.");
                 RootProjectSha256 = project.Sha;
+                RootProject = Text(root, "rootProject");
+                SdkDirectory = Text(root, "sdkDirectory");
                 foreach (var property in root.GetProperty("globalProperties").EnumerateObject())
                     if (property.Name.Equals("RuntimeIdentifier", StringComparison.OrdinalIgnoreCase))
                         RuntimeIdentifier = property.Value.GetString();
@@ -442,10 +447,41 @@ public sealed partial class CoreHlsCaptureEngineV1
                     }
                 var stream = GeneratedOutputCapture.OpenPinnedRead(path);
                 handles.Push(stream);
+                if (length.HasValue) inputs.Add(path, stream);
                 if (stream.Length > 256L * 1024 * 1024 || length.HasValue && stream.Length != length ||
                     Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != digest)
                     throw new InvalidDataException("Input differs from approved content.");
             }
+        }
+
+        // Inspect only the original manifest handles. An evaluation document
+        // cannot authorize opening an additional path or loading an assembly.
+        internal void CheckEvaluatorImages(JsonElement runtime, CancellationToken token)
+        {
+            CheckLive();
+            foreach (var image in runtime.GetProperty("assemblies").EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                string path = Text(image, "path");
+                if (!inputs.TryGetValue(path, out var stream) || Files[path].Sha != Text(image, "sha256"))
+                    throw new InvalidDataException("CWHLS3011: evaluator image outside the input lease: " + path);
+                lock (stream)
+                {
+                    stream.Position = 0;
+                    using var pe = new PEReader(stream, PEStreamOptions.LeaveOpen | PEStreamOptions.PrefetchMetadata);
+                    var metadata = pe.GetMetadataReader();
+                    if (!metadata.IsAssembly || metadata.GetGuid(metadata.GetModuleDefinition().Mvid) !=
+                        image.GetProperty("mvid").GetGuid())
+                        throw new InvalidDataException("CWHLS3011: evaluator assembly identity or MVID mismatch: " + path);
+                    var actual = metadata.GetAssemblyDefinition().GetAssemblyName();
+                    var declared = new System.Reflection.AssemblyName(Text(image, "identity"));
+                    if (actual.Name != declared.Name || actual.Version != declared.Version ||
+                        (actual.CultureName ?? "") != (declared.CultureName ?? "") ||
+                        !(actual.GetPublicKeyToken() ?? []).AsSpan().SequenceEqual(declared.GetPublicKeyToken() ?? []))
+                        throw new InvalidDataException("CWHLS3011: evaluator assembly name differs from leased image: " + path);
+                }
+            }
+            CheckLive();
         }
 
         internal void CheckLive()
@@ -517,23 +553,38 @@ public sealed partial class CoreHlsCaptureEngineV1
         using var sidecar = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(evidenceRoot, "evaluation.json"));
         if (Directory.EnumerateFileSystemEntries(evidenceRoot).Take(3).Count() != 2)
             throw new InvalidDataException("CWHLS3011: expected an unextended exact evaluation pack.");
-        ValidateExactInputs(sidecar, evidenceRoot, exactEvaluationSha256, lease, token);
+        using var exactFiles = new ExportFiles();
+        using var rawFiles = new ExportFiles();
+        ValidateExactInputs(sidecar, evidenceRoot, exactEvaluationSha256, lease, token, exactFiles);
 
         string staging = Path.Combine(evidenceRoot, ".execution-" + Guid.NewGuid().ToString("N"));
         if (!GeneratedOutputCapture.CreateLeaf(staging, 0))
             throw new IOException("Cannot reserve a private execution staging directory.");
-        var owned = new List<string>();
-        FileStream Create(string path)
+        using var directory = GeneratedOutputCapture.PinDirectoryIdentity(staging);
+        using var transports = new ExportFiles();
+        static FileStream Create(string path) => new(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        void Write(string name, byte[] bytes, string pin)
         {
-            var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            owned.Add(path);
-            return file;
+            string path = Path.Combine(staging, name);
+            using (var file = Create(path))
+            {
+                file.Write(bytes);
+                file.Flush(true);
+            }
+            transports.Hold(path, bytes.LongLength, pin, token);
         }
-        void Write(string name, byte[] bytes)
+        void CheckMembership()
         {
-            using var file = Create(Path.Combine(staging, name));
-            file.Write(bytes);
-            file.Flush(true);
+            token.ThrowIfCancellationRequested();
+            GeneratedOutputCapture.VerifyRoot(evidenceRoot, rootLease);
+            GeneratedOutputCapture.VerifyRoot(Path.Combine(evidenceRoot, "inputs"), inputLease);
+            GeneratedOutputCapture.VerifyRoot(staging, directory);
+            // Every expected leaf is still open without write or delete sharing.
+            if (Directory.EnumerateFileSystemEntries(staging).Take(transports.Count + 1).Count() != transports.Count ||
+                Directory.EnumerateFileSystemEntries(evidenceRoot).Take(rawFiles.Count + 4).Count() != rawFiles.Count + 3 ||
+                Directory.EnumerateFileSystemEntries(Path.Combine(evidenceRoot, "inputs"))
+                    .Take(exactFiles.Count + 1).Count() != exactFiles.Count)
+                throw new InvalidDataException("CWHLS3011: evidence membership changed during export.");
         }
         // Core receives these transports separately from the raw inventory.
         // Copy each block before hashing so the persisted bytes, not a mutable
@@ -555,20 +606,30 @@ public sealed partial class CoreHlsCaptureEngineV1
                 throw new InvalidDataException("CWHLS3011: execution transport changed during export: " + name);
             file.Flush(true);
         }
+        bool consuming = false;
         try
         {
             var receipt = request.ExportCaptureBindingReceipt();
             if (receipt.Sha256 != captureReceiptSha256 || request.RequestSha256 != requestSha256)
                 throw new InvalidDataException("CWHLS3001: request or receipt differs from independent pins.");
-            Write("capture-binding.json", receipt.Bytes);
+            Write("capture-binding.json", receipt.Bytes, captureReceiptSha256);
             var evidence = PrepareScoped(request, evaluation, evaluationSha256, manifestSha256, requestSha256,
                 challenge, interval, scope, lease, openByDigest,
                 digest => Create(Path.Combine(evidenceRoot, digest)), token);
             WritePinned("request.json", request.RequestBytes, requestSha256);
             WritePinned("sdk-import-closure.json", evaluation, evaluationSha256);
+            transports.Hold(Path.Combine(staging, "request.json"), request.RequestBytes.Length, requestSha256, token);
+            transports.Hold(Path.Combine(staging, "sdk-import-closure.json"), evaluation.Length, evaluationSha256, token);
             using var statement = evidence.OpenStatement();
             using var document = JsonDocument.Parse(statement);
             var root = document.RootElement;
+            var held = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var row in root.GetProperty("raw").EnumerateArray())
+            {
+                string digest = Text(row, "sha256");
+                if (held.Add(digest))
+                    rawFiles.Hold(Path.Combine(evidenceRoot, digest), Integer(row, "byteLength"), digest, token);
+            }
             byte[] binding = System.Text.Encoding.UTF8.GetBytes(root.GetProperty("binding").GetRawText());
             string bindingPin = Convert.ToHexStringLower(SHA256.HashData(binding));
             if (bindingPin != Text(root, "bindingSha256"))
@@ -579,28 +640,55 @@ public sealed partial class CoreHlsCaptureEngineV1
                 statement.CopyTo(output);
                 output.Flush(true);
             }
-            Write("binding.json", binding);
-            Write("observer.spki", key);
-            token.ThrowIfCancellationRequested();
+            transports.Hold(Path.Combine(staging, "statement.json"), statement.Length, evidence.Sha256, token);
+            Write("binding.json", binding, bindingPin);
+            Write("observer.spki", key, challenge.ObserverKeySha256);
+            CheckMembership();
             using var toSign = evidence.OpenStatement();
             var signed = signStatement(toSign, token);
             if (signed is not { Length: 64 }) throw new CryptographicException("Expected a P1363 signature.");
             byte[] signature = signed.ToArray();
-            Write("observer.sig", signature);
+            Write("observer.sig", signature, Convert.ToHexStringLower(SHA256.HashData(signature)));
             lease.CheckLive();
             _snapshots.CheckObservedRequest(request, token, scope.SnapshotSha256);
+            CheckMembership();
+            consuming = true;
             evidence.VerifyAndConsumeScopedEvidence(authority, challenge, scope, key, signature, token);
             lease.CheckLive();
-            token.ThrowIfCancellationRequested();
+            CheckMembership();
+            // Windows requires closing staging handles before the directory rename.
+            // Only the Host has write access to this private pack.
+            transports.Dispose();
+            directory.Dispose();
             Directory.Move(staging, Path.Combine(evidenceRoot, "execution"));
             return (evidence.Sha256, bindingPin);
         }
-        catch
+        catch (Exception error) when (consuming)
         {
-            foreach (string path in owned)
-                try { File.Delete(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            try { Directory.Delete(staging); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            throw;
+            // Never delete by pathname after calling external code. A partial pack
+            // has no execution marker and cannot be extended or reused.
+            throw new IOException("CWHLS2010: export failed during or after nonce verification. " +
+                "Discard the private pack and retire this attempt without retry.", error);
+        }
+    }
+
+    private sealed class ExportFiles : IDisposable
+    {
+        private readonly List<FileStream> streams = [];
+        public int Count => streams.Count;
+        public void Hold(string path, long length, string digest, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+            streams.Add(stream);
+            if (stream.Length != length || Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token)
+                    .GetAwaiter().GetResult()) != digest || stream.Position != length)
+                throw new InvalidDataException("CWHLS3011: persisted evidence differs from pin: " + Path.GetFileName(path));
+        }
+        public void Dispose()
+        {
+            foreach (var stream in streams) stream.Dispose();
+            streams.Clear();
         }
     }
 
@@ -620,7 +708,7 @@ public sealed partial class CoreHlsCaptureEngineV1
     }
 
     private static void ValidateExactInputs(Stream sidecar, string root, string exactEvaluationSha256,
-        InputLease lease, CancellationToken token)
+        InputLease lease, CancellationToken token, ExportFiles? retained = null)
     {
         lease.CheckLive();
         if (sidecar.Length is < 1 or > 64 * 1024 * 1024 ||
@@ -635,25 +723,65 @@ public sealed partial class CoreHlsCaptureEngineV1
             Text(exact, "disposition") != "CandidateOnly" || !Boolean(exact.GetProperty("limits"), "evaluationOnly") ||
             Boolean(exact.GetProperty("limits"), "sdkClosureComplete") || inputs.GetArrayLength() is < 1 or > 20000)
             throw new InvalidDataException("CWHLS3011: unsupported exact evaluation pack.");
+        // The narrow exact manifest and the larger SDK manifest have distinct
+        // transport hashes. Join by leased inputs, never by equating their digests.
+        var contract = exact.GetProperty("contract");
+        var evaluator = exact.GetProperty("evaluator");
+        var graph = exact.GetProperty("graph");
+        var limits = exact.GetProperty("limits");
+        if (Text(contract, "version") != "1.0.0-rc.1" || Text(contract, "owner") != "HardwareBridge" ||
+            Text(contract, "approvalStatus") != "pending-owner-review" || !IsSha(Text(contract, "manifestSha256")) ||
+            Text(evaluator, "sdkDirectory") != lease.SdkDirectory ||
+            Boolean(limits, "arbitraryTargetsExecuted") || Boolean(limits, "arbitraryTasksExecuted") ||
+            exact.GetProperty("unknownDependencies").GetArrayLength() != 0 ||
+            graph.GetProperty("nodes").GetArrayLength() is < 1 or > 100 ||
+            graph.GetProperty("edges").GetArrayLength() > 4096)
+            throw new InvalidDataException("CWHLS3011: invalid exact evaluation contract, graph or limits.");
+        var sdk = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in evaluator.GetProperty("sdkFiles").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string path = Text(file, "path");
+            if (!sdk.Add(path) || !lease.Files.TryGetValue(path, out var held) ||
+                held != (Integer(file, "byteLength"), Text(file, "sha256")))
+                throw new InvalidDataException("CWHLS3011: missing or repeated leased evaluator SDK input: " + path);
+        }
+        if (sdk.Count == 0) throw new InvalidDataException("CWHLS3011: empty evaluator SDK inventory.");
+        var projects = new HashSet<string>(StringComparer.Ordinal);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long remaining = 4L << 30;
+        int order = 0, contracts = 0;
         foreach (var row in inputs.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
             string relative = Text(row, "artifactPath"), path = Text(row, "path"), digest = Text(row, "sha256");
             string name = Path.GetFileName(relative);
             long length = Integer(row, "byteLength");
+            string kind = Text(row, "kind");
+            if (Integer(row, "order") != order++ || string.IsNullOrWhiteSpace(Text(row, "logicalPath")) ||
+                kind is not ("normative-contract" or "evaluator-sdk" or "evaluator-loaded-msbuild" or
+                    "project" or "msbuild-import" or "compile-source" or "metadata-reference" or
+                    "analyzer" or "project-assets" or "generator-input") ||
+                kind == "evaluator-sdk" && !sdk.Remove(path) ||
+                kind == "normative-contract" && (++contracts != 1 || path != Text(contract, "path") ||
+                    digest != Text(contract, "sha256")))
+                throw new InvalidDataException("CWHLS3011: invalid exact input role, ordering or identity: " + path);
+            if (kind == "project") projects.Add(path);
             if (relative != "inputs/" + name || name.Length == 0 || name.Contains(':') || name.EndsWith('.') ||
                 name.EndsWith(' ') || !names.Add(name) || !paths.Add(path) || length is < 0 or > 128L * 1024 * 1024 ||
                 length == 0 && Text(row, "kind") != "generator-input" || (remaining -= length) < 0 ||
                 !lease.Files.TryGetValue(path, out var pin) || pin != (length, digest))
                 throw new InvalidDataException("CWHLS3011: exact artifact differs from leased inventory.");
-            using var input = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(root, "inputs", name));
-            if (input.Length != length || Convert.ToHexStringLower(SHA256.HashDataAsync(input, token)
-                .GetAwaiter().GetResult()) != digest || input.Position != length)
-                throw new InvalidDataException("CWHLS3011: exact artifact bytes differ from evaluation.");
+            using var temporary = retained is null ? new ExportFiles() : null;
+            (retained ?? temporary!).Hold(Path.Combine(root, "inputs", name), length, digest, token);
         }
+        var nodes = graph.GetProperty("nodes").EnumerateArray().ToArray();
+        var roots = nodes.Where(n => Text(n, "id") == Text(graph, "rootNodeId")).ToArray();
+        if (sdk.Count != 0 || contracts != 1 || roots.Length != 1 || Text(roots[0], "projectInputId") != lease.RootProject ||
+            !projects.SetEquals(nodes.Select(n => Text(n, "projectInputId"))))
+            throw new InvalidDataException("CWHLS3011: exact SDK, contract or root project coverage differs.");
+        lease.CheckLive();
         if (Directory.EnumerateFileSystemEntries(Path.Combine(root, "inputs")).Take(names.Count + 1).Count() != names.Count)
             throw new InvalidDataException("CWHLS3011: unexpected exact artifact membership.");
     }
@@ -793,6 +921,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                     new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 32 });
                 var approved = manifest.RootElement;
                 ValidateManifest(approved);
+                lease?.CheckEvaluatorImages(closure.GetProperty("runtime"), token);
                 if (Text(closure, "rootProject") != Text(approved, "rootProject") ||
                     Text(closure, "sdkDirectory") != Text(approved, "sdkDirectory") ||
                     !JsonElement.DeepEquals(closure.GetProperty("globalProperties"), approved.GetProperty("globalProperties")) ||

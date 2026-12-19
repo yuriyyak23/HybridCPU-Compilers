@@ -56,6 +56,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
     private CoreHlsExecutionScopeV2? verifiedScope;
     private byte[]? statementBytes;
     private NamedPipeClientStream? channel;
+    private SafeProcessHandle? brokerPeer;
     private int attempted;
 
     private static string Hash(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -65,7 +66,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         JsonSerializer.Deserialize<T>(bytes, Wire) ?? throw Denied("Missing authority document.");
 
     private ScopedExecutionHost(Guid id, RegistryKey attempt, RegistryKey ledger, Principals roles,
-        byte[]? issuance, CancellationToken token)
+        byte[]? issuance, CancellationToken token, bool compilerChild = false)
     {
         this.roles = roles;
         this.attempt = attempt;
@@ -91,8 +92,73 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             throw Denied("Invalid observer public key.");
         token.ThrowIfCancellationRequested();
         CheckKeys();
+        if (compilerChild) return; // Compiler children require an existing reservation below.
         using var spent = ledger.OpenSubKey(issued.Challenge.NonceSha256);
         if (spent is not null || MarkerExists()) throw Denied("Nonce already reserved or consumed.");
+    }
+
+    // MSBuild CscToolExe supplies ordinary compiler arguments. The environment
+    // selects an attempt only. The SID and image pins come from HKLM.
+    internal static int RunCompiler(Guid id, string[] arguments, CancellationToken token)
+    {
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        var roles = ReadPolicy(machine);
+        using var identity = WindowsIdentity.GetCurrent();
+        using var policy = machine.OpenSubKey(Policy) ?? throw Denied("Missing execution policy.");
+        var excluded = new HashSet<string>(StringComparer.Ordinal) { roles.HostSid, roles.IssuerSid, roles.BrokerSid };
+        if (policy.GetValueNames().Contains("Signers", StringComparer.OrdinalIgnoreCase))
+        {
+            var signers = ReadSigners(machine, roles);
+            excluded.UnionWith([signers.ControllerSid, signers.ObserverSid, signers.ControlSourceSid, signers.WitnessSourceSid]);
+        }
+        if (identity.User is not { } user || Admin(user.Value) || excluded.Contains(user.Value) ||
+            identity.Groups is not { } groups || groups.Any(g => Admin(g.Value) || excluded.Contains(g.Value)))
+            throw Denied("MSBuild compiler worker must be separate from execution authority roles.");
+        using var deployment = CoreHlsCaptureEngineV1.AcquireDeploymentLease(roles.Deployment, token);
+        if (Hash(CoreHlsCaptureEngineV1.ReadCaptureInput(typeof(ScopedExecutionHost).Assembly.Location,
+                16 * MiB, token)) != roles.HostAssemblySha256)
+            throw Denied("Compiler probe assembly differs from machine approval.");
+        string path = Attempts + "\\" + id.ToString("D");
+        using var attempt = machine.OpenSubKey(path) ?? throw Denied("Missing compiler attempt.");
+        using var ledger = machine.OpenSubKey(Spent) ?? throw Denied("Missing nonce ledger.");
+        var host = new ScopedExecutionHost(id, attempt, ledger, roles, null, token, compilerChild: true);
+        var issued = host.issued;
+        var challenge = issued.Challenge;
+        string reservation = Spent + "\\" + challenge.NonceSha256;
+        using var entry = machine.OpenSubKey(reservation) ?? throw Denied("Broker has not reserved this attempt.");
+        foreach (var key in new[] { Policy, Attempts, path, Spent, reservation })
+            foreach (var right in new[] { RegistryRights.SetValue, RegistryRights.CreateSubKey,
+                         RegistryRights.Delete, RegistryRights.ChangePermissions, RegistryRights.TakeOwnership })
+                RequireDenied(machine, key, right);
+        static string? Input(string name) => Environment.GetEnvironmentVariable("CW_CSC_PROBE_" + name);
+        if (Environment.ProcessPath != issued.ProbePath || roles.Deployment.ProcessImageSha256 != challenge.ProbeSha256 ||
+            Input("RUN_ID") != challenge.BuildRunId || Input("SOURCE_ROOT") != challenge.SourceRoot ||
+            Input("TARGET_PATH") != issued.CompilerPath || Input("EXPECTED_PATH") != issued.CompilerPath ||
+            Input("EXPECTED_SHA256") != challenge.CompilerSha256)
+            throw Denied("MSBuild invocation differs from the issued source, build, probe or compiler.");
+        byte[] ReservationPin()
+        {
+            host.Live(token);
+            host.CheckKeys();
+            CheckRegistry(entry, roles.BrokerSid, true);
+            if (host.Value("Observed") is not null || host.Value("Decision") is not null ||
+                entry.GetValueNames().Contains("Commitment", StringComparer.OrdinalIgnoreCase) ||
+                entry.GetValue("Reservation") is not byte[] { Length: 32 } pin ||
+                entry.GetValueKind("Reservation") != RegistryValueKind.Binary)
+                throw Denied("Missing, closed or consumed compiler reservation.");
+            return pin;
+        }
+        // This worker cannot consume the ticket. Host and broker independently
+        // authenticate both stores and the ticket before committing evidence.
+        var before = ReservationPin();
+        var remaining = challenge.EndUtc - DateTimeOffset.UtcNow;
+        if (remaining <= TimeSpan.Zero) throw Denied("Expired compiler challenge.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(remaining < TimeSpan.FromMinutes(10) ? remaining : TimeSpan.FromMinutes(10));
+        int result = CoreHlsCaptureEngineV1.RunAppContainerCscCapture(arguments, issued.AppContainerSid,
+            TimeSpan.FromMinutes(10), deadline.Token);
+        if (!before.AsSpan().SequenceEqual(ReservationPin())) throw Denied("Compiler reservation changed.");
+        return result;
     }
 
     private static void RequireDenied(RegistryKey machine, string path, RegistryRights rights)
@@ -114,7 +180,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             bool broker = mode == "--serve-scoped-hls", issuer = mode == "--issue-scoped-hls";
             var roles = ReadPolicy(machine);
             var signers = mode is "--plan-scoped-hls" or "--control-scoped-hls" or "--observe-scoped-hls"
-                or "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls"
+                or "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls" or "--telemetry-index-v1"
                 ? ReadSigners(machine, roles) : null;
             using var identity = WindowsIdentity.GetCurrent();
             string expected = mode switch
@@ -122,7 +188,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
                 "--plan-scoped-hls" or "--control-scoped-hls" => signers!.ControllerSid,
                 "--observe-scoped-hls" => signers!.ObserverSid,
                 "--approve-plan-hls" or "--approve-observation-hls" => signers!.ControlSourceSid,
-                "--telemetry-scoped-hls" => signers!.WitnessSourceSid,
+                "--telemetry-scoped-hls" or "--telemetry-index-v1" => signers!.WitnessSourceSid,
                 "--issue-scoped-hls" => roles.IssuerSid,
                 "--serve-scoped-hls" => roles.BrokerSid,
                 "--capture-scoped-hls" => roles.HostSid,
@@ -164,8 +230,9 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             if (remaining <= TimeSpan.Zero || remaining.TotalMilliseconds > uint.MaxValue - 1)
                 throw Denied("Expired or unsupported execution deadline.");
             deadline.CancelAfter(remaining);
-            if (mode is "--approve-observation-hls" or "--telemetry-scoped-hls")
-                host.Produce(machine, signers!, mode == "--telemetry-scoped-hls", deadline.Token);
+            if (mode is "--approve-observation-hls" or "--telemetry-scoped-hls" or "--telemetry-index-v1")
+                host.Produce(machine, signers!, mode != "--approve-observation-hls", deadline.Token,
+                    projectIndex: mode == "--telemetry-index-v1");
             else if (signers is not null) host.SignExecution(machine, signers, mode == "--observe-scoped-hls", deadline.Token);
             else if (issuer) host.Issue(issuance!, deadline.Token);
             else if (broker) host.Serve(deadline.Token);
@@ -293,6 +360,8 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             TokenImpersonationLevel.Identification, HandleInheritability.None);
         pipe.ConnectAsync(token).GetAwaiter().GetResult();
         CheckPipe(pipe);
+        using var broker = PinPeer(pipe, issued.BrokerSid);
+        brokerPeer = broker;
         pipe.WriteAsync(Convert.FromHexString(issuedPin), token).AsTask().GetAwaiter().GetResult();
         byte[] ticketBytes = new byte[32];
         pipe.ReadExactlyAsync(ticketBytes, token).AsTask().GetAwaiter().GetResult();
@@ -319,7 +388,19 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         finally { engine.Release(request.Run); }
     }
 
-    private CoreHlsCompilationRequestV1 Bind(CoreHlsCaptureEngineV1 engine, Observed row, CancellationToken token)
+    private sealed record CaptureInputs(string SemanticContextSha256, string CaptureSha256, string LogSha256,
+        string TargetReceiptSha256, string ResponseSha256, string ObservationSha256, string ObservationPinsSha256,
+        string? ReferencedNodesSha256, string RequestSha256, string HbSnapshotSha256);
+
+    private static CaptureInputs CapturePins(Observed row) =>
+        new(row.SemanticContextSha256, row.CaptureSha256, row.LogSha256,
+            row.TargetReceiptSha256, row.ResponseSha256, row.ObservationSha256, row.ObservationPinsSha256,
+            row.ReferencedNodesSha256, row.Scope.RequestSha256, row.HbSnapshotSha256);
+
+    private CoreHlsCompilationRequestV1 Bind(CoreHlsCaptureEngineV1 engine, Observed row, CancellationToken token) =>
+        Bind(engine, CapturePins(row), token);
+
+    private CoreHlsCompilationRequestV1 Bind(CoreHlsCaptureEngineV1 engine, CaptureInputs row, CancellationToken token)
     {
         // Keep the existing capture DTO deserialization contract. Optional
         // fields in a semantic context are not authority document fields.
@@ -341,7 +422,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             pins, token, nodes).Request;
         try
         {
-            if (request.RequestSha256 != row.Scope.RequestSha256 || request.Run.SnapshotSha256 != row.HbSnapshotSha256)
+            if (request.RequestSha256 != row.RequestSha256 || request.Run.SnapshotSha256 != row.HbSnapshotSha256)
                 throw new InvalidDataException("CWHLS3001: issued request or HB snapshot differs from approval.");
             return request;
         }
@@ -413,17 +494,68 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         byte[] request = [.. Commitment(statementSha256), .. RandomNumberGenerator.GetBytes(32)];
         var pipe = channel ?? throw Denied("No live authority session.");
         CheckPipe(pipe);
+        RequireLivePeer(brokerPeer);
         byte[] size = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(size, statementBytes.Length);
-        pipe.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
-        pipe.WriteAsync(size, token).AsTask().GetAwaiter().GetResult();
-        pipe.WriteAsync(statementBytes, token).AsTask().GetAwaiter().GetResult();
-        byte[] ack = new byte[32];
-        pipe.ReadExactlyAsync(ack, token).AsTask().GetAwaiter().GetResult();
-        pipe.WriteAsync(new byte[] { 1 }, token).AsTask().GetAwaiter().GetResult();
-        Recheck(token);
-        CheckReservation(verifiedTicket, request);
-        return CryptographicOperations.FixedTimeEquals(ack, SHA256.HashData(request));
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            pipe.WriteAsync(request, token).AsTask().GetAwaiter().GetResult();
+            pipe.WriteAsync(size, token).AsTask().GetAwaiter().GetResult();
+            pipe.WriteAsync(statementBytes, token).AsTask().GetAwaiter().GetResult();
+            byte[] ack = new byte[32];
+            pipe.ReadExactlyAsync(ack, token).AsTask().GetAwaiter().GetResult();
+            RequireLivePeer(brokerPeer);
+            Recheck(token);
+            CheckReservation(verifiedTicket, request);
+            if (!CryptographicOperations.FixedTimeEquals(ack, SHA256.HashData(request)))
+                throw Denied("Broker acknowledgement differs from the submitted commitment.");
+            pipe.WriteAsync(new byte[] { 1 }, token).AsTask().GetAwaiter().GetResult();
+            return true;
+        }
+        catch (Exception error)
+        {
+            throw new IOException("CWHLS2010: nonce outcome uncertain. Retire this attempt without retry.", error);
+        }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
+    [DllImport("kernel32.dll")]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
+    [DllImport("advapi32.dll")]
+    private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out SafeAccessTokenHandle token);
+
+    private static void RequireLivePeer(SafeProcessHandle? handle)
+    {
+        if (handle is null || handle.IsClosed || handle.IsInvalid || WaitForSingleObject(handle, 0) != 258)
+            throw Denied("Execution pipe peer is no longer live.");
+    }
+
+    private static SafeProcessHandle PinPeer(PipeStream pipe, string expectedSid)
+    {
+        int pid;
+        bool found = pipe is NamedPipeClientStream
+            ? GetNamedPipeServerProcessId(pipe.SafePipeHandle, out pid)
+            : GetNamedPipeClientProcessId(pipe.SafePipeHandle, out pid);
+        if (!found || pid <= 0 || pid == Environment.ProcessId) throw Denied("Invalid execution pipe peer PID.");
+        var peer = OpenProcess(0x101000, false, pid);
+        try
+        {
+            RequireLivePeer(peer);
+            int length = 32768;
+            var path = new System.Text.StringBuilder(length);
+            if (!QueryFullProcessImageName(peer, 0, path, ref length) ||
+                !string.Equals(path.ToString(), Environment.ProcessPath, StringComparison.OrdinalIgnoreCase) ||
+                !OpenProcessToken(peer, 8, out var token))
+                throw Denied("Cannot verify execution pipe peer image or query its token.");
+            using (token)
+            using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
+                if (identity.User?.Value != expectedSid) throw Denied("Wrong execution pipe peer principal.");
+            RequireLivePeer(peer);
+            return peer;
+        }
+        catch { peer.Dispose(); throw; }
     }
 
     private void CheckPipe(NamedPipeClientStream pipe)
@@ -455,6 +587,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 4096, 4096, AuthorityPipeAcl());
         Report(new { status = "AuthorityReady", issued.AttemptId });
         pipe.WaitForConnectionAsync(token).GetAwaiter().GetResult();
+        using var hostPeer = PinPeer(pipe, issued.HostSid);
         byte[] hello = new byte[32];
         pipe.ReadExactlyAsync(hello, token).AsTask().GetAwaiter().GetResult();
         Live(token);
@@ -462,6 +595,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             Value("Observed") is not null || Value("Decision") is not null)
             throw Denied("Stale lease or conflicting challenge.");
         byte[] ticket = RandomNumberGenerator.GetBytes(32);
+        RequireLivePeer(hostPeer);
         using var reservation = Reserve(Convert.ToHexStringLower(ticket));
         Live(token);
         pipe.WriteAsync(ticket, token).AsTask().GetAwaiter().GetResult();
@@ -483,13 +617,16 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         CheckStatement(bytes, row);
         Recheck(token);
         CheckReservation(row.LeaseTicket);
+        RequireLivePeer(hostPeer);
         reservation.SetValue("Commitment", request, RegistryValueKind.Binary);
         if (RegFlushKey(reservation.Handle) != 0) throw Denied("Nonce consumption outcome uncertain.");
         CheckReservation(row.LeaseTicket, request);
         Recheck(token);
         pipe.WriteAsync(SHA256.HashData(request), token).AsTask().GetAwaiter().GetResult();
         // Keep the server handle alive until the client has read the reply.
-        pipe.ReadExactlyAsync(new byte[1], token).AsTask().GetAwaiter().GetResult();
+        byte[] confirmation = new byte[1];
+        pipe.ReadExactlyAsync(confirmation, token).AsTask().GetAwaiter().GetResult();
+        if (confirmation[0] != 1) throw Denied("Nonce committed without a valid Host acknowledgement.");
     }
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]

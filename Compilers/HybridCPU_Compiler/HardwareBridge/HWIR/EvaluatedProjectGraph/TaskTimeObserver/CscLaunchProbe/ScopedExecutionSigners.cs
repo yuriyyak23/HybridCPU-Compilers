@@ -131,14 +131,19 @@ internal sealed partial class ScopedExecutionHost
         return envelope;
     }
 
-    private static void Deliver(Principals roles, Signers s, bool observer, string path, byte[] content, Action validate)
+    private static void Deliver(Principals roles, Signers s, bool observer, string path, byte[] content,
+        Action validate, CancellationToken token)
     {
         WriteDocument(path, content, validate, observer ? s.ObserverSid : s.ControllerSid,
-            observer ? [roles.IssuerSid] : [roles.IssuerSid, s.ControllerSid, s.ObserverSid, s.WitnessSourceSid, s.ControlSourceSid]);
+            observer ? [roles.IssuerSid] : [roles.IssuerSid, s.ControllerSid, s.ObserverSid, s.WitnessSourceSid, s.ControlSourceSid], token);
     }
 
-    private static void WriteDocument(string path, byte[] content, Action validate, string owner, string[] readers)
+    private static void WriteDocument(string path, byte[] content, Action validate, string owner, string[] readers,
+        CancellationToken token, string? rawDigest = null)
     {
+        token.ThrowIfCancellationRequested();
+        if (rawDigest is not null && Path.GetFileName(path) != rawDigest)
+            throw Denied("Telemetry destination differs from the content address.");
         var acl = new FileSecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.SetOwner(new SecurityIdentifier(owner));
@@ -158,15 +163,27 @@ internal sealed partial class ScopedExecutionHost
                        4096, FileOptions.WriteThrough, acl))
             {
                 created = true;
-                output.Write(content);
+                for (int offset = 0; offset < content.Length; offset += 65536)
+                {
+                    token.ThrowIfCancellationRequested();
+                    output.Write(content.AsSpan(offset, Math.Min(65536, content.Length - offset)));
+                }
                 output.Flush(true);
             }
             validate();
+            token.ThrowIfCancellationRequested();
             File.Move(temp, path, overwrite: false);
             created = false;
         }
         finally { if (created) File.Delete(temp); }
-        if (!CoreHlsCaptureEngineV1.ReadCaptureInput(path, content.Length).AsSpan().SequenceEqual(content))
+        if (rawDigest is not null)
+        {
+            using var raw = CoreHlsCaptureEngineV1.OpenExecutionInput(Path.GetDirectoryName(path)!, rawDigest, token);
+            if (raw.Length != content.Length || Convert.ToHexStringLower(SHA256.HashDataAsync(raw, token)
+                    .GetAwaiter().GetResult()) != rawDigest)
+                throw Denied("Published telemetry differs from its content address.");
+        }
+        else if (!CoreHlsCaptureEngineV1.ReadCaptureInput(path, content.Length, token).AsSpan().SequenceEqual(content))
             throw Denied("Published signing output differs from approved bytes.");
     }
 
@@ -201,7 +218,7 @@ internal sealed partial class ScopedExecutionHost
             CoreHlsCaptureEngineV1.ValidateScopedChallenge(data.Challenge, data.AppContainerSid);
         }
         Validate();
-        Deliver(roles, s, false, Inbox(roles, id, ".plan.json"), Sign(s, roles, false, payload), Validate);
+        Deliver(roles, s, false, Inbox(roles, id, ".plan.json"), Sign(s, roles, false, payload), Validate, token);
         Report(new { status = "PlanSigned", attemptId = id, planSha256 = Hash(payload) });
     }
 
@@ -265,7 +282,7 @@ internal sealed partial class ScopedExecutionHost
         Validate();
         var output = Sign(s, roles, observer, observer ? statement : input);
         if (observer) evidence.VerifyObserverSignature(roles.ObserverPublicKey, output, token);
-        Deliver(roles, s, observer, Inbox(roles, id, observer ? ".sig" : ".observed.json"), output, Validate);
+        Deliver(roles, s, observer, Inbox(roles, id, observer ? ".sig" : ".observed.json"), output, Validate, token);
         Report(new { status = observer ? "StatementSigned" : "ObservationApproved",
             attemptId = id, statementSha256 = evidence.Sha256, admission = "NotAdmitted" });
     }

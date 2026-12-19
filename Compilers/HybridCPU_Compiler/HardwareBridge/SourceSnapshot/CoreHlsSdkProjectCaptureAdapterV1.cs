@@ -11,9 +11,18 @@ public sealed record CoreHlsTransitionV1(string ModuleName, string SemanticId, s
 public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] RequestBytes,
     string RequestSha256, string ScalarRequestSha256)
 {
-    internal (CoreHlsCaptureRunV1 Run, string Digest, string Scalar)? Issued { get; init; }
+    private sealed record Pin(CoreHlsCaptureRunV1 Run, string Digest, string Scalar, byte[] Bytes);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CoreHlsTransitionRequestV1, Pin> IssuedOwners = new();
 
-    private bool IsIssued => Issued is { } pin && ReferenceEquals(pin.Run, Run) &&
+    internal static CoreHlsTransitionRequestV1 Issue(CoreHlsCaptureRunV1 run, byte[] bytes, string digest, string scalar)
+    {
+        var request = new CoreHlsTransitionRequestV1(run, bytes, digest, scalar);
+        IssuedOwners.Add(request, new(run, digest, scalar, bytes));
+        return request;
+    }
+
+    private bool IsIssued => IssuedOwners.TryGetValue(this, out var pin) &&
+        ReferenceEquals(pin.Bytes, RequestBytes) && ReferenceEquals(pin.Run, Run) &&
         pin.Digest == RequestSha256 && pin.Scalar == ScalarRequestSha256;
 
     internal void RequireIssued()
@@ -28,7 +37,8 @@ public sealed record CoreHlsTransitionRequestV1(CoreHlsCaptureRunV1 Run, byte[] 
     public (byte[] Bytes, string Sha256) ExportCaptureBindingReceipt() =>
         CreateCaptureBindingReceipt().ExportWire();
 
-    public string? CaptureBindingSha256 => !IsIssued || Run.Evidence is null ? null :
+    public string? CaptureBindingSha256 => !IsIssued || Run.Evidence is null ||
+        !CoreHlsCaptureBindingReceiptV1.MatchesRequest(RequestBytes, RequestSha256) ? null :
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
             domain = "hardwarebridge/csc-transition-binding/v1", Run.RunId, Run.CaptureSha256,
@@ -171,8 +181,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
         }
         byte[] bytes = stream.ToArray();
         string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
-        return new(request.Run, bytes, digest, request.RequestSha256)
-        { Issued = (request.Run, digest, request.RequestSha256) };
+        return CoreHlsTransitionRequestV1.Issue(request.Run, bytes, digest, request.RequestSha256);
     }
 
     private sealed record CaptureFile(string Path, string Sha256, string Base64);
@@ -897,7 +906,7 @@ public static class CoreHlsSdkProjectCaptureAdapterV1
                 ? item.GetString()! : throw new InvalidDataException("Missing bounded-RAM contract field " + property + ".");
     }
 
-    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
 
     private static bool PortableAbsolutePath(string? value)
     {
@@ -1412,7 +1421,7 @@ public sealed class CoreHlsCompilationSnapshotV1
         return root with { ParameterTypes = Array.AsReadOnly(root.ParameterTypes.ToArray()) };
     }
 
-    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
 
     private static bool HasDuplicateProperties(JsonElement element)
     {
@@ -1541,16 +1550,21 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
 {
     // Public DTOs and record copies are not proof that the store issued this
     // request for this run. Keep the association local, outside the wire digest.
-    private (CoreHlsCaptureRunV1 Run, string Digest, CoreHlsRequestArtifactV2 Artifact)? Issued { get; init; }
+    private sealed record Pin(CoreHlsCaptureRunV1 Run, string Digest, CoreHlsRequestArtifactV2 Artifact, byte[] Bytes);
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<CoreHlsCompilationRequestV1, Pin> IssuedOwners = new();
 
     internal static CoreHlsCompilationRequestV1 Issue(CoreHlsCaptureRunV1 run, byte[] bytes,
-        string digest, CoreHlsRequestArtifactV2 artifact) =>
-        new(run, bytes, digest, artifact) { Issued = (run, digest, artifact) };
+        string digest, CoreHlsRequestArtifactV2 artifact)
+    {
+        var request = new CoreHlsCompilationRequestV1(run, bytes, digest, artifact);
+        IssuedOwners.Add(request, new(run, digest, artifact, bytes));
+        return request;
+    }
 
-    private bool IsIssued => Issued is { } pin && ReferenceEquals(pin.Run, Run) &&
-        ReferenceEquals(pin.Artifact, Artifact) && pin.Digest == RequestSha256 &&
+    private bool IsIssued => IssuedOwners.TryGetValue(this, out var pin) &&
+        ReferenceEquals(pin.Run, Run) && ReferenceEquals(pin.Artifact, Artifact) &&
+        ReferenceEquals(pin.Bytes, RequestBytes) && pin.Digest == RequestSha256 &&
         Artifact.RequestSha256 == RequestSha256 && Artifact.UpstreamCaptureSha256 == Run.CaptureSha256;
-
     internal void RequireIssued()
     {
         if (!IsIssued)
@@ -1896,7 +1910,11 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
             if (start >= 0 || !reader.Read() || reader.TokenType != JsonTokenType.StartObject)
                 throw new InvalidDataException("Expected a unique compiler input graph.");
             start = checked((int)reader.TokenStartIndex);
-            reader.Skip();
+            // Skip() would scan the entire compiler graph without observing cancellation.
+            while (reader.Read() && !(reader.CurrentDepth == 1 && reader.TokenType == JsonTokenType.EndObject))
+                token.ThrowIfCancellationRequested();
+            if (reader.TokenType != JsonTokenType.EndObject)
+                throw new InvalidDataException("Incomplete compiler input graph.");
             end = checked((int)reader.BytesConsumed);
         }
         if (start < 0 || start + owned.Length - end > 3 * 1024 * 1024)
@@ -1927,7 +1945,8 @@ public sealed record CoreHlsCompilationRequestV1(CoreHlsCaptureRunV1 Run, byte[]
         CreateCaptureBindingReceipt().ExportWire();
 
     /// <summary>Stable binding to the observed Csc run. Lease IDs never participate in content hashes.</summary>
-    public string? CaptureBindingSha256 => !IsIssued || Run.Evidence is null ? null :
+    public string? CaptureBindingSha256 => !IsIssued || Run.Evidence is null ||
+        !CoreHlsCaptureBindingReceiptV1.MatchesRequest(RequestBytes, RequestSha256) ? null :
         Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
             domain = "hardwarebridge/csc-request-binding/v1", Run.RunId, Run.CaptureSha256,
@@ -1992,11 +2011,15 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
         string requestPin, ReadOnlySpan<byte> receipt, string receiptPin)
     {
         var wire = expected.ExportWire();
-        if (request.Length is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes ||
+        if (receipt.Length != wire.Bytes.Length || !IsDigest(receiptPin) ||
             requestPin != expected.RequestSha256 || receiptPin != wire.Sha256 ||
-            !receipt.SequenceEqual(wire.Bytes) || Convert.ToHexStringLower(SHA256.HashData(request)) != requestPin)
+            !receipt.SequenceEqual(wire.Bytes) || !MatchesRequest(request, requestPin))
             throw new InvalidDataException("CWHLS3001: request or capture binding receipt differs from the issued transfer.");
     }
+
+    internal static bool MatchesRequest(ReadOnlySpan<byte> bytes, string pin) =>
+        bytes.Length is > 0 and <= CoreCSharpHlsRequestV2.MaxRequestBytes && IsDigest(pin) &&
+        Convert.ToHexStringLower(SHA256.HashData(bytes)) == pin;
 
     internal static CoreHlsCaptureBindingReceiptV1 Create(CoreHlsCaptureRunV1 run,
         byte[] requestBytes, string requestSha256, string? scalarRequestSha256)
@@ -2004,10 +2027,13 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
         ArgumentNullException.ThrowIfNull(run);
         ArgumentNullException.ThrowIfNull(requestBytes);
         var evidence = run.Evidence ?? throw new InvalidDataException("A verified Csc run is required.");
-        if (run.RunId != evidence.RunId || !evidence.ResponseBytesRechecked || !IsDigest(requestSha256) ||
+        if (run.RunId != evidence.RunId || !evidence.ResponseBytesRechecked ||
             evidence.SdkVersion is not { Length: > 0 and <= 64 } || evidence.SdkVersion.Any(char.IsControl) ||
-            Convert.ToHexStringLower(SHA256.HashData(requestBytes)) != requestSha256 ||
+            !MatchesRequest(requestBytes, requestSha256) ||
             !IsDigest(run.CaptureSha256) || !IsDigest(run.SnapshotSha256) ||
+            !IsDigest(evidence.CscLogSha256) || !IsDigest(evidence.CompilerSha256) ||
+            !IsDigest(evidence.ResponseSha256) || !IsDigest(evidence.TargetInputReceiptSha256) ||
+            !IsDigest(evidence.ProjectSha256) ||
             (scalarRequestSha256 is not null && !IsDigest(scalarRequestSha256)))
             throw new InvalidDataException("The request bytes or capture evidence are not bound.");
         var content = new ReceiptContent(CurrentSchema, run.RunId, run.CaptureSha256, run.SnapshotSha256,
@@ -2024,7 +2050,7 @@ public sealed record CoreHlsCaptureBindingReceiptV1(string Schema, string RunId,
     }
 
     private static bool IsDigest(string? value) =>
-        value is { Length: 64 } && value.All(Uri.IsHexDigit);
+        value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
 
     private sealed record ReceiptContent(string Schema, string RunId, string CaptureSha256,
         string SnapshotSha256, string RequestSha256, string? ScalarRequestSha256, string CscLogSha256,
@@ -2129,9 +2155,16 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) =>
         RetainProject(projectId, run, null, default);
 
+    public void PinProject(string projectId, CoreHlsCaptureRunV1 run, CancellationToken token) =>
+        RetainProject(projectId, run, null, token);
+
     public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         RetainProject(projectId, replacement, (expectedSnapshotSha256, expectedCaptureSha256), default);
+
+    public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
+        string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement, CancellationToken token) =>
+        RetainProject(projectId, replacement, (expectedSnapshotSha256, expectedCaptureSha256), token);
 
     internal DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token)
     {
@@ -2312,12 +2345,16 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256)
+        => UnpinProject(projectId, snapshotSha256, captureSha256, default);
+
+    public void UnpinProject(string projectId, string snapshotSha256, string captureSha256, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ChangePin(projectId, snapshotSha256, captureSha256, null);
+                .ChangePin(projectId, snapshotSha256, captureSha256, null, token: token);
         }
     }
 
@@ -2541,7 +2578,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         _reservedBytes += bytes;
     }
 
-    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(Uri.IsHexDigit);
+    private static bool IsSha(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
 
     public void Dispose()
     {
@@ -3033,20 +3070,10 @@ internal sealed class CaptureWorkspace : IDisposable
         return state;
     }
 
-    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int OpenParent([System.Runtime.InteropServices.MarshalAs(
-        System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, int flags);
-
-    // All callers rename within one directory. Flush file contents before rename
-    // and the directory entry before advancing the next independent authority.
     private static void InstallFile(string source, string destination, bool overwrite)
     {
-        File.Move(source, destination, overwrite);
-        if (!OperatingSystem.IsLinux()) return;
-        using var parent = new Microsoft.Win32.SafeHandles.SafeFileHandle(
-            (IntPtr)OpenParent(Path.GetDirectoryName(destination)!, 0), ownsHandle: true);
-        if (parent.IsInvalid) throw new IOException("Cannot synchronize workspace directory.");
-        RandomAccess.FlushToDisk(parent);
+        WorkspaceAuthorityProtocol.InstallRecord(source, destination, overwrite);
+        WorkspaceAuthorityProtocol.SyncDirectory(destination);
     }
 
     private void Write(string name, ReadOnlySpan<byte> bytes, bool replace, CancellationToken token = default)
@@ -3327,7 +3354,7 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         var state = Load(token: token);
         string id = RunKey(run.RunId);
-        RemoveOrphans(state);
+        RemoveOrphans(state, token);
         // Adaptation runs outside the workspace lock. Recheck the project edge
         // under the same lock that commits the new lease.
         if (requireSource) CheckSourceProject(state, project);
@@ -3473,7 +3500,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Cannot extend a retained physical selection.");
         if (roots.Length >= 256) throw new InvalidOperationException("Project compiler stage root budget exhausted.");
         if (artifacts is not null)
-            WriteStageGraph(add, artifacts, token);
+            WriteStageGraph(add, artifacts, token, retained: roots);
         var updated = roots.Append(add).ToArray();
         var projects = state.StageRoots ?? new(StringComparer.Ordinal);
         projects[expected.ProjectId] = updated;
@@ -4004,6 +4031,12 @@ internal sealed class CaptureWorkspace : IDisposable
     internal const int MaxStageBytes = ((MaxStagePayload + 2) / 3) * 4 + 256 * 67 + 128;
     private const int MaxStageObjects = 4096;
 
+    // Payload is standard padded base64. Each digest is 64 lowercase hex
+    // characters plus quotes, with commas only between elements.
+    private static int StageLength(int length, int dependencies) =>
+        checked("{\"Payload\":\"\",\"Dependencies\":[]}"u8.Length + ((length + 2) / 3) * 4 +
+            (dependencies == 0 ? 0 : dependencies * 67 - 1));
+
     private static bool IsSha256(string? digest) =>
         digest is { Length: 64 } && digest.All(char.IsAsciiHexDigitLower);
 
@@ -4013,8 +4046,9 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             token.ThrowIfCancellationRequested();
             string digest = Path.GetFileNameWithoutExtension(file);
-            if (IsSha256(digest))
-                yield return (digest, new FileInfo(Local(digest + ".stage")).Length);
+            if (!IsSha256(digest) || Path.GetFileName(file) != digest + ".stage")
+                throw new InvalidDataException("Noncanonical stage file in the private workspace.");
+            yield return (digest, new FileInfo(Local(digest + ".stage")).Length);
         }
     }
 
@@ -4042,7 +4076,7 @@ internal sealed class CaptureWorkspace : IDisposable
     private void VerifyRetainedStages(CoreHlsCompilerStageRootV1[] roots, CancellationToken token)
     {
         var checkpoints = roots.Where(r => r.WorkspaceOwned && r.Stage == "checkpoint")
-            .Select(r => r.ArtifactSha256).ToHashSet(StringComparer.Ordinal);
+            .ToDictionary(r => r.ArtifactSha256, StringComparer.Ordinal);
         _ = MarkStages(roots.Where(r => r.WorkspaceOwned).Select(r => r.ArtifactSha256), token,
             checkpoints: checkpoints);
     }
@@ -4130,7 +4164,8 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         if (artifact?.Payload is not { Length: <= MaxStagePayload } ||
             artifact.Dependencies is not { Length: <= 256 } ||
-            artifact.Dependencies.Any(dependency => !IsSha256(dependency)))
+            artifact.Dependencies.Any(dependency => !IsSha256(dependency)) ||
+            artifact.Dependencies.Distinct(StringComparer.Ordinal).Count() != artifact.Dependencies.Length)
             throw new InvalidDataException("Invalid stage artifact or dependency edges.");
     }
 
@@ -4236,6 +4271,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 if (edges.Count >= 256 || reader.TokenType != JsonTokenType.String ||
                     reader.ValueSpan.Length != 64 || reader.GetString() is not string edge || !IsSha256(edge))
                     throw new InvalidDataException("Invalid stage dependency.");
+                if (edges.Contains(edge)) throw new InvalidDataException("Duplicate stage dependency.");
                 edges.Add(edge);
             }
             if (reader.TokenType != JsonTokenType.EndArray || !reader.Read() ||
@@ -4248,8 +4284,7 @@ internal sealed class CaptureWorkspace : IDisposable
             ReadOnlySpan<byte> middle = "\",\"Dependencies\":"u8;
             int encodedLength = checked(((length + 2) / 3) * 4);
             int separator = prefix.Length + encodedLength;
-            int arrayLength = dependencies.Length == 0 ? 2 : 1 + 67 * dependencies.Length;
-            if (!bytes.AsSpan().StartsWith(prefix) || bytes.Length != separator + middle.Length + arrayLength + 1 ||
+            if (!bytes.AsSpan().StartsWith(prefix) || bytes.Length != StageLength(length, dependencies.Length) ||
                 !bytes.AsSpan(separator).StartsWith(middle) || bytes[^1] != (byte)'}')
                 throw new InvalidDataException("Noncanonical stage envelope.");
             if (length % 3 != 0)
@@ -4269,26 +4304,44 @@ internal sealed class CaptureWorkspace : IDisposable
     private HashSet<string> MarkStages(IEnumerable<string> roots, CancellationToken token,
         IReadOnlyDictionary<string, byte[]>? pending = null, string? select = null,
         Action<CoreHlsCompilerStageArtifactV1>? found = null, Action<string>? completed = null,
-        HashSet<string>? checkpoints = null)
+        Dictionary<string, CoreHlsCompilerStageRootV1>? checkpoints = null, Func<string, bool>? canReuse = null)
     {
         long remaining = budget;
-        return WalkStages(roots, digest =>
+        var inventory = checkpoints is { Count: > 0 } ? new Dictionary<string, string[]>(StringComparer.Ordinal) : null;
+        var live = WalkStages(roots, digest =>
         {
-            byte[] envelope = pending?.TryGetValue(digest, out var bytes) == true
-                ? bytes : LoadStageBytes(digest, token);
+            byte[] envelope;
+            if (pending is not null && pending.TryGetValue(digest, out var bytes)) envelope = bytes;
+            else
+            {
+                if (canReuse is not null && !canReuse(digest))
+                    throw new InvalidDataException("Stage is neither supplied nor retained by this project: " + digest);
+                envelope = LoadStageBytes(digest, token);
+            }
             if (envelope.Length > remaining) throw new InvalidDataException("Stage closure exceeds workspace budget.");
             remaining -= envelope.Length;
             token.ThrowIfCancellationRequested();
-            var edges = ReadStageEdges(envelope, digest == select ? found : null);
-            if (checkpoints?.Contains(digest) == true)
+            Action<CoreHlsCompilerStageArtifactV1>? inspect = digest == select ? found : null;
+            if (checkpoints is not null && checkpoints.TryGetValue(digest, out var checkpoint))
+                inspect += artifact => CheckCheckpointAddress(checkpoint, artifact.Payload);
+            var edges = ReadStageEdges(envelope, inspect);
+            inventory?.Add(digest, edges);
+            return edges;
+        }, token, out _, completed);
+        if (inventory is not null)
+        {
+            foreach (string digest in checkpoints!.Keys)
             {
+                token.ThrowIfCancellationRequested();
+                var edges = inventory[digest];
+                CheckAncestorOrder(edges, parent => inventory[parent]);
                 if (checkpointEdges.TryGetValue(digest, out var cached) &&
                     !cached.SequenceEqual(edges, StringComparer.Ordinal))
                     throw new InvalidDataException("Checkpoint edge index differs from the retained envelope.");
                 RememberCheckpoint(digest, edges);
             }
-            return edges;
-        }, token, out _, completed);
+        }
+        return live;
     }
 
     // One frame per active node. A back edge is corruption, while a completed
@@ -4333,7 +4386,8 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private void WriteStageGraph(CoreHlsCompilerStageRootV1 root,
-        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token, bool verifyOnly = false)
+        IReadOnlyList<CoreHlsCompilerStageArtifactV1> artifacts, CancellationToken token, bool verifyOnly = false,
+        CoreHlsCompilerStageRootV1[]? retained = null)
     {
         if (artifacts.Count > MaxStageObjects) throw new InvalidDataException("Stage batch exceeds workspace capacity.");
         var pending = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -4343,34 +4397,36 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             token.ThrowIfCancellationRequested();
             if (++supplied > MaxStageObjects) throw new InvalidDataException("Stage batch exceeds workspace capacity.");
-            if (verifyOnly)
-            {
-                // The entire stored closure is read and charged below. Only the
-                // addresses of the caller's batch are needed for reachability.
-                ArgumentNullException.ThrowIfNull(artifact);
-                pending.TryAdd(artifact.ComputeSha256(token), []);
-                continue;
-            }
             ValidateStage(artifact);
-            var (bytes, digest) = CoreCSharpHlsRequestV2.EncodeStage(artifact, MaxStageBytes, token);
-            if (pending.ContainsKey(digest)) continue;
-            if (bytes.Length > MaxStageBytes || bytes.Length > remaining)
+            int length = StageLength(artifact.Payload.Length, artifact.Dependencies.Length);
+            if (length > MaxStageBytes || length > remaining)
                 throw new InvalidDataException("Stage batch exceeds the byte budget.");
-            pending.Add(digest, bytes);
-            remaining -= bytes.Length;
+            remaining -= length;
+            var (bytes, digest) = CoreCSharpHlsRequestV2.EncodeStage(artifact, length, token, digestOnly: verifyOnly);
+            if (!pending.TryAdd(digest, bytes))
+                throw new InvalidDataException("Duplicate artifact in the stage batch.");
         }
 
         // Idempotent publication must validate both the retained closure and the supplied batch.
         if (supplied != artifacts.Count) throw new InvalidDataException("Stage batch count changed during publication.");
         var dependencyOrder = new List<string>();
         string[]? checkpointAddresses = null;
+        // A digest is an address, not permission to promote an orphan or another
+        // project's private stage. Complete batches need no prior ledger traversal.
+        HashSet<string>? owned = null;
+        bool CanReuse(string digest)
+        {
+            owned ??= MarkStages((retained ?? []).Where(r => r.WorkspaceOwned)
+                .Select(r => r.ArtifactSha256), token);
+            return owned.Contains(digest);
+        }
         var closure = MarkStages([root.ArtifactSha256], token, verifyOnly ? null : pending,
             root.ArtifactSha256, artifact =>
             {
                 CheckCheckpointAddress(root, artifact.Payload);
                 if (root.Stage == "checkpoint") checkpointAddresses = artifact.Dependencies;
 
-            }, dependencyOrder.Add);
+            }, dependencyOrder.Add, canReuse: verifyOnly ? null : CanReuse);
         if (checkpointAddresses is not null)
         {
             CheckCheckpointOrder(checkpointAddresses, dependencyOrder);
@@ -4410,19 +4466,26 @@ internal sealed class CaptureWorkspace : IDisposable
 
     // Only committed ledger entries count as retained. Crash before a ledger swap
     // can leave an unreferenced content file or the private temporary file.
-    private void RemoveOrphans(State state)
+    private void RemoveOrphans(State state, CancellationToken token = default)
     {
+        token.ThrowIfCancellationRequested();
         File.Delete(Local("pending.v1"));
+        var segments = (state.RunSegments ?? []).ToHashSet(StringComparer.Ordinal);
+        int remaining = capacity + MaxRunSegments + 2;
         foreach (string path in Directory.EnumerateFiles(root, "*.run-keys", SearchOption.TopDirectoryOnly))
         {
+            token.ThrowIfCancellationRequested();
+            if (--remaining < 0) throw new InvalidDataException("Workspace orphan inventory exceeds capacity.");
             string digest = Path.GetFileNameWithoutExtension(path);
-            if (IsSha256(digest) && state.RunSegments?.Contains(digest, StringComparer.Ordinal) != true)
+            if (IsSha256(digest) && !segments.Contains(digest))
                 File.Delete(Local(digest + ".run-keys"));
         }
         foreach (string path in Directory.EnumerateFiles(root, "*.capture", SearchOption.TopDirectoryOnly))
         {
+            token.ThrowIfCancellationRequested();
+            if (--remaining < 0) throw new InvalidDataException("Workspace orphan inventory exceeds capacity.");
             string id = Path.GetFileNameWithoutExtension(path);
-            if (id.Length == 64 && id.All(char.IsAsciiHexDigit) && id == id.ToLowerInvariant() && !state.Blobs.ContainsKey(id))
+            if (IsSha256(id) && !state.Blobs.ContainsKey(id))
                 File.Delete(Local(id + ".capture"));
         }
     }

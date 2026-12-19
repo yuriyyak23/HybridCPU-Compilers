@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -9,6 +11,36 @@ internal sealed record AuthorityReply(AuthorityRequest Request, AuthorityHead? H
 
 internal static class WorkspaceAuthorityProtocol
 {
+    // Flush the directory entry as well as the file before acknowledging a Linux commit.
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int OpenDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileEx(string existing, string destination, uint flags);
+
+    internal static void SyncDirectory(string destination)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        const int readOnly = 0;
+        using var directory = new SafeFileHandle((IntPtr)OpenDirectory(Path.GetDirectoryName(destination)!, readOnly), true);
+        if (directory.IsInvalid) throw new IOException("Cannot open authority state directory for synchronization.");
+        RandomAccess.FlushToDisk(directory);
+    }
+
+    // Both stores install a flushed temporary file in the same directory.
+    internal static void InstallRecord(string source, string destination, bool replace)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            const uint replaceExisting = 0x1, writeThrough = 0x8;
+            if (!MoveFileEx(source, destination, writeThrough | (replace ? replaceExisting : 0)))
+                throw new IOException("Cannot durably install authority record.",
+                    new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error()));
+        }
+        else File.Move(source, destination, replace);
+    }
+
     private static readonly JsonSerializerOptions Wire = new()
     {
         AllowDuplicateProperties = false,

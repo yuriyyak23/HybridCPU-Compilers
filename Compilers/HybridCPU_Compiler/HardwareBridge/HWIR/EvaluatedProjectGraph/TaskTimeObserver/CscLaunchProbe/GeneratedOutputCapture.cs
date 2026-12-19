@@ -67,6 +67,8 @@ internal static class GeneratedOutputCapture
                 string destination = Path.Combine(tempCapture, pin.RelativePath);
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 ValidateNoReparseComponents(destination);
+                using var destinationDirectory = OperatingSystem.IsWindows()
+                    ? PinDirectoryIdentity(Path.GetDirectoryName(destination)!) : null;
                 ValidateNoReparseComponents(source);
                 using var input = OpenPinnedRead(source);
                 if (input.Length != pin.Bytes) throw new IOException("Generated output changed after initial inventory.");
@@ -86,6 +88,8 @@ internal static class GeneratedOutputCapture
                     sha.AppendData(buffer, 0, read);
                 }
                 output.Flush(flushToDisk: true);
+                if (destinationDirectory is not null)
+                    VerifyRoot(Path.GetDirectoryName(destination)!, destinationDirectory);
                 string actualSha = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
                 if (copied != pin.Bytes || actualSha != pin.Sha256 || input.Length != pin.Bytes ||
                     File.GetLastWriteTimeUtc(source).Ticks != pin.LastWriteTicks)
@@ -370,7 +374,7 @@ internal static class GeneratedOutputCapture
         catch { stream.Dispose(); throw; }
     }
 
-    private static void VerifyRoot(string root, Microsoft.Win32.SafeHandles.SafeFileHandle lease)
+    internal static void VerifyRoot(string root, Microsoft.Win32.SafeHandles.SafeFileHandle lease)
     {
         ValidateNoReparseComponents(root);
         using var current = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);

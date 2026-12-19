@@ -198,6 +198,17 @@ internal sealed partial class ScopedExecutionHost
         Grant("S-1-3-4", FileSystemRights.ReadPermissions);
         Grant(roles.IssuerSid, FileSystemRights.Read);
         Grant(roles.HostSid, FileSystemRights.Read);
+        // Local signers and their independent sources all call CheckReservation.
+        // The protected marker does not inherit directory read permissions.
+        using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var policy = machine.OpenSubKey(Policy) ?? throw Denied("Missing execution policy.");
+        if (policy.GetValueNames().Contains("Signers", StringComparer.OrdinalIgnoreCase))
+        {
+            var signers = ReadSigners(machine, roles);
+            foreach (var reader in new[] { signers.ControllerSid, signers.ObserverSid,
+                         signers.ControlSourceSid, signers.WitnessSourceSid })
+                Grant(reader, FileSystemRights.Read);
+        }
         Grant(roles.BrokerSid, FileSystemRights.Read | FileSystemRights.WriteData);
         return new FileInfo(Marker).Create(FileMode.CreateNew,
             FileSystemRights.WriteData | FileSystemRights.Synchronize, FileShare.None, 4096,

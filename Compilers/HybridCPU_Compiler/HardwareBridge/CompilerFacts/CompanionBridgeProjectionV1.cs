@@ -30,7 +30,7 @@ public static class CompanionBridgeProjectionV1
         ArgumentNullException.ThrowIfNull(metadataReferenceIndices);
         cancellationToken.ThrowIfCancellationRequested();
         // Validate the original request before allocating any extra reference copies.
-        var original = Describe(request, roots, bodyReferenceIndices, metadataReferenceIndices);
+        var original = Describe(request, FreezeRoots(roots), bodyReferenceIndices, metadataReferenceIndices);
         BridgeSourceSnapshotV1 first = Snapshot(original, cancellationToken);
         // Snapshot all inputs a second time, now into bridge-owned buffers. An intervening
         // caller mutation must be detected rather than claimed as matching Companion input.
@@ -38,11 +38,7 @@ public static class CompanionBridgeProjectionV1
             .Select(d => new CompanionSourceDocumentV1(d.VirtualPath, d.Text)).ToArray();
         ReadOnlyMemory<byte>[] images = request.ReferenceImages
             .Select(i => (ReadOnlyMemory<byte>)i.ToArray()).ToArray();
-        RestrictedCilMethodSelectorV1[] selected = roots.Select(r => r with
-        {
-            GenericTypeArguments = r.GenericTypeArguments?.ToArray(),
-            GenericMethodArguments = r.GenericMethodArguments?.ToArray()
-        }).ToArray();
+        RestrictedCilMethodSelectorV1[] selected = FreezeRoots(roots);
         int[] body = bodyReferenceIndices.ToArray(), metadata = metadataReferenceIndices.ToArray();
         var ownedRequest = new CompanionSourceRequestV1(request.AssemblyName,
             Array.AsReadOnly(documents), Array.AsReadOnly(images)) { Language = request.Language };
@@ -54,6 +50,34 @@ public static class CompanionBridgeProjectionV1
             ownedRequest, importer, Array.AsReadOnly(selected), body, metadata, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         return new(owned, Project(owned, compiled, cancellationToken));
+    }
+
+    private static RestrictedCilMethodSelectorV1[] FreezeRoots(IReadOnlyList<RestrictedCilMethodSelectorV1> roots)
+    {
+        static RestrictedCilGenericArgumentV1[]? Copy(IReadOnlyList<RestrictedCilGenericArgumentV1>? arguments)
+        {
+            if (arguments is null) return null;
+            var owned = arguments.Take(9).ToArray();
+            if (owned.Length > 8 || owned.Length != arguments.Count ||
+                owned.Any(arg => arg is null || string.IsNullOrWhiteSpace(arg.StableTypeIdentity) ||
+                    !Enum.IsDefined(arg.CarrierType)))
+                throw new ArgumentException("Invalid or oversized Companion root generic arguments.");
+            return owned;
+        }
+
+        var selected = roots.Take(BridgeSourceSnapshotV1.MaxRoots + 1).ToArray();
+        if (selected.Length is < 1 or > BridgeSourceSnapshotV1.MaxRoots || selected.Length != roots.Count)
+            throw new ArgumentException("Invalid or unstable Companion root count.", nameof(roots));
+        for (int i = 0; i < selected.Length; i++)
+        {
+            var root = selected[i] ?? throw new ArgumentException("Missing Companion root.", nameof(roots));
+            selected[i] = root with
+            {
+                GenericTypeArguments = Copy(root.GenericTypeArguments),
+                GenericMethodArguments = Copy(root.GenericMethodArguments)
+            };
+        }
+        return selected;
     }
 
     private static BridgeSourceRequestV1 Describe(
@@ -130,6 +154,7 @@ public static class CompanionBridgeProjectionV1
             graph.Graph.Edges.Any(e => !methods.ContainsKey(e.CallerIdentity) ||
                                        !methods.ContainsKey(e.CalleeIdentity)))
             return Fail("HB2007", "Call graph is not closed over its declared method identities.");
+        var boundRoots = new HashSet<string>(StringComparer.Ordinal);
         foreach (BridgeRootSelectorV1 root in snapshot.Roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -138,8 +163,11 @@ public static class CompanionBridgeProjectionV1
                 (root.MetadataToken is null || id.MetadataToken == root.MetadataToken) &&
                 (id.GenericTypeArguments ?? []).Select(GenericName).SequenceEqual(root.TypeArguments) &&
                 (id.GenericMethodArguments ?? []).Select(GenericName).SequenceEqual(root.MethodArguments)).ToArray();
-            if (matches.Length != 1)
-                return Fail("HB2008", "Root type/name/token/generic selection is absent or ambiguous.");
+            if (matches.Length != 1 || !boundRoots.Add(matches[0].StableIdentity))
+                return Fail("HB2008", "Each root selector must resolve to one distinct graph root.");
+            if (!string.Equals(methods[matches[0].StableIdentity].Import.Provenance?.PeSha256,
+                    source.ArtifactIdentity.PeSha256, StringComparison.OrdinalIgnoreCase))
+                return Fail("HB2008", "A source root must belong to the emitted Companion PE.");
         }
         string primary = source.ArtifactIdentity.PeSha256;
         var owned = snapshot.References.Where(r => r.Role == "owned-body")

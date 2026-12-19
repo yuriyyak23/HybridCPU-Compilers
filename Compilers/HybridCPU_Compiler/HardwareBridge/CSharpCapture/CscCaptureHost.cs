@@ -81,6 +81,9 @@ public static class CscCaptureHost
             string? launchParent = Environment.GetEnvironmentVariable("CW_CSC_PROBE_GENERATED_OUTPUT_PARENT");
             if (appContainerSid is not null && launchParent is null)
                 throw new InvalidDataException("AppContainer requires the full isolated launch configuration.");
+            if (launchParent is not null &&
+                !HybridCPU.Compiler.HardwareBridge.CSharpCapture.WindowsAppContainerV1.IsProfileSid(appContainerSid))
+                throw new InvalidDataException("CWHLS3011: isolated compiler requires an independently provisioned AppContainer SID.");
             string? childTemp = Environment.GetEnvironmentVariable("CW_CSC_PROBE_CHILD_TEMP");
             if (launchParent is not null)
             {
@@ -458,6 +461,8 @@ public static class CscCaptureHost
                     });
                     log.Flush(flushToDisk: true);
                     logFinalized = true;
+                    if (!drained || !exited)
+                        return ProbeFailureExitCode;
                     return cancelledByCaller ? 130 : ProbeFailureExitCode;
                 }
                 childExitCode = child.ExitCode;

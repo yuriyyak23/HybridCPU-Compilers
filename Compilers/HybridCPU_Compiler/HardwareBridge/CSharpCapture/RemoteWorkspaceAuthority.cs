@@ -180,10 +180,10 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         {
             if (observed is not null && observed != previous)
                 throw new InvalidDataException("Authority advance differs from the observed predecessor.");
+            cancellationToken.ThrowIfCancellationRequested();
             AuthorityHead? confirmed;
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 confirmed = Exchange(previous, expected.Digest, cancellationToken);
             }
             catch (Exception failure) when (failure is IOException or InvalidDataException)
@@ -203,7 +203,13 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
                     throw new IOException("Authority advance outcome is unconfirmed; reopen the workspace.", failure);
             }
             if (confirmed != expected)
-                throw new InvalidDataException("External authority did not confirm the requested generation.");
+            {
+                // Do not lose an authenticated newer head even when it belongs
+                // to another writer. The caller must reload the ledger.
+                if (confirmed is not null && (previous is null || confirmed.Generation > previous.Generation))
+                    observed = confirmed;
+                throw new InvalidDataException("Authority confirmed a different head. Reopen before retrying.");
+            }
             observed = expected;
             return expected;
         }

@@ -62,8 +62,12 @@ else
     if (args.Length != 2 || (command != "serve" && !recover && !primaryRole && !journalRole) || !Path.IsPathFullyQualified(args[1]))
         throw new ArgumentException("Use serve-primary, serve-journal, check-primary, check-journal or recover-journal with an absolute settings file.");
     using var file = File.OpenRead(args[1]);
-    if (file.Length is < 1 or > 16384) throw new InvalidDataException("Invalid service configuration size.");
-    settings = JsonSerializer.Deserialize<Settings>(file, new JsonSerializerOptions
+    long length = file.Length;
+    if (length is < 1 or > 16384) throw new InvalidDataException("Invalid service configuration size.");
+    byte[] configuration = new byte[(int)length];
+    file.ReadExactly(configuration);
+    if (file.ReadByte() != -1) throw new InvalidDataException("Authority configuration changed during read.");
+    settings = JsonSerializer.Deserialize<Settings>(configuration, new JsonSerializerOptions
     {
         RespectRequiredConstructorParameters = true,
         AllowDuplicateProperties = false,
@@ -158,13 +162,13 @@ app.MapPost("/authority/", async (HttpContext context) =>
         byte[]? result = store.Exchange(body, timeout.Token);
         return result is null ? Results.Conflict() : Results.Bytes(result, "application/octet-stream");
     }
-    catch (IOException)
-    {
-        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-    }
     catch (Exception error) when (error is InvalidDataException or JsonException or OperationCanceledException)
     {
         return Results.BadRequest();
+    }
+    catch (IOException)
+    {
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
     }
 });
 await app.RunAsync();

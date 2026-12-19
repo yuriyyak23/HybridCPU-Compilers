@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using Microsoft.Build.Evaluation;
+using Microsoft.Build.Construction;
 using Microsoft.Build.Graph;
 
 // A verifier for independently approved file pins. It does not resolve packages,
@@ -19,6 +20,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private readonly string manifestSha;
     private readonly Dictionary<string, string> directoryMembership = new(Paths);
     private readonly Dictionary<string, bool> ancestorProbes = new(Paths);
+    // Preflight probes are local stability guards. They are not observed MSBuild lookups.
+    private readonly Dictionary<string, bool> generatedImportProbes = new(Paths);
+    private readonly HashSet<string> preflightProjects = new(Paths);
     private readonly string environmentIdentity = EnvironmentDigest();
     private string[]? verifiedAssemblySet;
 
@@ -165,8 +169,6 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 catch { file.Dispose(); throw; }
                 result.Check(path);
             }
-            result.Check(project);
-            result.ObserveAncestors(project);
             result.Check(contractPath);
             if (result.pins[contractPath].Sha != root.GetProperty("contractSha256").GetString())
                 throw new InvalidDataException("Normative contract differs from manifest.");
@@ -187,6 +189,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
                 if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
                     result.Require(assembly.Location);
+            result.PreflightProjects(project);
             return result;
         }
         catch { result.Dispose(); throw; }
@@ -197,6 +200,87 @@ internal sealed class SdkImportClosureV1 : IDisposable
         path = Path.GetFullPath(path);
         Require(path);
         return (pins[path].Length, pins[path].Sha);
+    }
+
+    // Inspect project XML before ProjectGraph evaluates it. Evaluation can
+    // otherwise read an unpinned reference before Verify sees the graph.
+    private void PreflightProjects(string root)
+    {
+        using var collection = new ProjectCollection();
+        var active = new HashSet<string>(Paths);
+        var visited = preflightProjects;
+        var importsActive = new HashSet<string>(Paths);
+        var importsVisited = new HashSet<string>(Paths);
+        void VisitImports(ProjectRootElement xml, string path, int depth)
+        {
+            if (importsActive.Contains(path)) throw new InvalidDataException("Cyclic explicit import: " + path);
+            if (depth > 0 && xml.Items.Any(i => i.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("Imported ProjectReference requires an explicit project preflight: " + path);
+            if (importsVisited.Contains(path)) return;
+            if (depth > 32 || importsVisited.Count + importsActive.Count >= MaximumFiles)
+                throw new InvalidDataException("Explicit import preflight exceeds bounds.");
+            importsActive.Add(path);
+            if (xml.RawXml.Contains("$([", StringComparison.Ordinal))
+                throw new InvalidDataException("Project property functions require separately observed evaluation inputs: " + path);
+            if (xml.Children.OfType<ProjectSdkElement>().Any() ||
+                !string.IsNullOrEmpty(xml.Sdk) && xml.Sdk is not ("Microsoft.NET.Sdk" or
+                "Microsoft.NET.Sdk.Web" or "Microsoft.NET.Sdk.Worker" or "Microsoft.NET.Sdk.Razor"))
+                throw new InvalidDataException("Unapproved project SDK: " + xml.Sdk);
+            string directory = Path.GetDirectoryName(path)!;
+            foreach (var import in xml.Imports)
+            {
+                string expression = import.Project;
+                const string here = "$(MSBuildThisFileDirectory)";
+                if (expression.StartsWith(here, StringComparison.OrdinalIgnoreCase))
+                    expression = Path.TrimEndingDirectorySeparator(directory) + Path.DirectorySeparatorChar + expression[here.Length..];
+                if (!string.IsNullOrEmpty(import.Sdk) || string.IsNullOrWhiteSpace(expression) ||
+                    expression.IndexOfAny(['$', '@', '%', '*', '?', ';']) >= 0)
+                    throw new InvalidDataException("Project import requires an explicit pinned literal path: " + path);
+                string imported = Path.GetFullPath(expression, directory);
+                Require(imported);
+                VisitImports(ProjectRootElement.Open(imported, collection), imported, depth + 1);
+            }
+            importsActive.Remove(path);
+            importsVisited.Add(path);
+        }
+        void Visit(string path, int depth)
+        {
+            path = Path.GetFullPath(path);
+            if (active.Contains(path)) throw new InvalidDataException("Cyclic project reference: " + path);
+            if (visited.Contains(path)) return;
+            if (depth > 99 || visited.Count + active.Count >= 100)
+                throw new InvalidDataException("Project preflight exceeds graph bounds.");
+            Require(path);
+            ObserveAncestors(path);
+            active.Add(path);
+            var xml = ProjectRootElement.Open(path, collection);
+            string directory = Path.GetDirectoryName(path)!;
+            string extensions = globals.GetValueOrDefault("MSBuildProjectExtensionsPath") ??
+                globals.GetValueOrDefault("BaseIntermediateOutputPath") ?? "obj";
+            if (string.IsNullOrWhiteSpace(extensions) || extensions.IndexOfAny(['$', '@', '%', '*', '?', ';']) >= 0)
+                throw new InvalidDataException("Generated imports require a literal extensions path: " + path);
+            foreach (string suffix in new[] { ".nuget.g.props", ".nuget.g.targets" })
+            {
+                string generated = Path.Combine(Path.GetFullPath(extensions, directory), Path.GetFileName(path) + suffix);
+                bool exists = ProbeFile(generated);
+                if (generatedImportProbes.TryGetValue(generated, out bool prior) && prior != exists)
+                    throw new InvalidDataException("Generated NuGet import changed: " + generated);
+                generatedImportProbes[generated] = exists;
+                if (exists) Require(generated);
+            }
+            VisitImports(xml, path, 0);
+            foreach (var item in xml.Items.Where(i => i.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase)))
+            {
+                if (!string.IsNullOrEmpty(item.Update) || !string.IsNullOrEmpty(item.Remove) ||
+                    string.IsNullOrWhiteSpace(item.Include) ||
+                    item.Include.IndexOfAny(['$', '@', '%', '*', '?', ';']) >= 0)
+                    throw new InvalidDataException("ProjectReference requires a literal preflight path: " + path);
+                Visit(Path.GetFullPath(item.Include, directory), depth + 1);
+            }
+            active.Remove(path);
+            visited.Add(path);
+        }
+        Visit(root, 0);
     }
 
     // A solution selects a project configuration. It is never substituted for
@@ -229,6 +313,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
         var projects = solution.ProjectsInOrder
             .Where(p => p.ProjectType == Microsoft.Build.Construction.SolutionProjectType.KnownToBeMSBuildFormat)
             .ToDictionary(p => Path.GetFullPath(p.AbsolutePath), Paths);
+        var roots = graph.EntryPointNodes.Where(n => Paths.Equals(n.ProjectInstance.FullPath, project)).ToArray();
+        if (roots.Length != 1 || !projects.ContainsKey(project))
+            throw new InvalidDataException("Solution must select exactly one evaluated hardware project entry point: " + project);
         foreach (var node in graph.ProjectNodes)
         {
             var instance = node.ProjectInstance;
@@ -248,6 +335,15 @@ internal sealed class SdkImportClosureV1 : IDisposable
     internal object Verify(ProjectGraph graph)
     {
         if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
+        foreach (var node in graph.ProjectNodes)
+            if (!preflightProjects.Contains(node.ProjectInstance.FullPath))
+                throw new InvalidDataException("Project instance was not covered by literal preflight: " +
+                    node.ProjectInstance.FullPath);
+        // The v2 consumer addresses proof nodes by project path. Multiple
+        // evaluated instances of one path cannot be represented in that wire
+        // format, even when their current source lists happen to be equal.
+        if (graph.ProjectNodes.Select(n => n.ProjectInstance.FullPath).Distinct(Paths).Count() != graph.ProjectNodes.Count)
+            throw new InvalidDataException("Multiple evaluated instances of one project require a versioned instance-addressed closure contract.");
         var nodes = new List<object>();
         foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
             if (!assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location))
@@ -575,9 +671,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
         verifiedAssemblySet = LoadedAssemblyIdentity();
         if (EnvironmentDigest() != environmentIdentity || !verifiedAssemblySet.SequenceEqual(assemblies.Select(a => a.identity + "|" + a.mvid + "|" + Path.GetFullPath(a.path)).Order(StringComparer.Ordinal), StringComparer.Ordinal))
             throw new InvalidDataException("Evaluation environment or loaded assembly set changed.");
-        foreach (var probe in ancestorProbes)
+        foreach (var probe in ancestorProbes.Concat(generatedImportProbes))
             if (ProbeFile(probe.Key) != probe.Value)
-                throw new InvalidDataException("Ancestor probe changed during evaluation: " + probe.Key);
+                throw new InvalidDataException("Filesystem probe changed during evaluation: " + probe.Key);
         return new { manifestSha256 = manifestSha, rootProject = project, sdkDirectory = sdk,
             globalProperties = globals, nodes, verifiedFileCount = pins.Count,
             environmentSha256 = environmentIdentity,
@@ -600,7 +696,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
         if (verifiedAssemblySet is null || EnvironmentDigest() != environmentIdentity ||
             !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
             throw new InvalidDataException("Evaluation environment or loaded assembly set changed before serialization completed.");
-        foreach (var probe in ancestorProbes)
+        foreach (var probe in ancestorProbes.Concat(generatedImportProbes))
             if (ProbeFile(probe.Key) != probe.Value)
                 throw new InvalidDataException("Filesystem probe changed before serialization completed: " + probe.Key);
         foreach (var probe in packageSearch)

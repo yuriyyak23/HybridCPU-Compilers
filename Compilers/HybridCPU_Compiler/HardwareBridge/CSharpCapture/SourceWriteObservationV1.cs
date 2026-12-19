@@ -137,6 +137,11 @@ public static class SourceWriteObservationV1
         {
             token.ThrowIfCancellationRequested();
             string directory = pending.Pop();
+            // A directory can be replaced after it was discovered. Refuse redirected
+            // ancestors again before enumeration; opened files are independently pinned.
+            for (DirectoryInfo? ancestor = new(directory); ancestor != null; ancestor = ancestor.Parent)
+                if ((ancestor.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Reparse source directory refused: " + ancestor.FullName);
             foreach (string path in Directory.EnumerateFileSystemEntries(directory))
             {
                 token.ThrowIfCancellationRequested();

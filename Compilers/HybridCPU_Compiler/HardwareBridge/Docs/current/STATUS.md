@@ -1,6 +1,6 @@
 # HardwareBridge · текущее состояние
 
-Статическая сверка HB `0eb2dc2d`, Core `aea65eaf` и Studio `dee90ccb`.
+Статическая сверка от HB `8e89581c`, Core `f0ba0434` и Studio `978518d5`. [Изменения production-кода, условия развёртывания и границы проверки](HB-capture-workspace-8e89581c.md).
 
 | Область | Действующий контракт |
 |---|---|
@@ -16,7 +16,7 @@
 
 `ExportCaptureBindingReceipt()` для scalar и transition возвращает точные camelCase bytes v1 (до 32 КиБ) и SHA-256 этих байтов. Внутренний `receiptSha256` вычисляется по PascalCase ReceiptContent, включая явный null для отсутствующего scalarRequestSha256. Studio получает внешний pin через независимый канал утверждения.
 
-Текущий HB scoped v2 с `compilerOutput0` / `compilerOutput1` требует согласования reader Core. В Core `ReviewExecution` отвергает лишние raw records. До согласования формата маршрут остаётся заблокирован, выводы об isolation и applied policy требуют независимого evidence.
+Core `CSharpHlsExactCaptureBindingV1.Execution.cs`, метод `ReviewExecution`, уже читает `compilerOutput0` и при наличии `compilerOutput1` в порядке `compilerOutputPins`. Роли `out` и `refout` берутся из записи. Лишние строки отклоняются. Независимые доказательства изоляции и решение Core об applied policy остаются обязательными.
 
 [Capture, restart и условия допуска](AD06-07-capture-retention-20261219.md) · [Контракт C# HLS](../architecture/csharp-hls.md) · [Совместимость и evidence](COMPATIBILITY.md)
 

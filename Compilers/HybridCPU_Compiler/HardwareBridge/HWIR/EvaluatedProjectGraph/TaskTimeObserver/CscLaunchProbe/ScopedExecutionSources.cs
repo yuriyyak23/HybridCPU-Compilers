@@ -59,7 +59,7 @@ internal sealed partial class ScopedExecutionHost
             using var existing = machine.OpenSubKey(Attempts + @"\" + id.ToString("D"));
             if (existing is not null) throw Denied("Already issued.");
             CoreHlsCaptureEngineV1.ValidateScopedChallenge(data.Challenge, data.AppContainerSid);
-        }, s.ControlSourceSid, [s.ControllerSid]);
+        }, s.ControlSourceSid, [s.ControllerSid], token);
         Report(new { status = "PlanApproved", attemptId = id, sha256 = Hash(bytes) });
     }
 
@@ -110,7 +110,10 @@ internal sealed partial class ScopedExecutionHost
         return new(parentId, parentTime, child.Id, created, now, path.ToString(), issued.Challenge.CompilerSha256);
     }
 
-    private (string Digest, string Files, KernelEvents Events, Sample[] Samples, DateTimeOffset Start, DateTimeOffset End) Collect(
+    private sealed record Telemetry(string Digest, string Files, KernelEvents Events, Sample[] Samples,
+        DateTimeOffset Start, DateTimeOffset End, string Ticket);
+
+    private Telemetry Collect(
         RegistryKey machine, Signers s, CancellationToken token)
     {
         if (Console.IsInputRedirected || Console.IsOutputRedirected) throw Denied("Dedicated telemetry console required.");
@@ -121,13 +124,18 @@ internal sealed partial class ScopedExecutionHost
         var image = new StringBuilder(length);
         if (launcher.IsInvalid || !QueryFullProcessImageName(launcher, 0, image, ref length) ||
             !string.Equals(image.ToString(), issued.ExecutorPath, StringComparison.OrdinalIgnoreCase) ||
+            !GetProcessTimes(launcher, out long executorCreated, out _, out _, out _) ||
             WaitForSingleObject(launcher, 0) != 258)
             throw Denied("Executor process does not match the pinned path.");
         using var events = new KernelEvents(pid);
+        // Keep the process handle open throughout collection so this PID cannot
+        // identify a replacement process while its descendants are observed.
+        if (WaitForSingleObject(launcher, 0) != 258)
+            throw Denied("Executor exited before ETW collection was ready.");
         var start = DateTimeOffset.UtcNow;
         var samples = new Dictionary<(int, long), Sample>();
         string name = Path.GetFileNameWithoutExtension(issued.CompilerPath);
-        Report(new { status = "TelemetryReady", issued.AttemptId, issuedSha256 = issuedPin, start });
+        Report(new { status = "TelemetryReady", issued.AttemptId, issuedSha256 = issuedPin, executorCreated, start });
         Console.WriteLine("Press Enter after observation ends, then enter the broker lease ticket.");
         while (true)
         {
@@ -158,7 +166,8 @@ internal sealed partial class ScopedExecutionHost
         if (!Pin(ticket) || samples.Count == 0) throw Denied("Missing live compiler samples or ticket.");
         CheckReservation(ticket);
         var (trace, fileTrace) = events.Finish(new { issued.AttemptId, issuedSha256 = issuedPin,
-            reservationSha256 = Hash(Reservation(ticket)), issued.AppContainerSid, executorPid = pid, start, end }, rows);
+            reservationSha256 = Hash(Reservation(ticket)), issued.AppContainerSid, executorPid = pid,
+            start, end }, rows, start, end);
         string digest = Hash(trace);
         string files = Hash(fileTrace);
         foreach (var (pin, data) in new[] { (digest, trace), (files, fileTrace) })
@@ -167,13 +176,86 @@ internal sealed partial class ScopedExecutionHost
             RecheckSigners(machine, roles, s);
             Live(token);
             CheckReservation(ticket);
-        }, s.WitnessSourceSid, [roles.IssuerSid, roles.HostSid, s.ControllerSid, s.ObserverSid, s.ControlSourceSid]);
+        }, s.WitnessSourceSid, [roles.IssuerSid, roles.HostSid, s.ControllerSid, s.ObserverSid, s.ControlSourceSid], token, pin);
         Report(new { status = "RuntimeTraceReady", issued.AttemptId, runtimeTraceSha256 = digest,
             fileSystemTraceSha256 = files, start, end });
-        return (digest, files, events, rows, start, end);
+        return new(digest, files, events, rows, start, end, ticket);
     }
 
-    private void Produce(RegistryKey machine, Signers s, bool telemetry, CancellationToken token)
+    private sealed record IndexInput(string Schema, Guid AttemptId, string IssuedSha256, CaptureInputs Capture,
+        string EvaluationSha256, string CompilerGraphSha256, string CoreSnapshotSha256, string CaptureReceiptSha256,
+        string ExactEvaluationSha256, DateTimeOffset ObservationStartedUtc, DateTimeOffset EvaluationStartedUtc,
+        DateTimeOffset EvaluationFinishedUtc, DateTimeOffset ObservationFinishedUtc, ulong EvaluatorProcessKey,
+        string EnvironmentBeforeSha256, string EnvironmentAfterSha256, string IsolationReceiptSha256,
+        string SourceObservationSha256, string? GeneratorRequestPinsSha256);
+
+    private sealed record Projection(IndexInput Input, CoreHlsIntervalPinsV1 Interval, string Statement)
+    {
+        internal bool Matches(Observed row) =>
+            CapturePins(row) == Input.Capture && row.Interval == Interval &&
+            row.Scope.SnapshotSha256 == Input.CoreSnapshotSha256 &&
+            row.EvaluationSha256 == Input.EvaluationSha256 && row.ExactEvaluationSha256 == Input.ExactEvaluationSha256 &&
+            row.CaptureReceiptSha256 == Input.CaptureReceiptSha256 && row.CompilerGraphSha256 == Input.CompilerGraphSha256;
+    }
+
+    private Projection ProjectIndex(Telemetry trace,
+        CoreHlsCaptureEngineV1.InputLease lease, Signers s, Action validate, CancellationToken token)
+    {
+        var input = Parse<IndexInput>(Proposal(token));
+        validate();
+        if (input.Schema != "hardwarebridge/telemetry-index-input/v1" || input.AttemptId != issued.AttemptId ||
+            input.IssuedSha256 != issuedPin || input.Capture is null || input.EvaluatorProcessKey == 0 ||
+            input.EnvironmentBeforeSha256 != issued.Challenge.EnvironmentSha256 ||
+            input.EnvironmentAfterSha256 != issued.Challenge.EnvironmentSha256 ||
+            input.ObservationStartedUtc < trace.Start || input.ObservationFinishedUtc > trace.End ||
+            input.ObservationStartedUtc > input.EvaluationStartedUtc ||
+            input.EvaluationStartedUtc >= input.EvaluationFinishedUtc ||
+            input.EvaluationFinishedUtc > input.ObservationFinishedUtc)
+            throw Denied("Telemetry proposal differs from issuance, environment or observed interval.");
+        using var engine = new CoreHlsCaptureEngineV1();
+        var request = Bind(engine, input.Capture, token);
+        try
+        {
+            var evaluation = Read(input.EvaluationSha256, 64 * MiB, token);
+            var report = engine.BindEvaluation(request, evaluation, input.EvaluationSha256,
+                issued.ManifestSha256, input.Capture.RequestSha256, issued.Challenge.BuildRunId, token);
+            if (report.CompilerGraphSha256 != input.CompilerGraphSha256 ||
+                request.ExportCaptureBindingReceipt().Sha256 != input.CaptureReceiptSha256)
+                throw Denied("Telemetry graph or capture receipt differs from proposal.");
+            CoreHlsCaptureEngineV1.ReviewScopedEvaluation(issued.EvidenceRoot, input.ExactEvaluationSha256, lease, token);
+            using var doc = JsonDocument.Parse(evaluation, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 32 });
+            var observations = request.Run.ReferencedNodeObservations.ToDictionary(n => n.Evidence.NodeKey,
+                n => n.Observation, StringComparer.Ordinal);
+            observations.Add(request.Run.Evidence!.NodeKey, request.Run.FileObservation!);
+            var nodes = report.Nodes.Select(n =>
+            {
+                var io = observations[n.NodeKey];
+                return new { n.NodeKey, n.LaunchRunId, io.ParentProcessKey, io.ChildProcessKey,
+                    n.ResponseSha256, n.TargetInputReceiptSha256 };
+            }).ToArray();
+            var bytes = trace.Events.Project(input, doc.RootElement.GetProperty("sdkImportClosure"), nodes,
+                report.RunManifestSha256, issued, trace, token);
+            var digest = Hash(bytes);
+            var interval = new CoreHlsIntervalPinsV1(input.ObservationStartedUtc, input.EvaluationStartedUtc,
+                input.EvaluationFinishedUtc, input.ObservationFinishedUtc, trace.Files, trace.Digest, digest,
+                input.IsolationReceiptSha256, input.SourceObservationSha256, input.GeneratorRequestPinsSha256);
+            MatchSamples(trace, input.Capture.ObservationPinsSha256, input.Capture.ReferencedNodesSha256, interval, token);
+            var scope = new CoreHlsExecutionScopeV2(issued.AttemptId, issued.SessionSha256, issued.SelectionSha256,
+                input.Capture.RequestSha256, input.CoreSnapshotSha256, issued.AppContainerSid);
+            var evidence = engine.PrepareScopedExecutionEvidence(request, evaluation, input.EvaluationSha256,
+                issued.ManifestSha256, input.Capture.RequestSha256, issued.Challenge, interval, scope, lease,
+                (pin, ct) => pin == digest ? new MemoryStream(bytes, writable: false) :
+                    CoreHlsCaptureEngineV1.OpenExecutionInput(issued.RawRoot, pin, ct), token);
+            WriteDocument(Path.Combine(issued.RawRoot, digest), bytes, validate, s.WitnessSourceSid,
+                [roles.IssuerSid, roles.HostSid, s.ControllerSid, s.ObserverSid, s.ControlSourceSid], token, digest);
+            Report(new { status = "ObserverIndexReady", issued.AttemptId, interval,
+                statementSha256 = evidence.Sha256, admission = "NotAdmitted" });
+            return new(input, interval, evidence.Sha256);
+        }
+        finally { engine.Release(request.Run); }
+    }
+
+    private void Produce(RegistryKey machine, Signers s, bool telemetry, CancellationToken token, bool projectIndex)
     {
         SeparateData(s, issued);
         var plan = Parse<Plan>(ApprovedPayload(roles, AwaitInbox(".plan.json", 96 * 1024, token)));
@@ -206,48 +288,65 @@ internal sealed partial class ScopedExecutionHost
             {
                 Validate(candidate.LeaseTicket);
                 if (Value("Observed") is not null) throw Denied("Observation already issued.");
-            }, s.ControlSourceSid, [s.ControllerSid]);
+            }, s.ControlSourceSid, [s.ControllerSid], token);
             Report(new { status = "ObservationSourceApproved", issued.AttemptId, sha256 = Hash(bytes) });
             return;
         }
 
         var trace = Collect(machine, s, token);
+        Projection? projected = projectIndex ?
+            ProjectIndex(trace, lease, s, () => Validate(trace.Ticket), token) : null;
         var row = ReadObserved(CreateObservation(token));
-        if (row.Interval.RuntimeTraceSha256 != trace.Digest || row.Interval.FileSystemTraceSha256 != trace.Files ||
+        if (projected is not null && !projected.Matches(row))
+            throw Denied("Controller approval differs from the telemetry inputs or interval.");
+        if (row.LeaseTicket != trace.Ticket ||
+            row.Interval.RuntimeTraceSha256 != trace.Digest || row.Interval.FileSystemTraceSha256 != trace.Files ||
             row.Interval.ObservationStartedUtc < trace.Start ||
             row.Interval.ObservationFinishedUtc > trace.End)
             throw Denied("Observation outside ETW telemetry.");
         trace.Events.Review(Read(row.Interval.ObserverIntervalSha256, 16 * MiB, token),
             row.Interval.EvaluationStartedUtc, row.Interval.EvaluationFinishedUtc);
-        var pins = new List<HardwareBridgeCscFileIoExpectedPinsV2>
-        {
-            Parse<HardwareBridgeCscFileIoExpectedPinsV2>(Read(row.ObservationPinsSha256, MiB, token))
-        };
-        if (row.ReferencedNodesSha256 is { } nodes)
-            pins.AddRange(Parse<CoreHlsNodeObservationInputV1[]>(Read(nodes, 64 * MiB, token))
-                .Select(n => n?.Pins ?? throw Denied("Missing node pins.")));
-        var remaining = trace.Samples.ToDictionary(x => (x.ChildPid, x.ChildCreated));
-        foreach (var pin in pins)
-        {
-            if (!remaining.Remove((pin.ChildProcessId, pin.ChildCreationFileTimeUtc), out var sample) ||
-                sample.ParentPid != pin.ParentProcessId || sample.ParentCreated != pin.ParentCreationFileTimeUtc ||
-                sample.ChildCreated < row.Interval.ObservationStartedUtc.ToFileTime() ||
-                sample.SeenUtc > row.Interval.ObservationFinishedUtc ||
-                !string.Equals(sample.Image, pin.ChildImagePath, StringComparison.OrdinalIgnoreCase) ||
-                sample.ImageSha256 != pin.ChildImageSha256)
-                throw Denied("Missing or conflicting live process evidence.");
-            trace.Events.Match(pin.ChildProcessId, pin.ChildProcessKey, pin.ParentProcessId,
-                pin.ParentProcessKey, pin.ChildImagePath, sample.SeenUtc);
-        }
-        if (remaining.Count != 0) throw Denied("Unassigned compiler process.");
+        MatchSamples(trace, row.ObservationPinsSha256, row.ReferencedNodesSha256, row.Interval, token);
         var (evidence, _) = Reconstruct(row, lease, token);
+        if (projected is { } expected && expected.Statement != evidence.Sha256)
+            throw Denied("Approved statement differs from telemetry projection.");
         var witness = new Witness("hardwarebridge/execution-witness/v1", issuedPin, row.LeaseTicket,
             row.Scope, row.Interval, row.ObservationSha256, row.ObservationPinsSha256,
             row.HbSnapshotSha256, row.CompilerGraphSha256);
         WriteDocument(Path.Combine(s.WitnessRoot, prefix + ".witness.json"),
             JsonSerializer.SerializeToUtf8Bytes(witness, Wire), () => Validate(row.LeaseTicket),
-            s.WitnessSourceSid, [s.ObserverSid]);
+            s.WitnessSourceSid, [s.ObserverSid], token);
         Report(new { status = "WitnessReady", issued.AttemptId, statementSha256 = evidence.Sha256,
             admission = "NotAdmitted" });
+    }
+
+    private void MatchSamples(Telemetry trace, string rootPins, string? referencedNodes,
+        CoreHlsIntervalPinsV1 interval, CancellationToken token)
+    {
+        var pins = new List<HardwareBridgeCscFileIoExpectedPinsV2>
+        {
+            Parse<HardwareBridgeCscFileIoExpectedPinsV2>(Read(rootPins, MiB, token))
+        };
+        if (referencedNodes is { } nodes)
+            pins.AddRange(Parse<CoreHlsNodeObservationInputV1[]>(Read(nodes, 64 * MiB, token))
+                .Select(n => n?.Pins ?? throw Denied("Missing node pins.")));
+        var remaining = trace.Samples.ToDictionary(x => (x.ChildPid, x.ChildCreated));
+        var compilerKeys = new HashSet<ulong>();
+        foreach (var pin in pins)
+        {
+            if (!compilerKeys.Add(pin.ChildProcessKey) ||
+                !remaining.Remove((pin.ChildProcessId, pin.ChildCreationFileTimeUtc), out var sample) ||
+                sample.ParentPid != pin.ParentProcessId || sample.ParentCreated != pin.ParentCreationFileTimeUtc ||
+                sample.ChildCreated < interval.ObservationStartedUtc.ToFileTime() ||
+                sample.SeenUtc > interval.ObservationFinishedUtc ||
+                !string.Equals(sample.Image, pin.ChildImagePath, StringComparison.OrdinalIgnoreCase) ||
+                sample.ImageSha256 != pin.ChildImageSha256)
+                throw Denied("Missing or conflicting live process evidence.");
+            trace.Events.Match(pin.ChildProcessId, pin.ChildProcessKey, pin.ParentProcessId,
+                pin.ParentProcessKey, pin.ChildImagePath, issued.ProbePath, sample.SeenUtc,
+                interval.ObservationStartedUtc, interval.ObservationFinishedUtc);
+        }
+        if (remaining.Count != 0) throw Denied("Unassigned compiler process.");
+        trace.Events.RequireCompilerCoverage(issued.CompilerPath, compilerKeys);
     }
 }

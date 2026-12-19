@@ -58,7 +58,7 @@ internal sealed partial class ScopedExecutionHost
                         throw Denied("PID reuse during capture.");
                     if (e.ParentID != launcher && !tree.ContainsKey(e.ParentID)) return;
                     if (tree.Count >= 512 || e.UniqueProcessKey == 0 || !keys.Add(e.UniqueProcessKey) ||
-                        tree.TryGetValue(e.ParentID, out var parent) && parent.End != null)
+                        tree.TryGetValue(e.ParentID, out var parent) && (parent.End != null || Utc(e) < parent.Start))
                         throw Denied("Ambiguous ETW process tree.");
                     tree.Add(e.ProcessID, new(e.ProcessID, e.ParentID, e.UniqueProcessKey, Utc(e)));
                 };
@@ -72,6 +72,7 @@ internal sealed partial class ScopedExecutionHost
                 k.ImageLoad += e =>
                 {
                     if (!tree.TryGetValue(e.ProcessID, out var p)) return;
+                    RequireLifetime(p, Utc(e));
                     Charge(e.FileName);
                     images.Add(new(p.Key, Utc(e), e.FileName));
                 };
@@ -105,9 +106,16 @@ internal sealed partial class ScopedExecutionHost
                 throw Denied("Missing ETW path or trace budget exceeded.");
         }
 
+        private static void RequireLifetime(Lifetime process, DateTimeOffset time)
+        {
+            if (time < process.Start || process.End is { } end && time > end)
+                throw Denied("ETW event falls outside its process lifetime.");
+        }
+
         private void Begin(TraceEvent e, ulong irp, ulong obj, string op, string path, long offset = 0, long size = 0)
         {
             if (!tree.TryGetValue(e.ProcessID, out var p)) return;
+            RequireLifetime(p, Utc(e));
             if (op != "Open" && string.IsNullOrEmpty(path)) path = names.GetValueOrDefault((p.Key, obj), "");
             Charge(path);
             if (irp == 0 || obj == 0 || size < 0 || pending.Count >= 65536 ||
@@ -139,7 +147,8 @@ internal sealed partial class ScopedExecutionHost
             throw Denied("ETW consumer exited early.");
         }
 
-        public (byte[] Runtime, byte[] Files) Finish(object header, Sample[] samples)
+        public (byte[] Runtime, byte[] Files) Finish(object header, Sample[] samples,
+            DateTimeOffset start, DateTimeOffset end)
         {
             Check();
             Counters(1);
@@ -148,6 +157,20 @@ internal sealed partial class ScopedExecutionHost
                 tree.Values.Any(p => p.End == null) || images.Count == 0 ||
                 !files.Any(f => f.Request.Operation == "Read" && f.Status == 0 && f.Information > 0))
                 throw Denied("Incomplete ETW evidence.");
+            // Correlate again after stop. An event delivered before its stop
+            // record may still carry a timestamp beyond that process's lifetime.
+            var byKey = tree.Values.ToDictionary(p => p.Key);
+            if (start >= end || tree.Values.Any(p => p.Start < start || p.End > end) ||
+                images.Any(i => i.Time < start || i.Time > end) ||
+                files.Any(f => f.Request.Time < start || f.Time > end))
+                throw Denied("Executor activity falls outside the declared observation window.");
+            foreach (var image in images) RequireLifetime(byKey[image.Key], image.Time);
+            foreach (var file in files)
+            {
+                var process = byKey[file.Request.Key];
+                RequireLifetime(process, file.Request.Time);
+                RequireLifetime(process, file.Time);
+            }
             stopped = true;
             var runtime = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v1",
                 header, droppedEvents = 0, processes = tree.Values, images, samples }, Wire);
@@ -157,15 +180,119 @@ internal sealed partial class ScopedExecutionHost
             return (runtime, io);
         }
 
-        public void Match(int pid, ulong key, int parent, ulong parentKey, string image, DateTimeOffset seen)
+        public void Match(int pid, ulong key, int parent, ulong parentKey, string image, string probePath,
+            DateTimeOffset seen, DateTimeOffset observationStart, DateTimeOffset observationEnd)
         {
-            if (!tree.TryGetValue(pid, out var child) || child.Key != key || child.Parent != parent ||
+            if (!stopped || !tree.TryGetValue(pid, out var child) || child.Key != key || child.Parent != parent ||
                 !tree.TryGetValue(parent, out var probe) || probe.Key != parentKey ||
-                child.Start > seen || child.End < seen || probe.Start > child.Start || probe.End < seen ||
-                !images.Any(i => i.Key == key && string.Equals(i.Path, image, StringComparison.OrdinalIgnoreCase)) ||
+                child.End is not { } exit || probe.End is not { } probeExit ||
+                child.Start > seen || exit < seen || probe.Start > child.Start || probeExit < exit ||
+                probe.Start < observationStart || probeExit > observationEnd ||
+                !images.Any(i => i.Key == parentKey && i.Time <= child.Start &&
+                    string.Equals(i.Path, probePath, StringComparison.OrdinalIgnoreCase)) ||
+                !images.Any(i => i.Key == key && i.Time <= seen &&
+                    string.Equals(i.Path, image, StringComparison.OrdinalIgnoreCase)) ||
                 !files.Any(f => f.Request.Key == key && f.Request.Operation == "Read" &&
                     f.Status == 0 && f.Information > 0))
                 throw Denied("Compiler process keys, image or reads absent from ETW.");
+        }
+
+        public void RequireCompilerCoverage(string compiler, HashSet<ulong> matched)
+        {
+            var observed = images.Where(i => string.Equals(i.Path, compiler, StringComparison.OrdinalIgnoreCase))
+                .Select(i => i.Key);
+            if (!matched.SetEquals(observed))
+                throw Denied("Unassigned compiler image in the executor process tree.");
+        }
+
+        private string[] Loaded(ulong key, DateTimeOffset start, DateTimeOffset end)
+        {
+            var evaluator = tree.Values.SingleOrDefault(p => p.Key == key);
+            if (!stopped || evaluator is null || evaluator.Start >= end || evaluator.End is not { } stop ||
+                stop <= start || start >= end)
+                throw Denied("Evaluator or evaluation interval absent from ETW.");
+            return images.Where(i => i.Key == key && i.Time <= end).Select(i => i.Path)
+                .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal).ToArray();
+        }
+
+        private IEnumerable<Completion> EvaluationEvents(ulong key, DateTimeOffset start, DateTimeOffset end)
+        {
+            foreach (var f in files)
+            {
+                if (f.Request.Key != key || f.Time < start || f.Request.Time > end) continue;
+                if (f.Request.Time < start || f.Time > end || f.Result == "Other")
+                    throw Denied("Unsupported evaluator result or interval crossing: " + f.Request.Operation + " " + f.Request.Path);
+                yield return f;
+            }
+        }
+
+        private sealed record Probe(long Sequence, DateTimeOffset TimestampUtc, ulong ProcessKey,
+            string Path, string Operation, string Result, string? Sha256);
+
+        // Timestamps and probe outcomes come only from the drained kernel session.
+        // The pinned evaluation supplies content addresses, never substitute events.
+        public byte[] Project(IndexInput input, JsonElement closure, object nodes, string runManifestSha256,
+            Issued issued, Telemetry trace, CancellationToken token)
+        {
+            var key = input.EvaluatorProcessKey;
+            var start = input.EvaluationStartedUtc;
+            var end = input.EvaluationFinishedUtc;
+            var loadedImages = Loaded(key, start, end);
+            if (loadedImages.Length is < 1 or > 20000) throw Denied("Invalid evaluator image inventory.");
+            static Dictionary<string, string> Inventory(JsonElement rows) =>
+                rows.EnumerateArray().ToDictionary(row => row.GetProperty("path").GetString()!,
+                    row => row.GetProperty("sha256").GetString()!, StringComparer.OrdinalIgnoreCase);
+            var filesByPath = Inventory(closure.GetProperty("files"));
+            var directories = Inventory(closure.GetProperty("directoryMembership"));
+            var probes = new List<Probe>();
+            foreach (var f in EvaluationEvents(key, start, end).Where(f => f.Request.Operation != "Read")
+                         .Take(65537).OrderBy(f => f.Request.Time))
+            {
+                token.ThrowIfCancellationRequested();
+                if (probes.Count == 65536) throw Denied("Evaluator probe count exceeds observer-interval/v1.");
+                string path = f.Request.Path;
+                string? pin = (f.Request.Operation, f.Result) switch
+                {
+                    ("Open", "Present") when filesByPath.TryGetValue(path, out var file) => file,
+                    ("Enumerate", "Present") when directories.TryGetValue(path, out var directory) => directory,
+                    ("Open", "Missing") when !filesByPath.ContainsKey(path) && !directories.ContainsKey(path) => null,
+                    _ => throw Denied("Evaluator event cannot be bound to the approved inventory: " + path)
+                };
+                probes.Add(new(probes.Count, f.Request.Time, key, path, f.Request.Operation, f.Result, pin));
+            }
+            if (probes.Count == 0) throw Denied("No evaluator probes were observed.");
+            using var output = new BoundedIndex(token);
+            JsonSerializer.Serialize(output, new
+            {
+                schema = "hardwarebridge/observer-interval/v1", issued.Challenge.BuildRunId, issued.Challenge.NonceSha256,
+                issued.Challenge.ExecutorSha256, runManifestSha256, input.EvaluationSha256,
+                startedUtc = input.ObservationStartedUtc, finishedUtc = input.ObservationFinishedUtc,
+                evaluatorProcessKey = key, input.EnvironmentBeforeSha256, input.EnvironmentAfterSha256,
+                fileSystemTraceSha256 = trace.Files, runtimeTraceSha256 = trace.Digest, input.IsolationReceiptSha256,
+                droppedEvents = 0, loadedImages, nodes, probes
+            }, Wire);
+            byte[] result = output.ToArray();
+            Review(result, start, end);
+            return result;
+        }
+
+        private sealed class BoundedIndex(CancellationToken token) : MemoryStream
+        {
+            private void Check(int count)
+            {
+                token.ThrowIfCancellationRequested();
+                if (count > 16 * MiB - Position) throw Denied("Observer index exceeds 16 MiB.");
+            }
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                Check(count);
+                base.Write(buffer, offset, count);
+            }
+            public override void Write(ReadOnlySpan<byte> buffer)
+            {
+                Check(buffer.Length);
+                base.Write(buffer);
+            }
         }
 
         public void Review(byte[] index, DateTimeOffset start, DateTimeOffset end)
@@ -173,15 +300,22 @@ internal sealed partial class ScopedExecutionHost
             using var doc = JsonDocument.Parse(index, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = doc.RootElement;
             ulong key = root.GetProperty("evaluatorProcessKey").GetUInt64();
-            if (!keys.Contains(key)) throw Denied("Evaluator absent from ETW.");
-            var loaded = images.Where(i => i.Key == key).Select(i => i.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var loaded = Loaded(key, start, end).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var image in root.GetProperty("loadedImages").EnumerateArray())
-                if (!loaded.Contains(image.GetString()!)) throw Denied("Unobserved evaluator image.");
+                if (image.GetString() is not { } path || !declared.Add(path) || !loaded.Contains(path))
+                    throw Denied("Duplicate or unobserved evaluator image.");
+            if (!declared.SetEquals(loaded))
+                throw Denied("Evaluator index omits an observed image.");
             var observed = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-            foreach (var f in files)
+            var readPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in EvaluationEvents(key, start, end))
             {
-                if (f.Request.Key != key || f.Request.Time < start || f.Time > end || f.Result == "Other" ||
-                    f.Request.Operation == "Read") continue;
+                if (f.Request.Operation == "Read")
+                {
+                    if (f.Information > 0) readPaths.Add(f.Request.Path);
+                    continue;
+                }
                 string identity = f.Request.Time.UtcTicks + "|" + f.Request.Operation + "|" + f.Result + "|" + f.Request.Path;
                 observed[identity] = observed.GetValueOrDefault(identity) + 1;
             }
@@ -193,7 +327,15 @@ internal sealed partial class ScopedExecutionHost
                 if (probe.GetProperty("processKey").GetUInt64() != key || observed.GetValueOrDefault(identity) == 0)
                     throw Denied("Evaluator probe lacks a matching ETW completion.");
                 observed[identity]--;
+                if (probe.GetProperty("operation").GetString() == "Open" &&
+                    probe.GetProperty("result").GetString() == "Present" &&
+                    probe.GetProperty("path").GetString() is { } path)
+                    declared.Add(path);
             }
+            if (observed.Values.Any(count => count != 0))
+                throw Denied("Evaluator index omits an observed filesystem operation.");
+            if (!readPaths.IsSubsetOf(declared))
+                throw Denied("Evaluator read a file absent from the pinned probe or image inventory.");
         }
 
         public void Dispose()

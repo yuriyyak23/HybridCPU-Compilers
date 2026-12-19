@@ -1,6 +1,4 @@
 using System.Security.Cryptography;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
 using static HybridCPU.Compiler.HardwareBridge.SourceSnapshot.WorkspaceAuthorityProtocol;
 
 namespace HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
@@ -159,19 +157,6 @@ internal sealed class AuthorityStore : IDisposable
         return head;
     }
 
-    // Flush the directory entry as well as the file before acknowledging a Linux commit.
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
-    private static extern int OpenDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
-
-    private static void SyncDirectory(string destination)
-    {
-        if (!OperatingSystem.IsLinux()) return;
-        const int readOnly = 0;
-        using var directory = new SafeFileHandle((IntPtr)OpenDirectory(Path.GetDirectoryName(destination)!, readOnly), true);
-        if (directory.IsInvalid) throw new IOException("Cannot open authority state directory for synchronization.");
-        RandomAccess.FlushToDisk(directory);
-    }
-
     private void WriteHead(AuthorityHead head, bool replace) =>
         WriteRecord(path, Sign(head, stateKey), replace, syncDirectory: true);
 
@@ -187,7 +172,7 @@ internal sealed class AuthorityStore : IDisposable
                 file.Write(bytes);
                 file.Flush(true);
             }
-            File.Move(pending, destination, replace);
+            InstallRecord(pending, destination, replace);
             owned = false;
             if (syncDirectory) SyncDirectory(destination);
         }

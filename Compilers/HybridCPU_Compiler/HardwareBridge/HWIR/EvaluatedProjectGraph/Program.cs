@@ -122,9 +122,13 @@ for (int i = 3; i < args.Length; i++)
     else if (priorInventoryPath is null && Path.IsPathFullyQualified(args[i])) priorInventoryPath = Path.GetFullPath(args[i]);
     else throw new ArgumentException("Unrecognized evaluator argument: " + args[i]);
 }
-string modelRoot = Directory.GetParent(Path.GetDirectoryName(project)!)!.FullName;
+var projectDirectory = new DirectoryInfo(Path.GetDirectoryName(project)!);
+// For /src/project.csproj the parent is the volume root, not a model tree.
+string modelRoot = projectDirectory.Parent is { Parent: not null } parentDirectory
+    ? parentDirectory.FullName : projectDirectory.FullName;
 string compilerRoot = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "HybridCPU Compilers"));
-static bool Under(string path, string root) => path.Equals(root, StringComparison.OrdinalIgnoreCase) || path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+static bool Under(string path, string root) => path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+    path.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 const long maximumObservedCompileSourceBytes = 128L * 1024 * 1024;
 static object ObserveCompileSource(string path, int order)
 {
@@ -187,14 +191,17 @@ if (buildRunId is not null && (inputPinManifest is null ||
     throw new ArgumentException("Build correlation requires manifest pins, explicit Configuration and EnableInternalTestHooks=false.");
 if (linuxIsolated && (buildRunId is null || inputPinManifest is null))
     throw new ArgumentException("Linux isolated evaluation requires build identity and independent input pins.");
-using var closure = inputPinManifest is null ? null :
-    SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals, linuxIsolated);
-if (SdkImportClosureV1.IsSolution(project) || closure is not null &&
+if (SdkImportClosureV1.IsSolution(project) || inputPinManifest is not null &&
     !project.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
     throw new ArgumentException("Select a .csproj root and supply the pinned SolutionPath global for solution capture.");
+using var closure = inputPinManifest is null ? null :
+    SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals, linuxIsolated);
 if (globals.TryGetValue("SolutionPath", out var solutionPath))
 {
     if (closure is null || !Path.IsPathFullyQualified(solutionPath) ||
+        !string.Equals(Path.GetFullPath(solutionPath), solutionPath, StringComparison.OrdinalIgnoreCase) ||
+        !globals.TryGetValue("Platform", out var solutionPlatform) || string.IsNullOrWhiteSpace(solutionPlatform) ||
+        !globals.TryGetValue("Configuration", out var solutionConfiguration) || string.IsNullOrWhiteSpace(solutionConfiguration) ||
         !SdkImportClosureV1.IsSolution(solutionPath) ||
         closure.PinnedFile(solutionPath).Length is < 1 or > 16 * 1024 * 1024)
         throw new InvalidDataException("SolutionPath requires a bounded pinned solution before evaluation.");
@@ -206,8 +213,20 @@ if (globals.TryGetValue("SolutionPath", out var solutionPath))
 using var collection = new ProjectCollection();
 var graph = new ProjectGraph(new ProjectGraphEntryPoint(project, globals), collection);
 if (graph.ProjectNodes.Count > 100) throw new InvalidDataException("Project graph exceeds limit.");
+foreach (var node in graph.ProjectNodes)
+{
+    string directory = Path.GetDirectoryName(node.ProjectInstance.FullPath)!;
+    if (Under(output, directory) || compileObservationSidecarPath is not null && Under(compileObservationSidecarPath, directory))
+        throw new InvalidOperationException("Evaluation output inside referenced project: " + directory);
+}
 if (closure is not null)
 {
+    // The v2 wire identity uses "|" between path and globals and ";"
+    // between key=value pairs. Refuse values that cannot be encoded uniquely.
+    if (graph.ProjectNodes.Any(n => n.ProjectInstance.FullPath.Contains('|') ||
+        n.ProjectInstance.GlobalProperties.Any(p => p.Key.IndexOfAny(['|', ';', '=']) >= 0 ||
+            p.Value.IndexOfAny(['|', ';']) >= 0)))
+        throw new InvalidDataException("Evaluated global properties cannot be represented unambiguously by the v2 graph identity.");
     if (graph.ProjectNodes.Select(Identity).Distinct(StringComparer.OrdinalIgnoreCase).Count() != graph.ProjectNodes.Count)
         throw new InvalidDataException("Ambiguous project/global property identity in pinned graph.");
     closure.CheckSolutionSelection(graph);
@@ -345,7 +364,8 @@ string? graphDigest = null;
 try
 {
     long graphLength;
-    using (var stream = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+    using (var stream = new EvaluationOutput(staging, closure is not null ? 64L << 20 :
+        compileObservationSidecarPath is not null ? 128L << 20 : long.MaxValue))
     {
         ownsStaging = true;
         var options = new JsonSerializerOptions { WriteIndented = true };
@@ -386,7 +406,7 @@ try
             scope = "Opt-in per-node hashes of currently readable evaluated Compile files. This is not a Csc invocation record or generated-source zero-output observation."
         };
         string path = compileObservationSidecarPath + "." + Guid.NewGuid().ToString("N") + ".pending";
-        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        using var stream = new EvaluationOutput(path, 32L << 20);
         sidecarStage = path;
         JsonSerializer.Serialize(stream, sidecar, new JsonSerializerOptions { WriteIndented = true });
         if (stream.Length > 32L * 1024 * 1024)
@@ -416,3 +436,27 @@ finally
     if (sidecarStage is not null) File.Delete(sidecarStage);
 }
 Console.WriteLine($"Evaluated {nodes.Length} project graph nodes; no targets executed.");
+
+// Synchronous JSON writers must stop at the reader's limit, even on an
+// oversized evaluation that will never be published.
+internal sealed class EvaluationOutput(string path, long limit)
+    : FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+{
+    private void Check(int count)
+    {
+        if (count > limit - Position)
+            throw new InvalidDataException($"Evaluation output exceeds {limit} bytes: {Name}");
+    }
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        Check(count);
+        base.Write(buffer, offset, count);
+    }
+
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        Check(buffer.Length);
+        base.Write(buffer);
+    }
+}

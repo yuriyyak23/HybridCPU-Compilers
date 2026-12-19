@@ -370,14 +370,17 @@ internal sealed class TargetInputCapture : IDisposable
         RejectReparsePath(path);
         string canonical = Path.GetFullPath(path);
         using var source = GeneratedOutputCapture.OpenPinnedRead(canonical);
-        if (source.Length < 1 || source.Length > maximumFileBytes)
+        long expectedLength = source.Length;
+        if (expectedLength < 1 || expectedLength > maximumFileBytes)
             throw new InvalidDataException("Target input length is outside its per-file bound.");
-        totalBytes = checked(totalBytes + source.Length);
+        totalBytes = checked(totalBytes + expectedLength);
         if (totalBytes > MaximumBundleBytes)
             throw new InvalidDataException("Target-input capture exceeds the 256 MiB total byte limit.");
         string destination = Path.Combine(Directory.GetParent(inputDirectory)!.FullName,
             relative.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        using var destinationDirectory = OperatingSystem.IsWindows()
+            ? GeneratedOutputCapture.PinDirectoryIdentity(Path.GetDirectoryName(destination)!) : null;
         using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
             bufferSize: 65536, FileOptions.WriteThrough);
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -389,12 +392,15 @@ internal sealed class TargetInputCapture : IDisposable
             int read = source.Read(buffer, 0, buffer.Length);
             if (read == 0) break;
             copied = checked(copied + read);
-            if (copied > maximumFileBytes) throw new InvalidDataException("Target input grew beyond the per-file byte limit.");
+            if (copied > expectedLength) throw new InvalidDataException("Target input grew beyond its pinned length.");
             output.Write(buffer, 0, read);
             hash.AppendData(buffer, 0, read);
         }
         output.Flush(flushToDisk: true);
-        if (copied != source.Length) throw new IOException("Target input changed while it was captured.");
+        if (destinationDirectory is not null)
+            GeneratedOutputCapture.VerifyRoot(Path.GetDirectoryName(destination)!, destinationDirectory);
+        if (copied != expectedLength || source.Length != expectedLength)
+            throw new IOException("Target input changed while it was captured.");
         string digest = Convert.ToHexStringLower(hash.GetHashAndReset());
         return new(canonical, relative.Replace('\\', '/'), copied, digest);
     }

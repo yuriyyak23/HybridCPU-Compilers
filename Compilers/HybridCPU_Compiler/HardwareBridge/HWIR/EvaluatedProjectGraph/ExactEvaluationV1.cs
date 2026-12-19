@@ -88,6 +88,8 @@ internal static class ExactEvaluationV1
                 throw Refuse("GLOBAL_PROPERTY_FORBIDDEN", "Manifest attempts to override an MSBuild bootstrap property.");
 
             List<Pin> pins = ReadPins(manifest.GetProperty("pins"));
+            if (pins.Sum(pin => pin.ByteLength) > 4L << 30)
+                throw Refuse("INPUT_LIMIT", "Exact manifest exceeds the 4 GiB input budget.");
             if (!pins.Any(pin => SamePath(pin.Path, normativeContractPath)))
                 throw Refuse("CONTRACT_PIN_MISSING", "Normative contract must appear in the exact pin set.");
 
@@ -182,8 +184,12 @@ internal static class ExactEvaluationV1
             void PreflightProject(string path, int depth)
             {
                 path = FullPath(path);
+                if (IsUnder(outputRoot, Path.GetDirectoryName(path)!))
+                    throw Refuse("OUTPUT_IN_PROJECT", "Evidence destination lies inside a referenced project: " + path);
                 if (depth > 32) throw Refuse("PROJECT_REFERENCE_DEPTH", "Project reference closure exceeds the supported depth.");
                 if (preflightedProjects.ContainsKey(path)) return;
+                if (preflightedProjects.Count >= 100)
+                    throw Refuse("GRAPH_LIMIT", "Preflight exceeds 100 reachable projects.");
                 if (!expectedPins.ContainsKey(path)) throw Refuse("PROJECT_UNPINNED", "A reachable ProjectReference is absent from the preflight pin set: " + path);
                 var root = ProjectRootElement.Open(path, preflightCollection);
                 if (!string.IsNullOrEmpty(root.Sdk) || root.ChooseElements.Any())
@@ -243,6 +249,10 @@ internal static class ExactEvaluationV1
             var graph = new ProjectGraph(new ProjectGraphEntryPoint(rootProject, globalProperties), collection);
             if (graph.ProjectNodes.Count is < 1 or > 100)
                 throw Refuse("GRAPH_LIMIT", "Project graph node count is outside supported limits.");
+            if (graph.EntryPointNodes.Count != 1 || !SamePath(graph.EntryPointNodes.Single().ProjectInstance.FullPath, rootProject) ||
+                !preflightedProjects.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase)
+                    .SetEquals(graph.ProjectNodes.Select(n => n.ProjectInstance.FullPath)))
+                throw Refuse("GRAPH_PARITY", "Evaluated projects differ from the preflighted root and reference closure.");
 
             var discovered = new Dictionary<string, (string Kind, int Order, string LogicalPath)>(StringComparer.OrdinalIgnoreCase);
             var importRows = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
@@ -578,12 +588,15 @@ internal static class ExactEvaluationV1
             };
 
             string sidecarPath = Path.Combine(stagingRoot, "evaluation.json");
-            using (var stream = new FileStream(sidecarPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (var stream = new EvaluationOutput(sidecarPath, 64L << 20))
+            {
                 JsonSerializer.Serialize(stream, output, new JsonSerializerOptions
                 {
                     WriteIndented = true,
                     PropertyNamingPolicy = JsonNamingPolicy.CamelCase
                 });
+                stream.Flush(true);
+            }
             foreach (Input input in outputInputs)
             {
                 string copiedPath = Path.Combine(stagingRoot, input.ArtifactPath.Replace('/', Path.DirectorySeparatorChar));
@@ -815,7 +828,8 @@ internal static class ExactEvaluationV1
         string fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
         return fullPath.Equals(fullRoot, StringComparison.OrdinalIgnoreCase) ||
-            fullPath.StartsWith(fullRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+            fullPath.StartsWith(Path.EndsInDirectorySeparator(fullRoot) ? fullRoot : fullRoot + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase);
     }
 
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();

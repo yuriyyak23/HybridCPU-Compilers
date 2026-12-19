@@ -342,9 +342,16 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     public void PinProject(string projectId, CoreHlsCaptureRunV1 run) => _snapshots.PinProject(projectId, run);
 
+    public void PinProject(string projectId, CoreHlsCaptureRunV1 run, CancellationToken token) =>
+        _snapshots.PinProject(projectId, run, token);
+
     public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
         string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement) =>
         _snapshots.ReplaceProjectPin(projectId, expectedSnapshotSha256, expectedCaptureSha256, replacement);
+
+    public void ReplaceProjectPin(string projectId, string expectedSnapshotSha256,
+        string expectedCaptureSha256, CoreHlsCaptureRunV1 replacement, CancellationToken token) =>
+        _snapshots.ReplaceProjectPin(projectId, expectedSnapshotSha256, expectedCaptureSha256, replacement, token);
 
     /// <summary>Reject an already stale update before consuming a Csc run. RetainProject repeats the check at commit.</summary>
     public void CheckProjectUpdate(string projectId, string captureSha256,
@@ -438,6 +445,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     public void UnpinProject(string projectId, string snapshotSha256, string captureSha256) =>
         _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256);
+
+    public void UnpinProject(string projectId, string snapshotSha256, string captureSha256, CancellationToken token) =>
+        _snapshots.UnpinProject(projectId, snapshotSha256, captureSha256, token);
 
     public void CollectUnleasedCaptures() => _snapshots.CollectUnleasedCaptures();
     public void CollectUnleasedCaptures(CancellationToken token) => _snapshots.CollectUnleasedCaptures(token);
@@ -566,11 +576,14 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var runtime = closure.GetProperty("runtime");
         Require(Text(runtime, "processPath"));
         var identities = new HashSet<string>(StringComparer.Ordinal);
+        var assemblyPaths = new HashSet<string>(PathComparer);
+        var moduleIds = new HashSet<Guid>();
         foreach (var image in runtime.GetProperty("assemblies").EnumerateArray())
         {
             Require(Text(image, "path"), Text(image, "sha256"));
-            if (!identities.Add(Text(image, "identity")) ||
-                !Guid.TryParseExact(Text(image, "mvid"), "D", out var mvid) || mvid == Guid.Empty)
+            if (!identities.Add(Text(image, "identity")) || !assemblyPaths.Add(Text(image, "path")) ||
+                !Guid.TryParseExact(Text(image, "mvid"), "D", out var mvid) || mvid == Guid.Empty ||
+                !moduleIds.Add(mvid))
                 throw new InvalidDataException("CWHLS3011: ambiguous evaluator assembly identity.");
         }
         if (identities.Count == 0) throw new InvalidDataException("CWHLS3011: missing evaluator assemblies.");
@@ -616,17 +629,41 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 Require(Text(import, "path"));
                 owners.Add(Text(import, "path"));
             }
+            var orders = new Dictionary<string, int>(StringComparer.Ordinal);
             foreach (var item in proof.GetProperty("items").EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
+                string kind = Text(item, "kind");
+                int next = orders.GetValueOrDefault(kind);
+                if (kind is not ("ProjectReference" or "PackageReference" or "Analyzer" or "AdditionalFiles" or "AnalyzerConfigFiles") ||
+                    Integer(item, "order") != next ||
+                    (item.GetProperty("path").ValueKind == JsonValueKind.Null) != (kind == "PackageReference"))
+                    throw new InvalidDataException("CWHLS3011: unexpected evaluated item kind, path or order: " + kind);
+                orders[kind] = next + 1;
                 if (!owners.Contains(Text(item, "definingProject")))
                     throw new InvalidDataException("CWHLS3011: item definition is outside the node import chain.");
                 if (item.GetProperty("path").ValueKind != JsonValueKind.Null) Require(Text(item, "path"));
+                var metadata = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var row in item.GetProperty("metadata").EnumerateArray())
+                    if (!metadata.TryAdd(Text(row, "name"), Text(row, "value")))
+                        throw new InvalidDataException("CWHLS3011: duplicate evaluated metadata for " + kind);
                 foreach (var history in item.GetProperty("metadataHistory").EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    int count = history.GetArrayLength();
+                    if (count is < 1 or > 128)
+                        throw new InvalidDataException("CWHLS3011: invalid item metadata history length.");
+                    string name = Text(history[0], "name");
                     foreach (var change in history.EnumerateArray())
-                        if (!owners.Contains(Text(change, "owner")))
-                            throw new InvalidDataException("CWHLS3011: metadata owner is outside the node import chain.");
+                        if (!owners.Contains(Text(change, "owner")) || Integer(change, "line") < 0 ||
+                            !StringComparer.OrdinalIgnoreCase.Equals(name, Text(change, "name")))
+                            throw new InvalidDataException("CWHLS3011: invalid metadata origin for " + name);
+                    if (!metadata.Remove(name, out var value) || value != Text(history[count - 1], "value"))
+                        throw new InvalidDataException("CWHLS3011: metadata history disagrees with " + name);
+                }
+                if (metadata.Count != 0) throw new InvalidDataException("CWHLS3011: missing metadata history for " + kind);
             }
+            ValidateRestoredPackages(proof, token);
             foreach (var target in proof.GetProperty("projectTargets").EnumerateArray())
             {
                 string library = Text(target, "path");
@@ -641,8 +678,32 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 Text(proof, "targetFramework") != Text(node.GetProperty("properties"), "targetFramework") ||
                 path == root && Text(proof, "projectSha256") != Text(graph, "rootProjectSha256"))
                 throw new InvalidDataException("CWHLS3011: inconsistent evaluated node identity.");
+            foreach (string kind in new[] { "Analyzer", "PackageReference" })
+            {
+                var projected = proof.GetProperty("items").EnumerateArray().Where(i => Text(i, "kind") == kind)
+                    .OrderBy(i => Text(i, "include"), StringComparer.OrdinalIgnoreCase).ToArray();
+                var observed = node.GetProperty("evaluatedItems").GetProperty(kind);
+                if (observed.GetArrayLength() != projected.Length)
+                    throw new InvalidDataException("CWHLS3011: inconsistent evaluation count for " + kind);
+                int ordinal = 0;
+                foreach (var row in observed.EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    var item = projected[ordinal++];
+                    if (Text(row, "identity") != Text(item, "include") ||
+                        kind == "Analyzer" && !PathComparer.Equals(Text(row, "fullPath"), Text(item, "path")))
+                        throw new InvalidDataException("CWHLS3011: inconsistent evaluation identity for " + kind);
+                    if (kind == "Analyzer") Require(Text(row, "fullPath"), Text(row, "fileSha256"));
+                }
+            }
             foreach (var source in node.GetProperty("compileFiles").EnumerateArray())
                 Require(source.GetString() ?? throw new InvalidDataException("CWHLS3011: missing Compile item path."));
+            var globalNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (path.Contains('|') || proof.GetProperty("globalProperties").EnumerateObject().Any(p =>
+                    string.IsNullOrEmpty(p.Name) || !globalNames.Add(p.Name) ||
+                    p.Name.IndexOfAny(['|', ';', '=']) >= 0 || p.Value.ValueKind != JsonValueKind.String ||
+                    p.Value.GetString()!.IndexOfAny(['|', ';']) >= 0))
+                throw new InvalidDataException("CWHLS3011: ambiguous v2 project/global identity for " + path);
             var globals = proof.GetProperty("globalProperties").EnumerateObject()
                 .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Select(p => p.Name + "=" + p.Value.GetString());
             if (Text(node, "id") != path + "|" + string.Join(";", globals))
@@ -708,6 +769,44 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         if (visited.Count != projects.Count)
             throw new InvalidDataException("CWHLS3011: evaluated project is unreachable from the selected root.");
         return files;
+    }
+
+    private static void ValidateRestoredPackages(JsonElement proof, CancellationToken token)
+    {
+        var packages = proof.GetProperty("packages");
+        if (proof.GetProperty("projectAssets").ValueKind == JsonValueKind.Null &&
+            (packages.GetArrayLength() != 0 || proof.GetProperty("projectTargets").GetArrayLength() != 0 ||
+             proof.GetProperty("items").EnumerateArray().Any(i => Text(i, "kind") is "PackageReference" or "ProjectReference")))
+            throw new InvalidDataException("CWHLS3011: restored graph requires project.assets.json.");
+        var seen = new HashSet<(string Target, string Id, string Version)>();
+        Span<byte> hash = stackalloc byte[64];
+        foreach (var package in packages.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string id = Text(package, "id"), version = Text(package, "version"), target = Text(package, "target");
+            string content = Text(package, "contentHash");
+            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(target) ||
+                !seen.Add((target, id.ToUpperInvariant(), version)) || content.Length != 88 ||
+                !Convert.TryFromBase64String(content, hash, out int written) || written != hash.Length ||
+                Convert.ToBase64String(hash) != content)
+                throw new InvalidDataException("CWHLS3011: invalid package identity or content hash for " + id);
+            var roles = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var role in package.GetProperty("roles").EnumerateArray())
+            {
+                if (!roles.Add(Text(role, "role"))) throw new InvalidDataException("CWHLS3011: duplicate package role.");
+                string? previous = null;
+                foreach (var entry in role.GetProperty("assets").EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    string? asset = entry.GetString();
+                    if (string.IsNullOrWhiteSpace(asset) || asset.Contains('\\') || asset.Contains(':') ||
+                        asset.Any(char.IsControl) || asset.Split('/').Any(part => part is "" or "." or "..") ||
+                        string.CompareOrdinal(previous, asset) >= 0)
+                        throw new InvalidDataException("CWHLS3011: invalid or unordered package asset for " + id);
+                    previous = asset;
+                }
+            }
+        }
     }
 
     /// <summary>Runs the pinned Csc launch capture host and returns the child or host exit code.</summary>
@@ -1008,12 +1107,14 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         var outputs = new List<CompilerOutputIdentity>(expected.Count);
         foreach (var pin in pins.EnumerateArray())
         {
-            string path = Text(pin, "path").Replace('\\', '/');
+            string path = Text(pin, "path");
             long bytes = Integer(pin, "bytes");
-            if (path.Length is 0 or > 4096 || Path.IsPathRooted(path) || path.Contains(':') ||
+            if (pin.EnumerateObject().Count() != 4 || path.Contains('\\') ||
+                outputs.Count != 0 && string.CompareOrdinal(outputs[^1].Path, path) >= 0 ||
+                path.Length is 0 or > 4096 || Path.IsPathRooted(path) || path.Contains(':') ||
                 path.Any(char.IsControl) || path.Split('/').Any(part => part is "" or "." or ".." ||
                     part.EndsWith('.') || part.EndsWith(' ')) || bytes is < 1 or > 128L * 1024 * 1024)
-                throw new InvalidDataException("Invalid Csc output path or size.");
+                throw new InvalidDataException("CWHLS3011: noncanonical Csc output shape, path order or size.");
             int index = expected.FindIndex(output =>
                 Path.GetRelativePath(root, output.Path).Replace('\\', '/') == path);
             if (index < 0 || Text(pin, "role") != expected[index].Role)

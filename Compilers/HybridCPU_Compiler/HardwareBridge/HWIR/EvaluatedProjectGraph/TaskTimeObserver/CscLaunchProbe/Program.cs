@@ -9,6 +9,18 @@ internal static class Program
 {
     public static int Main(string[] args)
     {
+        if (args is ["--telemetry-capabilities-v1", ..])
+        {
+            if (args.Length != 1) return 2;
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                schema = "hardwarebridge/telemetry-capabilities/v1",
+                command = "--telemetry-index-v1", input = "hardwarebridge/telemetry-index-input/v1",
+                output = "hardwarebridge/observer-interval/v1", requiresWindows = true,
+                requiresIndependentApproval = true, admission = "NotAdmitted"
+            }));
+            return 0;
+        }
         if (args is ["--hls-capabilities", ..])
         {
             if (args.Length != 1) return 2;
@@ -26,7 +38,7 @@ internal static class Program
         {
             if (args is ["--capture-scoped-hls" or "--serve-scoped-hls" or "--issue-scoped-hls" or
                 "--plan-scoped-hls" or "--control-scoped-hls" or "--observe-scoped-hls" or
-                "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls", ..])
+                "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls" or "--telemetry-index-v1", ..])
             {
                 if (!OperatingSystem.IsWindows() || args.Length != 2 ||
                     !Guid.TryParseExact(args[1], "D", out var attempt) || attempt == Guid.Empty)
@@ -35,6 +47,24 @@ internal static class Program
                     return 2;
                 }
                 return ScopedExecutionHost.Run(attempt, args[0], cancellation.Token);
+            }
+            if (Environment.GetEnvironmentVariable("CW_CSC_PROBE_EXECUTION_V2") is string selector)
+            {
+                if (!OperatingSystem.IsWindows() || !Guid.TryParseExact(selector, "D", out var id) ||
+                    id == Guid.Empty || selector != id.ToString("D") || args is ["--appcontainer-csc", ..])
+                {
+                    Console.Error.WriteLine("CWHLS2010: expected one canonical Windows execution attempt.");
+                    return 2;
+                }
+                try { return ScopedExecutionHost.RunCompiler(id, args, cancellation.Token); }
+                catch (OperationCanceledException) { return 130; }
+                catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException or
+                    System.Security.SecurityException or JsonException or CryptographicException or ArgumentException or
+                    InvalidOperationException or NotSupportedException or System.ComponentModel.Win32Exception)
+                {
+                    Console.Error.WriteLine(JsonSerializer.Serialize(new { status = "Refused", message = error.Message }));
+                    return 2;
+                }
             }
             // The trusted launcher supplies this prefix, never the project response file.
             if (args is ["--appcontainer-csc", ..])
