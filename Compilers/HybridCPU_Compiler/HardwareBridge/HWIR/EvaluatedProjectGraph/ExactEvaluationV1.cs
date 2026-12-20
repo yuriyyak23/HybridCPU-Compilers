@@ -338,7 +338,8 @@ internal static class ExactEvaluationV1
                     throw Refuse("PROJECT_EVALUATION_PARITY", "Repeated evaluation differs from the ProjectGraph node: " + identity);
 
                 AddInput(project.FullPath, "project", Path.GetFileName(project.FullPath), discovered.Count);
-                var imports = (sdkMode ? project.ImportsIncludingDuplicates : project.Imports).Select((item, index) => new
+                var observedImports = sdkMode ? project.ImportsIncludingDuplicates : project.Imports;
+                var imports = observedImports.Select((item, index) => new
                 {
                     order = index,
                     path = FullPath(item.ImportedProject.FullPath),
@@ -354,12 +355,29 @@ internal static class ExactEvaluationV1
                 foreach (var import in imports)
                     AddInput(import.path, "msbuild-import", Path.GetFileName(import.path), discovered.Count);
 
-                ProjectRootElement[] roots = project.Imports.Select(item => item.ImportedProject)
+                // Include every observed import owner, including repeated imports.
+                // Distinct XML roots avoid duplicating declarations in the diagnostic
+                // inventory while orderedImports retains the evaluation occurrences.
+                ProjectRootElement[] roots = observedImports.Select(item => item.ImportedProject)
                     .Append(project.Xml).Distinct().ToArray();
+                // A reference in an imported file can be conditional through
+                // its import even when the item and ItemGroup have no condition.
+                // The current graph contract cannot express that distinction.
+                var children = observedImports.ToLookup(i => i.ImportingElement.ContainingProject.FullPath,
+                    i => i.ImportedProject.FullPath, StringComparer.Ordinal);
+                var conditionalOwners = new HashSet<string>(StringComparer.Ordinal);
+                var pendingOwners = new Queue<string>(observedImports.Where(i =>
+                    !string.IsNullOrEmpty(i.ImportingElement.Condition) ||
+                    !string.IsNullOrEmpty(i.ImportingElement.Parent?.Condition))
+                    .Select(i => i.ImportedProject.FullPath));
+                while (pendingOwners.TryDequeue(out var owner))
+                    if (conditionalOwners.Add(owner))
+                        foreach (var child in children[owner]) pendingOwners.Enqueue(child);
                 foreach (ProjectItemElement item in roots.SelectMany(root => root.Items))
                 {
                     if (item.ItemType.Equals("ProjectReference", StringComparison.OrdinalIgnoreCase) &&
-                        (!string.IsNullOrEmpty(item.Condition) || !string.IsNullOrEmpty(item.Parent?.Condition) ||
+                        (conditionalOwners.Contains(item.ContainingProject.FullPath) ||
+                         !string.IsNullOrEmpty(item.Condition) || !string.IsNullOrEmpty(item.Parent?.Condition) ||
                          item.Parent?.Parent is not ProjectRootElement))
                         conditionalReferences = true;
                     if (string.IsNullOrEmpty(item.Update) || !UpdateKinds.Contains(item.ItemType))

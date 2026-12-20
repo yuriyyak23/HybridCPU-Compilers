@@ -87,6 +87,10 @@ public sealed partial class CoreHlsCaptureEngineV1
             if (Path.IsPathRooted(relative) || relative == ".." ||
                 relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 throw new InvalidDataException("CWHLS3011: approved project outside the source root.");
+            // Validate the signed membership before the Host can begin evaluation.
+            // The same lease checks live names again at each trust boundary.
+            lease.CheckSdkMembership(token);
+            token.ThrowIfCancellationRequested();
             lease.CheckLive();
             return lease;
         }

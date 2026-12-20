@@ -14,6 +14,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private const long MaximumBytes = 4L * 1024 * 1024 * 1024;
     private static StringComparer Paths => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private readonly Dictionary<string, (long Length, string Sha, FileStream Lease)> pins = new(Paths);
+    // The consumer binds ordinal path spelling as well as physical identity.
+    // Keep an ordinal index alongside the platform collision detector.
+    private readonly HashSet<string> exactPinPaths = new(StringComparer.Ordinal);
     private readonly string project;
     private readonly string sdk;
     private readonly Dictionary<string, string> globals;
@@ -168,6 +171,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 {
                     if (!result.pins.TryAdd(path, (length, digest, file)))
                         throw new InvalidDataException("Duplicate input pin.");
+                    result.exactPinPaths.Add(path);
                 }
                 catch { file.Dispose(); throw; }
                 result.Check(path);
@@ -851,7 +855,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
     {
         path = Path.GetFullPath(path);
         RejectLinks(path);
-        if (!pins.TryGetValue(path, out var pin))
+        if (!exactPinPaths.Contains(path) || !pins.TryGetValue(path, out var pin))
             throw new InvalidDataException("Unapproved SDK/import/package input: " + path);
         pin.Lease.Position = 0;
     }

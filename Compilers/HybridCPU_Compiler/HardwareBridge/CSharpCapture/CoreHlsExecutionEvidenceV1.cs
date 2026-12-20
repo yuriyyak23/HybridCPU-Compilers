@@ -89,6 +89,7 @@ public sealed class CoreHlsExecutionEvidenceV1
         using var verifier = ECDsa.Create();
         verifier.ImportSubjectPublicKeyInfo(key, out int count);
         if (count != key.Length || verifier.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7" ||
+            !verifier.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(key) ||
             !verifier.VerifyData(statement, signature, HashAlgorithmName.SHA256,
                 DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
             throw new CryptographicException("Invalid detached signature.");
@@ -372,6 +373,11 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
         internal CoreHlsDeploymentApprovalV1? Approval { get; }
+        private HashSet<string>? approvedDirectories;
+        // Built once from handles authenticated by this lease. No compiler
+        // results or authority decisions are shared across invocations.
+        private readonly Dictionary<string, List<string>> assets = new(StringComparer.Ordinal);
+        private readonly List<(string Path, string Sha)> projectFiles = [];
         internal readonly string Manifest, Compiler, Probe;
         internal readonly string RootProjectSha256, RootProject, SdkDirectory;
         internal readonly IReadOnlyDictionary<string, string> GlobalProperties;
@@ -415,6 +421,13 @@ public sealed partial class CoreHlsCaptureEngineV1
                         !Files.TryAdd(path, (length, sha)))
                         throw new InvalidDataException("Ambiguous or oversized SDK inventory.");
                     Hold(path, sha, length);
+                    if (path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
+                        projectFiles.Add((path, sha));
+                    if (approval is not null)
+                    {
+                        if (!assets.TryGetValue(sha, out var paths)) assets.Add(sha, paths = []);
+                        paths.Add(path.Replace('\\', '/'));
+                    }
                 }
                 if (!Files.TryGetValue(Text(root, "rootProject"), out var project) ||
                     !Files.TryGetValue(Text(root, "contractPath"), out var contract) ||
@@ -473,14 +486,35 @@ public sealed partial class CoreHlsCaptureEngineV1
         internal void CheckProjectInstances(JsonElement snapshot, CancellationToken token)
         {
             CheckLive();
-            var candidates = new Dictionary<string, string?>(PathComparer);
-            foreach (var (path, file) in Files)
+            var candidates = new Dictionary<string, string?>(StringComparer.Ordinal);
+            int comparisons = 200000;
+            var installationRoot = Directory.GetParent(Path.TrimEndingDirectorySeparator(SdkDirectory))?.Parent?.FullName;
+            foreach (var (path, sha) in projectFiles)
             {
                 token.ThrowIfCancellationRequested();
-                if (!path.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) || PathComparer.Equals(path, RootProject))
-                    continue;
-                string key = Path.Combine(Path.GetDirectoryName(path)!, file.Sha);
+                if (PathComparer.Equals(path, RootProject)) continue;
+                string key = Path.Combine(Path.GetDirectoryName(path)!, sha);
                 if (!candidates.TryAdd(key, path)) candidates[key] = null;
+            }
+            // NuGet identity is case-insensitive. Asset spelling is part of
+            // the request. Multiple package roots cannot establish ownership.
+            bool Package(string relative, string digest)
+            {
+                int first = relative.IndexOf('/');
+                int second = relative.IndexOf('/', first + 1);
+                if (first <= 0 || second <= first + 1 || !assets.TryGetValue(digest, out var paths)) return false;
+                string identity = "/" + relative[..second], suffix = relative[second..];
+                bool found = false;
+                foreach (string path in paths)
+                {
+                    if (--comparisons < 0) throw new InvalidDataException("Package input comparison budget exceeded.");
+                    if (!path.EndsWith(suffix, StringComparison.Ordinal) ||
+                        !path.AsSpan(0, path.Length - suffix.Length).EndsWith(identity, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    if (found) return false;
+                    found = true;
+                }
+                return found;
             }
             void Match(JsonElement node, bool root)
             {
@@ -488,11 +522,94 @@ public sealed partial class CoreHlsCaptureEngineV1
                 string source = Text(node, "sourceRoot");
                 string sha = Text(node, "projectSha256");
                 if (!Path.IsPathFullyQualified(source) || Path.GetFullPath(source) != source ||
-                    (root ? !PathComparer.Equals(Path.TrimEndingDirectorySeparator(source), Path.GetDirectoryName(RootProject)) ||
+                    (root ? Path.TrimEndingDirectorySeparator(source) != Path.GetDirectoryName(RootProject) ||
                             sha != RootProjectSha256
                           : !candidates.Remove(Path.Combine(source, sha), out var path) || path is null))
                     throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                         "CWHLS3001: missing or ambiguous leased project for " + source);
+                // A manifest and a request can each be valid while describing
+                // different source bytes. Join each ordinary source by full path.
+                var generated = new Dictionary<string, string>(StringComparer.Ordinal);
+                if (node.TryGetProperty("generatedSources", out var outputs))
+                    foreach (var output in outputs.EnumerateArray())
+                        if (!generated.TryAdd(Text(output, "path"), Text(output, "sha256")))
+                            throw new InvalidDataException("CWHLS1017: duplicate generated source.");
+                var seen = new HashSet<string>(PathComparer);
+                foreach (var row in node.GetProperty("sources").EnumerateArray())
+                {
+                    token.ThrowIfCancellationRequested();
+                    string relative = Text(row, "path"), digest = Text(row, "sha256");
+                    string full = Path.GetFullPath(relative, source);
+                    if (!seen.Add(full) || (generated.Remove(relative, out var outputSha)
+                        ? outputSha != digest
+                        : !Files.TryGetValue(full, out var input) || input.Sha != digest))
+                        throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
+                            "CWHLS3001: captured source differs from the leased inventory: " + full);
+                }
+                if (generated.Count != 0)
+                    throw new InvalidDataException("CWHLS1017: generated source missing from captured inputs.");
+                bool Pinned(string directory, string relative, string digest)
+                {
+                    string path = Path.GetFullPath(relative, directory);
+                    return Path.GetRelativePath(directory, path).Replace('\\', '/') == relative &&
+                        !relative.StartsWith("../", StringComparison.Ordinal) && !Path.IsPathRooted(relative) &&
+                        Files.TryGetValue(path, out var pin) && pin.Sha == digest;
+                }
+                bool MatchesAsset(JsonElement row)
+                {
+                    string path = Text(row, "path"), digest = Text(row, "sha256");
+                    int split = path.IndexOf('/');
+                    if (split <= 0) return false;
+                    string category = path[..split], relative = path[(split + 1)..];
+                    if (category is "additional" or "embedded" or "analyzer-configs")
+                        return Pinned(source, relative, digest);
+                    if (category is not ("refs" or "analyzers" or "analyzer-dependencies")) return false;
+                    int separator = relative.IndexOf('/');
+                    if (separator <= 0) return false;
+                    string origin = relative[..separator], asset = relative[(separator + 1)..];
+                    if (origin == "project") return Pinned(source, asset, digest);
+                    if (origin == "packages") return Package(asset, digest);
+                    if (origin == "sdk" && category != "refs")
+                        return installationRoot is not null && Pinned(installationRoot, asset, digest);
+                    if (category != "refs" || origin != Text(node, "targetFramework") || asset.Contains('/')) return false;
+                    if (origin == "netstandard2.0")
+                        return Package("NETStandard.Library/2.0.3/build/netstandard2.0/ref/" + asset, digest);
+                    if (installationRoot is null || !assets.TryGetValue(digest, out var matches)) return false;
+                    string prefix = Path.Combine(installationRoot, "packs", "Microsoft.NETCore.App.Ref").Replace('\\', '/') + "/";
+                    string suffix = "/ref/" + origin + "/" + asset;
+                    bool found = false;
+                    foreach (string candidate in matches)
+                    {
+                        if (--comparisons < 0) throw new InvalidDataException("Reference input comparison budget exceeded.");
+                        if (!candidate.StartsWith(prefix, StringComparison.Ordinal) ||
+                            !candidate.EndsWith(suffix, StringComparison.Ordinal) || candidate.Length <= prefix.Length + suffix.Length ||
+                            candidate.AsSpan(prefix.Length, candidate.Length - prefix.Length - suffix.Length).Contains('/')) continue;
+                        if (found) return false;
+                        found = true;
+                    }
+                    return found;
+                }
+                if (Approval is not null)
+                    foreach (var reference in node.GetProperty("metadataReferences").EnumerateArray())
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (!MatchesAsset(reference))
+                            throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.FreshRunRequired,
+                                "CWHLS3001: metadata reference missing or ambiguous in the current lease.");
+                    }
+                if (Approval is not null && node.TryGetProperty("generatorInputs", out var generator))
+                    foreach (string kind in new[] { "analyzers", "additionalFiles", "analyzerConfigs",
+                                 "embeddedFiles", "analyzerDependencies" })
+                    {
+                        if (!generator.TryGetProperty(kind, out var rows)) continue;
+                        foreach (var row in rows.EnumerateArray())
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (!MatchesAsset(row))
+                                throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.FreshRunRequired,
+                                    "CWHLS1017: generator input outside the current lease: " + kind);
+                        }
+                    }
                 if (node.TryGetProperty("projectReferences", out var children))
                     foreach (var child in children.EnumerateArray()) Match(child, false);
             }
@@ -546,6 +663,18 @@ public sealed partial class CoreHlsCaptureEngineV1
             }
             if (pendingFiles.Count != 0)
                 throw new InvalidDataException("CWHLS3011: missing leased SDK files or directories.");
+            if (Approval is { } approval)
+            {
+                var previous = Volatile.Read(ref approvedDirectories);
+                if (previous is null)
+                {
+                    if (DirectoryDigest(directories.Order(StringComparer.Ordinal)) != approval.SdkDirectoriesSha256)
+                        throw new InvalidDataException("CWHLS3011: SDK directories differ from deployment approval.");
+                    previous = Interlocked.CompareExchange(ref approvedDirectories, directories, null);
+                }
+                if (previous is not null && !previous.SetEquals(directories))
+                    throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale, "SDK membership changed after approval.");
+            }
             CheckLive();
             return directories;
         }
@@ -1045,9 +1174,9 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("CWHLS3011: invalid invocation or request scope.");
         lease.CheckLive();
         if (lease.Challenge != challenge || lease.Manifest != manifestSha256 || lease.Acquired > interval.ObservationStartedUtc ||
-            lease.Approval is { } approval && (approval.SelectionSha256 != scope.SelectionSha256 ||
+            lease.Approval is not { } approval || approval.SelectionSha256 != scope.SelectionSha256 ||
                 approval.ScalarRequestSha256 is { } scalar && scalar != requestSha256 ||
-                approval.AppContainerSid != scope.AppContainerSid))
+                approval.AppContainerSid != scope.AppContainerSid)
             throw new InvalidDataException("CWHLS3011: missing interval input protection.");
         return PrepareEvidenceCore(request, evaluation, evaluationSha256, manifestSha256,
             requestSha256, challenge, interval, openByDigest, token, scope, lease, retain, exactNodes);
@@ -1194,9 +1323,6 @@ public sealed partial class CoreHlsCaptureEngineV1
                     !lease.CheckSdkMembership(token).SetEquals(closure.GetProperty("directoryMembership")
                         .EnumerateArray().Select(row => Text(row, "path")))))
                     throw new InvalidDataException("CWHLS3011: SDK membership differs from the leased evaluation.");
-                if (lease?.Approval is { } reviewed && DirectoryDigest(closure.GetProperty("directoryMembership")
-                    .EnumerateArray().Select(row => Text(row, "path")).Order(StringComparer.Ordinal)) != reviewed.SdkDirectoriesSha256)
-                    throw new InvalidDataException("CWHLS3011: SDK directories differ from deployment approval.");
             }, scope?.SnapshotSha256);
         // Core ReviewExecution bounds each raw row independently of the request transport.
         Read("capture", binding.CaptureSha256, Math.Min(CoreCSharpHlsRequestV2.MaxRequestBytes, 256 * MiB));

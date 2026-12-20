@@ -265,6 +265,19 @@ internal static class Program
             }
             return 0;
         }
+        catch (CoreHlsPublicationInterruptedException interrupted)
+        {
+            Console.Error.WriteLine(JsonSerializer.Serialize(new
+            {
+                status = "PublicationInterrupted", projectId = interrupted.ProjectId,
+                captureSha256 = interrupted.CaptureSha256, requestSha256 = interrupted.RequestSha256,
+                receiptSha256 = interrupted.ReceiptSha256,
+                proposedGeneration = interrupted.PendingAdvance?.ProposedGeneration,
+                proposedLedgerSha256 = interrupted.PendingAdvance?.ProposedLedgerSha256,
+                automaticRetry = false, message = interrupted.Message
+            }));
+            return 2;
+        }
         catch (CoreHlsAdvanceUncertainException error)
         {
             Console.Error.WriteLine(JsonSerializer.Serialize(new
@@ -279,9 +292,7 @@ internal static class Program
             JsonException or ArgumentException or KeyNotFoundException or OperationCanceledException or
             NotSupportedException or OverflowException or InvalidOperationException or FormatException)
         {
-            string status = ex is CoreHlsPublicationInterruptedException
-                ? "PublicationInterrupted"
-                : (published, pinCommitted) switch
+            string status = (published, pinCommitted) switch
             {
                 (true, true) => "PublishedAndRetainedWithError",
                 (true, false) => "PublishedWithError",

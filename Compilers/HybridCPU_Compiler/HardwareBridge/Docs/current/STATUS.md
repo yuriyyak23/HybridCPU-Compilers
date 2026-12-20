@@ -1,12 +1,20 @@
 # HardwareBridge · текущее состояние
 
-Сверены HB `0c6e9441`, Core `03fe3dba` и Studio `9c62acc1`. Учтены локальные правки Core и Studio. [Новые условия запуска, pin и recovery](HB-protected-capture.md). [Предыдущие контракты capture и требования к развёртыванию v2](HB-capture-workspace-c4cf22f.md).
+При утверждённом reopen `InputLease.CheckProjectInstances` проверяет физические пути и SHA-256 metadata references и входов генераторов. Для project используются пути относительно выбранного проекта, для SDK — относительно установки dotnet. Для NuGet требуется единственное совпадение идентичности пакета, пути asset и SHA в manifest. Для framework проверяются расположение reference pack, TFM, имя и SHA. Индекс путей ограничен сроком жизни lease. Отсутствие либо неоднозначность входа требует нового capture. Эта проверка не устанавливает происхождение пакета или факт запуска генератора.
+
+При PublicationInterrupted доступны `PendingAdvance` и pins обоих выходов. После восстановления через ReadProjectPin и независимого рассмотрения текущей ревизии вызов `VerifyRecoveredPublication` сверяет workspace, slot, revision, capture, оба файла и workspace-owned stage roots под блокировкой. Он подтверждает текущее содержимое на момент чтения. Авторство предыдущей записи, дальнейшая неизменность выходов и живой lease требуют отдельных оснований. CLI не повторяет запись.
+
+В рабочих копиях Core и Studio оба обработчика неопределённого Advance вызывают HB ReconcileProjectPin. При несовпадении поколения или ledger SHA результат остаётся конфликтом. Повторный Advance автоматически не выполняется. Проверка связки по исходникам, выполнение NotRun.
+
+Для scoped evidence v2 обязателен AcquireApprovedInputLease. Обычный AcquireInputLease доступен для предварительной проверки плана. При получении утверждённого lease HB проверяет подписанный состав каталогов SDK до запуска evaluation. Последующие проверки сверяют точные имена с сохранённым набором и повторно обходят файловую систему. Независимая защита от добавления файлов и записи через mappings остаётся обязанностью Host.
+
+Сверены HB `e7c6aec3`, Core `5ff20040`, Studio `4735bffa`. [Условия запуска, pin и recovery](HB-protected-capture.md). [Предыдущие контракты capture](HB-capture-workspace-c4cf22f.md).
 
 Core теперь проверяет уникальность Compile внутри узла, порядок, использование inventory и сортировку compilerOutputPins. ExactEvaluationV1 отклоняет повторный Compile и расхождение написания пути с inventory. Общий файл в разных узлах допустим. Core по-прежнему отклоняет непустые packageIdentities и UpdateProvenance. SDK admission Actual8080 остаётся заблокированным.
 
-Core CompileReopenedAsync передаёт approvedRevision в ReopenProjectRequest. HB проверяет ledger SHA, generation и retention до чтения blob и при выдаче lease. При конфликте Core получает CoreHlsPinConflictException.Current и возвращает Stale с ConflictingProjectPin. Studio CommitObserved использует CAS, а ReopenCore пока передаёт только approved. Для этого вызова HB фиксирует ревизию при чтении и при конкурентной записи до выдачи lease возвращает CoreHlsReuseException со Stale. Для проверки изменений до начала reopen Studio должна отдельно получить утверждённую ревизию и передать её первым аргументом. После конфликта владелец заново рассматривает pin. Форматы project-pin/v1 и project-request-reuse/v1 сохранены.
+Core CSharpHlsCompileService.Reopen.cs, ResumeApprovedAsync получает AcquireApprovedInputLease и проверяет срок действия через CheckLive. Studio CSharpHlsBridgeWorkspace.cs, ReopenCore передаёт revision. Реальное развёртывание и вызов не проверены. HB сверяет каждый обычный исходник с точным путём и SHA из lease. Для виртуальных generator inputs при наличии deployment approval требуется присутствие digest в manifest. Совпадение digest само по себе не доказывает исполнение генератора.
 
-Для Core Host с --bridge-ledger-sha256 нужны BridgeProjectPinV1=true и закреплённая BridgeCaptureAssembly. После обновления DLL требуется новое утверждение digest у потребителей. Выборочная offline-компиляция CSharpCapture, WorkspaceAuthority, EvaluatedProjectGraph, CscLaunchProbe и Companion прошла с предупреждениями CS1701. Межпроектный запуск и конкурентное восстановление не проверялись.
+После неопределённого Advance используйте ReconcileProjectPin с исходным исключением. Проверяются workspace, slot, generation и SHA всего ledger. Проверьте retention возвращённого проекта отдельно. Более новая ревизия означает конфликт, даже если проект совпадает. После замены DLL нужно новое внешнее утверждение deployment.
 
 | Область | Действующий контракт |
 |---|---|

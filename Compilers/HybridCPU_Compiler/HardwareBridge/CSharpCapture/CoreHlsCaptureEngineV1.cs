@@ -51,9 +51,11 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
 {
     public long ProposedGeneration { get; }
     public string ProposedLedgerSha256 { get; }
-    internal CoreHlsAdvanceUncertainException(long generation, string ledger, Exception cause)
+    internal string Workspace { get; }
+    internal string Slot { get; }
+    internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot, Exception cause)
         : base("Workspace commit unconfirmed. Reconcile the authoritative revision before continuing.", cause)
-        => (ProposedGeneration, ProposedLedgerSha256) = (generation, ledger);
+        => (ProposedGeneration, ProposedLedgerSha256, Workspace, Slot) = (generation, ledger, workspace, slot);
 }
 
 /// <summary>Cancellation uses OperationCanceledException. Authority outages and
@@ -228,6 +230,33 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public CoreHlsProjectPinV1 ReadProjectPin(string projectId, CancellationToken token = default) =>
         _snapshots.ProjectPin(projectId, null, null, token);
 
+    /// <summary>Reconcile a lost acknowledgement against authenticated workspace
+    /// state. Never retry Advance or infer success from matching project contents
+    /// at a later generation. The caller must also review the returned retention.</summary>
+    public CoreHlsProjectPinV1 ReconcileProjectPin(string projectId, CoreHlsAdvanceUncertainException pending,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(pending);
+        if (!_snapshots.OwnsAdvance(pending))
+            throw new InvalidDataException("Workspace or authority slot differs from the pending advance.");
+        var current = ReadProjectPin(projectId, token);
+        if (current.Generation != pending.ProposedGeneration ||
+            current.LedgerSha256 != pending.ProposedLedgerSha256)
+            throw new CoreHlsPinConflictException(current);
+        return current;
+    }
+
+    /// <summary>After ReadProjectPin recovery and independent revision review, verify
+    /// both destinations and retained content under the ledger lock. This does
+    /// not attribute a historical commit or issue a live compiler lease.</summary>
+    public void VerifyRecoveredPublication(CoreHlsProjectPinV1 reviewedRevision,
+        CoreHlsPublicationInterruptedException interrupted, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(reviewedRevision);
+        ArgumentNullException.ThrowIfNull(interrupted);
+        _snapshots.VerifyRecoveredPublication(reviewedRevision, interrupted, token);
+    }
+
     /// <summary>Call after acquiring the replacement lease and reviewing the current pin.
     /// Any intervening ledger commit requires a new decision.</summary>
     public CoreHlsProjectPinV1 ReplaceProjectPin(CoreHlsProjectPinV1 expected, CoreHlsCaptureRunV1 replacement,
@@ -362,10 +391,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                 "Stale selection, SDK manifest or environment. Fresh capture required.");
         var sdk = currentInputs.CheckSdkMembership(token);
-        if (currentInputs.Approval is { } reviewed &&
-            (DirectoryDigest(sdk.Order(StringComparer.Ordinal)) != reviewed.SdkDirectoriesSha256 ||
-             SourceWriteObservationV1.MeasureBaseline(currentInputs.Challenge.SourceRoot, token) !=
-                currentInputs.Challenge.BaselineSha256))
+        if (currentInputs.Approval is not null &&
+            SourceWriteObservationV1.MeasureBaseline(currentInputs.Challenge.SourceRoot, token) !=
+                currentInputs.Challenge.BaselineSha256)
             throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale,
                 "Approved source tree or SDK directory inventory changed.");
         currentInputs.CheckLive();
@@ -373,7 +401,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             approved, currentInputs, revision);
         try
         {
-            if (!sdk.SetEquals(currentInputs.CheckSdkMembership(token)))
+            var finalDirectories = currentInputs.CheckSdkMembership(token);
+            if (currentInputs.Approval is null && !sdk.SetEquals(finalDirectories))
                 throw new CoreHlsReuseException(CoreHlsReuseRefusalV1.Stale, "SDK directory membership changed during reopen.");
             if (currentInputs.Approval is not null &&
                 SourceWriteObservationV1.MeasureBaseline(currentInputs.Challenge.SourceRoot, token) !=
@@ -712,7 +741,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             if (file.Length is < 0 or > 128L * 1024 * 1024 || (remaining -= file.Length) < 0 ||
                 !IsSha(file.Sha) || !file.Sha.All(char.IsAsciiHexDigitLower) ||
                 !Path.IsPathFullyQualified(file.Path) || file.Path.Any(char.IsControl) ||
-                !PathComparer.Equals(Path.GetFullPath(file.Path), file.Path) || !files.TryAdd(file.Path, file))
+                Path.GetFullPath(file.Path) != file.Path || !files.TryAdd(file.Path, file))
                 throw new InvalidDataException("CWHLS3011: invalid or duplicate evaluation input.");
         }
         void Require(string path, string? digest = null, long? length = null)
@@ -745,7 +774,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             ClosureFields(probe, "path", "exists");
             string path = Text(probe, "path");
             if (!Path.IsPathFullyQualified(path) || path.Any(char.IsControl) || Path.GetFullPath(path) != path ||
-                !probes.Add(path) || Boolean(probe, "exists") != files.ContainsKey(path))
+                !probes.Add(path) || Boolean(probe, "exists") != files.TryGetValue(path, out var existing) ||
+                existing is not null && existing.Path != path)
                 throw new InvalidDataException("CWHLS3011: ambiguous or inconsistent ancestor probe: " + path);
         }
         ValidateSdkDirectories(closure, files, token);
@@ -884,7 +914,7 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                     token.ThrowIfCancellationRequested();
                     var item = projected[ordinal++];
                     if (Text(row, "identity") != Text(item, "include") ||
-                        kind == "Analyzer" && !PathComparer.Equals(Text(row, "fullPath"), Text(item, "path")))
+                        kind == "Analyzer" && Text(row, "fullPath") != Text(item, "path"))
                         throw new InvalidDataException("CWHLS3011: inconsistent evaluation identity for " + kind);
                     // The graph projects these fields separately from the ordered
                     // item history. A matching Include alone does not bind them.
@@ -1155,23 +1185,27 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 !string.Equals(Text(properties, "enableInternalTestHooks"), "false", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("CWHLS3011: assembly identity or test-hook selection differs from the supported evaluation.");
             // v2 compileFiles is sorted for inventory, while the actual response
-            // order is checked by ValidateCompilerInventory. Target-generated
-            // sources may be additional, but cannot replace an evaluated source.
+            // order is checked by ValidateCompilerInventory. Only explicitly
+            // identified generator outputs may fall outside this inventory.
             string sourceRoot = Text(snapshot, "sourceRoot");
             if (!Path.IsPathFullyQualified(sourceRoot) ||
-                !PathComparer.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceRoot)),
-                    Path.GetDirectoryName(projectPath)))
+                Path.GetFullPath(sourceRoot) != sourceRoot ||
+                Path.TrimEndingDirectorySeparator(sourceRoot) != Path.GetDirectoryName(projectPath))
                 throw new InvalidDataException("CWHLS3001: source root differs from the evaluated project directory.");
-            var captured = new Dictionary<string, string>(PathComparer);
+            var captured = new Dictionary<string, string>(StringComparer.Ordinal);
+            var physical = new HashSet<string>(PathComparer);
             foreach (var source in snapshot.GetProperty("sources").EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
-                if (!captured.TryAdd(Path.GetFullPath(Text(source, "path"), sourceRoot), Text(source, "sha256")))
+                string absolute = Path.GetFullPath(Text(source, "path"), sourceRoot);
+                if (!physical.Add(absolute) || !captured.TryAdd(absolute, Text(source, "sha256")))
                     throw new InvalidDataException("CWHLS3001: ambiguous captured source path.");
             }
             if (snapshot.TryGetProperty("generatedSources", out var generated))
                 foreach (var output in generated.EnumerateArray())
-                    captured.Remove(Path.GetFullPath(Text(output, "path"), sourceRoot));
+                    if (!captured.Remove(Path.GetFullPath(Text(output, "path"), sourceRoot), out var retained) ||
+                        retained != Text(output, "sha256"))
+                        throw new InvalidDataException("CWHLS1017: generated output missing, repeated or stale.");
             foreach (var item in evaluatedNode.GetProperty("compileFiles").EnumerateArray())
             {
                 token.ThrowIfCancellationRequested();
@@ -1179,6 +1213,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 if (!captured.Remove(path, out string? digest) || inventory[path].Sha != digest)
                     throw new InvalidDataException("CWHLS3001: evaluated Compile input absent, repeated or stale: " + path);
             }
+            if (captured.Count != 0)
+                throw new InvalidDataException("CWHLS3001: captured source outside the evaluated Compile inventory.");
             var edges = parent.GetProperty("references").EnumerateArray().ToList();
             if (snapshot.TryGetProperty("projectReferences", out var children))
                 foreach (var child in children.EnumerateArray())

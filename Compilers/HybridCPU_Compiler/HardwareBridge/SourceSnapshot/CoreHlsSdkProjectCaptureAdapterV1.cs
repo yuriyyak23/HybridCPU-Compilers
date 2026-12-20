@@ -2324,6 +2324,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     private readonly CaptureWorkspace? _workspace;
+    internal bool OwnsAdvance(CoreHlsAdvanceUncertainException pending) => _workspace?.OwnsAdvance(pending) == true;
     internal CoreHlsWorkspaceTrustV1 WorkspaceTrust => _workspace?.Trust ?? CoreHlsWorkspaceTrustV1.InMemory;
 
     public CoreHlsSnapshotStoreV1(string directory, ReadOnlySpan<byte> authorityKey, bool create,
@@ -2380,6 +2381,18 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             var workspace = _workspace ?? throw new InvalidOperationException("No persistent workspace.");
             if (replacement is not null) _ = ResolveEntry(replacement, checkWorkspace: false);
             return workspace.ProjectPin(projectId, expected, replacement, token);
+        }
+    }
+
+    internal void VerifyRecoveredPublication(CoreHlsProjectPinV1 revision,
+        CoreHlsPublicationInterruptedException interrupted, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            token.ThrowIfCancellationRequested();
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .VerifyRecoveredPublication(revision, interrupted, token);
         }
     }
 
@@ -2884,6 +2897,11 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 // The machine head selects the committed ledger independently of user-profile backups.
 public sealed class CoreHlsPublicationInterruptedException : IOException
 {
+    public CoreHlsAdvanceUncertainException? PendingAdvance => InnerException as CoreHlsAdvanceUncertainException;
+    internal int RequestLength { get; }
+    internal int ReceiptLength { get; }
+    internal string Workspace { get; }
+    internal string? Slot { get; }
     public string ProjectId { get; }
     public string CaptureSha256 { get; }
     public string RequestPath { get; }
@@ -2892,10 +2910,15 @@ public sealed class CoreHlsPublicationInterruptedException : IOException
     public string ReceiptSha256 { get; }
 
     internal CoreHlsPublicationInterruptedException(string project, string capture, string requestPath,
-        string requestSha256, string receiptPath, string receiptSha256, Exception cause)
+        string requestSha256, string receiptPath, string receiptSha256, int requestLength, int receiptLength,
+        string workspace, string? slot, Exception cause)
         : base("Publication outcome is unconfirmed. Reopen the workspace and verify both destinations.", cause)
     {
         ProjectId = project;
+        RequestLength = requestLength;
+        ReceiptLength = receiptLength;
+        Workspace = workspace;
+        Slot = slot;
         CaptureSha256 = capture;
         RequestPath = requestPath;
         RequestSha256 = requestSha256;
@@ -2972,8 +2995,9 @@ internal sealed class CaptureWorkspace : IDisposable
     private sealed record OutputPin(string Path, int Length, string Sha256);
     private sealed record PublicationIntent(string Project, string Capture, OutputPin Request, OutputPin Receipt)
     {
-        internal CoreHlsPublicationInterruptedException Interrupted(Exception cause) =>
-            new(Project, Capture, Request.Path, Request.Sha256, Receipt.Path, Receipt.Sha256, cause);
+        internal CoreHlsPublicationInterruptedException Interrupted(CaptureWorkspace workspace, Exception cause) =>
+            new(Project, Capture, Request.Path, Request.Sha256, Receipt.Path, Receipt.Sha256,
+                Request.Length, Receipt.Length, Path.GetFileName(workspace.anchor), workspace.remote?.Slot, cause);
     }
 
     private readonly string root;
@@ -2988,6 +3012,8 @@ internal sealed class CaptureWorkspace : IDisposable
     private readonly RemoteWorkspaceAuthority? remote;
     private AuthorityHead? remoteHead;
     private const int MaxLedger = 16 * 1024 * 1024;
+    internal bool OwnsAdvance(CoreHlsAdvanceUncertainException pending) =>
+        remote is not null && pending.Slot == remote.Slot && pending.Workspace == Path.GetFileName(anchor);
     internal CoreHlsWorkspaceTrustV1 Trust => remote is null ? CoreHlsWorkspaceTrustV1.MachineHead :
         remote.UsesCertificatePin ? CoreHlsWorkspaceTrustV1.PinnedHttpsAuthority : CoreHlsWorkspaceTrustV1.HttpsAuthority;
     private static readonly JsonSerializerOptions LedgerJson = new()
@@ -3329,7 +3355,7 @@ internal sealed class CaptureWorkspace : IDisposable
             catch (Exception error) when (error is IOException or UnauthorizedAccessException or
                 InvalidOperationException or InvalidDataException)
             {
-                throw intent.Interrupted(error);
+                throw intent.Interrupted(this, error);
             }
         }
         // Recovery can involve a remote authority round trip. Expire against
@@ -3404,7 +3430,8 @@ internal sealed class CaptureWorkspace : IDisposable
         catch (Exception error) when (remote is not null &&
             error is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
         {
-            throw new CoreHlsAdvanceUncertainException(state.Generation, Convert.ToHexStringLower(nextHead), error);
+            throw new CoreHlsAdvanceUncertainException(state.Generation, Convert.ToHexStringLower(nextHead),
+                Path.GetFileName(anchor), remote.Slot, error);
         }
     }
 
@@ -3711,12 +3738,13 @@ internal sealed class CaptureWorkspace : IDisposable
         if (reopen) Interlocked.Increment(ref reopens);
     }
 
-    private static void RequireLiveLease(State state, Lease lease)
+    private static long RequireLiveLease(State state, Lease lease, bool releasing = false)
     {
         // Verification or staging can outlive a lease even under the ledger lock.
         long now = DateTime.UtcNow.Ticks;
-        if (now < state.Clock || now >= lease.Until)
+        if (now < state.Clock || !releasing && now >= lease.Until)
             throw new InvalidDataException("Workspace clock changed or lease expired before commit.");
+        return now;
     }
 
     internal DateTimeOffset Renew(CoreHlsCaptureRunV1 run, CancellationToken token)
@@ -3727,8 +3755,10 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!state.Active.TryGetValue(id, out var lease) || lease.Id != run.LeaseId ||
             lease.Capture != run.CaptureSha256 || state.Blobs[lease.Capture].Snapshot != run.SnapshotSha256)
             throw new InvalidDataException("Cannot renew an expired or foreign workspace lease.");
-        RequireLiveLease(state, lease);
-        long until = checked(state.Clock + TimeSpan.TicksPerHour);
+        // Use the same validated instant for the ledger clock and deadline.
+        long now = RequireLiveLease(state, lease);
+        long until = checked(now + TimeSpan.TicksPerHour);
+        state = state with { Clock = now };
         state.Active[id] = lease with { Until = until };
         token.ThrowIfCancellationRequested();
         Commit(state);
@@ -3747,7 +3777,9 @@ internal sealed class CaptureWorkspace : IDisposable
             if (release && !state.Active.ContainsKey(id)) return;
             throw new InvalidDataException("Expired or foreign workspace lease.");
         }
-        RequireLiveLease(state, lease);
+        // An exact expired lease may be released without granting any new
+        // authority. All other operations still require a live lease.
+        RequireLiveLease(state, lease, releasing: release);
         if (project is not null && Project(state, project.ProjectId) != project)
             throw new InvalidDataException("Project pin changed during compiler input reuse.");
         if (release) { state.Active.Remove(id); Commit(state); Interlocked.Increment(ref releases); }
@@ -4145,7 +4177,7 @@ internal sealed class CaptureWorkspace : IDisposable
         catch (Exception ex) when (journaled &&
             ex is IOException or UnauthorizedAccessException or InvalidOperationException or InvalidDataException)
         {
-            throw intent.Interrupted(ex);
+            throw intent.Interrupted(this, ex);
         }
         finally
         {
@@ -4292,11 +4324,33 @@ internal sealed class CaptureWorkspace : IDisposable
         return state;
     }
 
+    internal void VerifyRecoveredPublication(CoreHlsProjectPinV1 revision,
+        CoreHlsPublicationInterruptedException interrupted, CancellationToken token)
+    {
+        if (interrupted.Workspace != Path.GetFileName(anchor) || interrupted.Slot != remote?.Slot ||
+            revision.ProjectId != interrupted.ProjectId || revision.Retention?.CaptureSha256 != interrupted.CaptureSha256)
+            throw new InvalidDataException("Interrupted publication belongs to a different workspace or capture.");
+        using var gate = Lock();
+        var state = Load(token: token);
+        CheckRevision(state, revision);
+        var intent = new PublicationIntent(interrupted.ProjectId, interrupted.CaptureSha256,
+            new(interrupted.RequestPath, interrupted.RequestLength, interrupted.RequestSha256),
+            new(interrupted.ReceiptPath, interrupted.ReceiptLength, interrupted.ReceiptSha256));
+        using var directories = PinPublicationDirectories(intent);
+        using var capture = OpenVerifiedBlob(state.Blobs[intent.Capture], token);
+        using var receipt = OpenMatchingOutput(intent.Receipt, token)
+            ?? throw new InvalidDataException("Recovered receipt missing or changed.");
+        using var request = OpenMatchingOutput(intent.Request, token)
+            ?? throw new InvalidDataException("Recovered request missing or changed.");
+        VerifyRetainedStages(state.StageRoots?.GetValueOrDefault(intent.Project) ?? [], token);
+        token.ThrowIfCancellationRequested();
+    }
+
     private static bool ValidOutput(OutputPin pin) =>
         pin is { Length: > 0, Path: { Length: > 0 } } && IsSha256(pin.Sha256) &&
         Path.IsPathFullyQualified(pin.Path) && Path.GetFullPath(pin.Path) == pin.Path;
 
-    private static FileStream? OpenMatchingOutput(OutputPin pin)
+    private static FileStream? OpenMatchingOutput(OutputPin pin, CancellationToken token = default)
     {
         FileStream? stream = null;
         try
@@ -4306,7 +4360,8 @@ internal sealed class CaptureWorkspace : IDisposable
             if (new FileInfo(pin.Path).LinkTarget is not null ||
                 File.GetAttributes(pin.Path).HasFlag(FileAttributes.ReparsePoint)) return null;
             stream = GeneratedOutputCapture.OpenPinnedRead(pin.Path);
-            if (stream.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(stream)) != pin.Sha256)
+            if (stream.Length != pin.Length ||
+                Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != pin.Sha256)
                 return null;
             var retained = stream;
             stream = null;

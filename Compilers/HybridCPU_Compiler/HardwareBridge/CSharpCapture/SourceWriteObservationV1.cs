@@ -111,9 +111,17 @@ public static class SourceWriteObservationV1
             throw new InvalidDataException("Source observation identity is invalid.");
     }
 
-    private static string Digest(SortedDictionary<string, (long Length, string Hash)> entries) =>
-        Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            entries.Select(pair => new Entry(pair.Key, pair.Value.Length, pair.Value.Hash)).ToArray())));
+    private static string Digest(SortedDictionary<string, (long Length, string Hash)> entries)
+    {
+        // Preserve the v1 JSON array and ordinal order without retaining a
+        // second inventory and the full escaped UTF-8 document in memory.
+        using var sha = SHA256.Create();
+        using var sink = new CryptoStream(Stream.Null, sha, CryptoStreamMode.Write);
+        JsonSerializer.Serialize(sink, entries.Select(pair =>
+            new Entry(pair.Key, pair.Value.Length, pair.Value.Hash)));
+        sink.FlushFinalBlock();
+        return Convert.ToHexStringLower(sha.Hash!);
+    }
 
     private static SortedDictionary<string, (long Length, string Hash)> Scan(string root, CancellationToken token)
     {
@@ -149,6 +157,7 @@ public static class SourceWriteObservationV1
             {
                 token.ThrowIfCancellationRequested();
                 if (++count > MaxEntries) throw new IOException("Source observation entry bound exceeded.");
+                if ((pathChars += path.Length) > 8 * 1024 * 1024) throw new IOException("Source path budget exceeded.");
                 var attributes = File.GetAttributes(path);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Reparse source entry refused: " + path);
@@ -157,7 +166,6 @@ public static class SourceWriteObservationV1
                 long length = stream.Length;
                 if (length > MaxBytes - total) throw new IOException("Source observation byte bound exceeded.");
                 total += length;
-                if ((pathChars += path.Length) > 8 * 1024 * 1024) throw new IOException("Source path budget exceeded.");
                 for (long remaining = length; remaining > 0;)
                 {
                     token.ThrowIfCancellationRequested();
