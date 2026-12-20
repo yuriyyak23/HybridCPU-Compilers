@@ -375,6 +375,7 @@ FodyWeavers.xsd
 /Compilers/HybridCPU_Compiler/HardwareBridge/**/.nuget/
 
 # Generated data at any depth. Source samples remain versioned.
+
 /artifacts/
 /TempEnv/
 /HWEnv/
