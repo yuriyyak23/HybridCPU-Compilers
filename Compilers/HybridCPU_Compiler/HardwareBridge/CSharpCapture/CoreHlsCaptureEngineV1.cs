@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
@@ -45,8 +46,11 @@ public sealed class CoreHlsPinConflictException : IOException
         => Current = current;
 }
 
-/// <summary>Do not replay the write. ReadProjectPin reconciles prepared bytes
-/// under the workspace lock. A later revision cannot prove this write's fate.</summary>
+internal sealed record CoreHlsPhysicalVariantProposalV1(CoreHlsProjectRetentionV1 Source,
+    string VariantProjectId, ImmutableArray<CoreHlsCompilerStageRootV1> Roots, Guid RetentionId);
+
+/// <summary>Do not replay the write. Reconcile prepared bytes under the workspace
+/// lock. A later revision cannot prove this write's fate.</summary>
 public sealed class CoreHlsAdvanceUncertainException : IOException
 {
     public long ProposedGeneration { get; }
@@ -55,6 +59,7 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
     public string? PreviousLedgerSha256 { get; }
     internal string Workspace { get; }
     internal string Slot { get; }
+    internal CoreHlsPhysicalVariantProposalV1? PhysicalVariant { get; set; }
     internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot,
         AuthorityHead? previous, Exception cause)
         : base("Workspace commit unconfirmed. Reconcile the authoritative revision before continuing.", cause)
@@ -473,6 +478,15 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             selection.Any(root => root is not { WorkspaceOwned: true }))
             throw new InvalidDataException("Expected 1 to 256 workspace-owned variant roots.");
         return _snapshots.BindPhysicalVariant(_variantScope, expected, variantProjectId, selection, null, token);
+    }
+
+    /// <summary>Confirm the original physical retention after a lost acknowledgement.
+    /// A later ledger revision cannot prove the original operation.</summary>
+    public CoreHlsVariantRetentionV1 ReconcilePhysicalVariant(CoreHlsAdvanceUncertainException pending,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(pending);
+        return _snapshots.ReconcilePhysicalVariant(_variantScope, pending, token);
     }
 
     /// <summary>Reacquire an existing physical retention after restart. Does not create a project or a lease.</summary>

@@ -2501,6 +2501,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 
+    internal CoreHlsVariantRetentionV1 ReconcilePhysicalVariant(object scope,
+        CoreHlsAdvanceUncertainException pending, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReconcilePhysicalVariant(scope, pending, token);
+        }
+    }
+
     internal void ReleasePhysicalVariant(CoreHlsVariantRetentionV1 receipt, CancellationToken token)
     {
         lock (_gate)
@@ -2972,8 +2983,43 @@ public sealed record CoreHlsWorkspaceCountersV1(long CaptureBytesVerified, long 
     public static CoreHlsWorkspaceCountersV1 Read() => CaptureWorkspace.ReadCounters();
 }
 
+/// <summary>Process totals. Elapsed ticks use Stopwatch.Frequency.</summary>
+public sealed record CoreHlsLedgerCountersV1(long ReadCalls, long ReadBytes, long ReadElapsedTicks,
+    long ReadFailures, long ReadCanceled, long CommitCalls, long PreparedBytes, long CommitElapsedTicks,
+    long Committed, long CommitUnknown, long CommitFailures, long CommitCanceled,
+    long LockAttempts, long LockFailures, long LockAcquisitionTicks, long LockHeldTicks)
+{
+    public static CoreHlsLedgerCountersV1 Read() => CaptureWorkspace.ReadLedgerCounters();
+}
+
+/// <summary>Latest completed ledger operation. Elapsed ticks use Stopwatch.Frequency.
+/// Bytes are read or successfully prepared, and never contain ledger contents.</summary>
+public enum CoreHlsLedgerOperationOutcomeV1 { Completed, Failed, Canceled, CommitUnknown }
+public sealed record CoreHlsLedgerOperationMeasurementV1(long Bytes, long ElapsedStopwatchTicks,
+    CoreHlsLedgerOperationOutcomeV1 Outcome, long? ProposedGeneration = null, string? ProposedLedgerSha256 = null);
+public sealed record CoreHlsLedgerMeasurementsV1(CoreHlsLedgerOperationMeasurementV1? Read,
+    CoreHlsLedgerOperationMeasurementV1? Commit)
+{
+    public static CoreHlsLedgerMeasurementsV1 Snapshot() => CaptureWorkspace.ReadLedgerMeasurements();
+}
+
 internal sealed class CaptureWorkspace : IDisposable
 {
+    // Each slot retains only the most recently completed operation in the process.
+    private static CoreHlsLedgerOperationMeasurementV1? lastLedgerRead, lastLedgerCommit;
+    internal static CoreHlsLedgerMeasurementsV1 ReadLedgerMeasurements() => new(
+        Volatile.Read(ref lastLedgerRead), Volatile.Read(ref lastLedgerCommit));
+    private static long ledgerReads, ledgerReadBytes, ledgerReadTicks, ledgerReadFailures, ledgerReadCanceled;
+    private static long ledgerCommits, ledgerPreparedBytes, ledgerCommitTicks, ledgerCommitted, ledgerUnknown, ledgerCommitFailures, ledgerCommitCanceled;
+    private static long authorityLockAttempts, authorityLockFailures, authorityLockAcquisitionTicks, authorityLockHeldTicks;
+
+    internal static CoreHlsLedgerCountersV1 ReadLedgerCounters() => new(
+        Interlocked.Read(ref ledgerReads), Interlocked.Read(ref ledgerReadBytes), Interlocked.Read(ref ledgerReadTicks),
+        Interlocked.Read(ref ledgerReadFailures), Interlocked.Read(ref ledgerReadCanceled), Interlocked.Read(ref ledgerCommits), Interlocked.Read(ref ledgerPreparedBytes),
+        Interlocked.Read(ref ledgerCommitTicks), Interlocked.Read(ref ledgerCommitted), Interlocked.Read(ref ledgerUnknown),
+        Interlocked.Read(ref ledgerCommitFailures), Interlocked.Read(ref ledgerCommitCanceled),
+        Interlocked.Read(ref authorityLockAttempts), Interlocked.Read(ref authorityLockFailures),
+        Interlocked.Read(ref authorityLockAcquisitionTicks), Interlocked.Read(ref authorityLockHeldTicks));
     private static long verifiedBytes, newCaptures, reusedCaptures, reopens, renewals, releases, expirations, reacquisitions;
 
     internal static CoreHlsWorkspaceCountersV1 ReadCounters() => new(
@@ -3082,10 +3128,21 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private sealed class AuthorityLock(FileStream machine, FileStream local) : IDisposable
     {
+        private readonly long acquired = System.Diagnostics.Stopwatch.GetTimestamp();
+        private int measured;
+
         public void Dispose()
         {
             try { local.Dispose(); }
-            finally { machine.Dispose(); }
+            finally
+            {
+                try { machine.Dispose(); }
+                finally
+                {
+                    if (Interlocked.Exchange(ref measured, 1) == 0)
+                        Interlocked.Add(ref authorityLockHeldTicks, System.Diagnostics.Stopwatch.GetTimestamp() - acquired);
+                }
+            }
         }
     }
 
@@ -3111,6 +3168,19 @@ internal sealed class CaptureWorkspace : IDisposable
         string lockPath = anchor + ".lock";
         if (new FileInfo(lockPath).LinkTarget is not null)
             throw new InvalidDataException("Linked machine authority lock.");
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        Interlocked.Increment(ref authorityLockAttempts);
+        try { return OpenAuthorityLock(lockPath); }
+        catch
+        {
+            Interlocked.Increment(ref authorityLockFailures);
+            throw;
+        }
+        finally { Interlocked.Add(ref authorityLockAcquisitionTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start); }
+    }
+
+    private AuthorityLock OpenAuthorityLock(string lockPath)
+    {
         var machine = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
         {
@@ -3132,6 +3202,38 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private byte[] Read(string name, int max, CancellationToken token = default, IncrementalHash? hash = null)
     {
+        long bytesRead = 0;
+        if (name != Ledger && name != Prepared) return ReadCore(name, max, token, hash, false, ref bytesRead);
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        var outcome = CoreHlsLedgerOperationOutcomeV1.Failed;
+        Interlocked.Increment(ref ledgerReads);
+        try
+        {
+            byte[] result = ReadCore(name, max, token, hash, true, ref bytesRead);
+            outcome = CoreHlsLedgerOperationOutcomeV1.Completed;
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = CoreHlsLedgerOperationOutcomeV1.Canceled;
+            Interlocked.Increment(ref ledgerReadCanceled);
+            throw;
+        }
+        catch
+        {
+            Interlocked.Increment(ref ledgerReadFailures);
+            throw;
+        }
+        finally
+        {
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            Interlocked.Add(ref ledgerReadTicks, elapsed);
+            Volatile.Write(ref lastLedgerRead, new(bytesRead, elapsed, outcome));
+        }
+    }
+
+    private byte[] ReadCore(string name, int max, CancellationToken token, IncrementalHash? hash, bool ledger, ref long bytesRead)
+    {
         using var stream = GeneratedOutputCapture.OpenPinnedRead(Local(name));
         if (stream.Length < 1 || stream.Length > max) throw new InvalidDataException("Invalid workspace file size.");
         byte[] bytes = new byte[(int)stream.Length];
@@ -3139,7 +3241,18 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             token.ThrowIfCancellationRequested();
             var chunk = bytes.AsSpan(offset, Math.Min(bytes.Length - offset, 65536));
-            stream.ReadExactly(chunk);
+            int offsetInChunk = 0;
+            while (offsetInChunk < chunk.Length)
+            {
+                int count = stream.Read(chunk[offsetInChunk..]);
+                if (count == 0) throw new EndOfStreamException();
+                offsetInChunk += count;
+                if (ledger)
+                {
+                    bytesRead += count;
+                    Interlocked.Add(ref ledgerReadBytes, count);
+                }
+            }
             hash?.AppendData(chunk);
         }
         if (stream.ReadByte() != -1) throw new InvalidDataException("Workspace changed while reading.");
@@ -3201,12 +3314,16 @@ internal sealed class CaptureWorkspace : IDisposable
         if (ReadRecoveryFloor() != head) throw new InvalidDataException("Recovery floor readback failed.");
     }
 
-    private State Load(bool enrollLegacy = false, CancellationToken token = default)
+    private State Load(bool enrollLegacy = false, CancellationToken token = default,
+        CoreHlsAdvanceUncertainException? physicalRecovery = null)
     {
         token.ThrowIfCancellationRequested();
         byte[] bytes;
         var priorFloor = ReadRecoveryFloor();
         remoteHead = remote?.Read(token);
+        if (physicalRecovery is not null && (remoteHead is not { } exactHead ||
+            exactHead.Generation != physicalRecovery.ProposedGeneration || exactHead.Digest != physicalRecovery.ProposedLedgerSha256))
+            throw new InvalidDataException("Authority does not report the proposed physical retention revision.");
         if (priorFloor is not null && (remoteHead is null || remoteHead.Generation < priorFloor.Generation ||
             remoteHead.Generation == priorFloor.Generation && remoteHead != priorFloor))
             throw new InvalidDataException("External authority conflicts with the durable machine generation.");
@@ -3326,6 +3443,8 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
         if (state.Publication is { } pending)
         {
+            if (physicalRecovery is not null)
+                throw new InvalidDataException("Physical retention recovery cannot finalize another publication.");
             if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(pending.Capture) ||
                 !ValidOutput(pending.Request) || !ValidOutput(pending.Receipt) ||
                 pending.Request.Length > CoreCSharpHlsRequestV2.MaxRequestBytes || pending.Receipt.Length > 1048576 ||
@@ -3343,6 +3462,9 @@ internal sealed class CaptureWorkspace : IDisposable
             if (!Read(Ledger, MaxLedger).AsSpan().SequenceEqual(bytes))
                 throw new InvalidDataException("Recovered ledger changed during promotion.");
         }
+        // Recover authenticated prepared bytes only. Enrollment, publication and
+        // lease expiry maintenance below can advance the authoritative ledger.
+        if (physicalRecovery is not null) return state;
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
@@ -3402,6 +3524,46 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private void Commit(State state)
     {
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        long preparedBytes = 0;
+        long? generation = null;
+        byte[]? proposedHead = null;
+        var outcome = CoreHlsLedgerOperationOutcomeV1.Failed;
+        Interlocked.Increment(ref ledgerCommits);
+        try
+        {
+            CommitCore(state, ref preparedBytes, ref generation, ref proposedHead);
+            outcome = CoreHlsLedgerOperationOutcomeV1.Completed;
+            Interlocked.Increment(ref ledgerCommitted);
+        }
+        catch (CoreHlsAdvanceUncertainException)
+        {
+            outcome = CoreHlsLedgerOperationOutcomeV1.CommitUnknown;
+            Interlocked.Increment(ref ledgerUnknown);
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = CoreHlsLedgerOperationOutcomeV1.Canceled;
+            Interlocked.Increment(ref ledgerCommitCanceled);
+            throw;
+        }
+        catch
+        {
+            Interlocked.Increment(ref ledgerCommitFailures);
+            throw;
+        }
+        finally
+        {
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            Interlocked.Add(ref ledgerCommitTicks, elapsed);
+            Volatile.Write(ref lastLedgerCommit, new(preparedBytes, elapsed, outcome, generation,
+                proposedHead is null ? null : Convert.ToHexStringLower(proposedHead)));
+        }
+    }
+
+    private void CommitCore(State state, ref long preparedBytes, ref long? generation, ref byte[]? proposedHead)
+    {
         state = state with { Version = (remote is null ? 9 : 10) + (state.PhysicalVariants is null ? 0 : 2),
             Generation = remote is null ? 0 : checked((remoteHead?.Generation ?? 0) + 1),
             ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal), RunPages = state.RunPages ?? [] };
@@ -3410,10 +3572,15 @@ internal sealed class CaptureWorkspace : IDisposable
         File.Delete(Local("pending.v1"));
         byte[] bytes = [.. HMACSHA256.HashData(key, data), .. data];
         byte[] nextHead = SHA256.HashData(bytes);
+        // This is the proposed head until the existing authority protocol confirms it.
+        generation = remote is null ? null : state.Generation;
+        proposedHead = nextHead;
         var prior = remote is null ? null : ReadRecoveryFloor();
         if (remote is not null && prior != remoteHead)
             throw new InvalidDataException("Machine generation changed during commit.");
         Write(Prepared, bytes, replace: remote is null);
+        preparedBytes = bytes.Length;
+        Interlocked.Add(ref ledgerPreparedBytes, bytes.Length);
         try
         {
             if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
@@ -3950,8 +4117,17 @@ internal sealed class CaptureWorkspace : IDisposable
         ValidateProjectId(variantId);
         if (existing is null)
         {
-            var retained = RetainVariantCore(source, variantId, roots, true, token, out var id);
-            return new(scope, source, retained, roots, id);
+            Guid id = Guid.Empty;
+            try
+            {
+                var retained = RetainVariantCore(source, variantId, roots, true, token, out id);
+                return new(scope, source, retained, roots, id);
+            }
+            catch (CoreHlsAdvanceUncertainException pending) when (id != Guid.Empty)
+            {
+                pending.PhysicalVariant = new(source, variantId, [.. roots], id);
+                throw;
+            }
         }
         // Reacquisition never creates or adopts a pin. The source may already
         // have moved on to a different capture since this variant was retained.
@@ -3960,6 +4136,23 @@ internal sealed class CaptureWorkspace : IDisposable
         using var gate = Lock();
         using var captureLease = OpenVerifiedVariant(Load(token: token), receipt, token);
         Interlocked.Increment(ref reacquisitions);
+        return receipt;
+    }
+
+    internal CoreHlsVariantRetentionV1 ReconcilePhysicalVariant(object scope,
+        CoreHlsAdvanceUncertainException pending, CancellationToken token)
+    {
+        if (!OwnsAdvance(pending) || pending.PhysicalVariant is not { } proposal)
+            throw new InvalidDataException("The original interrupted physical retention for this authority slot is required.");
+        using var gate = Lock();
+        var state = Load(token: token, physicalRecovery: pending);
+        var head = remoteHead;
+        var receipt = new CoreHlsVariantRetentionV1(scope, proposal.Source,
+            proposal.Source with { ProjectId = proposal.VariantProjectId }, proposal.Roots.ToArray(), proposal.RetentionId);
+        using var capture = OpenVerifiedVariant(state, receipt, token);
+        if (remote!.Read(token) != head)
+            throw new InvalidDataException("Authority changed during physical retention recovery.");
+        token.ThrowIfCancellationRequested();
         return receipt;
     }
 
