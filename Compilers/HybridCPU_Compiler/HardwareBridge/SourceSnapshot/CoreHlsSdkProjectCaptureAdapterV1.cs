@@ -3431,7 +3431,7 @@ internal sealed class CaptureWorkspace : IDisposable
             error is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
         {
             throw new CoreHlsAdvanceUncertainException(state.Generation, Convert.ToHexStringLower(nextHead),
-                Path.GetFileName(anchor), remote.Slot, error);
+                Path.GetFileName(anchor), remote.Slot, prior, error);
         }
     }
 

@@ -51,11 +51,23 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
 {
     public long ProposedGeneration { get; }
     public string ProposedLedgerSha256 { get; }
+    public long? PreviousGeneration { get; }
+    public string? PreviousLedgerSha256 { get; }
     internal string Workspace { get; }
     internal string Slot { get; }
-    internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot, Exception cause)
+    internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot,
+        AuthorityHead? previous, Exception cause)
         : base("Workspace commit unconfirmed. Reconcile the authoritative revision before continuing.", cause)
-        => (ProposedGeneration, ProposedLedgerSha256, Workspace, Slot) = (generation, ledger, workspace, slot);
+    {
+        (ProposedGeneration, ProposedLedgerSha256, Workspace, Slot) = (generation, ledger, workspace, slot);
+        PreviousGeneration = previous?.Generation;
+        PreviousLedgerSha256 = previous?.Digest;
+        if (previous is not null)
+        {
+            Data["CircuitWeave.HardwareBridge.PreviousAuthorityGeneration"] = previous.Generation;
+            Data["CircuitWeave.HardwareBridge.PreviousAuthorityLedgerSha256"] = previous.Digest;
+        }
+    }
 }
 
 /// <summary>Cancellation uses OperationCanceledException. Authority outages and
