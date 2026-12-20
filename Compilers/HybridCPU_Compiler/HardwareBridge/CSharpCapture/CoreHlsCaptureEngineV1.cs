@@ -716,6 +716,20 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return result;
     }
 
+    /// <summary>Opt-in diagnostic index alongside the validated legacy graph.</summary>
+    public static async Task<(LinuxIsolatedExecutorV1.EvaluationResult Evaluation, byte[] Index, string IndexSha256)>
+        EvaluateLinuxCaptureWithIndexAsync(LinuxIsolatedExecutorV1.Request command, string hostOutput, string sandboxOutput,
+            string executableSha256, string manifestSha256, string buildRunId, CancellationToken token = default)
+    {
+        var evaluation = await EvaluateLinuxCaptureAsync(command, hostOutput, sandboxOutput,
+            executableSha256, manifestSha256, buildRunId, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        using var document = ParseStrictDocument(evaluation.GraphBytes, "CWHLS3011: exact evaluation index");
+        var graph = document.RootElement;
+        var index = CoreHlsExactEvaluationV2.Encode(graph, graph.GetProperty("sdkImportClosure"), token);
+        return (evaluation, index, Convert.ToHexStringLower(SHA256.HashData(index)));
+    }
+
     private sealed record EvaluationFile(string Path, long Length, string Sha);
 
     private static Dictionary<string, EvaluationFile> ValidateGraphClosure(JsonElement graph, JsonElement closure, CancellationToken token)
