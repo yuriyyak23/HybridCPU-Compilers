@@ -5,8 +5,8 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 /// <summary>Diagnostic evidence for one validated project instance.</summary>
 internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId,
     string ProjectInstanceId, string SdkImportManifestSha256, string ClosureStatus,
-    IReadOnlyList<ExactEvaluationImportV2> Imports, IReadOnlyList<ExactEvaluationPackageV2> Packages,
-    IReadOnlyList<ExactEvaluationItemV2> Items, IReadOnlyList<ExactEvaluationUpdateEffectV2> UpdateEffects,
+    IReadOnlyList<ExactEvaluationImportV2> Imports, IReadOnlyList<JsonElement> Packages,
+    IReadOnlyList<ExactEvaluationItemV2> Items, IReadOnlyList<JsonElement> UpdateEffects,
     IReadOnlyList<string> EvidenceGaps)
 {
     private const int MaxIndexBytes = 1024 * 1024;
@@ -41,6 +41,8 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
         }
         List<ExactEvaluationImportV2> imports = new List<ExactEvaluationImportV2>();
         List<ExactEvaluationItemV2> items = new List<ExactEvaluationItemV2>();
+        List<JsonElement> packages = [];
+        List<JsonElement> effects = [];
         int remaining = MaxIndexBytes;
         int rows = 0;
 
@@ -76,13 +78,33 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
         List<string> gaps = [];
         foreach (JsonElement gap in closure.GetProperty("remainingEvidence").EnumerateArray())
             AddRow(gaps, Bounded(gap.GetString() ?? throw new InvalidDataException("Missing evidence gap.")));
-        AddRow(gaps, "ordered-update-effects-not-fully-observed");
-        AddRow(gaps, "removed-items-not-observed");
-        // The restored graph records package SHA-512. The v2 content field needs SHA-256 of exact package bytes.
-        if (proof.GetProperty("packages").GetArrayLength() > 0) AddRow(gaps, "package-content-sha256-unavailable");
+        bool observed = proof.TryGetProperty("observations", out JsonElement observations);
+        if (observed)
+        {
+            void CopyRows(string name, List<JsonElement> destination)
+            {
+                foreach (JsonElement row in observations.GetProperty(name).EnumerateArray())
+                {
+                    foreach (JsonProperty property in row.EnumerateObject())
+                        if (property.Value.ValueKind == JsonValueKind.String)
+                            Bounded(property.Value.GetString()!);
+                    AddRow(destination, row);
+                }
+            }
+            CopyRows("packages", packages);
+            CopyRows("updateEffects", effects);
+            AddRow(gaps, "instrumented-evaluation-requires-independent-verification");
+        }
+        else
+        {
+            AddRow(gaps, "ordered-update-effects-not-fully-observed");
+            AddRow(gaps, "removed-items-not-observed");
+            if (proof.GetProperty("packages").GetArrayLength() > 0) AddRow(gaps, "package-content-sha256-unavailable");
+        }
 
-        CoreHlsExactEvaluationV2 index = new CoreHlsExactEvaluationV2("hardwarebridge.exact-evaluation/v2", Text(graph, "buildRunId"),
-            Bounded(Text(instance, "id")), Text(closure, "manifestSha256"), "Incomplete", imports, [], items, [], gaps);
+        CoreHlsExactEvaluationV2 index = new CoreHlsExactEvaluationV2(
+            observed ? "hardwarebridge.exact-evaluation/v3" : "hardwarebridge.exact-evaluation/v2", Text(graph, "buildRunId"),
+            Bounded(Text(instance, "id")), Text(closure, "manifestSha256"), "Incomplete", imports, packages, items, effects, gaps);
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(index, Wire);
         if (bytes.Length > MaxIndexBytes)
             throw new InvalidDataException("Exact evaluation index exceeds limit.");
@@ -95,7 +117,4 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
 }
 
 internal sealed record ExactEvaluationImportV2(int Order, string Path, string Sha256, string Role);
-internal sealed record ExactEvaluationPackageV2(string PackageId, string Version,
-    string ContentSha256, string AssetsSha256, IReadOnlyList<string> Assets);
 internal sealed record ExactEvaluationItemV2(string Kind, string Include, string Origin, int Order);
-internal sealed record ExactEvaluationUpdateEffectV2(long Sequence, string Operation, string? BeforeIdentity, string? AfterIdentity);

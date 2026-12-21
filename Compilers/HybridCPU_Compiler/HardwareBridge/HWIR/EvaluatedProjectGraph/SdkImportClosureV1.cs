@@ -447,6 +447,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 throw new InvalidDataException("Restored package assets are required.");
             object? assetIdentity = null;
             List<object> packages = new List<object>();
+            List<object> packageObservations = [];
             Dictionary<string, string> projectLibraries = new Dictionary<string, string>(StringComparer.Ordinal);
             List<object> projectTargets = new List<object>();
             object? lockIdentity = null;
@@ -465,6 +466,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 var folders = root.GetProperty("packageFolders").EnumerateObject().Select(p => p.Name).ToArray();
                 JsonElement libraries = root.GetProperty("libraries");
                 Dictionary<string, HashSet<string>> packageFiles = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+                Dictionary<string, string> archives = new(StringComparer.Ordinal);
                 JsonElement restoredProject = root.GetProperty("project");
                 JsonElement restore = restoredProject.GetProperty("restore");
                 string? restoredPath = restore.GetProperty("projectPath").GetString();
@@ -597,7 +599,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                             archiveHashPath = path;
                         }
                     }
-                    VerifyPackageArchive(archiveHashPath, library.Name, declared);
+                    archives.Add(library.Name, VerifyPackageArchive(archiveHashPath, library.Name, declared));
                 }
                 JsonProperty[] selectedTargets = root.GetProperty("targets").EnumerateObject()
                     .Where(p => p.Name == framework || p.Name.StartsWith(framework + "/", StringComparison.Ordinal)).ToArray();
@@ -663,6 +665,11 @@ internal sealed class SdkImportClosureV1 : IDisposable
                             }
                     packages.Add(new { id = entry.Name[..separator], version = entry.Name[(separator + 1)..],
                         contentHash, target = target.Name, roles });
+                    string archivePath = archives[entry.Name];
+                    // This pin covers the entire original .nupkg, including a possible signature.
+                    // NuGet's contentHash and the assets file identify different byte streams.
+                    packageObservations.Add(new { id = entry.Name[..separator], version = entry.Name[(separator + 1)..],
+                        target = target.Name, archivePath, contentSha256 = pins[archivePath].Sha, assetsSha256 = pin.Sha });
                 }
                 assetIdentity = new { path = assets, byteLength = pin.Length, sha256 = pin.Sha };
             }
@@ -701,7 +708,9 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 references = node.ProjectReferences.OrderBy(n => n.ProjectInstance.FullPath, Paths)
                     .Select(n => new { path = n.ProjectInstance.FullPath, globalProperties = n.ProjectInstance.GlobalProperties }).ToArray(),
                 items = ObserveItems(evaluated, instance),
-                imports, projectAssets = assetIdentity, packageLock = lockIdentity, packages, projectTargets });
+                imports, projectAssets = assetIdentity, packageLock = lockIdentity, packages, projectTargets,
+                observations = new { schema = "hardwarebridge.item-observations/v1", packages = packageObservations,
+                    updateEffects = ItemOperationTrace.Observe(evaluated, instance) } });
             // Use the very instance whose imports and item provenance were checked.
             // The callback must finish before the node collection is disposed.
             captureExact?.Invoke(node, evaluated, packages);
@@ -949,21 +958,21 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("Invalid package asset path.");
     }
 
-    private void VerifyPackageArchive(string? sidecarPath, string identity, string declared)
+    private string VerifyPackageArchive(string? sidecarPath, string identity, string declared)
     {
         if (sidecarPath is null || pins[sidecarPath].Length is < 88 or > 128)
             throw new InvalidDataException("Missing or invalid package hash file: " + identity);
         // The archive and sidecar leases live for the entire graph, and both
         // are rechecked with every other manifest pin before publication.
+        string archivePath = sidecarPath[..^".sha512".Length];
         if (verifiedArchives.TryGetValue(sidecarPath, out (string Identity, string ContentHash) previous))
         {
             if (!StringComparer.OrdinalIgnoreCase.Equals(identity, previous.Identity) || declared != previous.ContentHash)
                 throw new InvalidDataException("Conflicting package identity across projects: " + identity);
-            return;
+            return archivePath;
         }
         Require(sidecarPath);
         using StreamReader reader = new StreamReader(pins[sidecarPath].Lease, System.Text.Encoding.UTF8, true, 128, true);
-        string archivePath = sidecarPath[..^".sha512".Length];
         Require(archivePath);
         FileStream archive = pins[archivePath].Lease;
         // The global packages folder pins the complete .nupkg. Assets and lock
@@ -978,6 +987,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
             package.GetContentHash(CancellationToken.None, () => archiveHash) != declared)
             throw new InvalidDataException("NuGet identity or content hash differs from assets: " + identity);
         verifiedArchives.Add(sidecarPath, (identity, declared));
+        return archivePath;
     }
 
     private static void CheckPackageLock(Stream stream, string framework,

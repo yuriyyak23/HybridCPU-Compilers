@@ -890,12 +890,20 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 throw new InvalidDataException("CWHLS3011: ambiguous project path in evaluated graph.");
 
         HashSet<string> seen = new HashSet<string>(PathComparer);
+        bool? hasItemObservations = null;
+        int observationRows = 0;
         foreach (JsonElement proof in proofNodes.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
-            ClosureFields(proof, "path", "projectSha256", "globalProperties", "targetFramework", "configuration",
+            bool hasEvidence = proof.TryGetProperty("observations", out JsonElement observations);
+            if (hasItemObservations is not null && hasItemObservations != hasEvidence)
+                throw new InvalidDataException("CWHLS3011: mixed item observation schemas.");
+            hasItemObservations = hasEvidence;
+            string[] proofFields = ["path", "projectSha256", "globalProperties", "targetFramework", "configuration",
                 "sdkVersion", "msbuildVersion", "references", "items", "imports", "projectAssets", "packageLock",
-                "packages", "projectTargets");
+                "packages", "projectTargets"];
+            if (hasEvidence) proofFields = [.. proofFields, "observations"];
+            ClosureFields(proof, proofFields);
             string path = Text(proof, "path");
             Require(path, Text(proof, "projectSha256"));
             foreach (string role in new[] { "projectAssets", "packageLock" })
@@ -961,6 +969,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 if (metadata.Count != 0) throw new InvalidDataException("CWHLS3011: missing metadata history for " + kind);
             }
             ValidateRestoredPackages(proof, token);
+            if (hasEvidence)
+                ValidateItemObservations(proof, observations, files, owners, ref observationRows, token);
             foreach (JsonElement target in proof.GetProperty("projectTargets").EnumerateArray())
             {
                 ClosureFields(target, "identity", "target", "path", "sha256");
@@ -1113,6 +1123,63 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (string name in names)
             if (!record.TryGetProperty(name, out _))
                 throw new InvalidDataException("CWHLS3011: missing evaluation field " + name);
+    }
+
+    private static void ValidateItemObservations(JsonElement proof, JsonElement observations,
+        Dictionary<string, EvaluationFile> files, HashSet<string> owners, ref int totalRows, CancellationToken token)
+    {
+        static InvalidDataException Invalid() => new("CWHLS3011: invalid item observations.");
+        static bool Digest(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigitLower);
+        static bool Bounded(string value) => !string.IsNullOrWhiteSpace(value) && value.Length <= 4096;
+        void CheckPin(string path, string sha)
+        {
+            if (!Digest(sha) || !files.TryGetValue(path, out EvaluationFile? file) || file.Path != path || file.Sha != sha)
+                throw Invalid();
+        }
+
+        ClosureFields(observations, "schema", "packages", "updateEffects");
+        if (Text(observations, "schema") != "hardwarebridge.item-observations/v1") throw Invalid();
+        JsonElement packages = observations.GetProperty("packages");
+        JsonElement restored = proof.GetProperty("packages");
+        JsonElement effects = observations.GetProperty("updateEffects");
+        if (packages.GetArrayLength() != restored.GetArrayLength() ||
+            (long)totalRows + packages.GetArrayLength() + effects.GetArrayLength() > 65536) throw Invalid();
+        totalRows += packages.GetArrayLength() + effects.GetArrayLength();
+        int ordinal = 0;
+        foreach (JsonElement package in packages.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            ClosureFields(package, "id", "version", "target", "archivePath", "contentSha256", "assetsSha256");
+            JsonElement expected = restored[ordinal++];
+            string id = Text(package, "id"), version = Text(package, "version");
+            string path = Text(package, "archivePath"), sha = Text(package, "contentSha256");
+            JsonElement assets = proof.GetProperty("projectAssets");
+            if (!Bounded(id) || !Bounded(version) || !Bounded(Text(package, "target")) || id != Text(expected, "id") ||
+                version != Text(expected, "version") || Text(package, "target") != Text(expected, "target") ||
+                !Bounded(path) || !string.Equals(Path.GetFileName(path), id + "." + version + ".nupkg", StringComparison.OrdinalIgnoreCase) ||
+                assets.ValueKind != JsonValueKind.Object || Text(package, "assetsSha256") != Text(assets, "sha256"))
+                throw Invalid();
+            CheckPin(path, sha);
+            CheckPin(Text(assets, "path"), Text(package, "assetsSha256"));
+        }
+
+        long sequence = 0;
+        foreach (JsonElement effect in effects.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            ClosureFields(effect, "sequence", "operation", "kind", "source", "line", "column", "expression",
+                "beforeCount", "afterCount", "beforeSha256", "afterSha256");
+            string operation = Text(effect, "operation"), kind = Text(effect, "kind"), source = Text(effect, "source");
+            string expression = Text(effect, "expression"), before = Text(effect, "beforeSha256"), after = Text(effect, "afterSha256");
+            long beforeCount = Integer(effect, "beforeCount"), afterCount = Integer(effect, "afterCount");
+            if (Integer(effect, "sequence") != sequence++ || operation is not ("Update" or "Remove") ||
+                !Bounded(kind) || !Bounded(expression) || !Bounded(source) || !owners.Contains(source) ||
+                Integer(effect, "line") <= 0 || Integer(effect, "column") <= 0 ||
+                beforeCount < 0 || afterCount < 0 || !Digest(before) || !Digest(after) ||
+                operation == "Update" && beforeCount != afterCount ||
+                operation == "Remove" && (afterCount > beforeCount || afterCount == beforeCount && before != after))
+                throw Invalid();
+        }
     }
 
     private static void ValidateRestoredPackages(JsonElement proof, CancellationToken token)
