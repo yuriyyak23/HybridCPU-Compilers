@@ -17,10 +17,28 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
     {
         // The caller has validated the full graph and its file inventory.
         string project = Text(graph, "root");
-        JsonElement instance = graph.GetProperty("nodes").EnumerateArray().Single(node => Text(node, "project") == project);
-        JsonElement proof = closure.GetProperty("nodes").EnumerateArray().Single(node => Text(node, "path") == project);
-        Dictionary<string, string> inventory = closure.GetProperty("files").EnumerateArray()
-            .ToDictionary(file => Text(file, "path"), file => Text(file, "sha256"), StringComparer.Ordinal);
+        JsonElement instance = FindRoot(graph.GetProperty("nodes"), "project");
+        JsonElement proof = FindRoot(closure.GetProperty("nodes"), "path");
+        Dictionary<string, string> inventory = new(StringComparer.Ordinal);
+        foreach (JsonElement file in closure.GetProperty("files").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            if (!inventory.TryAdd(Text(file, "path"), Text(file, "sha256")))
+                throw new InvalidDataException("Duplicate exact evaluation input path.");
+        }
+
+        JsonElement FindRoot(JsonElement nodes, string field)
+        {
+            JsonElement? root = null;
+            foreach (JsonElement node in nodes.EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                if (Text(node, field) != project) continue;
+                if (root is not null) throw new InvalidDataException("Ambiguous exact evaluation root.");
+                root = node;
+            }
+            return root ?? throw new InvalidDataException("Missing exact evaluation root.");
+        }
         List<ExactEvaluationImportV2> imports = new List<ExactEvaluationImportV2>();
         List<ExactEvaluationItemV2> items = new List<ExactEvaluationItemV2>();
         int remaining = MaxIndexBytes;
@@ -45,7 +63,9 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
         {
             string path = Bounded(Text(import, "path"));
             string role = string.IsNullOrEmpty(import.GetProperty("sdk").GetString()) ? "EvaluatedImport" : "SdkImport";
-            AddRow(imports, new(import.GetProperty("order").GetInt32(), path, inventory[path], role));
+            if (!inventory.TryGetValue(path, out string? digest))
+                throw new InvalidDataException("Exact evaluation import is missing from the pinned inventory.");
+            AddRow(imports, new(import.GetProperty("order").GetInt32(), path, digest, role));
         }
         foreach (JsonElement item in proof.GetProperty("items").EnumerateArray())
         {
@@ -53,12 +73,13 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
                 Bounded(Text(item, "definingProject")), item.GetProperty("order").GetInt32()));
         }
 
-        List<string> gaps = closure.GetProperty("remainingEvidence").EnumerateArray()
-            .Select(gap => Bounded(gap.GetString()!)).ToList();
-        gaps.Add("ordered-update-effects-not-fully-observed");
-        gaps.Add("removed-items-not-observed");
+        List<string> gaps = [];
+        foreach (JsonElement gap in closure.GetProperty("remainingEvidence").EnumerateArray())
+            AddRow(gaps, Bounded(gap.GetString() ?? throw new InvalidDataException("Missing evidence gap.")));
+        AddRow(gaps, "ordered-update-effects-not-fully-observed");
+        AddRow(gaps, "removed-items-not-observed");
         // The restored graph records package SHA-512. The v2 content field needs SHA-256 of exact package bytes.
-        if (proof.GetProperty("packages").GetArrayLength() > 0) gaps.Add("package-content-sha256-unavailable");
+        if (proof.GetProperty("packages").GetArrayLength() > 0) AddRow(gaps, "package-content-sha256-unavailable");
 
         CoreHlsExactEvaluationV2 index = new CoreHlsExactEvaluationV2("hardwarebridge.exact-evaluation/v2", Text(graph, "buildRunId"),
             Bounded(Text(instance, "id")), Text(closure, "manifestSha256"), "Incomplete", imports, [], items, [], gaps);

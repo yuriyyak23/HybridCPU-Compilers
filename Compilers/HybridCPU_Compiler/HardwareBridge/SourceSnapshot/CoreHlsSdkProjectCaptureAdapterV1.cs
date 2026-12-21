@@ -3248,9 +3248,11 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private byte[] ReadCore(string name, int max, CancellationToken token, IncrementalHash? hash, bool ledger, ref long bytesRead)
     {
+        token.ThrowIfCancellationRequested();
         using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(Local(name));
-        if (stream.Length < 1 || stream.Length > max) throw new InvalidDataException("Invalid workspace file size.");
-        byte[] bytes = new byte[(int)stream.Length];
+        long length = stream.Length;
+        if (length < 1 || length > max) throw new InvalidDataException("Invalid workspace file size.");
+        byte[] bytes = new byte[(int)length];
         for (int offset = 0; offset < bytes.Length; offset += 65536)
         {
             token.ThrowIfCancellationRequested();
@@ -3258,8 +3260,13 @@ internal sealed class CaptureWorkspace : IDisposable
             int offsetInChunk = 0;
             while (offsetInChunk < chunk.Length)
             {
+                token.ThrowIfCancellationRequested();
                 int count = stream.Read(chunk[offsetInChunk..]);
-                if (count == 0) throw new EndOfStreamException();
+                if (count == 0)
+                {
+                    token.ThrowIfCancellationRequested();
+                    throw new EndOfStreamException();
+                }
                 offsetInChunk += count;
                 if (ledger)
                 {
@@ -3269,7 +3276,10 @@ internal sealed class CaptureWorkspace : IDisposable
             }
             hash?.AppendData(chunk);
         }
-        if (stream.ReadByte() != -1) throw new InvalidDataException("Workspace changed while reading.");
+        token.ThrowIfCancellationRequested();
+        if (stream.ReadByte() != -1 || stream.Length != length)
+            throw new InvalidDataException("Workspace changed while reading.");
+        token.ThrowIfCancellationRequested();
         return bytes;
     }
 

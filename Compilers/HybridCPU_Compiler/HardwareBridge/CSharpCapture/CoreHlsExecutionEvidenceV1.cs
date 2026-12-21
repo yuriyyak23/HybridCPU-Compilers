@@ -452,6 +452,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             void Hold(string path, string digest, long? length)
             {
                 token.ThrowIfCancellationRequested();
+                RequireLiveWindow(StartedUtc);
                 if (!IsSha(digest) || !digest.All(char.IsAsciiHexDigitLower) ||
                     !Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) ||
                     Path.GetFullPath(path) != path || path.AsSpan(2).Contains(':') ||
@@ -477,9 +478,11 @@ public sealed partial class CoreHlsCaptureEngineV1
                 FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
                 handles.Push(stream);
                 if (length.HasValue) inputs.Add(path, stream);
-                if (stream.Length > 256L * 1024 * 1024 || length.HasValue && stream.Length != length ||
-                    Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult()) != digest)
+                long openedLength = stream.Length;
+                if (openedLength > 256L * 1024 * 1024 || length.HasValue && openedLength != length ||
+                    !MatchesPinnedContent(stream, openedLength, digest, token))
                     throw new InvalidDataException("Input differs from approved content.");
+                RequireLiveWindow(StartedUtc);
             }
         }
 
@@ -714,7 +717,13 @@ public sealed partial class CoreHlsCaptureEngineV1
         public void CheckLive()
         {
             if (Volatile.Read(ref closed) != 0) throw new ObjectDisposedException(nameof(InputLease));
-            if (DateTimeOffset.UtcNow < Acquired || DateTimeOffset.UtcNow >= Challenge.EndUtc ||
+            RequireLiveWindow(Acquired);
+        }
+
+        private void RequireLiveWindow(DateTimeOffset earliest)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (now < earliest || now >= Challenge.EndUtc ||
                 System.Diagnostics.Stopwatch.GetElapsedTime(StartedTimestamp) >= Challenge.EndUtc - StartedUtc)
                 throw new InvalidDataException("Input lease expired or clock moved backwards.");
         }
@@ -899,6 +908,25 @@ public sealed partial class CoreHlsCaptureEngineV1
         }
     }
 
+    private static bool MatchesPinnedContent(FileStream stream, long length, string digest, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[8192];
+        long remaining = length;
+        while (remaining > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            Span<byte> block = buffer[..(int)Math.Min(buffer.Length, remaining)];
+            stream.ReadExactly(block);
+            hash.AppendData(block);
+            remaining -= block.Length;
+        }
+        token.ThrowIfCancellationRequested();
+        return stream.ReadByte() == -1 && stream.Length == length &&
+            Convert.ToHexStringLower(hash.GetHashAndReset()) == digest;
+    }
+
     private sealed class ExportFiles : IDisposable
     {
         private readonly List<FileStream> streams = [];
@@ -908,8 +936,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             token.ThrowIfCancellationRequested();
             FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
             streams.Add(stream);
-            if (stream.Length != length || Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token)
-                    .GetAwaiter().GetResult()) != digest || stream.Position != length)
+            if (stream.Length != length || !MatchesPinnedContent(stream, length, digest, token))
                 throw new InvalidDataException("CWHLS3011: persisted evidence differs from pin: " + Path.GetFileName(path));
         }
         public void Dispose()
@@ -938,11 +965,25 @@ public sealed partial class CoreHlsCaptureEngineV1
         InputLease lease, CancellationToken token, ExportFiles? retained = null)
     {
         lease.CheckLive();
-        if (sidecar.Length is < 1 or > 64 * 1024 * 1024 ||
-            Convert.ToHexStringLower(SHA256.HashDataAsync(sidecar, token).GetAwaiter().GetResult()) != exactEvaluationSha256)
+        token.ThrowIfCancellationRequested();
+        long sidecarLength = sidecar.Length;
+        if (sidecarLength is < 1 or > 64 * 1024 * 1024)
             throw new InvalidDataException("CWHLS3011: exact evaluation pin mismatch.");
         sidecar.Position = 0;
-        using JsonDocument doc = JsonDocument.Parse(sidecar, new JsonDocumentOptions { AllowDuplicateProperties = false });
+        byte[] bytes = new byte[(int)sidecarLength];
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        for (int offset = 0; offset < bytes.Length; offset += 65536)
+        {
+            token.ThrowIfCancellationRequested();
+            Span<byte> block = bytes.AsSpan(offset, Math.Min(65536, bytes.Length - offset));
+            sidecar.ReadExactly(block);
+            hash.AppendData(block);
+        }
+        token.ThrowIfCancellationRequested();
+        if (sidecar.ReadByte() != -1 || sidecar.Length != sidecarLength ||
+            Convert.ToHexStringLower(hash.GetHashAndReset()) != exactEvaluationSha256)
+            throw new InvalidDataException("CWHLS3011: exact evaluation pin mismatch.");
+        using JsonDocument doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
         JsonElement exact = doc.RootElement;
         JsonElement inputs = exact.GetProperty("inputs");
         if (Text(exact, "schemaVersion") is not ("hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v1" or
