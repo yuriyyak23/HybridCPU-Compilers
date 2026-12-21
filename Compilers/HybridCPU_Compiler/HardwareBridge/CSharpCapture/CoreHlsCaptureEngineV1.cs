@@ -61,6 +61,7 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
     internal string Workspace { get; }
     internal string Slot { get; }
     internal CoreHlsPhysicalVariantProposalV1? PhysicalVariant { get; set; }
+    internal (CoreHlsProjectPinV1 Before, CoreHlsCaptureRunV1 Run)? ProjectReplacement { get; set; }
     internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot,
         AuthorityHead? previous, Exception cause)
         : base("Workspace commit unconfirmed. Reconcile the authoritative revision before continuing.", cause)
@@ -257,10 +258,36 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         ArgumentNullException.ThrowIfNull(pending);
         if (!_snapshots.OwnsAdvance(pending))
             throw new InvalidDataException("Workspace or authority slot differs from the pending advance.");
-        CoreHlsProjectPinV1 current = ReadProjectPin(projectId, token);
+        CoreHlsProjectPinV1 current = _snapshots.ProjectPin(projectId, null, null, token, reconcile: true);
         if (current.Generation != pending.ProposedGeneration ||
             current.LedgerSha256 != pending.ProposedLedgerSha256)
             throw new CoreHlsPinConflictException(current);
+        return current;
+    }
+
+    /// <summary>Verify the original replacement and its scalar request in this session.
+    /// No new authority generation may be issued during either selection check.</summary>
+    public CoreHlsProjectPinV1 ReconcileProjectRequest(CoreHlsProjectPinV1 before,
+        CoreHlsAdvanceUncertainException pending, CoreHlsCompilationRequestV1 request,
+        CoreHlsRequestInputV2 input, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(before);
+        ArgumentNullException.ThrowIfNull(pending);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(input);
+        token.ThrowIfCancellationRequested();
+        if (pending.ProjectReplacement is not { } proposal || proposal.Before != before ||
+            !ReferenceEquals(proposal.Run, request.Run) || pending.PreviousGeneration != before.Generation ||
+            pending.PreviousLedgerSha256 != before.LedgerSha256)
+            throw new InvalidDataException("Pending advance is not this project replacement.");
+        request.RequireIssued(token);
+        var current = ReconcileProjectPin(before.ProjectId, pending, token);
+        var pin = current.Retention ?? throw new InvalidDataException("Missing replacement retention.");
+        var verified = _snapshots.CreateRequestCore(request.Run, input.Root, input.Intent, input.Target,
+            input.CanonicalCompanionJson, token, pin, request.RequestSha256, current);
+        if (!verified.RequestBytes.AsSpan().SequenceEqual(request.RequestBytes))
+            throw new InvalidDataException("Scalar request changed during reconciliation.");
+        token.ThrowIfCancellationRequested();
         return current;
     }
 

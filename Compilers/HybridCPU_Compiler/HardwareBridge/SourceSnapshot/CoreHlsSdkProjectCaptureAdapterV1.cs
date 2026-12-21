@@ -2370,7 +2370,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
-        CoreHlsCaptureRunV1? replacement, CancellationToken token)
+        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false)
     {
         lock (_gate)
         {
@@ -2380,7 +2380,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 throw new NotSupportedException("Unsupported project pin schema.");
             CaptureWorkspace workspace = _workspace ?? throw new InvalidOperationException("No persistent workspace.");
             if (replacement is not null) _ = ResolveEntry(replacement, checkWorkspace: false);
-            return workspace.ProjectPin(projectId, expected, replacement, token);
+            return workspace.ProjectPin(projectId, expected, replacement, token, reconcile);
         }
     }
 
@@ -2752,7 +2752,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     internal CoreHlsCompilationRequestV1 CreateRequestCore(CoreHlsCaptureRunV1 run, CoreHlsRootV1 root,
         CoreHlsIntentV1 intent, CoreHlsTargetV1 target, ReadOnlyMemory<byte> canonicalCompanionJson,
-        CancellationToken cancellationToken, CoreHlsProjectRetentionV1? project, string? expectedRequestSha256)
+        CancellationToken cancellationToken, CoreHlsProjectRetentionV1? project, string? expectedRequestSha256,
+        CoreHlsProjectPinV1? reconciledRevision = null)
     {
         SnapshotEntry CheckSelection()
         {
@@ -2762,7 +2763,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 project.CaptureSha256 != run.CaptureSha256 || project.SnapshotSha256 != run.SnapshotSha256)
                 throw new InvalidDataException("Selected project differs from the leased compiler inputs.");
             (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .Check(run, release: false, project);
+                .Check(run, release: false, project, cancellationToken, reconciledRevision);
             cancellationToken.ThrowIfCancellationRequested();
             return active;
         }
@@ -3114,7 +3115,7 @@ internal sealed class CaptureWorkspace : IDisposable
         else
         {
             State state = Load(enrollLegacy: true);
-            RemoveOrphans(state);
+            RemoveOrphans(state, afterCommit: false);
         }
     }
 
@@ -3315,15 +3316,17 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private State Load(bool enrollLegacy = false, CancellationToken token = default,
-        CoreHlsAdvanceUncertainException? physicalRecovery = null)
+        CoreHlsAdvanceUncertainException? expectedAdvance = null, bool reconcile = false)
     {
         token.ThrowIfCancellationRequested();
         byte[] bytes;
         AuthorityHead? priorFloor = ReadRecoveryFloor();
         remoteHead = remote?.Read(token);
-        if (physicalRecovery is not null && (remoteHead is not { } exactHead ||
-            exactHead.Generation != physicalRecovery.ProposedGeneration || exactHead.Digest != physicalRecovery.ProposedLedgerSha256))
-            throw new InvalidDataException("Authority does not report the proposed physical retention revision.");
+        if (reconcile && remoteHead is null)
+            throw new InvalidDataException("Reconciliation requires an enrolled authority head.");
+        if (expectedAdvance is not null && (remoteHead is not { } exactHead ||
+            exactHead.Generation != expectedAdvance.ProposedGeneration || exactHead.Digest != expectedAdvance.ProposedLedgerSha256))
+            throw new InvalidDataException("Authority does not report the proposed ledger revision.");
         if (priorFloor is not null && (remoteHead is null || remoteHead.Generation < priorFloor.Generation ||
             remoteHead.Generation == priorFloor.Generation && remoteHead != priorFloor))
             throw new InvalidDataException("External authority conflicts with the durable machine generation.");
@@ -3443,8 +3446,8 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
         if (state.Publication is { } pending)
         {
-            if (physicalRecovery is not null)
-                throw new InvalidDataException("Physical retention recovery cannot finalize another publication.");
+            if (expectedAdvance is not null || reconcile)
+                throw new InvalidDataException("Retention recovery cannot finalize another publication.");
             if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(pending.Capture) ||
                 !ValidOutput(pending.Request) || !ValidOutput(pending.Receipt) ||
                 pending.Request.Length > CoreCSharpHlsRequestV2.MaxRequestBytes || pending.Receipt.Length > 1048576 ||
@@ -3464,7 +3467,7 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         // Recover authenticated prepared bytes only. Enrollment, publication and
         // lease expiry maintenance below can advance the authoritative ledger.
-        if (physicalRecovery is not null) return state;
+        if (expectedAdvance is not null || reconcile) return state;
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
@@ -3485,15 +3488,15 @@ internal sealed class CaptureWorkspace : IDisposable
         long recoveredAt = DateTime.UtcNow.Ticks;
         if (recoveredAt < now) throw new InvalidDataException("Workspace clock moved backwards during recovery.");
         now = recoveredAt;
-        int before = state.Active.Count;
-        foreach (var id in state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToArray())
-            state.Active.Remove(id);
+        var expired = state.Active.Where(p => p.Value.Until <= now).Select(p => p.Key).ToList();
+        foreach (var id in expired) state.Active.Remove(id);
         state = state with { Clock = now };
-        // Once an expiration has been observed a later clock adjustment must not revive it.
-        if (before != state.Active.Count)
+        // A lost expiry acknowledgement must not be attributed to the caller's
+        // subsequent operation. ReadLeaseAdvance stops before this maintenance.
+        if (expired.Count != 0)
         {
-            Commit(state);
-            Interlocked.Add(ref expirations, before - state.Active.Count);
+            CommitLeaseRemoval(state, expired, expiry: true);
+            token.ThrowIfCancellationRequested();
         }
         return state;
     }
@@ -3786,7 +3789,7 @@ internal sealed class CaptureWorkspace : IDisposable
         return pages;
     }
 
-    private State ConsumeRun(State state, string id, CancellationToken token)
+    private void ValidateUnusedRun(State state, string id, CancellationToken token)
     {
         if (state.Consumed.Contains(id))
             throw new InvalidOperationException("Capture run was already consumed.");
@@ -3823,10 +3826,16 @@ internal sealed class CaptureWorkspace : IDisposable
             }
         }
 
+        if (state.Consumed.Count == RunsPerSegment && segments.Length >= MaxRunSegments)
+            throw new InvalidOperationException($"Workspace run identity archive exhausted at {(MaxRunSegments + 1) * RunsPerSegment} consumed identities. Replay protection requires retaining the complete history.");
+    }
+
+    private State ConsumeRun(State state, string id, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         if (state.Consumed.Count == RunsPerSegment)
         {
-            if (segments.Length >= MaxRunSegments)
-                throw new InvalidOperationException($"Workspace run identity archive exhausted at {(MaxRunSegments + 1) * RunsPerSegment} consumed identities. Replay protection requires retaining the complete history.");
+            var segments = state.RunSegments ?? [];
             var bytes = new byte[RunSegmentBytes];
             int offset = 0;
             foreach (var prior in state.Consumed.Order(StringComparer.Ordinal))
@@ -3854,7 +3863,6 @@ internal sealed class CaptureWorkspace : IDisposable
         State state = Load(token: token);
         CheckRevision(state, revision);
         string id = RunKey(run.RunId);
-        RemoveOrphans(state, token);
         // Adaptation runs outside the workspace lock. Recheck the project edge
         // under the same lock that commits the new lease.
         if (requireSource) CheckSourceProject(state, project);
@@ -3872,34 +3880,32 @@ internal sealed class CaptureWorkspace : IDisposable
             CheckSelection(state, selection, project);
             VerifyRetainedStages(selection.Roots.ToArray(), token);
         }
-        state = ConsumeRun(state, id, token);
         bool reused = state.Blobs.TryGetValue(run.CaptureSha256, out Blob? blob);
+        if (blob is null && (reopen || state.Blobs.Count >= 4096 ||
+            capture.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length)))
+            throw new InvalidOperationException("Capture no longer retained or workspace budget exhausted.");
+        if (blob is not null && (blob.Snapshot != run.SnapshotSha256 || blob.Graph is not null && blob.Graph != graph))
+            throw new InvalidDataException("Snapshot or compiler graph differs from retained capture.");
+        ValidateUnusedRun(state, id, token);
+        // ConsumeRun may write a new archive segment. Sweep only the old inventory.
+        RemoveOrphans(state, afterCommit: false, token);
+        state = ConsumeRun(state, id, token);
         if (blob is null)
         {
-            if (reopen || state.Blobs.Count >= 4096 ||
-                capture.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
-                throw new InvalidOperationException("Capture no longer retained or workspace budget exhausted.");
             blob = new(run.CaptureSha256, run.SnapshotSha256, capture.Length);
             state.Blobs.Add(blob.Capture, blob);
             token.ThrowIfCancellationRequested();
-            File.Delete(Local("pending.v1"));
             string name = blob.Capture + ".capture";
             Write(name, capture, false, token);
         }
-        else
-        {
-            if (blob.Snapshot != run.SnapshotSha256) throw new InvalidDataException("Snapshot identity mismatch.");
-        }
         using FileStream captureLease = OpenVerifiedBlob(blob, token);
-        if (blob.Graph is not null && blob.Graph != graph)
-            throw new InvalidDataException("Compiler graph differs from retained capture.");
         state.Blobs[blob.Capture] = blob with { Graph = graph };
         state = state with { Version = Math.Max(3, state.Version), ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal) };
         Lease lease = new Lease(run.LeaseId, blob.Capture, checked(state.Clock + TimeSpan.TicksPerHour));
         RequireLiveLease(state, lease);
         state.Active.Add(id, lease);
         token.ThrowIfCancellationRequested();
-        Commit(state);
+        CommitLiveLease(state, id, lease, run.SnapshotSha256);
         if (reused) Interlocked.Increment(ref reusedCaptures);
         else Interlocked.Increment(ref newCaptures);
         if (reopen) Interlocked.Increment(ref reopens);
@@ -3926,17 +3932,25 @@ internal sealed class CaptureWorkspace : IDisposable
         long now = RequireLiveLease(state, lease);
         long until = checked(now + TimeSpan.TicksPerHour);
         state = state with { Clock = now };
-        state.Active[id] = lease with { Until = until };
+        Lease renewed = lease with { Until = until };
+        state.Active[id] = renewed;
         token.ThrowIfCancellationRequested();
-        Commit(state);
+        CommitLiveLease(state, id, renewed, run.SnapshotSha256);
         Interlocked.Increment(ref renewals);
         return new DateTimeOffset(until, TimeSpan.Zero);
     }
 
-    internal void Check(CoreHlsCaptureRunV1 run, bool release, CoreHlsProjectRetentionV1? project = null)
+    internal void Check(CoreHlsCaptureRunV1 run, bool release, CoreHlsProjectRetentionV1? project = null,
+        CancellationToken token = default, CoreHlsProjectPinV1? reconciledRevision = null)
     {
+        if (reconciledRevision is not null && (release || project is null || reconciledRevision.Retention != project))
+            throw new InvalidOperationException("Reconciliation requires the exact retained project.");
         using AuthorityLock gate = Lock();
-        State state = Load();
+        State state = Load(token: token, reconcile: reconciledRevision is not null);
+        CheckRevision(state, reconciledRevision);
+        if (reconciledRevision is not null && remote!.Read(token) != remoteHead)
+            throw new InvalidDataException("Authority changed during scalar request reconciliation.");
+        token.ThrowIfCancellationRequested();
         string id = RunKey(run.RunId);
         if (!state.Active.TryGetValue(id, out Lease? lease) || lease.Id != run.LeaseId ||
             lease.Capture != run.CaptureSha256 || state.Blobs[lease.Capture].Snapshot != run.SnapshotSha256)
@@ -3949,22 +3963,85 @@ internal sealed class CaptureWorkspace : IDisposable
         RequireLiveLease(state, lease, releasing: release);
         if (project is not null && Project(state, project.ProjectId) != project)
             throw new InvalidDataException("Project pin changed during compiler input reuse.");
-        if (release) { state.Active.Remove(id); Commit(state); Interlocked.Increment(ref releases); }
+        if (release)
+        {
+            state.Active.Remove(id);
+            CommitLeaseRemoval(state, [id], expiry: false);
+        }
+    }
+
+    // The lock spans the original commit and its readback. Do not catch a
+    // maintenance advance from Load or issue another write to resolve ambiguity.
+    private State ReadLeaseAdvance(CoreHlsAdvanceUncertainException pending)
+    {
+        using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var token = recovery.Token;
+        State confirmed = Load(token: token, expectedAdvance: pending);
+        if (remote!.Read(token) != remoteHead)
+            throw new InvalidDataException("Authority revision changed during lease recovery.");
+        token.ThrowIfCancellationRequested();
+        return confirmed;
+    }
+
+    private void CommitLiveLease(State state, string id, Lease expected, string snapshot)
+    {
+        try { Commit(state); }
+        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending))
+        {
+            try
+            {
+                State confirmed = ReadLeaseAdvance(pending);
+                if (confirmed.Clock != state.Clock || !confirmed.Active.TryGetValue(id, out Lease? actual) ||
+                    actual != expected || !confirmed.Blobs.TryGetValue(expected.Capture, out Blob? blob) ||
+                    blob.Snapshot != snapshot)
+                    throw new InvalidDataException("Recovered lease differs from the original proposal.");
+                RequireLiveLease(confirmed, actual);
+                return;
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException)
+            {
+                pending.Data["CircuitWeave.HardwareBridge.LeaseRecoveryFailure"] = failure;
+            }
+            throw;
+        }
+    }
+
+    private void CommitLeaseRemoval(State state, List<string> removed, bool expiry)
+    {
+        try { Commit(state); }
+        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending))
+        {
+            try
+            {
+                State confirmed = ReadLeaseAdvance(pending);
+                if (confirmed.Clock != state.Clock || removed.Any(confirmed.Active.ContainsKey))
+                    throw new InvalidDataException("Released lease remains active after recovery.");
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException)
+            {
+                pending.Data[expiry ? "CircuitWeave.HardwareBridge.ExpiryRecoveryFailure" :
+                    "CircuitWeave.HardwareBridge.ReleaseRecoveryFailure"] = failure;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending).Throw();
+            }
+        }
+        // The original ledger operation keeps its observed acknowledgement outcome.
+        if (expiry) Interlocked.Add(ref expirations, removed.Count);
+        else Interlocked.Add(ref releases, removed.Count);
     }
 
     internal void ReleaseOwned(IEnumerable<CoreHlsCaptureRunV1> runs)
     {
         using AuthorityLock gate = Lock();
         State state = Load();
-        int removed = 0;
+        List<string> removed = [];
         foreach (CoreHlsCaptureRunV1 run in runs)
         {
             string id = RunKey(run.RunId);
             if (state.Active.TryGetValue(id, out Lease? lease) && lease.Id == run.LeaseId &&
                 lease.Capture == run.CaptureSha256 && state.Blobs[lease.Capture].Snapshot == run.SnapshotSha256 &&
-                state.Active.Remove(id)) removed++;
+                state.Active.Remove(id)) removed.Add(id);
         }
-        if (removed != 0) { Commit(state); Interlocked.Add(ref releases, removed); }
+        if (removed.Count != 0) CommitLeaseRemoval(state, removed, expiry: false);
     }
 
     private static void ValidateProjectId(string projectId)
@@ -4145,7 +4222,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!OwnsAdvance(pending) || pending.PhysicalVariant is not { } proposal)
             throw new InvalidDataException("The original interrupted physical retention for this authority slot is required.");
         using AuthorityLock gate = Lock();
-        State state = Load(token: token, physicalRecovery: pending);
+        State state = Load(token: token, expectedAdvance: pending);
         AuthorityHead? head = remoteHead;
         CoreHlsVariantRetentionV1 receipt = new CoreHlsVariantRetentionV1(scope, proposal.Source,
             proposal.Source with { ProjectId = proposal.VariantProjectId }, proposal.Roots.ToArray(), proposal.RetentionId);
@@ -4243,21 +4320,36 @@ internal sealed class CaptureWorkspace : IDisposable
             remoteHead?.Generation, state.ProjectCaptures?.ContainsKey(projectId) == true ? Project(state, projectId) : null);
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
-        CoreHlsCaptureRunV1? replacement, CancellationToken token)
+        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false)
     {
         ValidateProjectId(projectId);
+        if (reconcile && (expected is not null || replacement is not null))
+            throw new InvalidOperationException("Reconciliation cannot replace a project pin.");
         using AuthorityLock gate = Lock();
-        State state = Load(token: token);
+        // Expiring an unrelated lease would advance the very generation we
+        // need to compare. Only promote authenticated prepared bytes here.
+        State state = Load(token: token, reconcile: reconcile);
         if (state.PhysicalVariants?.ContainsKey(projectId) == true)
             throw new InvalidDataException("Physical retention requires the exact variant identity and roots.");
+        if (reconcile && remote!.Read(token) != remoteHead)
+            throw new InvalidDataException("Authority changed during project pin reconciliation.");
         token.ThrowIfCancellationRequested();
         CoreHlsProjectPinV1 current = CurrentProjectPin(state, projectId);
         if (expected is null) return current;
         if (current != expected) throw new CoreHlsPinConflictException(current);
         CoreHlsProjectRetentionV1? old = current.Retention;
-        ChangePinLocked(state, projectId, replacement?.SnapshotSha256 ?? old!.SnapshotSha256,
-            replacement?.CaptureSha256 ?? old!.CaptureSha256, replacement,
-            old is null ? null : (old.SnapshotSha256, old.CaptureSha256), token, null);
+        try
+        {
+            ChangePinLocked(state, projectId, replacement?.SnapshotSha256 ?? old!.SnapshotSha256,
+                replacement?.CaptureSha256 ?? old!.CaptureSha256, replacement,
+                old is null ? null : (old.SnapshotSha256, old.CaptureSha256), token, null);
+        }
+        catch (CoreHlsAdvanceUncertainException pending) when (replacement is not null)
+        {
+            // An uncertain maintenance commit in Load must never attest a replacement.
+            pending.ProjectReplacement = (expected, replacement);
+            throw;
+        }
         return CurrentProjectPin(state, projectId);
     }
 
@@ -4592,7 +4684,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Stage inventory exceeds workspace limits.");
         Stack<string> retire = new Stack<string>();
         _ = WalkStages(files.Select(file => file.Digest),
-            digest => liveStages.Contains(digest) ? [] : ReadStageEdges(LoadStageBytes(digest, token), null),
+            digest => liveStages.Contains(digest) ? [] : ReadStageEdges(LoadStageBytes(digest, token), null, token),
             token, out _, digest => { if (!liveStages.Contains(digest)) retire.Push(digest); });
         HashSet<string> pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
@@ -4608,8 +4700,9 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             while (protectedFiles.TryPop(out FileStream? file)) file.Dispose();
         }
-        // Once the live set is committed, finish reclaiming only unreferenced files.
-        RemoveOrphans(state);
+        // The commit is final. A failed read-back defers reclamation; never
+        // retry Advance or recover a different generation into this sweep.
+        RemoveOrphans(state, afterCommit: true);
         // Delete dependents first. An interrupted sweep leaves complete closures.
         foreach (var digest in retire)
         {
@@ -4617,6 +4710,21 @@ internal sealed class CaptureWorkspace : IDisposable
             if (checkpointEdges.Remove(digest)) checkpointOrder.Remove(digest);
         }
         return state.Active.Values.Select(lease => lease.Id).ToHashSet();
+    }
+
+    private void ConfirmCollectionHead(bool afterCommit, CancellationToken token)
+    {
+        byte[] expected = trustedHead ?? throw new InvalidDataException("Missing committed collection head.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        _ = Read(Ledger, MaxLedger, token, hash);
+        if (!CryptographicOperations.FixedTimeEquals(expected, hash.GetHashAndReset()) ||
+            !CryptographicOperations.FixedTimeEquals(expected, ReadHead(anchor)) ||
+            (afterCommit || remote is not null) && HeadExists(Local(Prepared)))
+            throw new InvalidDataException("Workspace changed before collection. Reclamation deferred.");
+        if (remote is not null &&
+            (remoteHead is not { } committed || committed.Digest != Convert.ToHexStringLower(expected) ||
+             ReadRecoveryFloor() != committed || remote.Read(token) != committed))
+            throw new InvalidDataException("Authority changed before collection. Reclamation deferred.");
     }
 
     // Core's manifest limit is 64 MiB before the workspace base64 envelope.
@@ -4718,7 +4826,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 reused++;
                 return fresh[digest] = decoded;
             }
-            return fresh[digest] = ReadStageEdges(envelope, null);
+            return fresh[digest] = ReadStageEdges(envelope, null, token);
         }
         foreach (CoreHlsCompilerStageRootV1? root in roots)
         {
@@ -4780,7 +4888,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (checkpoint is null) throw new InvalidDataException("Missing retained checkpoint.");
         CheckCheckpointOrder(checkpoint.Dependencies, order);
         var payload = checkpoint.Payload;
-        CheckCheckpointAddress(root, payload);
+        CheckCheckpointAddress(root, payload, token);
         token.ThrowIfCancellationRequested();
         use(payload);
         return true;
@@ -4826,9 +4934,18 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Missing, repeated or out-of-order checkpoint ancestor.");
     }
 
-    private static void CheckCheckpointAddress(CoreHlsCompilerStageRootV1 root, byte[] payload)
+    private static void CheckCheckpointAddress(CoreHlsCompilerStageRootV1 root, byte[] payload, CancellationToken token)
     {
-        if (root.Stage == "checkpoint" && Convert.ToHexStringLower(SHA256.HashData(payload)) != root.StageKeySha256)
+        if (root.Stage != "checkpoint") return;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        const int chunk = 256 * 1024;
+        for (int offset = 0; offset < payload.Length; offset += chunk)
+        {
+            token.ThrowIfCancellationRequested();
+            hash.AppendData(payload, offset, Math.Min(chunk, payload.Length - offset));
+        }
+        token.ThrowIfCancellationRequested();
+        if (Convert.ToHexStringLower(hash.GetHashAndReset()) != root.StageKeySha256)
             throw new InvalidDataException("Checkpoint payload does not match its manifest address.");
     }
 
@@ -4844,7 +4961,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
     // Read the existing JsonSerializer envelope in writer order. GC and discovery
     // validate the entire addressed envelope but need only its dependency edges.
-    private static string[] ReadStageEdges(byte[] bytes, Action<CoreHlsCompilerStageArtifactV1>? selected)
+    private static string[] ReadStageEdges(byte[] bytes, Action<CoreHlsCompilerStageArtifactV1>? selected, CancellationToken token)
     {
         try
         {
@@ -4854,7 +4971,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 !reader.Read() || reader.TokenType != JsonTokenType.String || reader.ValueIsEscaped ||
                 !System.Buffers.Text.Base64.IsValid(reader.ValueSpan, out int length) || length > MaxStagePayload)
                 throw new InvalidDataException("Invalid stage payload.");
-            byte[]? payload = selected is null ? null : reader.GetBytesFromBase64();
+            token.ThrowIfCancellationRequested();
             if (!reader.Read() || reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals("Dependencies"u8) ||
                 !reader.Read() || reader.TokenType != JsonTokenType.StartArray)
                 throw new InvalidDataException("Missing stage dependencies.");
@@ -4888,7 +5005,28 @@ internal sealed class CaptureWorkspace : IDisposable
                 if ((alphabet.IndexOf((char)bytes[last]) & mask) != 0)
                     throw new InvalidDataException("Noncanonical stage payload padding.");
             }
-            selected?.Invoke(new(payload!, dependencies));
+            // Allocate only after validating the complete canonical envelope.
+            // Decode whole base64 quartets so cancellation can release the authority lock.
+            if (selected is not null)
+            {
+                token.ThrowIfCancellationRequested();
+                byte[] payload = new byte[length];
+                int written = 0;
+                for (int offset = prefix.Length; offset < separator;)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int count = Math.Min(256 * 1024, separator - offset);
+                    var status = System.Buffers.Text.Base64.DecodeFromUtf8(bytes.AsSpan(offset, count),
+                        payload.AsSpan(written), out int consumed, out int decoded);
+                    if (status != System.Buffers.OperationStatus.Done || consumed != count)
+                        throw new InvalidDataException("Invalid checkpoint payload encoding.");
+                    written += decoded;
+                    offset += consumed;
+                }
+                if (written != length) throw new InvalidDataException("Invalid checkpoint payload length.");
+                token.ThrowIfCancellationRequested();
+                selected(new(payload, dependencies));
+            }
             return dependencies;
         }
         catch (JsonException ex) { throw new InvalidDataException("Malformed stage envelope.", ex); }
@@ -4916,8 +5054,8 @@ internal sealed class CaptureWorkspace : IDisposable
             token.ThrowIfCancellationRequested();
             Action<CoreHlsCompilerStageArtifactV1>? inspect = digest == select ? found : null;
             if (checkpoints is not null && checkpoints.TryGetValue(digest, out CoreHlsCompilerStageRootV1? checkpoint))
-                inspect += artifact => CheckCheckpointAddress(checkpoint, artifact.Payload);
-            var edges = ReadStageEdges(envelope, inspect);
+                inspect += artifact => CheckCheckpointAddress(checkpoint, artifact.Payload, token);
+            var edges = ReadStageEdges(envelope, inspect, token);
             inventory?.Add(digest, edges);
             return edges;
         }, token, out _, completed);
@@ -5016,7 +5154,7 @@ internal sealed class CaptureWorkspace : IDisposable
         HashSet<string> closure = MarkStages([root.ArtifactSha256], token, verifyOnly ? null : pending,
             root.ArtifactSha256, artifact =>
             {
-                CheckCheckpointAddress(root, artifact.Payload);
+                CheckCheckpointAddress(root, artifact.Payload, token);
                 if (root.Stage == "checkpoint") checkpointAddresses = artifact.Dependencies;
 
             }, dependencyOrder.Add, canReuse: verifyOnly ? null : CanReuse);
@@ -5059,10 +5197,11 @@ internal sealed class CaptureWorkspace : IDisposable
 
     // Only committed ledger entries count as retained. Crash before a ledger swap
     // can leave an unreferenced content file or the private temporary file.
-    private void RemoveOrphans(State state, CancellationToken token = default)
+    private void RemoveOrphans(State state, bool afterCommit, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        File.Delete(Local("pending.v1"));
+        List<string> candidates = [];
+        if (HeadExists(Local("pending.v1"))) candidates.Add("pending.v1");
         HashSet<string> segments = (state.RunSegments ?? []).ToHashSet(StringComparer.Ordinal);
         // Lease capacity is independent of persistent project pins. GC can
         // commit a full 4096-blob sweep and crash before deleting its first
@@ -5074,7 +5213,7 @@ internal sealed class CaptureWorkspace : IDisposable
             if (--remaining < 0) throw new InvalidDataException("Workspace orphan inventory exceeds capacity.");
             string digest = Path.GetFileNameWithoutExtension(path);
             if (IsSha256(digest) && !segments.Contains(digest))
-                File.Delete(Local(digest + ".run-keys"));
+                candidates.Add(digest + ".run-keys");
         }
         foreach (string path in Directory.EnumerateFiles(root, "*.capture", SearchOption.TopDirectoryOnly))
         {
@@ -5082,7 +5221,21 @@ internal sealed class CaptureWorkspace : IDisposable
             if (--remaining < 0) throw new InvalidDataException("Workspace orphan inventory exceeds capacity.");
             string id = Path.GetFileNameWithoutExtension(path);
             if (IsSha256(id) && !state.Blobs.ContainsKey(id))
-                File.Delete(Local(id + ".capture"));
+                candidates.Add(id + ".capture");
+        }
+        // Collection may also retire stages after this method. Acquire needs
+        // no additional authority round trip when nothing will be removed.
+        if (!afterCommit && candidates.Count == 0) return;
+        foreach (string name in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!HeadExists(Local(name))) throw new InvalidDataException("Orphan inventory changed.");
+        }
+        ConfirmCollectionHead(afterCommit, token);
+        foreach (string name in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            File.Delete(Local(name));
         }
     }
 
