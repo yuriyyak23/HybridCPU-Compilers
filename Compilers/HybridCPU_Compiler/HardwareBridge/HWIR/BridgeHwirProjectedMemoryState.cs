@@ -26,7 +26,7 @@ public static class BridgeHwirProjectedMemoryState
         static string Hash(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
         static SyntaxNode Parse(byte[] b)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(b));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(b));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Invalid projected-memory source syntax.");
             return tree.GetRoot();
@@ -36,32 +36,32 @@ public static class BridgeHwirProjectedMemoryState
             .Single(c => c.Identifier.ValueText == "MicroOpScheduler" &&
                 c.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Single().Name.ToString() == "YAKSys_Hybrid_CPU.Core");
 
-        var admissionOwner = Owner(Parse(admission));
-        var scoreboardOwner = Owner(Parse(scoreboard));
-        var schedulerOwner = Owner(Parse(scheduler));
-        var occupancyRoot = Parse(occupancy);
-        var occupancySnapshot = occupancyRoot.DescendantNodes().OfType<StructDeclarationSyntax>()
+        ClassDeclarationSyntax admissionOwner = Owner(Parse(admission));
+        ClassDeclarationSyntax scoreboardOwner = Owner(Parse(scoreboard));
+        ClassDeclarationSyntax schedulerOwner = Owner(Parse(scheduler));
+        SyntaxNode occupancyRoot = Parse(occupancy);
+        StructDeclarationSyntax occupancySnapshot = occupancyRoot.DescendantNodes().OfType<StructDeclarationSyntax>()
             .Single(s => s.Identifier.ValueText == "HardwareOccupancySnapshot128");
         foreach (string property in new[] { "public byte MemoryIssueBudget { get; }", "public byte ReadIssueBudget { get; }", "public byte WriteIssueBudget { get; }" })
             if (!occupancySnapshot.Members.OfType<PropertyDeclarationSyntax>().Any(p => Tokens(p) == Tokens(SyntaxFactory.ParseMemberDeclaration(property)!)))
                 throw new InvalidDataException("Hardware occupancy snapshot budget field changed: " + property);
-        var initialize = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax initialize = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "InitializeProjectedOutstandingMemoryState");
-        var prepare = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax prepare = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "PrepareProjectedMemoryIssuePass");
-        var capacity = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax capacity = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "HasProjectedOutstandingMemoryCapacity");
-        var outstanding = scoreboardOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax outstanding = scoreboardOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "GetOutstandingMemoryCount");
-        var free = scoreboardOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax free = scoreboardOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "GetFreeSmtScoreboardSlotCount");
-        var consume = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax consume = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "ConsumeProjectedMemoryIssueStateIfNeeded");
-        var classAdmission = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax classAdmission = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "TryClassAdmission");
-        var increment = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax increment = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "IncrementProjectedOutstandingMemoryCount");
-        var saturation = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax saturation = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "SaturateScoreboardCount");
 
         string initTokens = Tokens(initialize.Body ?? throw new InvalidDataException("Initialization body missing."));
@@ -121,7 +121,7 @@ public static class BridgeHwirProjectedMemoryState
             throw new InvalidDataException("Bundle-local Store mask update changed.");
         foreach (string fact in new[] { "_remainingHardwareMemoryIssueBudget--;", "IncrementConsumedHardwareMemoryBudget(bankId);", "loadStoreCandidateisLoadMicroOp", "_remainingHardwareLoadIssueBudget--;", "IncrementConsumedHardwareLoadBudget(bankId);", "_remainingHardwareStoreIssueBudget--;", "IncrementConsumedHardwareStoreBudget(bankId);" })
             if (!consumeTokens.Contains(fact, StringComparison.Ordinal)) throw new InvalidDataException("Original-bundle budget update changed: " + fact);
-        var prepareStores = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax prepareStores = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "PrepareProjectedMemoryIssuePass");
         string prepareStoreTokens = Tokens(prepareStores.Body ?? throw new InvalidDataException("Bundle issue-state preparation body missing."));
         string[] prepareStoreOrder = ["_bundleLocalOutstandingStoreBankMask=0;", "for(inti=0;i<bundle.Count;i++){ConsumeProjectedMemoryIssueStateIfNeeded(bundle[i]);}"];
@@ -132,7 +132,7 @@ public static class BridgeHwirProjectedMemoryState
             if (next <= prepareStoreAt) throw new InvalidDataException("Bundle-local Store mask preparation order changed: " + fact);
             prepareStoreAt = next;
         }
-        var hasBundleStore = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax hasBundleStore = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "HasBundleLocalOutstandingStoreBankPending");
         if (Tokens(hasBundleStore.Body ?? throw new InvalidDataException("Bundle-local Store predicate body missing.")) !=
             "{return(uint)bankId<16&&(_bundleLocalOutstandingStoreBankMask&(1<<bankId))!=0;}")
@@ -155,21 +155,21 @@ public static class BridgeHwirProjectedMemoryState
         foreach (string text in new[] { "private const int SMT_WAYS = 4;", "private const int SCOREBOARD_SLOTS = 8;" })
             if (!schedulerOwner.Members.OfType<FieldDeclarationSyntax>().Any(f => Tokens(f) == Tokens(SyntaxFactory.ParseMemberDeclaration(text)!)))
                 throw new InvalidDataException("Projected scoreboard dimensions changed.");
-        var typeEnum = Parse(scheduler).DescendantNodes().OfType<EnumDeclarationSyntax>()
+        EnumDeclarationSyntax typeEnum = Parse(scheduler).DescendantNodes().OfType<EnumDeclarationSyntax>()
             .Single(e => e.Identifier.ValueText == "ScoreboardEntryType");
         int Value(string name) => int.Parse(typeEnum.Members.Single(m => m.Identifier.ValueText == name).EqualsValue!.Value.ToString(), System.Globalization.CultureInfo.InvariantCulture);
         if (Value("Free") != 0 || Value("OutstandingLoad") != 2 || Value("OutstandingStore") != 3)
             throw new InvalidDataException("ScoreboardEntryType values changed.");
 
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Scheduling/Admission/MicroOpScheduler.Admission.cs",
             "CircuitWeave.ProjectedMemoryState", "YAKSys_Hybrid_CPU.Core.MicroOpScheduler",
             "InitializeProjectedOutstandingMemoryState",
             Hash(Encoding.UTF8.GetBytes("projected-memory-state/v2-snapshot-bundle-budget-init|" + Hash(admission) + "|" + Hash(scoreboard) + "|" + Hash(scheduler) + "|" + Hash(occupancy))),
             HwSourceRole.Primary, initialize.Identifier.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
             initialize.Identifier.GetLocation().GetLineSpan().StartLinePosition.Character + 1);
-        var u1 = new HwBitVectorType(1); var u2 = new HwBitVectorType(2); var u8 = new HwBitVectorType(8); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>(); var nodes = new List<HwNode>();
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u2 = new HwBitVectorType(2); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>(); List<HwNode> nodes = new List<HwNode>();
         nodes.Add(new HwConstantNode("zero1", u1, "0", origin));
         nodes.Add(new HwConstantNode("one1", u1, "1", origin));
         nodes.Add(new HwConstantNode("zero8", u8, "00000000", origin));
@@ -355,9 +355,9 @@ public static class BridgeHwirProjectedMemoryState
             nodes.Add(new HwOperationNode(cp + "bundle_store_pending_result", "and", [cp + "candidate_store_bank_valid", storePending], u1, Origin: origin));
             nodes.Add(new HwOutputDriveNode(cp + "drive_bundle_store_bank_pending", cp + "bundle_store_bank_pending", cp + "bundle_store_pending_result", origin));
         }
-        var module = new HwModule("smt_projected_memory_state", "smt_projected_memory_state", ports, nodes, [],
+        HwModule module = new HwModule("smt_projected_memory_state", "smt_projected_memory_state", ports, nodes, [],
             new HwHardwareContract("scheduler.projected-memory-state.unqualified.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
         return validation.Validated ?? throw new InvalidDataException("Projected-memory state HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }
 
@@ -365,19 +365,19 @@ public static class BridgeHwirProjectedMemoryState
     {
         if (candidate.Design.TopModule != "smt_ranked_collected_admission_projection" || state.Design.TopModule != "smt_projected_memory_state")
             throw new InvalidDataException("Ranked SMT candidate and projected-memory state required.");
-        var top = candidate.Design.Modules.Single(m => m.Id == candidate.Design.TopModule);
-        var origin = top.Origin ?? throw new InvalidDataException("Candidate top origin missing.");
-        var stateModule = state.Design.Modules.Single(m => m.Id == state.Design.TopModule);
-        var topPorts = top.Ports.Where(p => !(p.Direction == HwPortDirection.Input &&
+        HwModule top = candidate.Design.Modules.Single(m => m.Id == candidate.Design.TopModule);
+        HwSourceOrigin origin = top.Origin ?? throw new InvalidDataException("Candidate top origin missing.");
+        HwModule stateModule = state.Design.Modules.Single(m => m.Id == state.Design.TopModule);
+        List<HwPortContract> topPorts = top.Ports.Where(p => !(p.Direction == HwPortDirection.Input &&
             (p.Name.StartsWith("projected_count_vt", StringComparison.Ordinal) || p.Name.StartsWith("projected_capacity_vt", StringComparison.Ordinal) ||
              p.Name is "remaining_memory_issue_budget" or "remaining_read_issue_budget" or "remaining_write_issue_budget" or
                  "consumed_memory_budget_by_bank" or "consumed_read_budget_by_bank" or "consumed_write_budget_by_bank" ||
              Enumerable.Range(0, 4).Any(i => p.Name == $"vt{i}_bank_pending" || p.Name == $"vt{i}_bundle_store_bank_pending")))).ToList();
-        foreach (var port in stateModule.Ports.Where(p => p.Direction == HwPortDirection.Input && !topPorts.Any(x => x.Name == p.Name))) topPorts.Add(port);
-        var nodes = new List<HwNode>();
-        var stateConnections = new Dictionary<string, string>(StringComparer.Ordinal);
-        var candidateConnections = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var port in top.Ports)
+        foreach (HwPortContract? port in stateModule.Ports.Where(p => p.Direction == HwPortDirection.Input && !topPorts.Any(x => x.Name == p.Name))) topPorts.Add(port);
+        List<HwNode> nodes = new List<HwNode>();
+        Dictionary<string, string> stateConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> candidateConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (HwPortContract port in top.Ports)
         {
             if (port.Direction == HwPortDirection.Input && (port.Name.StartsWith("projected_count_vt", StringComparison.Ordinal) || port.Name.StartsWith("projected_capacity_vt", StringComparison.Ordinal) || Enumerable.Range(0, 4).Any(i => port.Name == $"vt{i}_bank_pending" || port.Name == $"vt{i}_bundle_store_bank_pending")))
                 candidateConnections.Add(port.Name, "derived_" + port.Name);
@@ -387,7 +387,7 @@ public static class BridgeHwirProjectedMemoryState
                 candidateConnections.Add(port.Name, "ranked_" + port.Name);
             else candidateConnections.Add(port.Name, port.Name);
         }
-        foreach (var port in stateModule.Ports)
+        foreach (HwPortContract port in stateModule.Ports)
         {
             if (port.Direction == HwPortDirection.Input) stateConnections.Add(port.Name, port.Name);
             else
@@ -397,24 +397,24 @@ public static class BridgeHwirProjectedMemoryState
                 stateConnections.Add(port.Name, wire);
             }
         }
-        var instances = new List<HwInstanceNode>();
+        List<HwInstanceNode> instances = new List<HwInstanceNode>();
         instances.Add(new HwInstanceNode("projected_memory_state", stateModule.Id, stateConnections, new Dictionary<string, string>(), Origin: origin));
         string coreId = "smt_ranked_collected_admission_core";
         instances.Add(new HwInstanceNode("ranked_candidate", coreId, candidateConnections, new Dictionary<string, string>(), Origin: origin));
-        var wrapperPorts = topPorts;
-        foreach (var p in top.Ports.Where(p => p.Direction == HwPortDirection.Output))
+        List<HwPortContract> wrapperPorts = topPorts;
+        foreach (HwPortContract? p in top.Ports.Where(p => p.Direction == HwPortDirection.Output))
         {
             nodes.Add(new HwWireNode("ranked_" + p.Name, p.Type, origin));
             nodes.Add(new HwOutputDriveNode("drive_ranked_" + p.Name, p.Name, "ranked_" + p.Name, origin));
         }
-        var wrapper = new HwModule("smt_ranked_collected_admission_projection", "smt_ranked_collected_admission_projection",
+        HwModule wrapper = new HwModule("smt_ranked_collected_admission_projection", "smt_ranked_collected_admission_projection",
             wrapperPorts, nodes, instances,
             new HwHardwareContract("scheduler.smt-ranked-collected-admission-with-derived-memory-state.unqualified.v1", HwModuleKind.Combinational, wrapperPorts, new HwTimingContract(0, 1)), origin);
-        var core = top with { Id = coreId, Name = coreId };
-        var modules = candidate.Design.Modules.Where(m => m.Id != top.Id).Append(core).Concat(state.Design.Modules).Append(wrapper).ToArray();
-        var oversized = modules.Where(m => m.Ports.Count > 512 || m.Nodes.Count > 2048 || m.Instances.Count > 128 || m.Nodes.Count + m.Instances.Count > 2048).ToArray();
+        HwModule core = top with { Id = coreId, Name = coreId };
+        HwModule[] modules = candidate.Design.Modules.Where(m => m.Id != top.Id).Append(core).Concat(state.Design.Modules).Append(wrapper).ToArray();
+        HwModule[] oversized = modules.Where(m => m.Ports.Count > 512 || m.Nodes.Count > 2048 || m.Instances.Count > 128 || m.Nodes.Count + m.Instances.Count > 2048).ToArray();
         if (oversized.Length != 0) throw new InvalidDataException("Composed projected-memory state exceeds bounded module limits: " + string.Join(";", oversized.Select(m => $"{m.Id}: ports={m.Ports.Count}, nodes={m.Nodes.Count}, instances={m.Instances.Count}")));
-        var validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", wrapper.Id, modules, candidate.Design.Toolchain, []));
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", wrapper.Id, modules, candidate.Design.Toolchain, []));
         return validation.Validated ?? throw new InvalidDataException("Composed projected-memory state HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }
 }

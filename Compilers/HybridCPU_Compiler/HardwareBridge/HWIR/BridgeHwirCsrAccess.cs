@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -28,26 +29,26 @@ public static class BridgeHwirCsrAccess
 
         SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Invalid pinned C# syntax.");
             return tree.GetRoot();
         }
-        var csrRoot = Parse(csrFileBytes);
-        var policyRoot = Parse(policyBytes);
-        var csr = csrRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+        SyntaxNode csrRoot = Parse(csrFileBytes);
+        SyntaxNode policyRoot = Parse(policyBytes);
+        ClassDeclarationSyntax csr = csrRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CsrFile");
         MethodDeclarationSyntax Method(string name) => csr.Members.OfType<MethodDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == name);
         MethodDeclarationSyntax read = Method("CheckReadAccess");
         MethodDeclarationSyntax write = Method("CheckWriteAccess");
 
-        var enums = policyRoot.DescendantNodes().OfType<EnumDeclarationSyntax>()
+        Dictionary<string, EnumDeclarationSyntax> enums = policyRoot.DescendantNodes().OfType<EnumDeclarationSyntax>()
             .ToDictionary(x => x.Identifier.ValueText, StringComparer.Ordinal);
         static Dictionary<string, long> Values(EnumDeclarationSyntax e)
         {
             long next = 0;
-            var values = new Dictionary<string, long>(StringComparer.Ordinal);
+            Dictionary<string, long> values = new Dictionary<string, long>(StringComparer.Ordinal);
             foreach (EnumMemberDeclarationSyntax member in e.Members)
             {
                 long value = member.EqualsValue is null
@@ -58,27 +59,27 @@ public static class BridgeHwirCsrAccess
             }
             return values;
         }
-        var policies = Values(enums["CsrAccessPolicy"]);
-        var privileges = Values(enums["PrivilegeLevel"]);
-        foreach (var pair in new[] { ("MachineReadWrite", 0L), ("ReadOnly", 1L), ("SupervisorReadWrite", 2L), ("HardwareUpdated", 3L) })
+        Dictionary<string, long> policies = Values(enums["CsrAccessPolicy"]);
+        Dictionary<string, long> privileges = Values(enums["PrivilegeLevel"]);
+        foreach ((string, long) pair in new[] { ("MachineReadWrite", 0L), ("ReadOnly", 1L), ("SupervisorReadWrite", 2L), ("HardwareUpdated", 3L) })
             if (policies.GetValueOrDefault(pair.Item1, long.MinValue) != pair.Item2)
                 throw new InvalidDataException("CsrAccessPolicy enum mapping changed: " + pair.Item1);
-        foreach (var pair in new[] { ("User", 0L), ("Supervisor", 1L), ("Machine", 3L) })
+        foreach ((string, long) pair in new[] { ("User", 0L), ("Supervisor", 1L), ("Machine", 3L) })
             if (privileges.GetValueOrDefault(pair.Item1, long.MinValue) != pair.Item2)
                 throw new InvalidDataException("PrivilegeLevel enum mapping changed: " + pair.Item1);
 
-        var line = read.Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
+        LinePosition line = read.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
             "HybridCPU_ISE/CloseToHSL/Core/Architecture/Registers/CSR/CsrFile.cs",
             "CircuitWeave.CsrAccess", "YAKSys_Hybrid_CPU.Core.Registers.CsrFile",
             "CheckReadAccess", Hash(Encoding.UTF8.GetBytes(Hash(csrFileBytes) + "|" + Hash(policyBytes))),
             HwSourceRole.Primary, line.Line + 1, line.Character + 1);
 
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
         int serial = 0;
-        var constants = new Dictionary<(uint, int), string>();
-        var ops = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<(uint, int), string> constants = new Dictionary<(uint, int), string>();
+        Dictionary<string, string> ops = new Dictionary<string, string>(StringComparer.Ordinal);
         HwBitVectorType T(int width) => new(width);
         string Input(string name, int width)
         {
@@ -132,9 +133,9 @@ public static class BridgeHwirCsrAccess
         nodes.Add(new HwOutputDriveNode("drive_required_level", "required_level", requiredOnFault, origin));
 
         const string moduleName = "csr_access_policy";
-        var module = new HwModule(moduleName, moduleName, ports, nodes, [],
+        HwModule module = new HwModule(moduleName, moduleName, ports, nodes, [],
             new HwHardwareContract("csr.access-policy.source-projection.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("CSR access HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(x => x.Code + " " + x.Message)));
     }

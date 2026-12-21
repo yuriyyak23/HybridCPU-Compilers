@@ -28,20 +28,20 @@ internal static class CompileSourceObservationReaderV1
 
     private static void Validate(string sidecarPath, string graphPath)
     {
-        var sidecarInfo = new FileInfo(sidecarPath);
-        var graphInfo = new FileInfo(graphPath);
+        FileInfo sidecarInfo = new FileInfo(sidecarPath);
+        FileInfo graphInfo = new FileInfo(graphPath);
         if (!sidecarInfo.Exists || sidecarInfo.Length is < 1 or > MaxSidecarBytes ||
             !graphInfo.Exists || graphInfo.Length is < 1 or > MaxGraphBytes)
             throw new InvalidDataException("Sidecar or graph is missing or outside size limits.");
         byte[] graph = File.ReadAllBytes(graphPath);
         byte[] bytes = File.ReadAllBytes(sidecarPath);
-        using var graphDoc = JsonDocument.Parse(graph, new JsonDocumentOptions { MaxDepth = 64, CommentHandling = JsonCommentHandling.Disallow });
+        using JsonDocument graphDoc = JsonDocument.Parse(graph, new JsonDocumentOptions { MaxDepth = 64, CommentHandling = JsonCommentHandling.Disallow });
         JsonElement graphRoot = graphDoc.RootElement;
         if (graphRoot.ValueKind != JsonValueKind.Object || !graphRoot.TryGetProperty("schema", out JsonElement graphSchema) ||
             graphSchema.ValueKind != JsonValueKind.String || graphSchema.GetString() != "hardwarebridge.evaluated-project-graph/v2" ||
             !graphRoot.TryGetProperty("nodes", out JsonElement graphNodes) || graphNodes.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("Supplied graph is not a valid evaluated-project-graph/v2 document.");
-        using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32, CommentHandling = JsonCommentHandling.Disallow });
+        using JsonDocument doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32, CommentHandling = JsonCommentHandling.Disallow });
         JsonElement root = doc.RootElement;
         Exact(root, "schema", "disposition", "graphPath", "graphByteLength", "graphSha256", "nodes", "scope");
         if (String(root, "schema") != "hardwarebridge.compile-source-observations/v1")
@@ -55,7 +55,7 @@ internal static class CompileSourceObservationReaderV1
         if (root.GetProperty("nodes").ValueKind != JsonValueKind.Array || root.GetProperty("nodes").GetArrayLength() > 100 ||
             graphNodes.GetArrayLength() != root.GetProperty("nodes").GetArrayLength())
             throw new InvalidDataException("Invalid sidecar nodes array.");
-        var graphById = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        Dictionary<string, JsonElement> graphById = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (JsonElement graphNode in graphNodes.EnumerateArray())
         {
             string id = String(graphNode, "id");
@@ -65,7 +65,7 @@ internal static class CompileSourceObservationReaderV1
                 !graphById.TryAdd(id, graphNode))
                 throw new InvalidDataException("Invalid or duplicate graph node identity.");
         }
-        var seenNodeIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seenNodeIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (JsonElement node in root.GetProperty("nodes").EnumerateArray())
         {
             Exact(node, "id", "project", "compileFiles");

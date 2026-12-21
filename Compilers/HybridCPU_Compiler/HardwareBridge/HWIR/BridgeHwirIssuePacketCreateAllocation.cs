@@ -44,7 +44,7 @@ public static class BridgeHwirIssuePacketCreateAllocation
 
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Issue-packet Create source contains syntax errors.");
             return tree.GetRoot();
@@ -83,10 +83,10 @@ public static class BridgeHwirIssuePacketCreateAllocation
         if (!classesRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Any(t => t.Identifier.ValueText == "SlotClassLaneMap") ||
             !placementRoot.DescendantNodes().OfType<StructDeclarationSyntax>().Any(t => t.Identifier.ValueText == "SlotPlacementMetadata"))
             throw new InvalidDataException("Placement or class-lane source types are missing.");
-        var enumType = classesRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(t => t.Identifier.ValueText == "SlotClass");
-        var enumFacts = enumType.Members.ToDictionary(m => m.Identifier.ValueText,
+        EnumDeclarationSyntax enumType = classesRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(t => t.Identifier.ValueText == "SlotClass");
+        Dictionary<string, byte> enumFacts = enumType.Members.ToDictionary(m => m.Identifier.ValueText,
             m => byte.Parse(m.EqualsValue!.Value.ToString(), System.Globalization.CultureInfo.InvariantCulture), StringComparer.Ordinal);
-        var expectedClasses = new Dictionary<string, byte>(StringComparer.Ordinal)
+        Dictionary<string, byte> expectedClasses = new Dictionary<string, byte>(StringComparer.Ordinal)
         {
             ["AluClass"] = 0, ["LsuClass"] = 1, ["DmaStreamClass"] = 2,
             ["BranchControl"] = 3, ["SystemSingleton"] = 4,
@@ -95,7 +95,7 @@ public static class BridgeHwirIssuePacketCreateAllocation
         if (enumType.BaseList?.Types.Single().ToString() != "byte" || enumFacts.Count != expectedClasses.Count ||
             expectedClasses.Any(kv => !enumFacts.TryGetValue(kv.Key, out byte v) || v != kv.Value))
             throw new InvalidDataException("The supported SlotClass enum domain changed.");
-        var decodeType = decodeRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Single(t => t.Identifier.ValueText == "DecodedBundleSlotDescriptor");
+        TypeDeclarationSyntax decodeType = decodeRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Single(t => t.Identifier.ValueText == "DecodedBundleSlotDescriptor");
         MethodDeclarationSyntax nonEmptyGuard = decodeType.Members.OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "GetRuntimeExecutionIsEmptyOrNop");
         if (!Tokens(nonEmptyGuard).Contains("MicroOp==null)returntrue", StringComparison.Ordinal) ||
             !Tokens(nonEmptyGuard).Contains("returnMicroOpisNopMicroOp", StringComparison.Ordinal))
@@ -115,8 +115,8 @@ public static class BridgeHwirIssuePacketCreateAllocation
             .Single(m => m.Identifier.ValueText == "BuildAdmissionPrep");
         if (!Tokens(admissionPrepBuilder).Contains("ResolveAuthoritativeScalarCandidateMask", StringComparison.Ordinal))
             throw new InvalidDataException("Active admission preparation no longer sanitizes the scalar candidate mask.");
-        var bundleType = bundleRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Single(t => t.Identifier.ValueText == "BundleMetadata");
-        var slotCount = bundleType.Members.OfType<FieldDeclarationSyntax>().SelectMany(f => f.Declaration.Variables)
+        TypeDeclarationSyntax bundleType = bundleRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Single(t => t.Identifier.ValueText == "BundleMetadata");
+        VariableDeclaratorSyntax slotCount = bundleType.Members.OfType<FieldDeclarationSyntax>().SelectMany(f => f.Declaration.Variables)
             .Single(v => v.Identifier.ValueText == "BundleSlotCount");
         if (slotCount.Initializer?.Value.ToString() != "8") throw new InvalidDataException("BundleMetadata slot count is not eight.");
         MethodDeclarationSyntax prepCreate = prepRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
@@ -145,9 +145,9 @@ public static class BridgeHwirIssuePacketCreateAllocation
         // Keep the guarded source roles in the HWIR mapping. The dynamic allocation
         // module is built below; resolver module logic remains source-bounded by its
         // own Bridge projection and is instantiated once per ordered assignment.
-        var createSpan = create.Identifier.GetLocation().GetLineSpan();
+        FileLinePositionSpan createSpan = create.Identifier.GetLocation().GetLineSpan();
         string identity = Hash(Encoding.UTF8.GetBytes("issue-packet-create-allocation/v1|" + string.Join("|", expectedSha256) + "|" + createTokens));
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, PacketPath,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, PacketPath,
             "CircuitWeave.Captured.IssuePacketCreateProjection", "YAKSys_Hybrid_CPU.Core.BundleIssuePacket",
             "Create(ClusterIssuePreparation, IReadOnlyList<DecodedBundleSlotDescriptor>, RuntimeClusterAdmissionCandidateView, RuntimeClusterAdmissionDecisionDraft)",
             identity, HwSourceRole.Primary, createSpan.StartLinePosition.Line + 1, createSpan.StartLinePosition.Character + 1);
@@ -162,9 +162,9 @@ public static class BridgeHwirIssuePacketCreateAllocation
             origin.Commit, toolchain);
         const string resolverId = "issue_packet_scalar_lane_resolution_projection";
         HwModule laneModule = resolver.Design.Modules.Single(m => m.Id == resolverId);
-        var bit = new HwBitVectorType(1); var u3 = new HwBitVectorType(3); var u8 = new HwBitVectorType(8); var u32 = new HwBitVectorType(32);
-        var u4 = new HwBitVectorType(4);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u3 = new HwBitVectorType(3); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u32 = new HwBitVectorType(32);
+        HwBitVectorType u4 = new HwBitVectorType(4);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("scalar_count", HwPortDirection.Input, u3), new("scalar_issue_mask", HwPortDirection.Input, u8),
             new("auxiliary_reservation_mask", HwPortDirection.Input, u8), new("auxiliary_slot_count", HwPortDirection.Input, u4),
@@ -192,8 +192,8 @@ public static class BridgeHwirIssuePacketCreateAllocation
             ports.Add(new($"aux{i}_pinned_lane_id", HwPortDirection.Input, u8));
             ports.Add(new($"aux{i}_slot_class", HwPortDirection.Input, u8));
         }
-        var nodes = new List<HwNode>(); var instances = new List<HwInstanceNode>();
-        var classDomainSignals = new List<string>();
+        List<HwNode> nodes = new List<HwNode>(); List<HwInstanceNode> instances = new List<HwInstanceNode>();
+        List<string> classDomainSignals = new List<string>();
         void Wire(string id, HwBitVectorType type) => nodes.Add(new HwWireNode(id, type, origin));
         void Const(string id, HwBitVectorType type, uint value) => nodes.Add(new HwConstantNode(id, type,
             Convert.ToString(value, 2).PadLeft(type.Width, '0'), origin));
@@ -219,7 +219,7 @@ public static class BridgeHwirIssuePacketCreateAllocation
             string ok = "resolve_ok_" + label, lane = "resolve_lane_" + label;
             Wire(ok, bit); Wire(lane, u8);
             string inst = "resolver_" + label;
-            var map = new Dictionary<string, string>(StringComparer.Ordinal)
+            Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["issued_present"] = issuedPresent, ["issued_current"] = issuedCurrent,
                 ["issued_lane_signed_bits"] = issuedLane, ["hard_pinned"] = hardPin,
@@ -344,11 +344,11 @@ public static class BridgeHwirIssuePacketCreateAllocation
         nodes.Add(new HwOutputDriveNode("drive_unmapped_mask", "unmapped_selected_slot_mask", unmapped, origin));
         nodes.Add(new HwOutputDriveNode("drive_selected_mask", "selected_slot_mask", selectedMask, origin));
         for (int i = 0; i < 8; i++) nodes.Add(new HwOutputDriveNode($"drive_lane{i}_slot", $"lane{i}_slot", laneSlot[i], origin));
-        var top = new HwModule("issue_packet_create_allocation_projection", "issue_packet_create_allocation_projection",
+        HwModule top = new HwModule("issue_packet_create_allocation_projection", "issue_packet_create_allocation_projection",
             ports, nodes, instances, new HwHardwareContract("scheduler.issue-packet.create-allocation.source-bounded.v1",
             HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
         HwDesign design = resolver.Design with { TopModule = top.Id, Modules = [.. resolver.Design.Modules, top] };
-        var result = new FailClosedHardwareIrValidator().Validate(design);
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(design);
         return result.Validated ?? throw new InvalidDataException("Issue-packet Create allocation HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Message)));
     }

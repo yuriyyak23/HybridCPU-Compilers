@@ -6,6 +6,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using CircuitWeave.Contracts;
 using CircuitWeave.HWIR;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -38,7 +39,7 @@ public static class BridgeHwirLegacyDeferredStorePrevalidation
 
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Store prevalidation source contains C# syntax errors.");
             return tree.GetRoot();
@@ -87,18 +88,18 @@ public static class BridgeHwirLegacyDeferredStorePrevalidation
         RequireInOrder(Tokens(Method(gMem, "IsScalarMemoryAccessInBounds")), bounds);
 
         MethodDeclarationSyntax sourceMethod = Method(aRet, "PrevalidateDeferredStoreEffect");
-        var span = sourceMethod.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition span = sourceMethod.Identifier.GetLocation().GetLineSpan().StartLinePosition;
         string identity = Hash(Encoding.UTF8.GetBytes("LegacyDeferredStorePrevalidation|" +
             ActiveRetireSha256 + "|" + GoldenRetireSha256 + "|" + ActiveMemorySha256 + "|" + GoldenMemorySha256));
-        var origin = new HwSourceOrigin("urn:circuitweave:dirty-source-capture:sha256:" + ActiveRetireSha256,
+        HwSourceOrigin origin = new HwSourceOrigin("urn:circuitweave:dirty-source-capture:sha256:" + ActiveRetireSha256,
             GitBlob(activeRetire), RetirePath, "CircuitWeave.LegacyDeferredStorePrevalidation",
             "YAKSys_Hybrid_CPU.Processor.CPU_Core", "PrevalidateDeferredStoreEffect", identity,
             HwSourceRole.Primary, span.Line + 1, span.Character + 1);
 
-        var bit = new HwBitVectorType(1);
-        var u4 = new HwBitVectorType(4);
-        var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u4 = new HwBitVectorType(4);
+        HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("deferred_store_effect", HwPortDirection.Input, bit),
             new("selected_layout_present", HwPortDirection.Input, bit),
@@ -114,7 +115,7 @@ public static class BridgeHwirLegacyDeferredStorePrevalidation
             new("prevalidation_reject", HwPortDirection.Output, bit),
             new("selected_layout_out_of_scope", HwPortDirection.Output, bit)
         };
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, HwBitVectorType type, ulong value, int width) => nodes.Add(new HwConstantNode(id, type,
             Convert.ToString((long)value, 2).PadLeft(width, '0'), origin));
         void O(string id, string op, HwBitVectorType type, params string[] args) =>
@@ -161,11 +162,11 @@ public static class BridgeHwirLegacyDeferredStorePrevalidation
         nodes.Add(new HwOutputDriveNode("drive_prevalidation_reject", "prevalidation_reject", "prevalidation_reject_value", origin));
         nodes.Add(new HwOutputDriveNode("drive_selected_layout_out_of_scope", "selected_layout_out_of_scope", "selected_layout_out_of_scope_value", origin));
 
-        var module = new HwModule("legacy_deferred_store_prevalidation", "legacy_deferred_store_prevalidation",
+        HwModule module = new HwModule("legacy_deferred_store_prevalidation", "legacy_deferred_store_prevalidation",
             ports, nodes, [], new HwHardwareContract("processor.legacy-deferred-store-prevalidation.source-projection.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException("Store prevalidation HWIR refused: " +
             string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }

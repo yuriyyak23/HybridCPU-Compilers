@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -37,7 +38,7 @@ public static class BridgeHwirSelectedStoreRevalidation
 
         static SyntaxNode Parse(byte[] bytes, string label)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException(label + " source contains C# syntax errors.");
             return tree.GetRoot();
@@ -92,23 +93,23 @@ public static class BridgeHwirSelectedStoreRevalidation
 
         byte[] originBytes = Encoding.UTF8.GetBytes("SelectedStoreRevalidation|" + MemorySha256 + "|" + LayoutSha256 + "|" + RetireSha256 + "|" + guardTokens + "|" + matchTokens + "|" + Tokens(storePrevalidation));
         string identity = Hash(originBytes);
-        var span = guard.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition span = guard.Identifier.GetLocation().GetLineSpan().StartLinePosition;
         byte[] blobHeader = Encoding.ASCII.GetBytes($"blob {memorySource.Length}\0");
         byte[] blobInput = new byte[blobHeader.Length + memorySource.Length];
         Buffer.BlockCopy(blobHeader, 0, blobInput, 0, blobHeader.Length);
         Buffer.BlockCopy(memorySource, 0, blobInput, blobHeader.Length, memorySource.Length);
         string blob = Convert.ToHexString(SHA1.HashData(blobInput)).ToLowerInvariant();
-        var origin = new HwSourceOrigin(
+        HwSourceOrigin origin = new HwSourceOrigin(
             "urn:circuitweave:dirty-source-capture:sha256:" + MemorySha256,
             blob, MemoryPath, "CircuitWeave.SelectedStoreRevalidation",
             "YAKSys_Hybrid_CPU.Processor.CPU_Core", "RequireCurrentSelectedStoreLayout",
             identity, HwSourceRole.Primary, span.Line + 1, span.Character + 1);
 
-        var bit = new HwBitVectorType(1);
-        var u4 = new HwBitVectorType(4);
-        var u16 = new HwBitVectorType(16);
-        var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u4 = new HwBitVectorType(4);
+        HwBitVectorType u16 = new HwBitVectorType(16);
+        HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("translation_succeeded", HwPortDirection.Input, bit),
             new("captured_generation_u64", HwPortDirection.Input, u64),
@@ -136,7 +137,7 @@ public static class BridgeHwirSelectedStoreRevalidation
         AddSegmentPorts("current");
         for (int i = 0; i < 8; i++) ports.Add(new($"captured_segment_{i}_range_domain_authorized", HwPortDirection.Input, bit));
 
-        var nodes = new List<HwNode>
+        List<HwNode> nodes = new List<HwNode>
         {
             new HwConstantNode("zero_u4", u4, "0000", origin),
             new HwConstantNode("zero_u64", u64, new string('0', 64), origin),
@@ -191,9 +192,9 @@ public static class BridgeHwirSelectedStoreRevalidation
             shapeChecks.Add(prefix + "_segment_or_inactive_valid");
         }
 
-        var perSlotAuthorized = new List<string>(8);
-        var capturedShapeChecks = new List<string>(9);
-        var currentShapeChecks = new List<string>(9);
+        List<string> perSlotAuthorized = new List<string>(8);
+        List<string> capturedShapeChecks = new List<string>(9);
+        List<string> currentShapeChecks = new List<string>(9);
         string capturedCursor = "zero_u64";
         string currentCursor = "zero_u64";
         for (int i = 0; i < 8; i++)
@@ -274,11 +275,11 @@ public static class BridgeHwirSelectedStoreRevalidation
         nodes.Add(new HwOutputDriveNode("drive_domain_fault", "domain_fault", "domain_fault_value", origin));
         nodes.Add(new HwOutputDriveNode("drive_revalidation_allowed", "revalidation_allowed", "revalidation_allowed_value", origin));
 
-        var module = new HwModule("selected_store_revalidation", "selected_store_revalidation", ports, nodes, [],
+        HwModule module = new HwModule("selected_store_revalidation", "selected_store_revalidation", ports, nodes, [],
             new HwHardwareContract("selected-store-revalidation.active.v1", HwModuleKind.Combinational, ports,
                 new HwTimingContract(0, 1)), origin);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException(
             "Selected-store revalidation HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Message)));
     }

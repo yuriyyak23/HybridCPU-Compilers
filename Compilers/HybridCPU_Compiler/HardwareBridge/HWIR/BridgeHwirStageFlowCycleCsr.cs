@@ -38,18 +38,18 @@ public static class BridgeHwirStageFlowCycleCsr
 
         static SyntaxNode Parse(byte[] bytes, string label)
         {
-            var tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Invalid " + label + " syntax.");
             return tree.GetRoot();
         }
-        var stageRoot = Parse(stageFlowSource, "StageFlow");
-        var controlRoot = Parse(pipelineControlSource, "PipelineControl");
-        var telemetryRoot = Parse(telemetryStateSource, "TelemetryState");
-        var addressRoot = Parse(addressesSource, "CsrAddresses");
-        var cpu = stageRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+        SyntaxNode stageRoot = Parse(stageFlowSource, "StageFlow");
+        SyntaxNode controlRoot = Parse(pipelineControlSource, "PipelineControl");
+        SyntaxNode telemetryRoot = Parse(telemetryStateSource, "TelemetryState");
+        SyntaxNode addressRoot = Parse(addressesSource, "CsrAddresses");
+        ClassDeclarationSyntax cpu = stageRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CPU_Core");
-        var method = cpu.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax method = cpu.Members.OfType<MethodDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "ExecuteUnparkedPipelineCycle");
         bool enabledEarlyReturn = method.DescendantNodes().OfType<IfStatementSyntax>().Any(x =>
             x.Condition.ToString() == "!pipeCtrl.Enabled" && x.Statement is ReturnStatementSyntax);
@@ -64,9 +64,9 @@ public static class BridgeHwirStageFlowCycleCsr
                 method.ToString().IndexOf("GetBoundMemorySubsystem", StringComparison.Ordinal))
             throw new InvalidDataException("StageFlow cycle increment/HardwareWrite order or enable guard changed.");
 
-        var pipelineControl = controlRoot.DescendantNodes().OfType<StructDeclarationSyntax>()
+        StructDeclarationSyntax pipelineControl = controlRoot.DescendantNodes().OfType<StructDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "PipelineControl");
-        var cycleProperty = pipelineControl.Members.OfType<PropertyDeclarationSyntax>()
+        PropertyDeclarationSyntax? cycleProperty = pipelineControl.Members.OfType<PropertyDeclarationSyntax>()
             .SingleOrDefault(x => x.Identifier.ValueText == "CycleCount");
         if (cycleProperty?.Type.ToString() != "ulong" ||
             !cycleProperty.AccessorList!.Accessors.Any(x => x.Keyword.ValueText == "get" &&
@@ -75,12 +75,12 @@ public static class BridgeHwirStageFlowCycleCsr
             !pipelineControl.Members.OfType<FieldDeclarationSyntax>().Any(x => x.Declaration.Type.ToString() == "bool" &&
                 x.Declaration.Variables.Any(v => v.Identifier.ValueText == "Enabled")))
             throw new InvalidDataException("PipelineControl CycleCount/Enabled source contract changed.");
-        var telemetry = telemetryRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+        ClassDeclarationSyntax telemetry = telemetryRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "TelemetryState");
         if (!telemetry.Members.OfType<FieldDeclarationSyntax>().Any(x => x.Declaration.Type.ToString() == "ulong" &&
             x.Declaration.Variables.Any(v => v.Identifier.ValueText == "CycleCount")))
             throw new InvalidDataException("TelemetryState.CycleCount is no longer ulong.");
-        var cycleAddress = addressRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+        VariableDeclaratorSyntax cycleAddress = addressRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CsrAddresses").Members.OfType<FieldDeclarationSyntax>()
             .SelectMany(x => x.Declaration.Variables).Single(x => x.Identifier.ValueText == "Cycle");
         if (cycleAddress.Initializer?.Value is not LiteralExpressionSyntax cycleLiteral || cycleLiteral.Token.Value is null)
@@ -96,7 +96,7 @@ public static class BridgeHwirStageFlowCycleCsr
             HwSourceRole.Primary, hardwareWrite.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
             hardwareWrite.Expression.GetLocation().GetLineSpan().StartLinePosition.Character + 1);
 
-        var bit = new HwBitVectorType(1); var u3 = new HwBitVectorType(3); var u16 = new HwBitVectorType(16); var u64 = new HwBitVectorType(64);
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u3 = new HwBitVectorType(3); HwBitVectorType u16 = new HwBitVectorType(16); HwBitVectorType u64 = new HwBitVectorType(64);
         List<HwPortContract> ports = [];
         List<HwNode> nodes = [];
         List<HwInstanceNode> instances = [];
@@ -135,7 +135,7 @@ public static class BridgeHwirStageFlowCycleCsr
         nodes.Add(new HwOutputDriveNode("drive_cycle_event", "cycle_update_event", cycleEvent, origin));
         nodes.Add(new HwOutputDriveNode("drive_reservation_failed", "storage_reservation_failed", reservationFailed, origin));
 
-        var connections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> connections = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (HwPortContract port in storage.Ports)
         {
             if (port.Direction == HwPortDirection.Input)
@@ -164,13 +164,13 @@ public static class BridgeHwirStageFlowCycleCsr
         }
         instances.Add(new HwInstanceNode("csr_storage_event", storage.Id, connections,
             new Dictionary<string, string>(StringComparer.Ordinal), Origin: origin));
-        var topPorts = ports.ToArray();
+        HwPortContract[] topPorts = ports.ToArray();
         const string moduleName = "stageflow_cycle_to_csr_hardware_write_projection";
-        var top = new HwModule(moduleName, moduleName, topPorts, nodes, instances,
+        HwModule top = new HwModule(moduleName, moduleName, topPorts, nodes, instances,
             new HwHardwareContract("processor.stageflow-cycle.csr-hardware-write.call-event.unqualified.v1",
                 HwModuleKind.Combinational, topPorts, new HwTimingContract(0, 1)), origin);
         HwModule[] modules = [top, .. csrStorage.Design.Modules];
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, modules,
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, modules,
             csrStorage.Design.Toolchain, []));
         return result.Validated ?? throw new InvalidDataException("StageFlow→CSR HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));

@@ -19,7 +19,7 @@ public static class LinuxIsolatedExecutorV1
 
     private static async Task<string> HashRegularAsync(FileStream file, long length, CancellationToken token)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[(int)Math.Min(65536, length)];
         for (long remaining = length; remaining > 0;)
         {
@@ -68,11 +68,11 @@ public static class LinuxIsolatedExecutorV1
             executableSha256.Length != 64 || !executableSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("Expected exact evaluator command with independent pins.");
         CheckSandboxPath(args[1]);
-        var result = await RunEvaluator(request, hostPack, sandboxPack, executableSha256, true, token).ConfigureAwait(false);
-        using var doc = JsonDocument.Parse(result.GraphBytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
-        var root = doc.RootElement;
-        var contract = root.GetProperty("contract");
-        var inputs = root.GetProperty("inputs");
+        EvaluationResult result = await RunEvaluator(request, hostPack, sandboxPack, executableSha256, true, token).ConfigureAwait(false);
+        using JsonDocument doc = JsonDocument.Parse(result.GraphBytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
+        JsonElement root = doc.RootElement;
+        JsonElement contract = root.GetProperty("contract");
+        JsonElement inputs = root.GetProperty("inputs");
         if (root.GetProperty("schemaVersion").GetString() is not
                 ("hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v1" or "hybridcpu.hardwarebridge.csharp-hls-exact-evaluation/v2") ||
             contract.GetProperty("manifestSha256").GetString() != manifestSha256 ||
@@ -84,9 +84,9 @@ public static class LinuxIsolatedExecutorV1
             throw new InvalidDataException("Exact evaluator returned an incompatible pack.");
         var directory = Path.Combine(hostPack, "inputs");
         CheckHostPath(directory);
-        var paths = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> paths = new HashSet<string>(StringComparer.Ordinal);
         long remaining = 4L * 1024 * 1024 * 1024;
-        foreach (var input in inputs.EnumerateArray())
+        foreach (JsonElement input in inputs.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
             string relative = input.GetProperty("artifactPath").GetString()!;
@@ -96,7 +96,7 @@ public static class LinuxIsolatedExecutorV1
                 throw new InvalidDataException("Invalid exact evaluation artifact.");
             string path = Path.Combine(hostPack, relative);
             CheckHostPath(path);
-            using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+            using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
             if (stream.Length != length || await HashRegularAsync(stream, length, token)
                 .ConfigureAwait(false) != input.GetProperty("sha256").GetString())
                 throw new InvalidDataException("Exact evaluation artifact differs from sidecar.");
@@ -111,14 +111,14 @@ public static class LinuxIsolatedExecutorV1
         string sandboxOutput, string executableSha256, bool exact, CancellationToken token)
     {
         CheckSandboxPath(request.Executable);
-        var executableMount = request.Mounts.SingleOrDefault(m => !m.Writable &&
+        Mount? executableMount = request.Mounts.SingleOrDefault(m => !m.Writable &&
             (request.Executable == m.SandboxPath || request.Executable.StartsWith(m.SandboxPath + "/", StringComparison.Ordinal)));
         if (executableMount is null) throw new InvalidDataException("Missing read-only executable mount.");
         var executablePath = Path.GetFullPath(Path.Combine(executableMount.HostPath,
             request.Executable.Length == executableMount.SandboxPath.Length ? "" :
             request.Executable[(executableMount.SandboxPath.Length + 1)..]));
         CheckHostPath(executablePath);
-        using var executable = GeneratedOutputCapture.OpenPinnedRead(executablePath);
+        using FileStream executable = GeneratedOutputCapture.OpenPinnedRead(executablePath);
         long executableLength = executable.Length;
         if (executableLength is < 1 or > 512 * 1024 * 1024 ||
             await HashRegularAsync(executable, executableLength, token).ConfigureAwait(false) != executableSha256)
@@ -128,7 +128,7 @@ public static class LinuxIsolatedExecutorV1
         if (File.Exists(hostOutput) || Directory.Exists(hostOutput) ||
             !request.Arguments.Contains(sandboxOutput, StringComparer.Ordinal))
             throw new InvalidDataException("Expected a new graph output specified in argv.");
-        var mount = request.Mounts.SingleOrDefault(m => m.Writable &&
+        Mount? mount = request.Mounts.SingleOrDefault(m => m.Writable &&
             sandboxOutput.StartsWith(m.SandboxPath + "/", StringComparison.Ordinal));
         if (mount is null || Path.GetFullPath(Path.Combine(mount.HostPath,
             sandboxOutput[(mount.SandboxPath.Length + 1)..])) != hostOutput)
@@ -137,15 +137,15 @@ public static class LinuxIsolatedExecutorV1
         if (exit != 0) throw new IOException("Isolated graph evaluation failed: " + exit);
         if (exact) hostOutput = Path.Combine(hostOutput, "evaluation.json");
         CheckHostPath(hostOutput);
-        using var file = GeneratedOutputCapture.OpenPinnedRead(hostOutput);
+        using FileStream file = GeneratedOutputCapture.OpenPinnedRead(hostOutput);
         long length = file.Length;
         if (length is < 1 or > 64 * 1024 * 1024)
             throw new InvalidDataException("Graph exceeds readback budget.");
         byte[] bytes = new byte[(int)length];
         await file.ReadExactlyAsync(bytes, token).ConfigureAwait(false);
         if (file.ReadByte() != -1) throw new IOException("Graph changed during readback.");
-        using var json = JsonDocument.Parse(bytes);
-        if (!exact && (!json.RootElement.TryGetProperty("schema", out var schema) ||
+        using JsonDocument json = JsonDocument.Parse(bytes);
+        if (!exact && (!json.RootElement.TryGetProperty("schema", out JsonElement schema) ||
             schema.GetString() != "hardwarebridge.evaluated-project-graph/v2"))
             throw new InvalidDataException("Unexpected evaluation graph schema.");
         return new(bytes, Convert.ToHexStringLower(SHA256.HashData(bytes)));
@@ -164,20 +164,20 @@ public static class LinuxIsolatedExecutorV1
             request.Mounts.Count is < 1 or > 256 || request.Arguments.Count > 8192 ||
             request.BubblewrapSha256.Length != 64 || !request.BubblewrapSha256.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("Invalid isolation request.");
-        var mounts = request.Mounts.Take(257).ToArray();
+        Mount[] mounts = request.Mounts.Take(257).ToArray();
         var arguments = request.Arguments.Take(8193).ToArray();
         if (mounts.Length is < 1 or > 256 || arguments.Length > 8192 ||
             arguments.Sum(arg => (long)(arg?.Length ?? 0)) > 512 * 1024)
             throw new InvalidDataException("Isolation request exceeds bounds.");
         CheckHostPath(request.BubblewrapPath);
-        using var executableLease = GeneratedOutputCapture.OpenPinnedRead(request.BubblewrapPath);
+        using FileStream executableLease = GeneratedOutputCapture.OpenPinnedRead(request.BubblewrapPath);
         long launcherLength = executableLease.Length;
         if (launcherLength is < 1 or > 64 * 1024 * 1024 ||
             await HashRegularAsync(executableLease, launcherLength, token).ConfigureAwait(false) != request.BubblewrapSha256)
             throw new InvalidDataException("Bubblewrap identity mismatch.");
 
         // Execute the verified open inode. A restricted procfs must fail closed.
-        var info = new ProcessStartInfo($"/proc/{Environment.ProcessId}/fd/{executableLease.SafeFileHandle.DangerousGetHandle()}")
+        ProcessStartInfo info = new ProcessStartInfo($"/proc/{Environment.ProcessId}/fd/{executableLease.SafeFileHandle.DangerousGetHandle()}")
         {
             UseShellExecute = false,
             WorkingDirectory = "/",
@@ -191,9 +191,9 @@ public static class LinuxIsolatedExecutorV1
             "--disable-userns", "--die-with-parent", "--new-session", "--clearenv",
             "--cap-drop", "ALL", "--tmpfs", "/", "--proc", "/proc", "--dev", "/dev",
             "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp", "--setenv", "HOME", "/tmp");
-        var destinations = new List<string>();
+        List<string> destinations = new List<string>();
         static bool Within(string path, string root) => path == root || path.StartsWith(root + "/", StringComparison.Ordinal);
-        foreach (var mount in mounts.OrderBy(m => m.SandboxPath.Length))
+        foreach (Mount? mount in mounts.OrderBy(m => m.SandboxPath.Length))
         {
             token.ThrowIfCancellationRequested();
             CheckHostPath(mount.HostPath);
@@ -230,10 +230,10 @@ public static class LinuxIsolatedExecutorV1
             Add(arg);
         }
         token.ThrowIfCancellationRequested();
-        using var process = Process.Start(info) ?? throw new IOException("Bubblewrap failed to start.");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using Process process = Process.Start(info) ?? throw new IOException("Bubblewrap failed to start.");
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(request.Timeout);
-        var pending = new List<Task>(3);
+        List<Task> pending = new List<Task>(3);
         try
         {
             process.StandardInput.Close();
@@ -255,7 +255,7 @@ public static class LinuxIsolatedExecutorV1
             pending.Add(Drain(process.StandardError.BaseStream));
             while (pending.Count != 0)
             {
-                var done = await Task.WhenAny(pending).WaitAsync(timeout.Token).ConfigureAwait(false);
+                Task done = await Task.WhenAny(pending).WaitAsync(timeout.Token).ConfigureAwait(false);
                 pending.Remove(done);
                 await done.ConfigureAwait(false);
             }
@@ -267,9 +267,9 @@ public static class LinuxIsolatedExecutorV1
             timeout.Cancel();
             try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
             catch (InvalidOperationException) when (process.HasExited) { }
-            using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            using CancellationTokenSource drain = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             await process.WaitForExitAsync(drain.Token).ConfigureAwait(false);
-            var cleanup = Task.WhenAll(pending);
+            Task cleanup = Task.WhenAll(pending);
             try { await cleanup.WaitAsync(drain.Token).ConfigureAwait(false); }
             catch (Exception) when (cleanup.IsCompleted) { /* Preserve original failure. */ }
             catch (OperationCanceledException ex)

@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -47,7 +48,7 @@ public static class BridgeHwirConsumedDecodedBundleSlotMask
 
         SyntaxNode[] roots = sourceBytes.Select(bytes =>
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Consumed-slot projection input contains C# syntax errors.");
             return tree.GetRoot();
@@ -92,7 +93,7 @@ public static class BridgeHwirConsumedDecodedBundleSlotMask
                 PropertyDeclarationSyntax property => property.Identifier.GetLocation(),
                 _ => node.GetLocation()
             };
-            var line = declaration.GetLineSpan().StartLinePosition;
+            LinePosition line = declaration.GetLineSpan().StartLinePosition;
             string identity = Hash(Encoding.UTF8.GetBytes("consumed-decoded-slot-mask/v1|" + hashes[source] + "|" + Tokens(node)));
             return new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, RelativePaths[source],
                 "CircuitWeave.Captured.ResolveConsumedDecodedBundleSlotMask", symbol, member, identity,
@@ -107,11 +108,11 @@ public static class BridgeHwirConsumedDecodedBundleSlotMask
         HwSourceOrigin validOrigin = Origin(4, descriptorValid, "YAKSys_Hybrid_CPU.Core.DecodedBundleSlotDescriptor", "IsValid");
         HwSourceOrigin emptyNopOrigin = Origin(4, descriptorEmptyNop, "YAKSys_Hybrid_CPU.Core.DecodedBundleSlotDescriptor", "GetRuntimeExecutionIsEmptyOrNop");
 
-        var bit = new HwBitVectorType(1);
-        var u8 = new HwBitVectorType(8);
-        var u32 = new HwBitVectorType(32);
-        var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u8 = new HwBitVectorType(8);
+        HwBitVectorType u32 = new HwBitVectorType(32);
+        HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("executable_non_scalar_physical_lane_mask", HwPortDirection.Input, u8)
         };
@@ -125,7 +126,7 @@ public static class BridgeHwirConsumedDecodedBundleSlotMask
         ports.Add(new HwPortContract("transport_slot_runtime_empty_or_nop_mask", HwPortDirection.Input, u8));
         ports.Add(new HwPortContract("consumed_decoded_bundle_slot_mask", HwPortDirection.Output, u8));
 
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void Constant(string id, HwBitVectorType type, ulong value, HwSourceOrigin origin) =>
             nodes.Add(new HwConstantNode(id, type, Convert.ToString((long)value, 2).PadLeft(type.Width, '0'), consumeOrigin));
         Constant("zero_bit", bit, 0, consumeOrigin);
@@ -212,12 +213,12 @@ public static class BridgeHwirConsumedDecodedBundleSlotMask
         nodes.Add(new HwOutputDriveNode("drive_consumed_decoded_bundle_slot_mask",
             "consumed_decoded_bundle_slot_mask", packed, consumeOrigin));
 
-        var top = new HwModule("consumed_decoded_bundle_slot_mask", "consumed_decoded_bundle_slot_mask",
+        HwModule top = new HwModule("consumed_decoded_bundle_slot_mask", "consumed_decoded_bundle_slot_mask",
             ports, nodes, [],
             new HwHardwareContract("pipeline.decoded-bundle.consumed-slot-mask.source-bounded.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), consumeOrigin);
-        var design = new HwDesign("hwir/v0.1", top.Id, [top], toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", top.Id, [top], toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException(
             "Consumed decoded-bundle slot-mask HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Message)));
     }

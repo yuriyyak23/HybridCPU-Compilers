@@ -75,12 +75,12 @@ public static class BridgeV2OwnedWorkspacePublisher
                 Convert.ToHexString(ConcatenatedChunkBytes(chunks, cancellationToken)))
             Refuse(BridgeV2Refusal.InvalidPin, "Transport row/closure identity changed.");
 
-        var rows = canonical.Inputs.Where(x => x.Role is "source" or "generated-source").ToArray();
+        BridgeV2FileRow[] rows = canonical.Inputs.Where(x => x.Role is "source" or "generated-source").ToArray();
         if (rows.Length != liveSources.Count || rows.Length == 0)
             Refuse(BridgeV2Refusal.MissingInput, "Every source needs an exact current file pin.");
 
-        var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pins = new List<(string Full, string Hash, long Length)>(rows.Length);
+        HashSet<string> unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<(string Full, string Hash, long Length)> pins = new List<(string Full, string Hash, long Length)>(rows.Length);
         int goldenCount = 0;
         foreach (BridgeV2LiveSourcePin pin in liveSources)
         {
@@ -113,7 +113,7 @@ public static class BridgeV2OwnedWorkspacePublisher
         if (goldenCount == 0)
             Refuse(BridgeV2Refusal.InvalidRole, "At least one Golden/worktree source pin required.");
 
-        var occupied = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        HashSet<string> occupied = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
             { IndexFileName };
         foreach (BridgeV2Input input in frozenInputs)
             if (!occupied.Add(input.Path))
@@ -124,7 +124,7 @@ public static class BridgeV2OwnedWorkspacePublisher
                 !occupied.Add(chunk.Path))
                 Refuse(BridgeV2Refusal.InvalidRole,
                     "Chunk overlaps source or reserved index path.");
-        var expectedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> expectedDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (string relative in occupied)
         {
             for (int slash = relative.IndexOf('/'); slash >= 0;
@@ -159,7 +159,7 @@ public static class BridgeV2OwnedWorkspacePublisher
 #endif
             VerifyStaged(output, occupied, expectedDirs, index, chunks, canonical.Inputs,
                 cancellationToken);
-            foreach (var pin in pins)
+            foreach ((string Full, string Hash, long Length) pin in pins)
                 CheckFileBytes(pin.Full, pin.Hash, pin.Length, cancellationToken);
             ThrowIfCancelled(cancellationToken);
             SealStaged(output, occupied, expectedDirs);
@@ -169,7 +169,7 @@ public static class BridgeV2OwnedWorkspacePublisher
             VerifyStaged(output, occupied, expectedDirs, index, chunks, canonical.Inputs,
                 cancellationToken);
             VerifySealed(output, occupied, expectedDirs);
-            foreach (var pin in pins)
+            foreach ((string Full, string Hash, long Length) pin in pins)
                 CheckFileBytes(pin.Full, pin.Hash, pin.Length, cancellationToken);
             ThrowIfCancelled(cancellationToken);
             return new(output, Path.Combine(output, IndexFileName),
@@ -208,9 +208,9 @@ public static class BridgeV2OwnedWorkspacePublisher
         IReadOnlyList<BridgeV2ChunkContent> chunks,
         IReadOnlyList<BridgeV2FileRow> rows, CancellationToken token)
     {
-        var remaining = new HashSet<string>(expectedFiles, StringComparer.OrdinalIgnoreCase);
-        var dirs = new HashSet<string>(expectedDirs, StringComparer.OrdinalIgnoreCase);
-        var pending = new Stack<string>();
+        HashSet<string> remaining = new HashSet<string>(expectedFiles, StringComparer.OrdinalIgnoreCase);
+        HashSet<string> dirs = new HashSet<string>(expectedDirs, StringComparer.OrdinalIgnoreCase);
+        Stack<string> pending = new Stack<string>();
         pending.Push(output);
         while (pending.Count != 0)
         {
@@ -239,10 +239,10 @@ public static class BridgeV2OwnedWorkspacePublisher
             Refuse(BridgeV2Refusal.InvalidPin, "Missing staged file/directory.");
         CheckFileBytes(StagedPath(output, IndexFileName),
             BridgeSegmentIndexV2.Hash(index), index.Length, token);
-        foreach (var chunk in chunks)
+        foreach (BridgeV2ChunkContent chunk in chunks)
             CheckFileBytes(StagedPath(output, chunk.Path),
                 BridgeSegmentIndexV2.Hash(chunk.Bytes), chunk.Bytes.Length, token);
-        foreach (var row in rows)
+        foreach (BridgeV2FileRow row in rows)
             CheckFileBytes(StagedPath(output, row.Path), row.Sha256, row.Bytes, token);
     }
 
@@ -338,8 +338,8 @@ public static class BridgeV2OwnedWorkspacePublisher
     private static byte[] ConcatenatedChunkBytes(
         IReadOnlyList<BridgeV2ChunkContent> chunks, CancellationToken token)
     {
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        foreach (var chunk in chunks)
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (BridgeV2ChunkContent chunk in chunks)
         {
             ThrowIfCancelled(token);
             hash.AppendData(chunk.Bytes);
@@ -360,7 +360,7 @@ public static class BridgeV2OwnedWorkspacePublisher
         string parent = Path.GetDirectoryName(full)!;
         Directory.CreateDirectory(parent);
         AssertNoReparse(parent);
-        using var file = new FileStream(full, FileMode.CreateNew, FileAccess.Write,
+        using FileStream file = new FileStream(full, FileMode.CreateNew, FileAccess.Write,
             FileShare.None, CopyBlock, FileOptions.SequentialScan);
         for (int offset = 0; offset < data.Length;)
         {
@@ -381,11 +381,11 @@ public static class BridgeV2OwnedWorkspacePublisher
         ThrowIfCancelled(token);
         full = ExistingFile(full);
         DateTime initialWrite = File.GetLastWriteTimeUtc(full);
-        using var stream = new FileStream(full, FileMode.Open, FileAccess.Read,
+        using FileStream stream = new FileStream(full, FileMode.Open, FileAccess.Read,
             FileShare.Read, CopyBlock, FileOptions.SequentialScan);
         if (stream.Length != bytes)
             Refuse(BridgeV2Refusal.StaleSource, "Actual file size changed.");
-        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using IncrementalHash digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = ArrayPool<byte>.Shared.Rent(CopyBlock);
         try
         {

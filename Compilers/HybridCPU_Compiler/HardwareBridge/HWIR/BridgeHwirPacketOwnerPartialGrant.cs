@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -33,7 +34,7 @@ public static class BridgeHwirPacketOwnerPartialGrant
 
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Packet-owner partial-grant source contains C# syntax errors.");
             return tree.GetRoot();
@@ -97,7 +98,7 @@ public static class BridgeHwirPacketOwnerPartialGrant
         static HwSourceOrigin Origin(string path, string symbol, string member, string hash,
             string capturedGitBlobId, SyntaxNode node, string role)
         {
-            var line = node.GetLocation().GetLineSpan().StartLinePosition;
+            LinePosition line = node.GetLocation().GetLineSpan().StartLinePosition;
             string identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(role + "|" + hash + "|" + Tokens(node)))).ToLowerInvariant();
             // These active files are untracked at ActiveCommit. Use an explicit
             // content-addressed capture namespace. Commit carries the Git blob OID,
@@ -113,11 +114,11 @@ public static class BridgeHwirPacketOwnerPartialGrant
         HwSourceOrigin schedulerOrigin = Origin(SchedulerPath, "YAKSys_Hybrid_CPU.Core.MicroOpScheduler",
             "TryIssuePacketOwnerScalars", SchedulerSha256, GitBlobId(schedulerBytes), scheduler, "packet-owner-scheduler");
 
-        var bit = new HwBitVectorType(1);
-        var u3 = new HwBitVectorType(3);
-        var u8 = new HwBitVectorType(8);
-        var u32 = new HwBitVectorType(32);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u3 = new HwBitVectorType(3);
+        HwBitVectorType u8 = new HwBitVectorType(8);
+        HwBitVectorType u32 = new HwBitVectorType(32);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("draft_scalar_mask", HwPortDirection.Input, u8),
             new("draft_auxiliary_mask", HwPortDirection.Input, u8),
@@ -134,7 +135,7 @@ public static class BridgeHwirPacketOwnerPartialGrant
             new("denied_suffix_mask", HwPortDirection.Output, u8),
             new("identity_template_clear_mask", HwPortDirection.Output, u8)
         };
-        var nodes = new List<HwNode>
+        List<HwNode> nodes = new List<HwNode>
         {
             new HwConstantNode("one1", bit, "1", callerOrigin),
             new HwConstantNode("zero1", bit, "0", callerOrigin),
@@ -174,11 +175,11 @@ public static class BridgeHwirPacketOwnerPartialGrant
             new HwOutputDriveNode("drive_denied_suffix_mask", "denied_suffix_mask", "denied_suffix", callerOrigin),
             new HwOutputDriveNode("drive_identity_clear_mask", "identity_template_clear_mask", "denied_suffix", callerOrigin)
         };
-        var module = new HwModule("packet_owner_partial_grant", "packet_owner_partial_grant", ports, nodes, [],
+        HwModule module = new HwModule("packet_owner_partial_grant", "packet_owner_partial_grant", ports, nodes, [],
             new HwHardwareContract("scheduler.packet-owner.partial-grant.source-bounded.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), callerOrigin);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException(
             "Packet-owner partial-grant HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(diagnostic => diagnostic.Message)));
     }

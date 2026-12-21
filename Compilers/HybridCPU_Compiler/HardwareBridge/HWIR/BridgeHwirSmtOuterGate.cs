@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -59,7 +60,7 @@ public static class BridgeHwirSmtOuterGate
         if (suppressLsu.AccessorList is null || !suppressLsu.AccessorList.Accessors.Any(a => a.IsKind(SyntaxKind.GetAccessorDeclaration)) ||
             !suppressLsu.AccessorList.Accessors.Any(a => a.IsKind(SyntaxKind.SetAccessorDeclaration)))
             throw new InvalidDataException("SuppressLsu sampled property contract changed.");
-        var loadStoreTypes = loadStoreRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Select(c => c.Identifier.ValueText).ToHashSet(StringComparer.Ordinal);
+        HashSet<string> loadStoreTypes = loadStoreRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Select(c => c.Identifier.ValueText).ToHashSet(StringComparer.Ordinal);
         if (!loadStoreTypes.Contains("LoadStoreMicroOp") || !loadStoreTypes.Contains("LoadMicroOp") || !loadStoreTypes.Contains("StoreMicroOp"))
             throw new InvalidDataException("Load/store subtype definitions changed; re-establish budget classification.");
         ClassDeclarationSyntax LoadStoreClass(string name) => loadStoreRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(c => c.Identifier.ValueText == name);
@@ -120,15 +121,15 @@ public static class BridgeHwirSmtOuterGate
         string bankDecoderTokens = Tokens(bankBudgetDecoder.Body ?? throw new InvalidDataException("Snapshot bank-budget decoder body missing."));
         if (bankDecoderTokens != "{if((uint)bankId>=16){return0;}ushortbankMask=(ushort)(1<<bankId);if((bankBudgetAtLeastTwoMask&bankMask)!=0){return2;}return(bankBudgetAtLeastOneMask&bankMask)!=0?(byte)1:(byte)0;}")
             throw new InvalidDataException("Snapshot 0/1/2 bank-budget mask decoder changed.");
-        var pos = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition pos = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
         string originDigest = Hash(Encoding.UTF8.GetBytes("smt-outer-gate/v8-sampled-memory-budget-predicate-atomic|" + AdmissionSha256 + "|" + SlotDefinitionsSha256 + "|" + ScoreboardSha256 + "|" + InfrastructureSha256 + "|" + LoadStoreSha256 + "|" + AtomicSha256 + "|" + OccupancySha256));
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Scheduling/Admission/MicroOpScheduler.Admission.cs",
             "CircuitWeave.SmtOuterGate", "YAKSys_Hybrid_CPU.Core.MicroOpScheduler", "TryPassOuterCap",
             originDigest, HwSourceRole.Primary, pos.Line + 1, pos.Character + 1);
-        var u1 = new HwBitVectorType(1); var u8 = new HwBitVectorType(8); var u32 = new HwBitVectorType(32);
-        var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u32 = new HwBitVectorType(32);
+        HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("is_assist", HwPortDirection.Input, u1),
             new("is_memory", HwPortDirection.Input, u1),
@@ -164,7 +165,7 @@ public static class BridgeHwirSmtOuterGate
             ports.Add(new($"projected_count_vt{vt}", HwPortDirection.Input, u8));
             ports.Add(new($"projected_capacity_vt{vt}", HwPortDirection.Input, u8));
         }
-        var nodes = new List<HwNode>
+        List<HwNode> nodes = new List<HwNode>
         {
             new HwConstantNode("one1", u1, "1", origin), new HwConstantNode("zero1", u1, "0", origin),
             new HwConstantNode("zero8", u8, new string('0', 8), origin),
@@ -288,15 +289,15 @@ public static class BridgeHwirSmtOuterGate
         nodes.Add(new HwMuxNode("assist_bypass_reason", "is_assist", "zero8", reason, u8, origin));
         nodes.Add(new HwOutputDriveNode("drive_allowed", "allowed", "assist_bypass_allowed", origin));
         nodes.Add(new HwOutputDriveNode("drive_reason", "reject_reason", "assist_bypass_reason", origin));
-        var module = new HwModule("smt_outer_gate_projection", "smt_outer_gate_projection", ports, nodes, [],
+        HwModule module = new HwModule("smt_outer_gate_projection", "smt_outer_gate_projection", ports, nodes, [],
             new HwHardwareContract("scheduler.smt-outer-gate.unqualified.v2", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("SMT outer-gate HWIR refused: " + string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }
 
     private static SyntaxNode Parse(byte[] source)
     {
-        var root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(source)).GetRoot();
+        SyntaxNode root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(source)).GetRoot();
         if (root.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)) throw new InvalidDataException("SMT outer-gate source syntax is invalid.");
         return root;
     }

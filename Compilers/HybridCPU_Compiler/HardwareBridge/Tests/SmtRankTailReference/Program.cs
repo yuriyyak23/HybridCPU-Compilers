@@ -8,7 +8,7 @@ const string AdmissionRel = @"CloseToHSL\Core\Pipeline\Scheduling\Admission\Micr
 const string SmtRel = @"CloseToHSL\Core\Pipeline\Scheduling\Smt\MicroOpScheduler.SMT.cs";
 const string SchedulerRel = @"CloseToHSL\Core\Pipeline\Scheduling\MicroOpScheduler.cs";
 const string AssistRel = @"CloseToHSL\Core\Pipeline\Assist\Runtime\MicroOpScheduler.Assist.cs";
-var expected = new Dictionary<string, (string RelativePath, string Sha256)>
+Dictionary<string, (string RelativePath, string Sha256)> expected = new Dictionary<string, (string RelativePath, string Sha256)>
 {
     ["admission"] = (AdmissionRel, "6cdd37f43a0a58c0b887f9e8bffe9d2d17abb5d404f7ace70fead05db4edbe25"),
     ["smt"] = (SmtRel, "4ecfa34a01d71033b9d6c0b3f2ce752cb50ff8d6004b3a2ba3d6f1c5710e340d"),
@@ -21,9 +21,9 @@ string output = Path.GetFullPath(args[0]);
 if (!output.StartsWith(BridgeRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(output))
     throw new InvalidOperationException("Output must be an existing directory under HardwareBridge.");
 
-var sources = new Dictionary<string, object>();
-var sourceBytes = new Dictionary<string, byte[]>();
-foreach (var (name, (relative, sha)) in expected)
+Dictionary<string, object> sources = new Dictionary<string, object>();
+Dictionary<string, byte[]> sourceBytes = new Dictionary<string, byte[]>();
+foreach ((string? name, (string? relative, string? sha)) in expected)
 {
     string path = Path.Combine(ModelRoot, relative);
     byte[] bytes = File.ReadAllBytes(path);
@@ -50,7 +50,7 @@ uint[] tails = [0, 1, 2, 3, 4, uint.MaxValue, 0x80000000, 0xFFFFFFFE];
 long cases = 0, mainDuplicateVectors = 0, mainInvalidTailFilteredVectors = 0;
 long assistOutOfRangeVectors = 0, assistDuplicateProbeVectors = 0;
 long assistInvalidShortCircuits = 0, assistOwnerShortCircuits = 0;
-var witnesses = new Dictionary<string, object?>();
+Dictionary<string, object?> witnesses = new Dictionary<string, object?>();
 foreach (int owner in Enumerable.Range(0, Ways))
 foreach (uint tail in tails)
 for (int packedCredits = 0; packedCredits < 256; packedCredits++)
@@ -71,7 +71,7 @@ for (int presentMask = 0; presentMask < 16; presentMask++)
     bool assistOwnerShort = false;
     bool assistInvalidShort = false;
     int[] assistEligible = [];
-    var eligible = new List<int>();
+                        List<int> eligible = new List<int>();
     foreach (int vtId in order)
     {
         if (vtId == owner) { assistOwnerShort = true; continue; }

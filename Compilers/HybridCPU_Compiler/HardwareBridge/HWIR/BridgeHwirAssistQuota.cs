@@ -38,9 +38,9 @@ public static class BridgeHwirAssistQuota
         const string certificateSha256 = "e539d874d9be20605539cda9bf31ed0aed4199b3fced5b35c6531408483ba781";
         if (commit != "1bfe41a49cf11c80fa6c6aee87accb54b78b331f" || Hash(runtimeSource) != RuntimeSha256 || Hash(assistMicroOpSource) != AssistMicroOpSha256 || Hash(schedulerAssistSource) != schedulerAssistSha256 || Hash(admissionSource) != admissionSha256 || Hash(reasonEnumSource) != reasonEnumSha256 || Hash(schedulerCoreSource) != schedulerCoreSha256 || Hash(backpressureSource) != backpressureSha256 || Hash(streamRegisterAssistSource) != streamRegisterAssistSha256 || Hash(smtSchedulerSource) != smtSchedulerSha256 || Hash(safetyTypesSource) != safetyTypesSha256 || Hash(certificateSource) != certificateSha256)
             throw new InvalidDataException("Assist runtime bytes or pinned model identity changed.");
-        var root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(runtimeSource)).GetRoot();
-        var quotaState = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistMemoryQuotaState");
-        var reserve = quotaState.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryReserve");
+        SyntaxNode root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(runtimeSource)).GetRoot();
+        StructDeclarationSyntax quotaState = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistMemoryQuotaState");
+        MethodDeclarationSyntax reserve = quotaState.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryReserve");
         string body = string.Concat(reserve.Body!.DescendantTokens().Select(t => t.Text));
         if (!body.Contains("_remainingIssueCredits==0", StringComparison.Ordinal) ||
             !body.Contains("_remainingLineCredits<reservedLineDemand", StringComparison.Ordinal) ||
@@ -48,61 +48,61 @@ public static class BridgeHwirAssistQuota
             !body.Contains("_remainingIssueCredits--", StringComparison.Ordinal) ||
             !body.Contains("_remainingLineCredits-=(ushort)reservedLineDemand", StringComparison.Ordinal))
             throw new InvalidDataException("Assist quota check or mutation order changed.");
-        var quotaType = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistMemoryQuota");
-        var quotaCtor = quotaType.Members.OfType<ConstructorDeclarationSyntax>().Single();
+        StructDeclarationSyntax quotaType = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistMemoryQuota");
+        ConstructorDeclarationSyntax quotaCtor = quotaType.Members.OfType<ConstructorDeclarationSyntax>().Single();
         string quotaCtorBody = string.Concat(quotaCtor.Body!.DescendantTokens().Select(t => t.Text));
-        var capResolver = quotaType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "ResolveLineCap");
+        MethodDeclarationSyntax capResolver = quotaType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "ResolveLineCap");
         string capBody = string.Concat(capResolver.Body!.DescendantTokens().Select(t => t.Text));
         if (!quotaCtorBody.Contains("HotLineCap=hotLineCap==0?(byte)1:hotLineCap", StringComparison.Ordinal) ||
             !quotaCtorBody.Contains("ColdLineCap=coldLineCap==0?HotLineCap:coldLineCap", StringComparison.Ordinal) ||
             !capBody.Contains("localityHint==LocalityHint.Cold?ColdLineCap:HotLineCap", StringComparison.Ordinal))
             throw new InvalidDataException("Assist quota cap normalization or locality selection changed.");
-        var srfPolicy = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistStreamRegisterPartitionPolicy");
-        var srfPolicyCtor = srfPolicy.Members.OfType<ConstructorDeclarationSyntax>().Single();
+        StructDeclarationSyntax srfPolicy = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistStreamRegisterPartitionPolicy");
+        ConstructorDeclarationSyntax srfPolicyCtor = srfPolicy.Members.OfType<ConstructorDeclarationSyntax>().Single();
         string srfPolicyBody = string.Concat(srfPolicyCtor.Body!.DescendantTokens().Select(t => t.Text));
         if (!srfPolicyBody.Contains("ResidentRegisterBudget=residentRegisterBudget==0?(byte)1:residentRegisterBudget", StringComparison.Ordinal) ||
             !srfPolicyBody.Contains("LoadingRegisterBudget=loadingRegisterBudget==0?(byte)1:loadingRegisterBudget", StringComparison.Ordinal))
             throw new InvalidDataException("Assist SRF policy zero-budget normalization changed.");
-        var smtRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(smtSchedulerSource)).GetRoot();
-        var rejectRecorder = smtRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "RecordTypedSlotReject" && x.ParameterList.Parameters.Count == 1);
+        SyntaxNode smtRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(smtSchedulerSource)).GetRoot();
+        MethodDeclarationSyntax rejectRecorder = smtRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "RecordTypedSlotReject" && x.ParameterList.Parameters.Count == 1);
         string rejectBody = string.Concat(rejectRecorder.Body!.DescendantTokens().Select(t => t.Text));
         if (!rejectBody.Contains("caseTypedSlotRejectReason.AssistQuotaReject:TypedSlotAssistQuotaRejects++;SmtRejectionsCount++;", StringComparison.Ordinal) ||
             !rejectBody.Contains("caseTypedSlotRejectReason.AssistBackpressureReject:TypedSlotAssistBackpressureRejects++;SmtRejectionsCount++;", StringComparison.Ordinal))
             throw new InvalidDataException("Assist quota/backpressure typed reject counters changed.");
-        var schedulerRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerAssistSource)).GetRoot();
-        var assistRejectRecorder = schedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "RecordAssistReject");
+        SyntaxNode schedulerRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerAssistSource)).GetRoot();
+        MethodDeclarationSyntax assistRejectRecorder = schedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "RecordAssistReject");
         string assistRejectBody = string.Concat(assistRejectRecorder.Body!.DescendantTokens().Select(t => t.Text));
         if (!assistRejectBody.Contains("AssistRejects++", StringComparison.Ordinal) || !assistRejectBody.Contains("RecordTypedSlotReject(rejectReason,candidate)", StringComparison.Ordinal))
             throw new InvalidDataException("Assist aggregate reject counter routing changed.");
-        var injectMethod = schedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryInjectAssistCandidates");
+        MethodDeclarationSyntax injectMethod = schedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryInjectAssistCandidates");
         string injectBody = string.Concat(injectMethod.Body!.DescendantTokens().Select(t => t.Text));
-        var admissionRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(admissionSource)).GetRoot();
+        SyntaxNode admissionRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(admissionSource)).GetRoot();
         if (!admissionRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Any(x => x.Identifier.ValueText == "TryClassAdmission") ||
             !admissionRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Any(x => x.Identifier.ValueText == "TryMaterializeLane"))
             throw new InvalidDataException("Assist Stage A/B admission methods changed.");
-        var enumRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(reasonEnumSource)).GetRoot();
-        var rejectEnum = enumRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TypedSlotRejectReason");
+        SyntaxNode enumRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(reasonEnumSource)).GetRoot();
+        EnumDeclarationSyntax rejectEnum = enumRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TypedSlotRejectReason");
         string enumBody = string.Concat(rejectEnum.DescendantTokens().Select(t => t.Text));
         foreach (string pin in new[] { "StaticClassOvercommit=1", "DynamicClassExhaustion=2", "ResourceConflict=3", "DomainReject=4", "PinnedLaneConflict=11", "LateBindingConflict=12", "InvalidPinnedLane=13" })
             if (!enumBody.Contains(pin, StringComparison.Ordinal)) throw new InvalidDataException("Assist typed rejection enum changed: " + pin);
-        var safetyRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(safetyTypesSource)).GetRoot();
-        var rejectKindEnum = safetyRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "RejectKind");
+        SyntaxNode safetyRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(safetyTypesSource)).GetRoot();
+        EnumDeclarationSyntax rejectKindEnum = safetyRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "RejectKind");
         string[] rejectKindNames = rejectKindEnum.Members.Select(x => x.Identifier.ValueText).ToArray();
         if (!rejectKindNames.Take(4).SequenceEqual(["None", "Boundary", "OwnerMismatch", "DomainMismatch"], StringComparer.Ordinal))
             throw new InvalidDataException("Assist legality reject-kind enum order changed.");
-        var slotClassEnum = enumRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "SlotClass");
+        EnumDeclarationSyntax slotClassEnum = enumRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "SlotClass");
         string[] slotClassNames = slotClassEnum.Members.Select(x => x.Identifier.ValueText).ToArray();
         string slotClassBody = string.Concat(slotClassEnum.DescendantTokens().Select(t => t.Text));
         if (!slotClassNames.Take(6).SequenceEqual(["AluClass", "LsuClass", "DmaStreamClass", "BranchControl", "SystemSingleton", "MatrixTileStreamClass"], StringComparer.Ordinal) ||
             !new[] { "AluClass=0", "LsuClass=1", "DmaStreamClass=2", "BranchControl=3", "SystemSingleton=4", "MatrixTileStreamClass=5" }.All(slotClassBody.Contains))
             throw new InvalidDataException("Assist ResourceConflict slot-class enum changed.");
-        var certificateRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(certificateSource)).GetRoot();
-        var certificateDetailEnum = certificateRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CertificateRejectDetail");
+        SyntaxNode certificateRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(certificateSource)).GetRoot();
+        EnumDeclarationSyntax certificateDetailEnum = certificateRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CertificateRejectDetail");
         string certificateDetailBody = string.Concat(certificateDetailEnum.DescendantTokens().Select(t => t.Text));
         foreach (string pin in new[] { "SharedResourceConflict=1", "RegisterGroupConflict=2" })
             if (!certificateDetailBody.Contains(pin, StringComparison.Ordinal)) throw new InvalidDataException("Assist certificate detail enum changed: " + pin);
-        var schedulerCoreRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerCoreSource)).GetRoot();
-        var schedulerCounterProperties = schedulerCoreRoot.DescendantNodes().OfType<PropertyDeclarationSyntax>().Select(x => x.Identifier.ValueText).ToHashSet(StringComparer.Ordinal);
+        SyntaxNode schedulerCoreRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerCoreSource)).GetRoot();
+        HashSet<string> schedulerCounterProperties = schedulerCoreRoot.DescendantNodes().OfType<PropertyDeclarationSyntax>().Select(x => x.Identifier.ValueText).ToHashSet(StringComparer.Ordinal);
         foreach (string counter in new[] { "ClassCapacityRejects", "StaticClassOvercommitRejects", "DynamicClassExhaustionRejects", "NopDueToNoClassCapacity", "TypedSlotResourceConflictRejects", "NopDueToResourceConflict", "TypedSlotDomainRejects", "LaneConflictRejects", "PinnedLaneConflicts", "LateBindingConflicts", "NopDueToPinnedConstraint", "InvalidPinnedLaneRejects", "RejectionsVT0", "RejectionsVT1", "RejectionsVT2", "RejectionsVT3", "SmtOwnerContextGuardRejects", "SmtDomainGuardRejects", "SmtBoundaryGuardRejects", "SmtSharedResourceCertificateRejects", "SmtRegisterGroupCertificateRejects", "SmtLegalityRejectByAluClass", "SmtLegalityRejectByLsuClass", "SmtLegalityRejectByDmaStreamClass", "SmtLegalityRejectByMatrixTileStreamClass", "SmtLegalityRejectByBranchControl", "SmtLegalityRejectBySystemSingleton", "CertificateRejectByAluClass", "CertificateRejectByLsuClass", "CertificateRejectByDmaStreamClass", "CertificateRejectByMatrixTileStreamClass", "CertificateRejectByBranchControl", "CertificateRejectBySystemSingleton", "RegGroupConflictsVT0", "RegGroupConflictsVT1", "RegGroupConflictsVT2", "RegGroupConflictsVT3" })
             if (!schedulerCounterProperties.Contains(counter)) throw new InvalidDataException("Assist typed rejection counter property changed: " + counter);
         string stageACall = "TryClassAdmission(";
@@ -114,41 +114,41 @@ public static class BridgeHwirAssistQuota
         string[] assistOrder = [stageACall, stageAReject, stageBCall, stageBReject, bpCall, quotaCall];
         int priorAssistAt = -1;
         foreach (string token in assistOrder) { int at = injectBody.IndexOf(token, StringComparison.Ordinal); if (at <= priorAssistAt) throw new InvalidDataException("Assist Stage A/B and reservation call order changed: " + token); priorAssistAt = at; }
-        var bpState = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistBackpressureState");
-        var bpMethod = bpState.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryReserve");
+        StructDeclarationSyntax bpState = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistBackpressureState");
+        MethodDeclarationSyntax bpMethod = bpState.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryReserve");
         string bpBody = string.Concat(bpMethod.Body!.DescendantTokens().Select(t => t.Text));
         string[] bpOrder = ["HasProjectedOutstandingCapacity(targetVirtualThreadId)", "HasSharedOuterCap(assistMicroOp.MemoryBankId)||!HasCarrierCredits(assistMicroOp.CarrierKind)", "assistMicroOp.CarrierKind==AssistCarrierKind.Lane6Dma&&!dmaSrfAvailable", "ConsumeSharedOuterCap(assistMicroOp.MemoryBankId)", "ConsumeCarrierCredits(assistMicroOp.CarrierKind)", "IncrementProjectedOutstandingCount(targetVirtualThreadId)"];
         int last = -1;
         foreach (string check in bpOrder) { int at = bpBody.IndexOf(check, StringComparison.Ordinal); if (at <= last) throw new InvalidDataException("Assist backpressure gate or mutation order changed: " + check); last = at; }
-        var bpSchedulerRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(backpressureSource)).GetRoot();
-        var wrapper = bpSchedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryReserveAssistBackpressure");
+        SyntaxNode bpSchedulerRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(backpressureSource)).GetRoot();
+        MethodDeclarationSyntax wrapper = bpSchedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryReserveAssistBackpressure");
         string wrapperBody = string.Concat(wrapper.Body!.DescendantTokens().Select(t => t.Text));
         if (!wrapperBody.Contains("CanAllocateAssistDmaSrf", StringComparison.Ordinal) || !wrapperBody.Contains("assistBackpressureState.TryReserve", StringComparison.Ordinal))
             throw new InvalidDataException("Assist DMA SRF availability must be sampled before backpressure reservation.");
-        var captureMethod = bpSchedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CaptureAssistBackpressureSnapshot");
+        MethodDeclarationSyntax captureMethod = bpSchedulerRoot.DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CaptureAssistBackpressureSnapshot");
         string captureBody = string.Concat(captureMethod.Body!.DescendantTokens().Select(t => t.Text));
         if (!captureBody.Contains("Math.Min(_remainingHardwareMemoryIssueBudget,_remainingHardwareLoadIssueBudget)", StringComparison.Ordinal) ||
             !captureBody.Contains("_consumedHardwareLoadBudgetByBank", StringComparison.Ordinal) ||
             !captureBody.Contains("ReadBankBudgetAtLeastOneMask", StringComparison.Ordinal) ||
             !captureBody.Contains("ReadBankBudgetAtLeastTwoMask", StringComparison.Ordinal))
             throw new InvalidDataException("Assist backpressure snapshot source fields changed.");
-        var bpCtor = bpState.Members.OfType<ConstructorDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistBackpressureState");
+        ConstructorDeclarationSyntax bpCtor = bpState.Members.OfType<ConstructorDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistBackpressureState");
         string bpCtorBody = string.Concat(bpCtor.Body!.DescendantTokens().Select(t => t.Text));
         if (!bpCtorBody.Contains("Math.Min(policy.SharedOuterCapCredits,snapshot.SharedOuterCapCredits)", StringComparison.Ordinal) ||
             !bpCtorBody.Contains("_remainingLsuCarrierCredits=policy.LsuCarrierCredits", StringComparison.Ordinal) ||
             !bpCtorBody.Contains("_remainingDmaCarrierCredits=policy.DmaCarrierCredits", StringComparison.Ordinal))
             throw new InvalidDataException("Assist backpressure state initialization changed.");
-        var bpPolicy = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistBackpressurePolicy");
-        var bpPolicyCtor = bpPolicy.Members.OfType<ConstructorDeclarationSyntax>().Single();
+        StructDeclarationSyntax bpPolicy = root.DescendantNodes().OfType<StructDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistBackpressurePolicy");
+        ConstructorDeclarationSyntax bpPolicyCtor = bpPolicy.Members.OfType<ConstructorDeclarationSyntax>().Single();
         string bpPolicyBody = string.Concat(bpPolicyCtor.Body!.DescendantTokens().Select(t => t.Text));
         if (!bpPolicyBody.Contains("SharedOuterCapCredits=sharedOuterCapCredits==0?(byte)1:sharedOuterCapCredits", StringComparison.Ordinal) ||
             !bpPolicyBody.Contains("LsuCarrierCredits=lsuCarrierCredits==0?(byte)1:lsuCarrierCredits", StringComparison.Ordinal) ||
             !bpPolicyBody.Contains("DmaCarrierCredits=dmaCarrierCredits==0?(byte)1:dmaCarrierCredits", StringComparison.Ordinal))
             throw new InvalidDataException("Assist backpressure policy zero-credit normalization changed.");
-        var srfRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(streamRegisterAssistSource)).GetRoot();
-        var srfType = srfRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "StreamRegisterFile");
-        var canAllocate = srfType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CanAllocateAssistRegister");
-        var selectSlot = srfType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TrySelectAssistRegisterSlot");
+        SyntaxNode srfRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(streamRegisterAssistSource)).GetRoot();
+        ClassDeclarationSyntax srfType = srfRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "StreamRegisterFile");
+        MethodDeclarationSyntax canAllocate = srfType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CanAllocateAssistRegister");
+        MethodDeclarationSyntax selectSlot = srfType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TrySelectAssistRegisterSlot");
         string canAllocateBody = string.Concat(canAllocate.Body!.DescendantTokens().Select(t => t.Text));
         string selectSlotBody = string.Concat(selectSlot.Body!.DescendantTokens().Select(t => t.Text));
         if (!canAllocateBody.Contains("TryFindAssistReuseRegister(sourceAddr,elementSize,elementCount:1,out_)", StringComparison.Ordinal) ||
@@ -156,12 +156,12 @@ public static class BridgeHwirAssistQuota
             !selectSlotBody.Contains("CountAssistOwnedRegisters(RegisterState.Loading)>=policy.LoadingRegisterBudget", StringComparison.Ordinal) ||
             !selectSlotBody.Contains("FindEmptyRegisterSlot()", StringComparison.Ordinal) || !selectSlotBody.Contains("FindAssistVictimRegister()", StringComparison.Ordinal))
             throw new InvalidDataException("Assist SRF reuse, loading budget, empty-slot, or victim order changed.");
-        var assistRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(assistMicroOpSource)).GetRoot();
-        var assistType = assistRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistMicroOp");
-        var lineSize = assistType.Members.OfType<FieldDeclarationSyntax>().Single(x => x.Declaration.Variables.Any(v => v.Identifier.ValueText == "CacheLineSize"));
-        var demandMethod = assistType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "EstimatePrefetchLineDemand");
+        SyntaxNode assistRoot = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(assistMicroOpSource)).GetRoot();
+        ClassDeclarationSyntax assistType = assistRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "AssistMicroOp");
+        FieldDeclarationSyntax lineSize = assistType.Members.OfType<FieldDeclarationSyntax>().Single(x => x.Declaration.Variables.Any(v => v.Identifier.ValueText == "CacheLineSize"));
+        MethodDeclarationSyntax demandMethod = assistType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "EstimatePrefetchLineDemand");
         string demandBody = string.Concat(demandMethod.Body!.DescendantTokens().Select(t => t.Text));
-        var ctor = assistType.Members.OfType<ConstructorDeclarationSyntax>().Single();
+        ConstructorDeclarationSyntax ctor = assistType.Members.OfType<ConstructorDeclarationSyntax>().Single();
         string ctorBody = string.Concat(ctor.Body!.DescendantTokens().Select(t => t.Text));
         if (lineSize.Declaration.Variables.Single().Initializer?.Value.ToString() != "32" ||
             !ctorBody.Contains("PrefetchLength=prefetchLength==0?CacheLineSize:prefetchLength", StringComparison.Ordinal) ||
@@ -170,13 +170,13 @@ public static class BridgeHwirAssistQuota
             throw new InvalidDataException("Assist prefetch demand or locality cap changed.");
 
         FileLinePositionSpan sourceLocation = injectMethod.Identifier.GetLocation().GetLineSpan();
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Assist/Runtime/MicroOpScheduler.Assist.cs", "CircuitWeave.AssistReservationAndRejectProjection",
             "YAKSys_Hybrid_CPU.Core.MicroOpScheduler", "TryInjectAssistCandidates", Hash(schedulerAssistSource), HwSourceRole.Primary,
             sourceLocation.StartLinePosition.Line + 1, sourceLocation.StartLinePosition.Character + 1);
         HwSourceOrigin stageAOrigin = origin, stageBOrigin = origin, rejectCounterOrigin = origin, perVtOrigin = origin, reasonEnumOrigin = origin, assistRejectOrigin = origin, bpOrigin = origin;
-        var bit = new HwBitVectorType(1); var u8 = new HwBitVectorType(8); var u16 = new HwBitVectorType(16); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract> {
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u16 = new HwBitVectorType(16); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract> {
             new("remaining_issue_credits",HwPortDirection.Input,u8), new("remaining_line_credits",HwPortDirection.Input,u16),
             new("prefetch_length",HwPortDirection.Input,u64), new("locality_cold",HwPortDirection.Input,bit),
             new("hot_line_cap",HwPortDirection.Input,u8), new("cold_line_cap",HwPortDirection.Input,u8), new("accept",HwPortDirection.Output,bit),
@@ -253,7 +253,7 @@ public static class BridgeHwirAssistQuota
             new("reg_group_conflicts_vt2",HwPortDirection.Input,u64), new("next_reg_group_conflicts_vt2",HwPortDirection.Output,u64),
             new("reg_group_conflicts_vt3",HwPortDirection.Input,u64), new("next_reg_group_conflicts_vt3",HwPortDirection.Output,u64)
         };
-        var nodes = new List<HwNode> {
+        List<HwNode> nodes = new List<HwNode> {
             new HwConstantNode("zero8",u8,"00000000",origin), new HwConstantNode("zero16",u16,"0000000000000000",origin),
             new HwConstantNode("onebit",bit,"1",origin), new HwConstantNode("one8",u8,"00000001",origin),
             new HwConstantNode("reason_1",u8,"00000001",reasonEnumOrigin), new HwConstantNode("reason_2",u8,"00000010",reasonEnumOrigin),
@@ -554,7 +554,7 @@ public static class BridgeHwirAssistQuota
             ("reg_group_vt2","reg_group_conflicts_vt2","next_reg_group_conflicts_vt2","reg_group_vt2_event"),
             ("reg_group_vt3","reg_group_conflicts_vt3","next_reg_group_conflicts_vt3","reg_group_vt3_event")
         ];
-        foreach (var c in counterPaths)
+        foreach ((string Id, string Input, string Output, string Event) c in counterPaths)
         {
             string event64 = c.Id + "_event64", increment = c.Id + "_increment", next = c.Id + "_next", drive = c.Id + "_drive";
             HwSourceOrigin counterOrigin = c.Id switch
@@ -570,9 +570,9 @@ public static class BridgeHwirAssistQuota
             nodes.Add(new HwMuxNode(next,c.Event,increment,c.Input,u64,counterOrigin));
             nodes.Add(new HwOutputDriveNode(drive,c.Output,next,counterOrigin));
         }
-        var module = new HwModule("assist_memory_quota_reservation","assist_memory_quota_reservation",ports,nodes,[],
+        HwModule module = new HwModule("assist_memory_quota_reservation","assist_memory_quota_reservation",ports,nodes,[],
             new HwHardwareContract("scheduler.assist-memory-quota.pass-local.v1",HwModuleKind.Combinational,ports,new HwTimingContract(0,1)),origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1",module.Id,[module],toolchain,[]));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1",module.Id,[module],toolchain,[]));
         return result.Validated ?? throw new InvalidDataException("Assist quota HWIR refused: "+string.Join("; ",result.Diagnostics.Select(d=>d.Code+" "+d.Message)));
     }
     private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();

@@ -77,7 +77,7 @@ internal static class CoreHlsRealCscCaptureChecks
             string runId = CoreHlsCaptureEngineV1.CreateRunId();
             string nodeKey = "hb-real-csc-fixture-" + Guid.NewGuid().ToString("N");
             string manifestPath = Path.Combine(temporaryRoot, "target-inputs.tsv");
-            var environment = new Dictionary<string, string>(StringComparer.Ordinal)
+            Dictionary<string, string> environment = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["CW_CSC_PROBE_TARGET_PATH"] = cscPath,
                 ["CW_CSC_PROBE_EXPECTED_PATH"] = cscPath,
@@ -159,7 +159,7 @@ internal static class CoreHlsRealCscCaptureChecks
             CoreHlsRequestInputV2 boundContext = CreateBoundSemanticContext(originalContext, projectRoot, projectSha);
             byte[] evaluatedCapture = CreateEvaluatedCapture(boundContext, projectSha);
             string evaluatedCaptureSha = Convert.ToHexStringLower(SHA256.HashData(evaluatedCapture));
-            using var engine = new CoreHlsCaptureEngineV1();
+            using CoreHlsCaptureEngineV1 engine = new CoreHlsCaptureEngineV1();
             CoreHlsCompilationRequestV1 bound = engine.CaptureAndBindWithResponse(logBytes,
                 Convert.ToHexStringLower(SHA256.HashData(logBytes)), targetReceipt, retainedResponse,
                 evaluatedCapture, evaluatedCaptureSha, boundContext);
@@ -184,7 +184,7 @@ internal static class CoreHlsRealCscCaptureChecks
             Directory.CreateDirectory(nextResponseDirectory);
             Directory.CreateDirectory(nextCaptureDirectory);
             Directory.CreateDirectory(nextChildTemp);
-            var nextEnvironment = new Dictionary<string, string>(environment, StringComparer.Ordinal)
+            Dictionary<string, string> nextEnvironment = new Dictionary<string, string>(environment, StringComparer.Ordinal)
             {
                 ["CW_CSC_PROBE_LOG_DIRECTORY"] = nextLogDirectory,
                 ["CW_CSC_PROBE_RSP_DIRECTORY"] = nextResponseDirectory,

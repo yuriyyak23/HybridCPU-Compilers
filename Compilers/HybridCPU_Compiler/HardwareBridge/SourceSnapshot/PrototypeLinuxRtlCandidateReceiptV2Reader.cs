@@ -122,7 +122,7 @@ public static class PrototypeLinuxRtlCandidateReceiptReaderV2
             string[] provenanceGaps = ReadGaps(root);
             MatchGaps(provenanceGaps, expected.ProvenanceGaps);
 
-            var result = new PrototypeLinuxRtlCandidateReceiptParsedV2(expected.RunId,
+            PrototypeLinuxRtlCandidateReceiptParsedV2 result = new PrototypeLinuxRtlCandidateReceiptParsedV2(expected.RunId,
                 expected.RequestSha256, expected.InvocationSha256, expected.SourceSha256,
                 expected.SelectedSymbolSha256, expected.MlirSha256, expected.MlirBytes,
                 expected.ToolchainPackageArchiveSha256, expected.EmitterSha256, expected.BubblewrapSha256,
@@ -228,7 +228,7 @@ public static class PrototypeLinuxRtlCandidateReceiptReaderV2
     private static void CheckObject(JsonElement value, IReadOnlyList<string> required, string name)
     {
         if (value.ValueKind != JsonValueKind.Object) throw new InvalidDataException(name + ":object-required");
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (JsonProperty property in value.EnumerateObject())
             if (!seen.Add(property.Name)) throw new InvalidDataException(name + ":duplicate:" + property.Name);
             else if (!required.Contains(property.Name, StringComparer.Ordinal)) throw new InvalidDataException(name + ":unknown:" + property.Name);

@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -33,21 +34,21 @@ public static class BridgeHwirVectorSegmentReadAdmission
         string baseCommit, HwToolchainIdentity toolchain, out IReadOnlyList<MethodEvidence> evidence)
     {
         _ = Compile(activeBytes, goldenBytes, baseCommit, toolchain, out evidence);
-        var tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(activeBytes).TrimStart('\uFEFF'));
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(activeBytes).TrimStart('\uFEFF'));
         ClassDeclarationSyntax owner = tree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(c => c.Identifier.ValueText == "MemoryCycleController");
         MethodDeclarationSyntax ingress = owner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "TryAcceptVectorSegmentLoad");
-        var position = ingress.Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit, RelativePath,
+        LinePosition position = ingress.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit, RelativePath,
             "CircuitWeave.VectorSegmentRead.LogicalLifecycle", "HybridCPU_ISE.CloseToHSL.Memory.Timing.MemoryCycleController",
             "TryAcceptVectorSegmentLoad", Hash(Encoding.UTF8.GetBytes("vector-segment-logical-lifecycle/v1|" + ActiveSha256 + "|" + GoldenSha256)),
             HwSourceRole.Primary, position.Line + 1, position.Character + 1);
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
         int serial = 0;
-        var constants = new Dictionary<(ulong, int), string>();
-        var expressions = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<(ulong, int), string> constants = new Dictionary<(ulong, int), string>();
+        Dictionary<string, string> expressions = new Dictionary<string, string>(StringComparer.Ordinal);
         HwBitVectorType T(int width) => new(width);
         string Input(string name, int width) { ports.Add(new(name, HwPortDirection.Input, T(width))); return name; }
         string C(ulong value, int width)
@@ -96,7 +97,7 @@ public static class BridgeHwirVectorSegmentReadAdmission
         (string name, int width)[] stateFields =
         [("phase", 2), ("id", 64), ("device", 64), ("address", 64), ("size", 32), ("succeeded", 1), ("published_cycle", 64)];
         string[] names = stateFields.Select(f => f.name).ToArray();
-        var slots = Enumerable.Range(0, 8).Select(i => stateFields.ToDictionary(f => f.name, f => Input("s" + i + "_" + f.name, f.width))).ToArray();
+        Dictionary<string, string>[] slots = Enumerable.Range(0, 8).Select(i => stateFields.ToDictionary(f => f.name, f => Input("s" + i + "_" + f.name, f.width))).ToArray();
         string[] empty = slots.Select(s => Eq(s["phase"], C(0, 2))).ToArray();
         string[] queued = slots.Select(s => Eq(s["phase"], C(1, 2))).ToArray();
         string[] pending = slots.Select(s => Eq(s["phase"], C(2, 2))).ToArray();
@@ -186,9 +187,9 @@ public static class BridgeHwirVectorSegmentReadAdmission
         Output("canceled", cancel, 1);
 
         const string moduleName = "vector_segment_read_lifecycle";
-        var module = new HwModule(moduleName, moduleName, ports, nodes, [],
+        HwModule module = new HwModule(moduleName, moduleName, ports, nodes, [],
             new HwHardwareContract("memory.vector-segment-read.logical-lifecycle.unqualified.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("Vector segment lifecycle HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }
@@ -206,15 +207,15 @@ public static class BridgeHwirVectorSegmentReadAdmission
 
         SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Invalid MemoryCycleController syntax.");
             return tree.GetRoot();
         }
         static ClassDeclarationSyntax Owner(SyntaxNode root) => root.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(c => c.Identifier.ValueText == "MemoryCycleController");
-        var activeOwner = Owner(Parse(activeBytes));
-        var goldenOwner = Owner(Parse(goldenBytes));
+        ClassDeclarationSyntax activeOwner = Owner(Parse(activeBytes));
+        ClassDeclarationSyntax goldenOwner = Owner(Parse(goldenBytes));
         static MethodDeclarationSyntax Method(ClassDeclarationSyntax owner, string name) => owner.Members
             .OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == name);
         static string TokenText(MethodDeclarationSyntax method) => string.Concat(method.DescendantTokens().Select(t => t.Text));
@@ -230,7 +231,7 @@ public static class BridgeHwirVectorSegmentReadAdmission
             .Any(f => f.Declaration.Variables.Any(v => v.Identifier.ValueText == "VectorSegmentLoadCapacity" &&
                 v.Initializer?.Value.ToString() == "8"));
 
-        var items = new List<MethodEvidence>();
+        List<MethodEvidence> items = new List<MethodEvidence>();
         void Check(string name, string[] required, string[] forbidden)
         {
             MethodDeclarationSyntax a = Method(activeOwner, name), g = Method(goldenOwner, name);
@@ -269,13 +270,13 @@ public static class BridgeHwirVectorSegmentReadAdmission
         evidence = items;
 
         MethodDeclarationSyntax ingress = Method(activeOwner, "TryAcceptVectorSegmentLoad");
-        var pos = ingress.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition pos = ingress.Identifier.GetLocation().GetLineSpan().StartLinePosition;
         string identity = Hash(Encoding.UTF8.GetBytes("vector-segment-read-admission/v1|" + ActiveSha256 + "|" + GoldenSha256));
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit, RelativePath,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit, RelativePath,
             "CircuitWeave.VectorSegmentRead.Admission", "HybridCPU_ISE.CloseToHSL.Memory.Timing.MemoryCycleController",
             "TryAcceptVectorSegmentLoad", identity, HwSourceRole.Primary, pos.Line + 1, pos.Character + 1);
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
         int serial = 0;
         HwBitVectorType T(int width) => new(width);
         string Input(string name, int width) { ports.Add(new(name, HwPortDirection.Input, T(width))); return name; }
@@ -314,9 +315,9 @@ public static class BridgeHwirVectorSegmentReadAdmission
         Output("capacity_remaining", Op("sub", 32, Constant(8, 32), outstanding), 32);
 
         const string moduleName = "vector_segment_read_admission";
-        var module = new HwModule(moduleName, moduleName, ports, nodes, [],
+        HwModule module = new HwModule(moduleName, moduleName, ports, nodes, [],
             new HwHardwareContract("memory.vector-segment-read.admission-source-projection.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var validated = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
+        HwValidationResult validated = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
         return validated.Validated ?? throw new InvalidDataException("Vector segment admission HWIR refused: " +
             string.Join("; ", validated.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }

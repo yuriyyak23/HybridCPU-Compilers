@@ -33,7 +33,7 @@ public static class CompanionBridgeProjectionV1
         ArgumentNullException.ThrowIfNull(metadataReferenceIndices);
         cancellationToken.ThrowIfCancellationRequested();
         // Validate the original request before allocating any extra reference copies.
-        var original = Describe(request, FreezeRoots(roots), bodyReferenceIndices, metadataReferenceIndices);
+        BridgeSourceRequestV1 original = Describe(request, FreezeRoots(roots), bodyReferenceIndices, metadataReferenceIndices);
         BridgeSourceSnapshotV1 first = Snapshot(original, cancellationToken);
         // Snapshot all inputs a second time, now into bridge-owned buffers. An intervening
         // caller mutation must be detected rather than claimed as matching Companion input.
@@ -43,7 +43,7 @@ public static class CompanionBridgeProjectionV1
             .Select(i => (ReadOnlyMemory<byte>)i.ToArray()).ToArray();
         RestrictedCilMethodSelectorV1[] selected = FreezeRoots(roots);
         int[] body = bodyReferenceIndices.ToArray(), metadata = metadataReferenceIndices.ToArray();
-        var ownedRequest = new CompanionSourceRequestV1(request.AssemblyName,
+        CompanionSourceRequestV1 ownedRequest = new CompanionSourceRequestV1(request.AssemblyName,
             Array.AsReadOnly(documents), Array.AsReadOnly(images)) { Language = request.Language };
         BridgeSourceSnapshotV1 owned = Snapshot(Describe(ownedRequest, selected, body, metadata), cancellationToken);
         if (!string.Equals(first.SnapshotDigest, owned.SnapshotDigest, StringComparison.Ordinal))
@@ -60,7 +60,7 @@ public static class CompanionBridgeProjectionV1
         static RestrictedCilGenericArgumentV1[]? Copy(IReadOnlyList<RestrictedCilGenericArgumentV1>? arguments)
         {
             if (arguments is null) return null;
-            var owned = arguments.Take(9).ToArray();
+            RestrictedCilGenericArgumentV1[] owned = arguments.Take(9).ToArray();
             if (owned.Length > 8 || owned.Length != arguments.Count ||
                 owned.Any(arg => arg is null || string.IsNullOrWhiteSpace(arg.StableTypeIdentity) ||
                     !Enum.IsDefined(arg.CarrierType)))
@@ -68,12 +68,12 @@ public static class CompanionBridgeProjectionV1
             return owned;
         }
 
-        var selected = roots.Take(BridgeSourceSnapshotV1.MaxRoots + 1).ToArray();
+        RestrictedCilMethodSelectorV1[] selected = roots.Take(BridgeSourceSnapshotV1.MaxRoots + 1).ToArray();
         if (selected.Length is < 1 or > BridgeSourceSnapshotV1.MaxRoots || selected.Length != roots.Count)
             throw new ArgumentException("Invalid or unstable Companion root count.", nameof(roots));
         for (int i = 0; i < selected.Length; i++)
         {
-            var root = selected[i] ?? throw new ArgumentException("Missing Companion root.", nameof(roots));
+            RestrictedCilMethodSelectorV1 root = selected[i] ?? throw new ArgumentException("Missing Companion root.", nameof(roots));
             selected[i] = root with
             {
                 GenericTypeArguments = Copy(root.GenericTypeArguments),
@@ -112,7 +112,7 @@ public static class CompanionBridgeProjectionV1
         ArgumentNullException.ThrowIfNull(compiled);
         cancellationToken.ThrowIfCancellationRequested();
         ManagedSourceCompanionResultV1 source = compiled.Source;
-        var diagnostics = new List<BridgeDiagnosticV1>();
+        List<BridgeDiagnosticV1> diagnostics = new List<BridgeDiagnosticV1>();
         if (source is null) return BridgeCompilerFactsV1.Rejected(snapshot.SnapshotDigest,
             "HB2000", "Companion source result is absent.");
         diagnostics.AddRange(source.Diagnostics.Select(d => new BridgeDiagnosticV1("Roslyn", d.Id, d.Severity,
@@ -122,7 +122,7 @@ public static class CompanionBridgeProjectionV1
                 d.Message, d.StableSourceIdentity)));
         BridgeCompilerFactsV1 Fail(string code, string message)
         {
-            var rejected = BridgeCompilerFactsV1.Rejected(snapshot.SnapshotDigest, code, message);
+            BridgeCompilerFactsV1 rejected = BridgeCompilerFactsV1.Rejected(snapshot.SnapshotDigest, code, message);
             return rejected with { Diagnostics = Array.AsReadOnly(diagnostics.Concat(rejected.Diagnostics)
                 .OrderBy(d => d.Layer, StringComparer.Ordinal).ThenBy(d => d.Code, StringComparer.Ordinal)
                 .ThenBy(d => d.Message, StringComparer.Ordinal).ToArray()) };
@@ -150,19 +150,19 @@ public static class CompanionBridgeProjectionV1
             return Fail("HB2006", "Duplicate graph identity.");
         if (graph.Methods.Select(m => m.Identity.StableIdentity).Distinct(StringComparer.Ordinal).Count() != graph.Methods.Count)
             return Fail("HB2006", "Duplicate imported method identity.");
-        var methods = graph.Methods.ToDictionary(m => m.Identity.StableIdentity, StringComparer.Ordinal);
+        Dictionary<string, ManagedCompiledMethodV1> methods = graph.Methods.ToDictionary(m => m.Identity.StableIdentity, StringComparer.Ordinal);
         if (
             graph.Graph.MethodIdentities.Any(id => !methods.ContainsKey(id)) ||
             graph.Graph.RootIdentities.Any(id => !methods.ContainsKey(id)) ||
             graph.Graph.Edges.Any(e => !methods.ContainsKey(e.CallerIdentity) ||
                                        !methods.ContainsKey(e.CalleeIdentity)))
             return Fail("HB2007", "Call graph is not closed over its declared method identities.");
-        var boundRoots = new HashSet<string>(StringComparer.Ordinal);
-        var primaryRoots = new List<(BridgeRootSelectorV1 Selector, ManagedMethodIdentityV1 Identity)>();
+        HashSet<string> boundRoots = new HashSet<string>(StringComparer.Ordinal);
+        List<(BridgeRootSelectorV1 Selector, ManagedMethodIdentityV1 Identity)> primaryRoots = new List<(BridgeRootSelectorV1 Selector, ManagedMethodIdentityV1 Identity)>();
         foreach (BridgeRootSelectorV1 root in snapshot.Roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var matches = graph.Graph.RootIdentities.Select(id => methods[id].Identity).Where(id =>
+            ManagedMethodIdentityV1[] matches = graph.Graph.RootIdentities.Select(id => methods[id].Identity).Where(id =>
                 id.DeclaringType == root.TypeName && id.MethodName == root.MethodName &&
                 (root.MetadataToken is null || id.MetadataToken == root.MetadataToken) &&
                 (id.GenericTypeArguments ?? []).Select(GenericName).SequenceEqual(root.TypeArguments) &&
@@ -184,16 +184,16 @@ public static class CompanionBridgeProjectionV1
             return Fail("HB2008", "Malformed primary module or MethodDef metadata.");
         }
         string primary = source.ArtifactIdentity.PeSha256;
-        var owned = snapshot.References.Where(r => r.Role == "owned-body")
+        HashSet<string> owned = snapshot.References.Where(r => r.Role == "owned-body")
             .Select(r => r.Sha256).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var projected = new List<BridgeMethodFactV1>();
+        List<BridgeMethodFactV1> projected = new List<BridgeMethodFactV1>();
         bool foundPrimaryBody = false;
         int _rows = 0;
-        var mapRows = new List<BridgeMapRowV1>();
+        List<BridgeMapRowV1> mapRows = new List<BridgeMapRowV1>();
         foreach (ManagedCompiledMethodV1 method in graph.Methods.OrderBy(m => m.Identity.StableIdentity, StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var provenance = method.Import.Provenance;
+            RestrictedCilProvenanceV1? provenance = method.Import.Provenance;
             if (method.Import.Status != RestrictedCilImportStatusV1.Success ||
                 method.Identity.MetadataToken is <= 0x06000000 or > 0x06ffffff ||
                 method.Import.Program is null || provenance is null || !IsSha(provenance.PeSha256) ||
@@ -243,7 +243,7 @@ public static class CompanionBridgeProjectionV1
         if (compiled.SourceMaps.Keys.Any(key => !methods.ContainsKey(key)) ||
             graph.Graph.Edges.Any(e => !methods[e.CallerIdentity].DirectCalleeIdentities.Contains(e.CalleeIdentity)))
             return Fail("HB2016", "Unexpected source-map owner or disagreement between edges and direct callees.");
-        var edges = graph.Graph.Edges.OrderBy(e => e.StableId, StringComparer.Ordinal)
+        BridgeEdgeFactV1[] edges = graph.Graph.Edges.OrderBy(e => e.StableId, StringComparer.Ordinal)
             .Select(e => new BridgeEdgeFactV1(e.StableId, e.CallerIdentity, e.CalleeIdentity,
                 e.CallerIlOffset, e.MetadataToken)).ToArray();
         cancellationToken.ThrowIfCancellationRequested();
@@ -262,12 +262,12 @@ public static class CompanionBridgeProjectionV1
     private static bool MatchesPrimary(byte[] image, string assemblyName,
         List<(BridgeRootSelectorV1 Selector, ManagedMethodIdentityV1 Identity)> roots, CancellationToken token)
     {
-        using var pe = new PEReader(new MemoryStream(image, writable: false));
+        using PEReader pe = new PEReader(new MemoryStream(image, writable: false));
         if (!pe.HasMetadata) return false;
-        var reader = pe.GetMetadataReader(MetadataReaderOptions.None);
+        MetadataReader reader = pe.GetMetadataReader(MetadataReaderOptions.None);
         if (!reader.IsAssembly) return false;
-        var assembly = reader.GetAssemblyDefinition();
-        var module = reader.GetModuleDefinition();
+        AssemblyDefinition assembly = reader.GetAssemblyDefinition();
+        ModuleDefinition module = reader.GetModuleDefinition();
         if (reader.GetGuid(module.Mvid) == Guid.Empty || reader.GetString(assembly.Name) != assemblyName)
             return false;
         // Same assembly descriptor as RestrictedCilImporterV1.
@@ -275,33 +275,33 @@ public static class CompanionBridgeProjectionV1
             assembly.Culture.IsNil ? "neutral" : reader.GetString(assembly.Culture),
             assembly.PublicKey.IsNil ? "none" : Convert.ToHexStringLower(SHA256.HashData(reader.GetBlobBytes(assembly.PublicKey))));
         string moduleName = reader.GetString(module.Name);
-        var counts = roots.Where(r => r.Selector.MetadataToken is null)
+        Dictionary<(string TypeName, string MethodName), int> counts = roots.Where(r => r.Selector.MetadataToken is null)
             .Select(r => (r.Selector.TypeName, r.Selector.MethodName)).Distinct().ToDictionary(k => k, _ => 0);
         string TypeName(TypeDefinition type) => type.Namespace.IsNil ? reader.GetString(type.Name) :
             reader.GetString(type.Namespace) + "." + reader.GetString(type.Name);
         if (counts.Count != 0)
         {
-            foreach (var handle in reader.TypeDefinitions)
+            foreach (TypeDefinitionHandle handle in reader.TypeDefinitions)
             {
                 token.ThrowIfCancellationRequested();
-                var type = reader.GetTypeDefinition(handle);
+                TypeDefinition type = reader.GetTypeDefinition(handle);
                 string name = TypeName(type);
-                foreach (var method in type.GetMethods())
+                foreach (MethodDefinitionHandle method in type.GetMethods())
                 {
-                    var key = (name, reader.GetString(reader.GetMethodDefinition(method).Name));
+                    (string name, string) key = (name, reader.GetString(reader.GetMethodDefinition(method).Name));
                     if (counts.TryGetValue(key, out int seen)) counts[key] = seen + 1;
                 }
             }
             if (counts.Values.Any(n => n != 1)) return false;
         }
-        foreach (var (selector, id) in roots)
+        foreach ((BridgeRootSelectorV1? selector, ManagedMethodIdentityV1? id) in roots)
         {
             token.ThrowIfCancellationRequested();
             if (id.AssemblyIdentity != identity || id.ModuleName != moduleName ||
                 id.MetadataToken is <= 0x06000000 or > 0x06ffffff) return false;
-            var handle = MetadataTokens.MethodDefinitionHandle(id.MetadataToken & 0x00ffffff);
-            var method = reader.GetMethodDefinition(handle);
-            var type = reader.GetTypeDefinition(method.GetDeclaringType());
+            MethodDefinitionHandle handle = MetadataTokens.MethodDefinitionHandle(id.MetadataToken & 0x00ffffff);
+            MethodDefinition method = reader.GetMethodDefinition(handle);
+            TypeDefinition type = reader.GetTypeDefinition(method.GetDeclaringType());
             if (TypeName(type) != selector.TypeName || reader.GetString(method.Name) != selector.MethodName ||
                 type.GetGenericParameters().Count != selector.TypeArguments.Count ||
                 method.GetGenericParameters().Count != selector.MethodArguments.Count) return false;

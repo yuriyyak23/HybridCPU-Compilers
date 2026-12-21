@@ -88,29 +88,29 @@ public static class BridgeProvenanceCodecV2
             CheckCandidateGraphCoherence(source, facts, cancellationToken);
 
         BridgeV2Transport transport = BridgeSegmentIndexV2.Write(source.Roots, inputs, cancellationToken);
-        var sourceRows = transport.Inputs.Where(x => x.Role is "source" or "generated-source").ToArray();
+        BridgeV2FileRow[] sourceRows = transport.Inputs.Where(x => x.Role is "source" or "generated-source").ToArray();
         if (sourceRows.Length != source.Documents.Count)
             throw new ArgumentException("HBINT03_V2_SOURCE: source inventory differs from v1 snapshot.");
-        var documents = sourceRows.ToDictionary(row => row.Path, StringComparer.Ordinal);
+        Dictionary<string, BridgeV2FileRow> documents = sourceRows.ToDictionary(row => row.Path, StringComparer.Ordinal);
         foreach (BridgeDocumentDigestV1 document in source.Documents)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!documents.Remove(document.VirtualPath, out var actual) ||
+            if (!documents.Remove(document.VirtualPath, out BridgeV2FileRow? actual) ||
                 actual.Sha256 != document.Sha256 || actual.Bytes != document.Utf8Bytes)
                 throw new ArgumentException("HBINT03_V2_SOURCE: source bytes/path inconsistent.");
         }
-        var references = transport.Inputs.Where(x =>
+        BridgeV2FileRow[] references = transport.Inputs.Where(x =>
             x.Role is "owned-body" or "metadata-only" or "unselected").ToArray();
         if (references.Length != source.References.Count)
             throw new ArgumentException("HBINT03_V2_REFERENCE: reference count mismatch.");
         // The v1 reference has no path. Consume each role/hash/length occurrence
         // exactly once so a duplicate cannot hide an unrelated transport input.
-        var remaining = references.GroupBy(row => (row.Role, row.Sha256, row.Bytes))
+        Dictionary<(string Role, string Sha256, long Bytes), int> remaining = references.GroupBy(row => (row.Role, row.Sha256, row.Bytes))
             .ToDictionary(group => group.Key, group => group.Count());
         foreach (BridgeReferenceDigestV1 reference in source.References)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var key = (reference.Role, reference.Sha256, (long)reference.Bytes);
+            (string Role, string Sha256, long) key = (reference.Role, reference.Sha256, (long)reference.Bytes);
             if (!remaining.TryGetValue(key, out int count) || count == 0)
                 throw new ArgumentException("HBINT03_V2_REFERENCE: role/bytes mismatch.");
             remaining[key] = count - 1;
@@ -120,10 +120,10 @@ public static class BridgeProvenanceCodecV2
             // CIL provenance emits lower-case SHA-256, while the source snapshot,
             // artifact identity and v2 wire use upper-case. Compare exact digest
             // values here only. Never normalize a supplied wire field.
-            var owners = source.References.Where(r => r.Role == "owned-body")
+            HashSet<string> owners = source.References.Where(r => r.Role == "owned-body")
                 .Select(r => r.Sha256).ToHashSet(StringComparer.Ordinal);
             owners.Add(facts.PeSha256!);
-            foreach (var method in facts.Methods)
+            foreach (BridgeMethodFactV1 method in facts.Methods)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (method.PeSha256 is not { Length: 64 } hash ||
@@ -132,8 +132,8 @@ public static class BridgeProvenanceCodecV2
                     throw new ArgumentException("HBINT03_V2_OWNER: method body has no exact PE owner.");
             }
         }
-        var pe = transport.Inputs.Where(x => x.Role == "compiler-pe").ToArray();
-        var pdb = transport.Inputs.Where(x => x.Role == "compiler-pdb").ToArray();
+        BridgeV2FileRow[] pe = transport.Inputs.Where(x => x.Role == "compiler-pe").ToArray();
+        BridgeV2FileRow[] pdb = transport.Inputs.Where(x => x.Role == "compiler-pdb").ToArray();
         if (pe.Length != (candidate ? 1 : 0) || pdb.Length != (candidate ? 1 : 0) ||
             candidate && (pe[0].Sha256 != facts.PeSha256 || pe[0].Bytes != evidence.PeImage.Length ||
                           pdb[0].Sha256 != facts.PdbSha256 || pdb[0].Bytes != evidence.PdbImage.Length))
@@ -143,7 +143,7 @@ public static class BridgeProvenanceCodecV2
             throw new ArgumentException("HBINT03_V2_SOURCE_ROLE: explicit roles missing.");
         if (evidence.SourceRoles.Any(x => x is null))
             throw new ArgumentException("HBINT03_V2_SOURCE_ROLE: null source role.");
-        var roles = evidence.SourceRoles.OrderBy(x => x.Path, StringComparer.Ordinal).ToArray();
+        BridgeV2SourceRole[] roles = evidence.SourceRoles.OrderBy(x => x.Path, StringComparer.Ordinal).ToArray();
         for (int i = 0; i < roles.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -152,7 +152,7 @@ public static class BridgeProvenanceCodecV2
                 (roles[i].Role == "generated") != (sourceRows[i].Role == "generated-source"))
                 throw new ArgumentException("HBINT03_V2_SOURCE_ROLE: unknown or missing source role.");
         }
-        var payload = new BridgeV2ProvenancePayload(
+        BridgeV2ProvenancePayload payload = new BridgeV2ProvenancePayload(
             SchemaId, source.SnapshotDigest, facts.SourceInputDigest, evidence.SdkVersion,
             BridgeSegmentIndexV2.Hash(evidence.CscImage.Span),
             BridgeSegmentIndexV2.Hash(options),
@@ -185,7 +185,7 @@ public static class BridgeProvenanceCodecV2
             facts.RootIdentities.Distinct(StringComparer.Ordinal).Count() != facts.RootIdentities.Count)
             throw new ArgumentException("HBINT03_V2_GRAPH: absent, duplicate or oversized graph identities.");
 
-        var methods = new Dictionary<string, BridgeMethodFactV1>(StringComparer.Ordinal);
+        Dictionary<string, BridgeMethodFactV1> methods = new Dictionary<string, BridgeMethodFactV1>(StringComparer.Ordinal);
         foreach (BridgeMethodFactV1 method in facts.Methods)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -205,7 +205,7 @@ public static class BridgeProvenanceCodecV2
                 !methods.TryAdd(method.StableIdentity, method))
                 throw new ArgumentException("HBINT03_V2_METHOD: incomplete, duplicate or unadmitted method fact.");
         }
-        var rootIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> rootIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (BridgeRootSelectorV1 root in source.Roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -235,8 +235,8 @@ public static class BridgeProvenanceCodecV2
                 method.DirectCallees.Distinct(StringComparer.Ordinal).Count() != method.DirectCallees.Count)
                 throw new ArgumentException("HBINT03_V2_CLOSURE: direct callee is missing, duplicated or exceeds edges.");
         }
-        var edges = new HashSet<string>(StringComparer.Ordinal);
-        var connected = new HashSet<(string Caller, string Callee)>();
+        HashSet<string> edges = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<(string Caller, string Callee)> connected = new HashSet<(string Caller, string Callee)>();
         foreach (BridgeEdgeFactV1 edge in facts.Edges)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -255,8 +255,8 @@ public static class BridgeProvenanceCodecV2
                 if (!connected.Contains((method.StableIdentity, callee)))
                     throw new ArgumentException("HBINT03_V2_CLOSURE: direct callee has no graph edge.");
         }
-        var reachable = new HashSet<string>(StringComparer.Ordinal);
-        var pending = new Stack<string>(rootIds);
+        HashSet<string> reachable = new HashSet<string>(StringComparer.Ordinal);
+        Stack<string> pending = new Stack<string>(rootIds);
         while (pending.TryPop(out string? identity))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -266,7 +266,7 @@ public static class BridgeProvenanceCodecV2
         if (reachable.Count != methods.Count)
             throw new ArgumentException("HBINT03_V2_CLOSURE: imported body is unreachable from all roots.");
 
-        var seenMaps = new HashSet<BridgeMapRowV1>();
+        HashSet<BridgeMapRowV1> seenMaps = new HashSet<BridgeMapRowV1>();
         foreach (BridgeMapRowV1 map in facts.SourceMaps)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -356,7 +356,7 @@ public static class BridgeProvenanceCodecV2
         cancellationToken.ThrowIfCancellationRequested();
         if (node.ValueKind == JsonValueKind.Object)
         {
-            var names = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty property in node.EnumerateObject())
             {
                 if (!names.Add(property.Name))

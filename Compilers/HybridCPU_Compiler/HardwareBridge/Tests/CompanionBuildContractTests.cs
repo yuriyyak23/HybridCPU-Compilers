@@ -38,7 +38,7 @@ internal static class CompanionBuildContractTests
             typeof(RestrictedCilImporterV1).Assembly.Location), "swapped-valid-DLL");
 
         string bogusPath = Path.Combine(AppContext.BaseDirectory, "R0_01_non_pe_mutation.dll");
-        using (var fake = new FileStream(bogusPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (FileStream fake = new FileStream(bogusPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             fake.Write(new byte[64]);
             fake.Flush(true);
@@ -70,11 +70,11 @@ internal static class CompanionBuildContractTests
             throw new InvalidOperationException("Required real compiled assembly is missing: " + expectedName);
 
         string file = fileOverride ?? assembly.Location;
-        using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using FileStream input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (input.Length == 0)
             throw new InvalidOperationException("Empty compiled PE: " + expectedName);
 
-        using var pe = new PEReader(input);
+        using PEReader pe = new PEReader(input);
         bool isDll = (pe.PEHeaders.CoffHeader.Characteristics & Characteristics.Dll) != 0;
         if (!pe.HasMetadata || pe.PEHeaders.CorHeader is null || isDll != expectDll)
             throw new InvalidOperationException("Unexpected managed PE kind: " + expectedName);

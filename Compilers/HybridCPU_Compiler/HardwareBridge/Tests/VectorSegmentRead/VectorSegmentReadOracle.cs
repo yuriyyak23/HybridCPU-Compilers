@@ -10,12 +10,12 @@ internal static class VectorSegmentReadOracle
     public static Result Crosscheck(HwModule module, int seed, int maxEvents, string? vectorPath = null)
     {
         if (module.Name != "vector_segment_read_lifecycle") throw new ArgumentException("Unexpected module.");
-        var nodes = module.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
-        var drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
-        var slots = Enumerable.Range(0, 8).Select(_ => new Slot(0, 0, 0, 0, 0, false, 0)).ToArray();
+        Dictionary<string, HwNode> nodes = module.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
+        Dictionary<string, string> drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+        Slot[] slots = Enumerable.Range(0, 8).Select(_ => new Slot(0, 0, 0, 0, 0, false, 0)).ToArray();
         uint eventCount = 0;
         ulong cycle = 0, nextId = 1;
-        var vectors = new List<Event>();
+        List<Event> vectors = new List<Event>();
 
         // Directed boundaries: positive signed sizes, nonpositive sizes, capacity,
         // FIFO service, pending/published cancellation and completion take.
@@ -31,7 +31,7 @@ internal static class VectorSegmentReadOracle
         vectors.Add(new Event(1)); // promote next pending
         vectors.Add(new Event(2, RequestId: 3)); // take published completion
 
-        var random = new Random(seed);
+        Random random = new Random(seed);
         for (int i = vectors.Count; i < maxEvents; i++)
         {
             int kind = random.Next(100) switch
@@ -50,12 +50,12 @@ internal static class VectorSegmentReadOracle
 
         int[] phaseWidths = [2, 64, 64, 64, 32, 1, 64];
         string[] fieldNames = ["phase", "id", "device", "address", "size", "succeeded", "published_cycle"];
-        var trace = new List<string>(maxEvents);
-        var vectorRows = vectorPath is null ? null : new List<object>(maxEvents);
+        List<string> trace = new List<string>(maxEvents);
+        List<object>? vectorRows = vectorPath is null ? null : new List<object>(maxEvents);
         for (int index = 0; index < vectors.Count; index++)
         {
             Event e = vectors[index];
-            var input = new Dictionary<string, ulong>(StringComparer.Ordinal)
+            Dictionary<string, ulong> input = new Dictionary<string, ulong>(StringComparer.Ordinal)
             {
                 ["event_count"] = eventCount, ["cycle"] = cycle, ["next_id"] = nextId,
                 ["event_kind"] = (ulong)e.Kind, ["request_id"] = e.RequestId,
@@ -73,7 +73,7 @@ internal static class VectorSegmentReadOracle
                     };
             }
             Dictionary<string, ulong> actual = Evaluate(module, nodes, drives, input);
-            var expectedOutputs = new Dictionary<string, ulong>(StringComparer.Ordinal);
+            Dictionary<string, ulong> expectedOutputs = new Dictionary<string, ulong>(StringComparer.Ordinal);
 
             bool valid = eventCount < 4096 && nextId != 0 && nextId <= eventCount + 1 && cycle <= eventCount &&
                 slots.All(s => s.Phase == 0 || (s.Id != 0 && s.Id < nextId && s.Size > 0 && (s.Phase != 3 || s.PublishedCycle <= cycle))) &&
@@ -107,7 +107,7 @@ internal static class VectorSegmentReadOracle
             Check("taken_published_cycle", taken?.PublishedCycle ?? 0);
             Check("canceled", canceled is null ? 0UL : 1UL);
 
-            var nextSlots = old.ToArray();
+            Slot[] nextSlots = old.ToArray();
             for (int s = 0; s < old.Length; s++)
             {
                 Slot slot = old[s];
@@ -152,7 +152,7 @@ internal static class VectorSegmentReadOracle
     private static Dictionary<string, ulong> Evaluate(HwModule module, IReadOnlyDictionary<string, HwNode> nodes,
         IReadOnlyDictionary<string, string> drives, IReadOnlyDictionary<string, ulong> inputs)
     {
-        var values = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        Dictionary<string, ulong> values = new Dictionary<string, ulong>(StringComparer.Ordinal);
         foreach (HwPortContract port in module.Ports.Where(p => p.Direction == HwPortDirection.Input))
         {
             if (!inputs.TryGetValue(port.Name, out ulong value)) throw new InvalidDataException("Missing input " + port.Name);

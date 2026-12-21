@@ -29,7 +29,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         this.secretFile = secretFile;
         EnrollmentSha256 = enrollment;
         UsesCertificatePin = certificate is not null;
-        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false };
+        HttpClientHandler handler = new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false };
         if (certificate is not null)
             handler.ServerCertificateCustomValidationCallback = (_, leaf, _, errors) =>
                 errors == SslPolicyErrors.None && leaf is not null &&
@@ -55,11 +55,11 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         Binding[]? bindings = ReadPolicy(policy);
         if (bindings is not null)
         {
-            var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-            var paths = new HashSet<string>(comparer);
-            var slots = new HashSet<string>(StringComparer.Ordinal);
+            StringComparer comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+            HashSet<string> paths = new HashSet<string>(comparer);
+            HashSet<string> slots = new HashSet<string>(StringComparer.Ordinal);
             Binding? selected = null;
-            foreach (var item in bindings)
+            foreach (Binding? item in bindings)
             {
                 if (item is null || string.IsNullOrEmpty(item.Workspace) || !Path.IsPathFullyQualified(item.Workspace) ||
                     !Digest(item.CertificateSha256) || !Digest(item.Slot) || !slots.Add(item.Slot) ||
@@ -81,7 +81,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
             if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(selected.SecretFile) &
                 (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite | UnixFileMode.OtherRead)) != 0)
                 throw new InvalidDataException("Insecure authority credential permissions.");
-            var authority = Connect(selected.Endpoint, selected.Slot, selected.SecretFile,
+            RemoteWorkspaceAuthority authority = Connect(selected.Endpoint, selected.Slot, selected.SecretFile,
                 selected.CertificateSha256, selected.EnrollmentSha256, selected.NextCertificateSha256);
             authority.observed = selected.RecoveryFloor;
             return authority;
@@ -110,7 +110,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
     private static RemoteWorkspaceAuthority Connect(string? url, string? id, string? file,
         string? certificate, string? enrollment, string? nextCertificate = null)
     {
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || uri.Scheme != Uri.UriSchemeHttps ||
             uri.IsLoopback || uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 ||
             !Digest(id) || enrollment is not null && !Digest(enrollment) ||
             string.IsNullOrEmpty(file) || !Path.IsPathFullyQualified(file))
@@ -127,7 +127,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
                     throw new InvalidDataException("Redirected authority policy directory.");
             if (new FileInfo(path).LinkTarget is not null || File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidDataException("Redirected authority policy.");
-            using var input = File.OpenRead(path);
+            using FileStream input = File.OpenRead(path);
             long length = input.Length;
             if (length is < 1 or > 65536) throw new InvalidDataException("Invalid authority policy size.");
             if (!OperatingSystem.IsWindows() &&
@@ -160,7 +160,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var head = Exchange(null, null, cancellationToken);
+            AuthorityHead? head = Exchange(null, null, cancellationToken);
             if (observed is { } prior && (head is null || head.Generation < prior.Generation ||
                 head.Generation == prior.Generation && head.Digest != prior.Digest))
                 throw new InvalidDataException("Authority returned a missing, stale or conflicting generation.");
@@ -174,7 +174,7 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         if (digest.Length != 32 || previous is { } prior &&
             (prior.Generation <= 0 || !Digest(prior.Digest)))
             throw new InvalidDataException("Invalid authority advance identity.");
-        var expected = new AuthorityHead(checked((previous?.Generation ?? 0) + 1), Convert.ToHexStringLower(digest));
+        AuthorityHead expected = new AuthorityHead(checked((previous?.Generation ?? 0) + 1), Convert.ToHexStringLower(digest));
         EnterHeadGate(cancellationToken);
         try
         {
@@ -221,15 +221,15 @@ internal sealed class RemoteWorkspaceAuthority : IDisposable
         byte[] secret = Secret(secretFile);
         try
         {
-            var challenge = new AuthorityRequest(slot, Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)), previous, next);
-            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            AuthorityRequest challenge = new AuthorityRequest(slot, Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)), previous, next);
+            using HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
                 Content = new ByteArrayContent(Sign(challenge, secret))
             };
-            using var response = client.Send(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
+            using HttpResponseMessage response = client.Send(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
             if (response.StatusCode != System.Net.HttpStatusCode.OK)
                 throw new IOException("External authority rejected the workspace operation.");
-            var reply = Verify<AuthorityReply>(response.Content.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult(), secret);
+            AuthorityReply reply = Verify<AuthorityReply>(response.Content.ReadAsByteArrayAsync(cancellationToken).GetAwaiter().GetResult(), secret);
             if (reply.Request != challenge || reply.Head is { } head && (head.Generation <= 0 || !Digest(head.Digest)))
                 throw new InvalidDataException("External authority response differs from the requested operation.");
             return reply.Head;

@@ -128,14 +128,14 @@ public static class CscExecutionCrosswalkProducer
         string sameBuildRoot = Path.GetFullPath(S(sameBuildGraph, "root"));
         if (!Same(sameBuildRoot, Path.Combine(isolatedRoot, Path.GetRelativePath(goldenRoot, S(graph, "root")))))
             throw new InvalidDataException("Pinned baseline and same-build graph roots do not map by the supplied clone roots.");
-        var sameNodes = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, JsonElement> sameNodes = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonElement n in sameBuildNodes)
         {
             string project = Path.GetFullPath(S(n, "project"));
             if (!Under(project, isolatedRoot) || !sameNodes.TryAdd(project, n)) throw new InvalidDataException("Same-build graph node path is outside/duplicated in isolated root.");
         }
-        var nodeByBuildProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
-        var compileByProject = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, JsonElement> nodeByBuildProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, HashSet<string>> compileByProject = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonElement n in nodes)
         {
             string originalProject = Path.GetFullPath(S(n, "project"));
@@ -158,8 +158,8 @@ public static class CscExecutionCrosswalkProducer
                 throw new InvalidDataException("Baseline and same-build project-reference edges differ.");
             string[] compile = Arr(n, "compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString() ?? throw new InvalidDataException("Null graph Compile path."))).ToArray();
             if (compile.Distinct(StringComparer.OrdinalIgnoreCase).Count() != compile.Length) throw new InvalidDataException("Duplicate graph Compile path.");
-            var freshCompile = Arr(sameNode, "compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString() ?? throw new InvalidDataException("Null same-build Compile path."))).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var mappedCompile = compile.Select(x => Map(x, goldenRoot, isolatedRoot)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> freshCompile = Arr(sameNode, "compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString() ?? throw new InvalidDataException("Null same-build Compile path."))).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> mappedCompile = compile.Select(x => Map(x, goldenRoot, isolatedRoot)).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (!freshCompile.SetEquals(mappedCompile)) throw new InvalidDataException("Same-build evaluated Compile set differs from the pinned baseline graph.");
             foreach (string source in compile) if (!Eq(HashFile(source), HashFile(Map(source, goldenRoot, isolatedRoot))))
                 throw new InvalidDataException("Baseline/isolated graph source bytes differ.");
@@ -173,7 +173,7 @@ public static class CscExecutionCrosswalkProducer
         if (facts.Count != nodes.Length) throw new InvalidDataException("Project facts and graph project counts differ.");
 
         string[] probeFiles = Directory.EnumerateFiles(probeDir, "csc-launch-*.jsonl", SearchOption.TopDirectoryOnly).Select(SafeFile).ToArray();
-        var probes = new Dictionary<int, Probe>();
+        Dictionary<int, Probe> probes = new Dictionary<int, Probe>();
         foreach (string file in probeFiles)
         {
             Probe p = ReadProbe(file);
@@ -183,7 +183,7 @@ public static class CscExecutionCrosswalkProducer
         JsonElement[] events = Arr(taskRoot, "events").EnumerateArray().ToArray();
         if (events.Length != nodes.Length || probes.Count != nodes.Length || probeFiles.Length != nodes.Length)
             throw new InvalidDataException("Task/probe/graph counts must match exactly.");
-        var eventsByProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, JsonElement> eventsByProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonElement ev in events)
         {
             Exact(ev, "Id", "ProjectFile", "StartUtc", "FinishUtc", "CommandLine", "Succeeded", "CommandEvents");
@@ -192,10 +192,10 @@ public static class CscExecutionCrosswalkProducer
                 throw new InvalidDataException("Task event failed, duplicated, or has ambiguous Csc command lines.");
         }
 
-        var rows = new List<CrossProject>();
+        List<CrossProject> rows = new List<CrossProject>();
         int compileTotal = 0, generatedTotal = 0, capturedFiles = 0;
         long capturedBytes = 0;
-        foreach (var kv in nodeByBuildProject.OrderBy(k => S(k.Value, "id"), StringComparer.Ordinal))
+        foreach (KeyValuePair<string, JsonElement> kv in nodeByBuildProject.OrderBy(k => S(k.Value, "id"), StringComparer.Ordinal))
         {
             string buildProject = kv.Key;
             JsonElement node = kv.Value;
@@ -243,8 +243,8 @@ public static class CscExecutionCrosswalkProducer
             if (taskFinish < taskStart || probeTime < taskStart || probeTime > taskFinish)
                 throw new InvalidDataException("Probe launch time does not fall inside the matching MSBuild Csc task interval.");
 
-            var sources = new List<string>();
-            var fileInputs = new List<FileFact>();
+            List<string> sources = new List<string>();
+            List<FileFact> fileInputs = new List<FileFact>();
             string? generatedDir = null;
             foreach (string token in argv)
             {
@@ -278,7 +278,7 @@ public static class CscExecutionCrosswalkProducer
             string[] projectSources = sources.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (projectSources.Length != sources.Count || projectSources.Length != fact.CompileFiles.Length)
                 throw new InvalidDataException("Csc source inventory and same-build MSBuild Compile facts are incomplete/duplicated.");
-            var cscSourceSet = projectSources.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> cscSourceSet = projectSources.ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (!cscSourceSet.SetEquals(fact.CompileFiles)) throw new InvalidDataException("Csc source operands differ from same-build Compile facts.");
             capturedFiles = checked(capturedFiles + projectSources.Length);
             if (capturedFiles > MaxCapturedFiles) throw new InvalidDataException("Aggregate captured file-count limit exceeded.");
@@ -288,7 +288,7 @@ public static class CscExecutionCrosswalkProducer
                 if (capturedBytes > MaxCapturedBytes) throw new InvalidDataException("Aggregate captured-byte limit exceeded.");
             }
             HashSet<string> baselineCompile = compileByProject[buildProject];
-            var generatedCompile = new List<GeneratedCompile>();
+            List<GeneratedCompile> generatedCompile = new List<GeneratedCompile>();
             int sourceMatchesBaseline = 0;
             foreach (string source in projectSources)
             {
@@ -301,7 +301,7 @@ public static class CscExecutionCrosswalkProducer
                 }
                 else
                 {
-                    var file = new FileInfo(source);
+                    FileInfo file = new FileInfo(source);
                     generatedCompile.Add(new GeneratedCompile(source, file.Length, sourceSha));
                 }
             }
@@ -314,7 +314,7 @@ public static class CscExecutionCrosswalkProducer
                 capturedBytes = checked(capturedBytes + length);
                 if (capturedBytes > MaxCapturedBytes) throw new InvalidDataException("Aggregate captured-byte limit exceeded.");
             }
-            var generatorOutputs = generatedFiles.Select(path => new GeneratedOutput(path,
+            GeneratedOutput[] generatorOutputs = generatedFiles.Select(path => new GeneratedOutput(path,
                 new FileInfo(path).Length, HashFile(path))).ToArray();
             int childPid = I(result, "childPid");
             rows.Add(new CrossProject(buildProject, S(ev, "Id"), S(ev, "StartUtc"), S(ev, "FinishUtc"),
@@ -328,7 +328,7 @@ public static class CscExecutionCrosswalkProducer
         if (rows.Count != nodes.Length || generatedTotal == 0)
             throw new InvalidDataException("Crosswalk rows are incomplete or no generator outputs were observed.");
 
-        var crosswalk = new Crosswalk(CrosswalkSchema, "unqualified-software-observation", goldenHead,
+        Crosswalk crosswalk = new Crosswalk(CrosswalkSchema, "unqualified-software-observation", goldenHead,
             goldenTree, buildHead, sdk, compilerSha, rows.Count, compileTotal, compileTotal, generatedTotal,
             events.Length, rows.ToArray(), new
             {
@@ -342,7 +342,7 @@ public static class CscExecutionCrosswalkProducer
                 independentCoreAdmission = "NotEstablished",
                 trustedHandoff = "NotEstablished"
             });
-        var metadata = new CanonicalMetadata(
+        CanonicalMetadata metadata = new CanonicalMetadata(
             Arr(rawMetadata, "arguments").EnumerateArray().Select(x => x.GetString() ?? throw new InvalidDataException("Null build argument.")).ToArray(),
             I(rawMetadata, "exitCode"), S(rawMetadata, "started"), goldenHead, goldenTree, sdk,
             compilerSha, probeSha, generatedRoot, gitExe, gitSha);
@@ -358,7 +358,7 @@ public static class CscExecutionCrosswalkProducer
 
     private static ProjectFact[] ParseFacts(string path)
     {
-        var projects = new Dictionary<string, (string Dir, string Tfm, string Config, List<string> Sources, List<string> Refs)>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, (string Dir, string Tfm, string Config, List<string> Sources, List<string> Refs)> projects = new Dictionary<string, (string Dir, string Tfm, string Config, List<string> Sources, List<string> Refs)>(StringComparer.OrdinalIgnoreCase);
         foreach (string line in File.ReadLines(path))
         {
             string[] p = line.Split('|');
@@ -370,7 +370,7 @@ public static class CscExecutionCrosswalkProducer
             else if (p.Length == 3 && p[0] is "COMPILE" or "PROJECTREFERENCE")
             {
                 string project = Path.GetFullPath(p[1]);
-                if (!projects.TryGetValue(project, out var row)) throw new InvalidDataException("Item fact precedes PROJECT row or names unknown project.");
+                if (!projects.TryGetValue(project, out (string Dir, string Tfm, string Config, List<string> Sources, List<string> Refs) row)) throw new InvalidDataException("Item fact precedes PROJECT row or names unknown project.");
                 if (p[0] == "COMPILE") row.Sources.Add(Path.GetFullPath(p[2])); else row.Refs.Add(Path.GetFullPath(p[2]));
             }
             else throw new InvalidDataException("Malformed project-facts.tsv row.");
@@ -414,7 +414,7 @@ public static class CscExecutionCrosswalkProducer
     {
         ValidateNewTemp(path);
         string full = Path.GetFullPath(path);
-        using var fs = new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        using FileStream fs = new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         fs.Write(bytes); fs.Flush(true);
     }
 
@@ -430,7 +430,7 @@ public static class CscExecutionCrosswalkProducer
     {
         if (e.ValueKind == JsonValueKind.Object)
         {
-            var names = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty p in e.EnumerateObject())
             { if (!names.Add(p.Name)) throw new InvalidDataException("Duplicate JSON member."); RejectDuplicates(p.Value); }
         }
@@ -495,15 +495,15 @@ public static class CscExecutionCrosswalkProducer
         int baselineBar = baselineId.IndexOf('|'), buildBar = sameBuildId.IndexOf('|');
         if (baselineBar <= 0 || buildBar <= 0) throw new InvalidDataException("Graph node identity lacks a project/global-property separator.");
         if (!Same(Map(baselineId[..baselineBar], goldenRoot, isolatedRoot), sameBuildId[..buildBar])) return false;
-        var baseline = ParseGlobalProperties(baselineId[(baselineBar + 1)..]);
-        var actual = ParseGlobalProperties(sameBuildId[(buildBar + 1)..]);
-        foreach (var item in baseline)
+        Dictionary<string, string> baseline = ParseGlobalProperties(baselineId[(baselineBar + 1)..]);
+        Dictionary<string, string> actual = ParseGlobalProperties(sameBuildId[(buildBar + 1)..]);
+        foreach (KeyValuePair<string, string> item in baseline)
         {
             if (actual.TryGetValue(item.Key, out string? value))
             { if (!value.Equals(item.Value, StringComparison.OrdinalIgnoreCase)) return false; }
             else if (!(item.Key.Equals("TargetFramework", StringComparison.OrdinalIgnoreCase) && item.Value.Equals("net11.0", StringComparison.OrdinalIgnoreCase))) return false;
         }
-        foreach (var item in actual)
+        foreach (KeyValuePair<string, string> item in actual)
         {
             if (baseline.ContainsKey(item.Key)) continue;
             if (!((item.Key.Equals("EnableInternalTestHooks", StringComparison.OrdinalIgnoreCase) && item.Value.Equals("true", StringComparison.OrdinalIgnoreCase)) ||
@@ -513,7 +513,7 @@ public static class CscExecutionCrosswalkProducer
     }
     private static Dictionary<string, string> ParseGlobalProperties(string text)
     {
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (string item in text.Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
             int equals = item.IndexOf('=');
@@ -525,8 +525,8 @@ public static class CscExecutionCrosswalkProducer
     private static string ResolveFile(string path, string cwd) => SafeFile(Path.IsPathFullyQualified(path) ? path : Path.Combine(cwd, path));
     private static string[] EnumerateBoundedCs(string root)
     {
-        var files = new List<string>();
-        var pending = new Stack<string>(); pending.Push(root);
+        List<string> files = new List<string>();
+        Stack<string> pending = new Stack<string>(); pending.Push(root);
         while (pending.Count != 0)
         {
             string directory = pending.Pop();
@@ -547,7 +547,7 @@ public static class CscExecutionCrosswalkProducer
     private static string ResolveDirectory(string path, string cwd) => Path.GetFullPath(Path.IsPathFullyQualified(path) ? path : Path.Combine(cwd, path));
     private static byte[] ReadOrdinary(string path, int max)
     {
-        string full = SafeFile(path); using var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
+        string full = SafeFile(path); using FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (fs.Length > max) throw new InvalidDataException("Input exceeds byte limit.");
         byte[] b = new byte[checked((int)fs.Length)]; fs.ReadExactly(b); return b;
     }
@@ -573,7 +573,7 @@ public static class CscExecutionCrosswalkProducer
 
     private static string Git(string gitExe, string root, params string[] args)
     {
-        using var p = new Process(); p.StartInfo.FileName = gitExe; p.StartInfo.WorkingDirectory = root;
+        using Process p = new Process(); p.StartInfo.FileName = gitExe; p.StartInfo.WorkingDirectory = root;
         p.StartInfo.UseShellExecute = false; p.StartInfo.RedirectStandardOutput = true; p.StartInfo.RedirectStandardError = true;
         foreach (string key in p.StartInfo.Environment.Keys.Where(x => x.StartsWith("GIT_", StringComparison.OrdinalIgnoreCase)).ToArray())
             p.StartInfo.Environment.Remove(key);

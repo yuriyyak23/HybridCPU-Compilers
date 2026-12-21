@@ -27,7 +27,7 @@ public static class BridgeHwirIssuePacketMaterializationEligibility
 
         SyntaxNode Parse(byte[] bytes)
         {
-            var root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes)).GetRoot();
+            SyntaxNode root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes)).GetRoot();
             if (root.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Issue-packet materialization source contains syntax errors.");
             return root;
@@ -50,22 +50,22 @@ public static class BridgeHwirIssuePacketMaterializationEligibility
             !laneType.Members.OfType<PropertyDeclarationSyntax>().Any(p => p.Identifier.ValueText == "IsOccupied"))
             throw new InvalidDataException("IssuePacket lane occupancy source members missing.");
 
-        var span = method.Identifier.GetLocation().GetLineSpan();
+        FileLinePositionSpan span = method.Identifier.GetLocation().GetLineSpan();
         string identity = Hash(Encoding.UTF8.GetBytes("issue-packet-materialization-eligibility/v1|" +
             expectedSha256[0] + "|" + Tokens(method)));
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
             MaterializationPath, "CircuitWeave.Captured.IssuePacketMaterializationEligibility",
             "YAKSys_Hybrid_CPU.CPU_Core", "ShouldMaterializeIssuePacketLane", identity,
             HwSourceRole.Primary, span.StartLinePosition.Line + 1, span.StartLinePosition.Character + 1);
-        var bit = new HwBitVectorType(1); var u8 = new HwBitVectorType(8);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u8 = new HwBitVectorType(8);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("lane_index", HwPortDirection.Input, u8),
             new("occupied", HwPortDirection.Input, bit),
             new("executable_non_scalar_mask", HwPortDirection.Input, u8),
             new("materialize", HwPortDirection.Output, bit)
         };
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, HwBitVectorType type, uint value) => nodes.Add(new HwConstantNode(id, type,
             Convert.ToString(value, 2).PadLeft(type.Width, '0'), origin));
         C("zero8", u8, 0); C("one1", bit, 1); C("zero1", bit, 0);
@@ -90,11 +90,11 @@ public static class BridgeHwirIssuePacketMaterializationEligibility
         nodes.Add(new HwOperationNode("eligibility", "and", ["occupied", "lane_class_eligibility"], bit,
             Origin: origin));
         nodes.Add(new HwOutputDriveNode("drive_materialize", "materialize", "eligibility", origin));
-        var module = new HwModule("issue_packet_materialization_eligibility",
+        HwModule module = new HwModule("issue_packet_materialization_eligibility",
             "issue_packet_materialization_eligibility", ports, nodes, [],
             new HwHardwareContract("scheduler.issue-packet.materialization-eligibility.source-bounded.v2",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id,
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id,
             [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("Issue-packet materialization eligibility HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Message)));

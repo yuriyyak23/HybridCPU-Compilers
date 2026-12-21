@@ -28,7 +28,7 @@ internal static class GoldenRawTraceTests
         byte[] sourceBytes = Encoding.UTF8.GetBytes(text);
         // Deliberately opaque fixture bytes; NO compiled PE and NO real Golden runtime.
         byte[] compiledFixture = Encoding.UTF8.GetBytes("non-executable-assembly-hash-fixture");
-        var request = new BridgeSourceRequestV1("TraceFixture", "CSharp15",
+        BridgeSourceRequestV1 request = new BridgeSourceRequestV1("TraceFixture", "CSharp15",
             new[] { new BridgeSourceTextV1("golden/Fixture.cs", text) },
             new ReadOnlyMemory<byte>[] { new byte[] { 1, 2, 3, 4 } },
             new[] {
@@ -41,27 +41,27 @@ internal static class GoldenRawTraceTests
         BridgeSourceSnapshotV1 source = BridgeSourceSnapshotV1.Capture(
             request, "test-only-source-policy", "fixture-sdk", "fixture-roslyn");
         string assemblyHash = Convert.ToHexString(SHA256.HashData(compiledFixture));
-        var initial = new[] { new GoldenTraceCellV1("pc", new(32, true, 0xFFFFFFFF)) };
-        var next = new[] { new GoldenTraceCellV1("pc", new(32, true, 0)) };
-        var final = new[] { new GoldenTraceCellV1("pc", new(32, true, 1)) };
-        var inputs = new[] { new GoldenTraceCellV1("operand", new(32, true, 0x80000000)) };
-        var outputs = new[] { new GoldenTraceCellV1("value", new(32, true, 0x80000000)) };
-        var effects0 = new[]
+        GoldenTraceCellV1[] initial = new[] { new GoldenTraceCellV1("pc", new(32, true, 0xFFFFFFFF)) };
+        GoldenTraceCellV1[] next = new[] { new GoldenTraceCellV1("pc", new(32, true, 0)) };
+        GoldenTraceCellV1[] final = new[] { new GoldenTraceCellV1("pc", new(32, true, 1)) };
+        GoldenTraceCellV1[] inputs = new[] { new GoldenTraceCellV1("operand", new(32, true, 0x80000000)) };
+        GoldenTraceCellV1[] outputs = new[] { new GoldenTraceCellV1("value", new(32, true, 0x80000000)) };
+        GoldenTraceEventV1[] effects0 = new[]
         {
             new GoldenTraceEventV1(0, "MemoryWrite", 0, 1, new(64, false, 0x100), new(32, true, 0xFFFFFFFF), null),
             new GoldenTraceEventV1(1, "Retire", 0, 1, null, null, "instruction.0")
         };
-        var effects1 = new[]
+        GoldenTraceEventV1[] effects1 = new[]
         {
             new GoldenTraceEventV1(0, "MemoryRead", 1, 0, new(64, false, 0x100), new(32, true, 0xFFFFFFFF), null)
         };
-        var choices = new[] { new GoldenTraceChoiceV1(
+        GoldenTraceChoiceV1[] choices = new[] { new GoldenTraceChoiceV1(
             "schedule", new(8, false, 1),
             new GoldenWordV1[] { new(8, false, 0), new(8, false, 1) }) };
-        var first = new GoldenTraceStepV1(0, 10, "host.step", 0, 1,
+        GoldenTraceStepV1 first = new GoldenTraceStepV1(0, 10, "host.step", 0, 1,
             initial, next, inputs, outputs, effects0, effects0.Length,
             GoldenRawTraceCodecV1.ComputeEventsSha256(effects0), choices);
-        var second = new GoldenTraceStepV1(1, 12, "host.step", 1, 0,
+        GoldenTraceStepV1 second = new GoldenTraceStepV1(1, 12, "host.step", 1, 0,
             next, final, inputs, outputs, effects1, effects1.Length,
             GoldenRawTraceCodecV1.ComputeEventsSha256(effects1),
             Array.Empty<GoldenTraceChoiceV1>());
@@ -179,7 +179,7 @@ internal static class GoldenRawTraceTests
             source, new ReadOnlyMemory<byte>[] { Encoding.UTF8.GetBytes(text + " ") },
             compiledFixture, 0, "host.step", 2, 4, initial, steps),
             "Mutated original source bytes.");
-        using var cancelled = new CancellationTokenSource();
+        using CancellationTokenSource cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         Throws<OperationCanceledException>(() => GoldenRawTraceCodecV1.Capture(
             source, new ReadOnlyMemory<byte>[] { sourceBytes },
@@ -191,7 +191,7 @@ internal static class GoldenRawTraceTests
         R301RawHostStepPinV1 StepPin(GoldenTraceStepV1 row) => new(
             row.Index, row.LogicalClock, row.Context, row.Lane,
             Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(row))));
-        var independentPin = new R301RawHostReplayPinV1(
+        R301RawHostReplayPinV1 independentPin = new R301RawHostReplayPinV1(
             R301RawHostReplayPinV1.RawHostOnlyPurpose,
             0, "host.step", 2, 4, initial, steps.Select(StepPin).ToArray());
         GoldenRawTraceV1 pinnedReplay = GoldenRawTraceCodecV1.ReadAndValidatePinnedHostReplay(
@@ -258,7 +258,7 @@ internal static class GoldenRawTraceTests
         Throws<ArgumentException>(() => GoldenRawTraceCodecV1.ReadAndValidatePinnedHostReplay(
             driftedClock.ToJsonUtf8(), source, assemblyHash, independentPin),
             "Rehashed host timebase drift.");
-        var wrongContextEvents = effects0.Select(e => e with { Context = 1, Lane = 0 }).ToArray();
+        GoldenTraceEventV1[] wrongContextEvents = effects0.Select(e => e with { Context = 1, Lane = 0 }).ToArray();
         GoldenRawTraceV1 crossContext = Make(new[] {
             first with {
                 Context = 1, Lane = 0, Events = wrongContextEvents,
@@ -274,7 +274,7 @@ internal static class GoldenRawTraceTests
         Throws<ArgumentException>(() => GoldenRawTraceCodecV1.ReadAndValidatePinnedHostReplay(
             encoded, source, new string('0', 64), independentPin),
             "Missing independently qualified compiled assembly identity.");
-        using var replayCancelled = new CancellationTokenSource();
+        using CancellationTokenSource replayCancelled = new CancellationTokenSource();
         replayCancelled.Cancel();
         Throws<OperationCanceledException>(() => GoldenRawTraceCodecV1.ReadAndValidatePinnedHostReplay(
             encoded, source, assemblyHash, independentPin, replayCancelled.Token),

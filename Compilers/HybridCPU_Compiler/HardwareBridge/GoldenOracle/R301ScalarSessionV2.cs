@@ -70,10 +70,10 @@ public static class R301ScalarSessionCodecV2
 
         // The only producer path: never accept a caller-supplied observation or after-the-fact cases.
         bool signed = pinnedVectors[0].A.Signed;
-        var adapter = TrustedAddWordOracleV1.RegisterExplicitlyTrusted(
+        TrustedAddWordOracleV1 adapter = TrustedAddWordOracleV1.RegisterExplicitlyTrusted(
             explicitlyReviewedPureMethod, reviewedHostLabel, signed);
-        var stopwatch = Stopwatch.StartNew();
-        var cases = new GoldenCaseV1[pinnedVectors.Length];
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        GoldenCaseV1[] cases = new GoldenCaseV1[pinnedVectors.Length];
         for (int i = 0; i < cases.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -92,7 +92,7 @@ public static class R301ScalarSessionCodecV2
             cases[i] = one.Cases[0];
         }
         string status = cases.All(c => c.Status == "Observed") ? "Observed" : "Blocked";
-        var observation = new GoldenObservationV1(
+        GoldenObservationV1 observation = new GoldenObservationV1(
             GoldenObservationV1.SchemaId, TrustedAddWordOracleV1.AllowlistedAdapterId,
             reviewedHostLabel, status, Array.AsReadOnly(cases));
 
@@ -101,10 +101,10 @@ public static class R301ScalarSessionCodecV2
             pinnedPe);
         if (host != after) throw new InvalidOperationException("HB-R301: Host identity changed.");
         cancellationToken.ThrowIfCancellationRequested();
-        var bound = GoldenBoundVectorsCodecV1.Capture(
+        GoldenBoundVectorsV1 bound = GoldenBoundVectorsCodecV1.Capture(
             pinnedSource, pinnedDocuments, pinnedPe,
             rootIndex, pinnedVectors, observation, cancellationToken);
-        var receipt = new R301ScalarSessionV2(
+        R301ScalarSessionV2 receipt = new R301ScalarSessionV2(
             R301ScalarSessionV2.SchemaId, R301ScalarSessionV2.ScalarScope, status,
             host.AssemblySha256, host.AssemblyName, host.ModuleVersionId,
             host.MethodId, host.MethodToken, bound, "");
@@ -146,7 +146,7 @@ public static class R301ScalarSessionCodecV2
             expectedRootIndex, pinnedExpectedPe);
         try
         {
-            using var json = JsonDocument.Parse(utf8, new JsonDocumentOptions { MaxDepth = 32 });
+            using JsonDocument json = JsonDocument.Parse(utf8, new JsonDocumentOptions { MaxDepth = 32 });
             RejectDuplicates(json.RootElement);
             R301ScalarSessionV2? receipt =
                 JsonSerializer.Deserialize<R301ScalarSessionV2>(utf8.Span, Strict);
@@ -193,7 +193,7 @@ public static class R301ScalarSessionCodecV2
     {
         if (!source.HasConsistentDigest())
             throw new ArgumentException("HB-R301: Stale source before freezing.");
-        var frozen = source with
+        BridgeSourceSnapshotV1 frozen = source with
         {
             Documents = Array.AsReadOnly(source.Documents.ToArray()),
             References = Array.AsReadOnly(source.References.ToArray()),
@@ -233,7 +233,7 @@ public static class R301ScalarSessionCodecV2
     private static bool ValidVectors(IReadOnlyList<GoldenVectorV1> vectors)
     {
         if (vectors.Count is < 1 or > GoldenBoundVectorsCodecV1.MaxVectors) return false;
-        var unique = new HashSet<GoldenVectorV1>();
+        HashSet<GoldenVectorV1> unique = new HashSet<GoldenVectorV1>();
         foreach (GoldenVectorV1 vector in vectors)
             if (vector is null || vector.A is null || vector.B is null ||
                 !vector.A.IsCanonical || !vector.B.IsCanonical ||
@@ -276,7 +276,7 @@ public static class R301ScalarSessionCodecV2
         }
         if ((File.GetAttributes(location) & FileAttributes.ReparsePoint) != 0)
             throw new ArgumentException("HB-R301: Reparse/symlink host file refused.");
-        var info = new FileInfo(location);
+        FileInfo info = new FileInfo(location);
         if (info.Length is < 1 or > GoldenBoundVectorsCodecV1.MaxAssemblyBytes ||
             info.Length != assemblyBytes.Length)
             throw new ArgumentException("HB-R301: Host file size/pin mismatch.");
@@ -306,7 +306,7 @@ public static class R301ScalarSessionCodecV2
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
-            var keys = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> keys = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty property in element.EnumerateObject())
             {
                 if (!keys.Add(property.Name))

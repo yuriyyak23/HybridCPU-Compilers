@@ -30,9 +30,9 @@ if (!output.StartsWith(BridgeRoot + Path.DirectorySeparatorChar, StringCompariso
     throw new InvalidOperationException("Output must be an existing directory under HardwareBridge.");
 byte[] source = await File.ReadAllBytesAsync(Path.Combine(ModelRoot, RelativeSource));
 string sourceHash = Hash(source);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign candidate = BridgeHwirSmtAssistRankReachability.Compile(source, Commit, toolchain);
-var semantic = Crosscheck(candidate);
+(int Vectors, string Status, string Oracle, string Scope) semantic = Crosscheck(candidate);
 byte[] semanticBytes = JsonSerializer.SerializeToUtf8Bytes(new { vectors = semantic.Vectors, status = semantic.Status, oracle = semantic.Oracle, scope = semantic.Scope }, new JsonSerializerOptions { WriteIndented = true });
 string sourcePath = Path.GetFullPath(Path.Combine(ModelRoot, RelativeSource));
 (int line, int column) = Locate(source, "private int TryInjectAssistCandidates(", "TryInjectAssistCandidates(");
@@ -88,7 +88,7 @@ Console.WriteLine($"Assist rank3 reachability HWIR PASS: {candidate.CanonicalDig
 static (int Vectors, string Status, string Oracle, string Scope) Crosscheck(HwValidatedDesign design)
 {
     HwModule module = design.Design.Modules.Single(m => m.Id == design.Design.TopModule);
-    var drivers = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+    Dictionary<string, string> drivers = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
     int vectors = 0;
     uint[] owners = [0, 1, 2, 3, 4, uint.MaxValue];
     foreach (uint owner in owners)
@@ -100,7 +100,7 @@ static (int Vectors, string Status, string Oracle, string Scope) Crosscheck(HwVa
         int[] priorMasks = entryOpen ? [0, 1, 2, 4] : [0];
         foreach (int priorMask in priorMasks)
         {
-            var input = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
+                    Dictionary<string, BigInteger> input = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
             {
                 ["assist_enabled"] = enabled ? 1 : 0, ["slot_available"] = slot ? 1 : 0,
                 ["boundary_blocked"] = blocked ? 1 : 0,
@@ -109,7 +109,7 @@ static (int Vectors, string Status, string Oracle, string Scope) Crosscheck(HwVa
                 ["prior_rank2_committed"] = (priorMask & 4) != 0 ? 1 : 0,
                 ["owner_vt"] = owner, ["rank3_vt"] = tail
             };
-            var values = new Dictionary<string, BigInteger>(input, StringComparer.Ordinal);
+                    Dictionary<string, BigInteger> values = new Dictionary<string, BigInteger>(input, StringComparer.Ordinal);
             foreach (HwNode node in module.Nodes)
             {
                 switch (node)
@@ -129,7 +129,7 @@ static (int Vectors, string Status, string Oracle, string Scope) Crosscheck(HwVa
                         break;
                 }
             }
-            var actual = module.Ports.Where(p => p.Direction == HwPortDirection.Output)
+                    Dictionary<string, BigInteger> actual = module.Ports.Where(p => p.Direction == HwPortDirection.Output)
                 .ToDictionary(p => p.Name, p => values[drivers[p.Name]], StringComparer.Ordinal);
             bool expectedReach = entryOpen && priorMask == 0;
             bool expectedOob = expectedReach && tail >= 4 && tail != owner;
@@ -151,7 +151,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
     HwDesign design = new CanonicalHwirSerializer().Deserialize(hwir);
     HwValidatedDesign candidate = new FailClosedHardwareIrValidator().Validate(design).Validated ?? throw new InvalidDataException("Published HWIR no longer validates.");
     byte[] Read(string name) => File.ReadAllBytes(Path.Combine(run, name));
-    var supplements = new[]
+    StudioSupplementArtifact[] supplements = new[]
     {
         ("smt-assist-rank-reachability-mlir", CircuitWeave.Visualization.StudioArtifactKind.Mlir, "smt-assist-rank-reachability.mlir"),
         ("smt-assist-semantic-crosscheck", CircuitWeave.Visualization.StudioArtifactKind.CandidateRunProvenance, "smt-assist-rank-reachability-semantic-crosscheck.json"),
@@ -161,7 +161,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
         ("smt-assist-source-pins", CircuitWeave.Visualization.StudioArtifactKind.CandidateRunProvenance, "smt-assist-source-pins.json")
     }.Select(x => { byte[] b = Read(x.Item3); return new StudioSupplementArtifact(x.Item1, x.Item2, x.Item3, b, Hash(b)); }).ToArray();
     byte[] pins = Read("smt-assist-source-pins.json");
-    var stages = new[]
+    CompilationStageRecord[] stages = new[]
     {
         new CompilationStageRecord(CompilationStage.SourceAdmission, CompilationStageStatus.NotRun, "No project-wide source admission was run."),
         new CompilationStageRecord(CompilationStage.HardwareIrValidation, CompilationStageStatus.Completed, "Standalone 1-module source-bound control projection passed fail-closed HWIR validation."),
@@ -169,21 +169,21 @@ static async Task PublishCandidate(string runDirectory, string workspace)
         new CompilationStageRecord(CompilationStage.IndependentVerification, CompilationStageStatus.Completed, "Independent boolean equation oracle matched the HWIR over constrained gate/quota vectors; no active method execution or RTL equivalence."),
         new CompilationStageRecord(CompilationStage.EvidencePromotion, CompilationStageStatus.NotRun, "StructuralOnly; source and candidate outcome assumptions remain explicit.")
     };
-    var request = new StudioCompilerPublicationRequest("hybridcpu-smt-assist-rank-reachability",
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-smt-assist-rank-reachability",
         "HybridCPU SMT Assist rank3 loop reachability", "assistreach" + candidate.CanonicalDigest[..16], candidate,
         new HwTargetDescription("CIRCT generic", "combinational", "circt-cli"), stages, Supplements: supplements, SourceDigest: Hash(pins));
     StudioPublicationReceipt receipt = await new StudioSnapshotPublisher().PublishAsync(request, target);
     Console.WriteLine(JsonSerializer.Serialize(receipt, new JsonSerializerOptions { WriteIndented = true }));
-    var opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
+    StudioLoadResult<StudioWorkspaceSession> opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
     if (!opened.Success || opened.Value is null) throw new InvalidDataException("Studio API refused Assist snapshot: " + opened.Error);
-    var session = opened.Value;
+    StudioWorkspaceSession session = opened.Value;
     if (session.Graph.Nodes.Count(n => n.Kind == CircuitWeave.Studio.Contracts.StudioGraphNodeKind.Module) != 1 ||
         session.Graph.Trust != CircuitWeave.Studio.Contracts.StudioDocumentTrust.StructuralOnly)
         throw new InvalidDataException("Unexpected Assist Studio module count or trust.");
-    var nav = GraphNavigationIndex.Create(session.Graph);
+    GraphNavigationIndex nav = GraphNavigationIndex.Create(session.Graph);
     if (nav.GetRoots(0, 8).Items.Length == 0 || nav.GetChildren(nav.TopModuleId, 0, 16).Items.Length == 0)
         throw new InvalidDataException("Assist Studio hierarchy/root paging failed.");
-    var mapping = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.EndsWith("MicroOpScheduler.Assist.cs", StringComparison.Ordinal))
+    StudioImportedSourceMapping mapping = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.EndsWith("MicroOpScheduler.Assist.cs", StringComparison.Ordinal))
         ?? throw new InvalidDataException("Assist source map is missing.");
     bool mappedNodeExists = nav.TryGetNode(mapping.GraphNodeId, out _);
     string? excerpt = CapturedNodeSource.Excerpt(session, mapping.Source);

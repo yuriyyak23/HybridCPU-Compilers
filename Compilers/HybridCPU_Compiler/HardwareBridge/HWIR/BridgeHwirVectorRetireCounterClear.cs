@@ -43,7 +43,7 @@ public static class BridgeHwirVectorRetireCounterClear
 
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Vector retire counter clear source has C# syntax errors.");
             return tree.GetRoot();
@@ -102,7 +102,7 @@ public static class BridgeHwirVectorRetireCounterClear
             .Select(type => type.Identifier.ValueText));
         if (!owner.EndsWith("." + syntaxOwner, StringComparison.Ordinal))
             throw new InvalidDataException($"Retire source origin owner {owner} does not match syntax owner {syntaxOwner}.");
-        var span = method.GetLocation().GetLineSpan();
+        FileLinePositionSpan span = method.GetLocation().GetLineSpan();
         return new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", ActiveCommit, path,
             "CircuitWeave.VectorRetireCounterClear", owner, member,
             Hash(Encoding.UTF8.GetBytes(identity)), HwSourceRole.Primary,

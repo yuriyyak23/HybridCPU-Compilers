@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Build.Evaluation;
+using Microsoft.Build.Execution;
 using Microsoft.Build.Graph;
 
 // Native .NET projection of externally pinned MSBuild Csc task-event evidence.
@@ -73,7 +74,7 @@ string? priorInventoryPath = null, buildRunId = null;
 string? inputPinManifest = null, inputPinManifestSha = null;
 bool linuxIsolated = false;
 string? compileObservationSidecarPath = null;
-var globalOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+Dictionary<string, string> globalOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 for (int i = 3; i < args.Length; i++)
 {
     if (args[i] == "--linux-isolated-evaluation")
@@ -122,7 +123,7 @@ for (int i = 3; i < args.Length; i++)
     else if (priorInventoryPath is null && Path.IsPathFullyQualified(args[i])) priorInventoryPath = Path.GetFullPath(args[i]);
     else throw new ArgumentException("Unrecognized evaluator argument: " + args[i]);
 }
-var projectDirectory = new DirectoryInfo(Path.GetDirectoryName(project)!);
+DirectoryInfo projectDirectory = new DirectoryInfo(Path.GetDirectoryName(project)!);
 // For /src/project.csproj the parent is the volume root, not a model tree.
 string modelRoot = projectDirectory.Parent is { Parent: not null } parentDirectory
     ? parentDirectory.FullName : projectDirectory.FullName;
@@ -138,10 +139,10 @@ static object ObserveCompileSource(string path, int order)
     if (!File.Exists(path)) return new { path, order, status = "EvidenceUnavailable", reason = "file-missing", byteLength = (long?)null, sha256 = (string?)null };
     try
     {
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length > maximumObservedCompileSourceBytes)
             return new { path, order, status = "EvidenceUnavailable", reason = "source-exceeds-128MiB", byteLength = (long?)null, sha256 = (string?)null };
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[64 * 1024];
         long length = 0;
         int read;
@@ -164,7 +165,7 @@ static object ObserveCompileSource(string path, int order)
     }
 }
 if (Under(output, sdk) || Under(output, modelRoot) || Under(output, compilerRoot)) throw new InvalidOperationException("Output inside an input tree is forbidden.");
-for (var parent = new DirectoryInfo(Path.GetDirectoryName(output)!); parent is not null; parent = parent.Parent)
+for (DirectoryInfo? parent = new DirectoryInfo(Path.GetDirectoryName(output)!); parent is not null; parent = parent.Parent)
     if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("Linked output ancestor is forbidden.");
 if (File.Exists(output) || !File.Exists(Path.Combine(sdk, "MSBuild.dll")) || !Directory.Exists(Path.Combine(sdk, "Sdks")))
     throw new InvalidOperationException("Output exists or SDK directory is invalid.");
@@ -174,14 +175,14 @@ if (compileObservationSidecarPath is not null)
         Under(compileObservationSidecarPath, modelRoot) || Under(compileObservationSidecarPath, compilerRoot) ||
         Under(compileObservationSidecarPath, sdk) || compileObservationSidecarPath.Equals(output, StringComparison.OrdinalIgnoreCase))
         throw new InvalidOperationException("Compile-source observation sidecar must be a new output outside all input trees.");
-    for (var parent = new DirectoryInfo(Path.GetDirectoryName(compileObservationSidecarPath)!); parent is not null; parent = parent.Parent)
+    for (DirectoryInfo? parent = new DirectoryInfo(Path.GetDirectoryName(compileObservationSidecarPath)!); parent is not null; parent = parent.Parent)
         if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("Linked sidecar output ancestor is forbidden.");
 }
 Environment.SetEnvironmentVariable("MSBuildSDKsPath", Path.Combine(sdk, "Sdks"));
 Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdk, "MSBuild.dll"));
-var globals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+Dictionary<string, string> globals = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
 { ["Configuration"] = "Debug", ["EnableInternalTestHooks"] = "true" };
-foreach (var property in globalOverrides) globals[property.Key] = property.Value;
+foreach (KeyValuePair<string, string> property in globalOverrides) globals[property.Key] = property.Value;
 if ((inputPinManifest is null) != (inputPinManifestSha is null))
     throw new ArgumentException("Input pin manifest and independent SHA-256 must be supplied together.");
 if (buildRunId is not null && (inputPinManifest is null ||
@@ -194,7 +195,7 @@ if (linuxIsolated && (buildRunId is null || inputPinManifest is null))
 if (SdkImportClosureV1.IsSolution(project) || inputPinManifest is not null &&
     !project.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase))
     throw new ArgumentException("Select a .csproj root and supply the pinned SolutionPath global for solution capture.");
-using var closure = inputPinManifest is null ? null :
+using SdkImportClosureV1? closure = inputPinManifest is null ? null :
     SdkImportClosureV1.Open(inputPinManifest, inputPinManifestSha!, project, sdk, globals, linuxIsolated);
 if (globals.TryGetValue("SolutionPath", out var solutionPath))
 {
@@ -210,10 +211,10 @@ if (globals.TryGetValue("SolutionPath", out var solutionPath))
         compileObservationSidecarPath is not null && Under(compileObservationSidecarPath, solutionDirectory))
         throw new InvalidOperationException("Output inside the solution tree is forbidden.");
 }
-using var collection = new ProjectCollection();
-var graph = new ProjectGraph(new ProjectGraphEntryPoint(project, globals), collection);
+using ProjectCollection collection = new ProjectCollection();
+ProjectGraph graph = new ProjectGraph(new ProjectGraphEntryPoint(project, globals), collection);
 if (graph.ProjectNodes.Count > 100) throw new InvalidDataException("Project graph exceeds limit.");
-foreach (var node in graph.ProjectNodes)
+foreach (ProjectGraphNode? node in graph.ProjectNodes)
 {
     string directory = Path.GetDirectoryName(node.ProjectInstance.FullPath)!;
     if (Under(output, directory) || compileObservationSidecarPath is not null && Under(compileObservationSidecarPath, directory))
@@ -234,7 +235,7 @@ if (closure is not null)
     {
         if (graph.EntryPointNodes.Count != 1)
             throw new InvalidDataException("CWHLS3011: build correlation requires exactly one project entry point.");
-        var root = graph.EntryPointNodes.Single().ProjectInstance;
+        ProjectInstance root = graph.EntryPointNodes.Single().ProjectInstance;
         if (globals.Any(pair => !root.GlobalProperties.TryGetValue(pair.Key, out var actual) ||
             actual != pair.Value) || globals.TryGetValue("Platform", out var platform) &&
             (string.IsNullOrWhiteSpace(platform) || platform != root.GetPropertyValue("Platform")))
@@ -254,19 +255,19 @@ if (closure is not null)
 (long Length, string Sha) ObserveFile(string path)
 {
     if (closure is not null) return closure.PinnedFile(path);
-    using var stream = File.OpenRead(path);
+    using FileStream stream = File.OpenRead(path);
     return (stream.Length, Convert.ToHexStringLower(SHA256.HashData(stream)));
 }
 static string Identity(ProjectGraphNode node) => node.ProjectInstance.FullPath + "|" + string.Join(";", node.ProjectInstance.GlobalProperties.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase).Select(p => p.Key + "=" + p.Value));
 var nodes = graph.ProjectNodes.OrderBy(Identity, StringComparer.OrdinalIgnoreCase).Select(node =>
 {
-    var instance = node.ProjectInstance;
+    ProjectInstance instance = node.ProjectInstance;
     string[] files = instance.GetItems("Compile").Select(item => item.GetMetadataValue("FullPath")).Order(StringComparer.OrdinalIgnoreCase).ToArray();
     string assetsPath = instance.GetPropertyValue("ProjectAssetsFile");
     object? assets = null;
     if (Path.IsPathFullyQualified(assetsPath) && File.Exists(assetsPath))
     {
-        var observed = ObserveFile(assetsPath);
+        (long Length, string Sha) observed = ObserveFile(assetsPath);
         assets = new { path = assetsPath, length = observed.Length, sha256 = observed.Sha };
     }
     var evaluatedItems = new[] { "Reference", "PackageReference", "FrameworkReference", "Analyzer" }.ToDictionary(kind => kind,
@@ -287,61 +288,61 @@ var nodes = graph.ProjectNodes.OrderBy(Identity, StringComparer.OrdinalIgnoreCas
 object? inventoryAudit = null;
 if (priorInventoryPath is not null)
 {
-    var inventoryFile = new FileInfo(priorInventoryPath);
+    FileInfo inventoryFile = new FileInfo(priorInventoryPath);
     if (!inventoryFile.Exists || inventoryFile.Length is < 1 or > 32 * 1024 * 1024 || (inventoryFile.Attributes & FileAttributes.ReparsePoint) != 0)
         throw new InvalidDataException("Prior source inventory is missing, linked or oversized.");
     byte[] inventoryBytes = File.ReadAllBytes(inventoryFile.FullName);
-    using var inventoryDoc = JsonDocument.Parse(inventoryBytes, new JsonDocumentOptions { MaxDepth = 64 });
-    var inventory = inventoryDoc.RootElement;
+    using JsonDocument inventoryDoc = JsonDocument.Parse(inventoryBytes, new JsonDocumentOptions { MaxDepth = 64 });
+    JsonElement inventory = inventoryDoc.RootElement;
     if (inventory.GetProperty("schema").GetString() != "circuitweave.source-coverage-index/v1" ||
         inventory.GetProperty("disposition").GetString() != "incomplete-unqualified")
         throw new InvalidDataException("Unsupported prior source inventory.");
-    var imports = inventory.GetProperty("msbuildImports");
+    JsonElement imports = inventory.GetProperty("msbuildImports");
     if (imports.GetProperty("schema").GetString() != "hardwarebridge.msbuild-import-graph/v1")
         throw new InvalidDataException("Prior evaluated imports are unavailable.");
-    var previousProjects = new[] { imports.GetProperty("root") }.Concat(imports.GetProperty("projects").EnumerateArray()).ToArray();
+    JsonElement[] previousProjects = new[] { imports.GetProperty("root") }.Concat(imports.GetProperty("projects").EnumerateArray()).ToArray();
     if (previousProjects.Length > 100 || previousProjects.Select(p => Path.GetFullPath(p.GetProperty("project").GetString()!)).Distinct(StringComparer.OrdinalIgnoreCase).Count() != previousProjects.Length)
         throw new InvalidDataException("Prior project identities are duplicated or exceed limits.");
-    var projectsByPath = previousProjects.ToDictionary(p => Path.GetFullPath(p.GetProperty("project").GetString()!), StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, JsonElement> projectsByPath = previousProjects.ToDictionary(p => Path.GetFullPath(p.GetProperty("project").GetString()!), StringComparer.OrdinalIgnoreCase);
     var projectResults = nodes.Select(node =>
     {
-        if (!projectsByPath.TryGetValue(node.project, out var previous))
+        if (!projectsByPath.TryGetValue(node.project, out JsonElement previous))
             return new { project = node.project, previousFound = false, added = Array.Empty<string>(), removed = Array.Empty<string>(), propertyDifferences = new[] { "project missing from prior independent evaluations" } };
-        var oldFiles = previous.GetProperty("compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString()!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var newFiles = node.compileFiles.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var differences = new List<string>();
-        foreach (var (name, current) in new[] { ("configuration", node.properties.configuration), ("targetFramework", node.properties.targetFramework), ("defineConstants", node.properties.defineConstants), ("enableInternalTestHooks", node.properties.enableInternalTestHooks) })
+        HashSet<string> oldFiles = previous.GetProperty("compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString()!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> newFiles = node.compileFiles.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        List<string> differences = new List<string>();
+        foreach ((string? name, string? current) in new[] { ("configuration", node.properties.configuration), ("targetFramework", node.properties.targetFramework), ("defineConstants", node.properties.defineConstants), ("enableInternalTestHooks", node.properties.enableInternalTestHooks) })
             if (previous.GetProperty(name).GetString() != current) differences.Add(name + ": prior=" + previous.GetProperty(name).GetString() + "; current=" + current);
         return new { project = node.project, previousFound = true, added = newFiles.Except(oldFiles, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray(), removed = oldFiles.Except(newFiles, StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray(), propertyDifferences = differences.ToArray() };
     }).ToArray();
     string[] absentProjects = projectsByPath.Keys.Except(nodes.Select(n => n.project), StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
-    var identities = new Dictionary<string, (long Length, string Hash)>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, (long Length, string Hash)> identities = new Dictionary<string, (long Length, string Hash)>(StringComparer.OrdinalIgnoreCase);
     void AddIdentities(JsonElement items)
     {
-        foreach (var item in items.EnumerateArray())
+        foreach (JsonElement item in items.EnumerateArray())
         {
             string path = Path.GetFullPath(item.GetProperty("path").GetString()!); long length = item.GetProperty("length").GetInt64(); string hash = item.GetProperty("sha256").GetString()!;
             if (length < 0 || length > 128L * 1024 * 1024 || hash.Length != 64 || hash.Any(c => !char.IsAsciiHexDigit(c))) throw new InvalidDataException("Invalid prior file identity.");
-            if (identities.TryGetValue(path, out var existing) && (existing.Length != length || !existing.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))) throw new InvalidDataException("Conflicting prior file identities.");
+            if (identities.TryGetValue(path, out (long Length, string Hash) existing) && (existing.Length != length || !existing.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))) throw new InvalidDataException("Conflicting prior file identities.");
             identities[path] = (length, hash);
             if (identities.Count > 20_000) throw new InvalidDataException("Prior file identities exceed limit.");
         }
     }
     AddIdentities(inventory.GetProperty("capturedSourceFiles"));
-    foreach (var prior in previousProjects) AddIdentities(prior.GetProperty("files"));
-    var changed = new List<object>();
-    foreach (var (path, expected) in identities.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+    foreach (JsonElement prior in previousProjects) AddIdentities(prior.GetProperty("files"));
+    List<object> changed = new List<object>();
+    foreach ((string? path, (long Length, string Hash) expected) in identities.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
     {
-        var file = new FileInfo(path);
+        FileInfo file = new FileInfo(path);
         string? failure = !file.Exists ? "missing" : (file.Attributes & FileAttributes.ReparsePoint) != 0 ? "linked" : file.Length != expected.Length ? "length-changed" : null;
         if (failure is null)
         {
-            for (var directory = file.Directory; directory is not null; directory = directory.Parent)
+            for (DirectoryInfo? directory = file.Directory; directory is not null; directory = directory.Parent)
                 if ((directory.Attributes & FileAttributes.ReparsePoint) != 0) { failure = "linked-parent"; break; }
         }
         if (failure is null)
         {
-            using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using FileStream input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (!Convert.ToHexString(SHA256.HashData(input)).Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)) failure = "hash-changed";
         }
         if (failure is not null) changed.Add(new { path, reason = failure });
@@ -351,7 +352,7 @@ if (priorInventoryPath is not null)
         scope = "Current evaluation versus prior independent project evaluations, captured source and import bytes. Property differences are explicit; targets, generator output, resolved references and semantic completeness are not revalidated." };
 }
 object? sdkImportClosure = closure?.Verify(graph);
-var result = new Dictionary<string, object?>
+Dictionary<string, object?> result = new Dictionary<string, object?>
 {
     ["schema"] = "hardwarebridge.evaluated-project-graph/v2", ["disposition"] = "evaluation-only-unqualified",
     ["root"] = project,
@@ -370,17 +371,17 @@ string? graphDigest = null;
 try
 {
     long graphLength;
-    using (var stream = new EvaluationOutput(staging, closure is not null ? 64L << 20 :
+    using (EvaluationOutput stream = new EvaluationOutput(staging, closure is not null ? 64L << 20 :
         compileObservationSidecarPath is not null ? 128L << 20 : long.MaxValue))
     {
         ownsStaging = true;
-        var options = new JsonSerializerOptions { WriteIndented = true };
+        JsonSerializerOptions options = new JsonSerializerOptions { WriteIndented = true };
         if (compileObservationSidecarPath is null)
             JsonSerializer.Serialize(stream, result, options);
         else
         {
-            using var sha = SHA256.Create();
-            using (var hashing = new CryptoStream(stream, sha, CryptoStreamMode.Write, leaveOpen: true))
+            using SHA256 sha = SHA256.Create();
+            using (CryptoStream hashing = new CryptoStream(stream, sha, CryptoStreamMode.Write, leaveOpen: true))
                 JsonSerializer.Serialize(hashing, result, options);
             graphDigest = Convert.ToHexStringLower(sha.Hash!);
             if (stream.Length > 128L * 1024 * 1024)
@@ -396,7 +397,7 @@ try
         object Observe(string path, int order)
         {
             if (closure is null) return ObserveCompileSource(path, order);
-            var pin = closure.PinnedFile(path);
+            (long Length, string Sha) pin = closure.PinnedFile(path);
             return new { path, order, status = "Observed", reason = (string?)null, byteLength = pin.Length, sha256 = pin.Sha };
         }
         var sidecar = new
@@ -412,7 +413,7 @@ try
             scope = "Opt-in per-node hashes of currently readable evaluated Compile files. This is not a Csc invocation record or generated-source zero-output observation."
         };
         string path = compileObservationSidecarPath + "." + Guid.NewGuid().ToString("N") + ".pending";
-        using var stream = new EvaluationOutput(path, 32L << 20);
+        using EvaluationOutput stream = new EvaluationOutput(path, 32L << 20);
         sidecarStage = path;
         JsonSerializer.Serialize(stream, sidecar, new JsonSerializerOptions { WriteIndented = true });
         if (stream.Length > 32L * 1024 * 1024)

@@ -78,7 +78,7 @@ public static class BridgeHwirAssistAttemptChain
             line.StartLinePosition.Line + 1, line.StartLinePosition.Character + 1);
 
         HwBitVectorType bit = new(1), u2 = new(2), u32 = new(32), u64 = new(64);
-        var ports = new List<HwPortContract>
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("assist_enabled", HwPortDirection.Input, bit),
             new("slot_available", HwPortDirection.Input, bit),
@@ -113,7 +113,7 @@ public static class BridgeHwirAssistAttemptChain
             ports.Add(new($"rank{i}_legacy_rejected", HwPortDirection.Output, bit));
         }
 
-        var nodes = new List<HwNode>
+        List<HwNode> nodes = new List<HwNode>
         {
             new HwConstantNode("one", bit, "1", origin),
             new HwConstantNode("zero", bit, "0", origin),
@@ -223,10 +223,10 @@ public static class BridgeHwirAssistAttemptChain
         nodes.Add(new HwOperationNode("rank3_oob", "and", ["rank3_reached_wire", "rank3_oob_without_owner"], bit, Origin: origin));
         nodes.Add(new HwOutputDriveNode("drive_rank3_oob", "rank3_out_of_range_reached", "rank3_oob", origin));
 
-        var module = new HwModule("assist_ordered_attempt_chain", "assist_ordered_attempt_chain", ports, nodes, [],
+        HwModule module = new HwModule("assist_ordered_attempt_chain", "assist_ordered_attempt_chain", ports, nodes, [],
             new HwHardwareContract("hybridcpu.assist.ordered-attempt-chain.sampled-outcomes.v1", HwModuleKind.Combinational,
                 ports, new HwTimingContract(0, 1)), origin);
-        var validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
         return validation.Validated ?? throw new InvalidDataException("Assist ordered attempt chain HWIR refused: " +
             string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }

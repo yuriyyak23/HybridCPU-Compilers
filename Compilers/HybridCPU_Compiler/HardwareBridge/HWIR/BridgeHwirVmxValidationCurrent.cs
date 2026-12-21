@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -23,7 +24,7 @@ public static class BridgeHwirVmxValidationCurrent
             toolchain.HardwareLanguageProfile != "hwp-hwir-comb-v1")
             throw new InvalidDataException("Pinned source commit and combinational profile required.");
 
-        var tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(sourceBytes).TrimStart('\uFEFF'));
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(sourceBytes).TrimStart('\uFEFF'));
         if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
             throw new InvalidDataException("Invalid pinned VMX DMA validator syntax.");
         MethodDeclarationSyntax method = tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
@@ -40,13 +41,13 @@ public static class BridgeHwirVmxValidationCurrent
         if (requiredFragments.Any(x => !body.Contains(x, StringComparison.Ordinal)))
             throw new InvalidDataException("VMX DMA freshness method no longer matches the guarded source shape.");
 
-        var line = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
+        LinePosition line = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
             "HybridCPU_ISE/CloseToHSL/Core/Execution/DmaStreamCompute/VmxDmaDescriptorValidator.cs",
             "CircuitWeave.VmxValidationCurrent", "YAKSys_Hybrid_CPU.Core.Execution.DmaStreamCompute.VmxDmaDescriptorValidator",
             "IsValidationCurrent", Hash(sourceBytes), HwSourceRole.Primary, line.Line + 1, line.Character + 1);
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
         int serial = 0;
         HwBitVectorType T(int width) => new(width);
         string Input(string name, int width) { ports.Add(new(name, HwPortDirection.Input, T(width))); return name; }
@@ -97,9 +98,9 @@ public static class BridgeHwirVmxValidationCurrent
         Output("fault_is_write", 1, C(0, 1));
 
         const string moduleName = "vmx_validation_current";
-        var module = new HwModule(moduleName, moduleName, ports, nodes, [],
+        HwModule module = new HwModule(moduleName, moduleName, ports, nodes, [],
             new HwHardwareContract("vmx.dma.validation-current.source-projection.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("VMX DMA validation-current HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(x => x.Code + " " + x.Message)));
     }

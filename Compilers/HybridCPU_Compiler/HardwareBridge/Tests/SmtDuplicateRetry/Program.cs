@@ -12,6 +12,7 @@ using CircuitWeave.Studio.GraphNavigation;
 using CircuitWeave.Studio.Integration;
 using CircuitWeave.Visualization.Publishing;
 using HybridCPU.Compiler.HardwareBridge.Hwir;
+using Microsoft.CodeAnalysis.Text;
 
 const string ModelRoot = @"C:\Users\Yuriy\Desktop\HybridCPU ISE\HybridCPU_ISE";
 const string Commit = "1bfe41a49cf11c80fa6c6aee87accb54b78b331f";
@@ -26,12 +27,12 @@ if (!Directory.Exists(output) || !output.StartsWith(bridgeRoot + Path.DirectoryS
     throw new InvalidOperationException("Output must be an existing directory under HardwareBridge.");
 byte[] smt = File.ReadAllBytes(Path.Combine(ModelRoot, SmtRel));
 byte[] admission = File.ReadAllBytes(Path.Combine(ModelRoot, AdmissionRel));
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign candidate = BridgeHwirSmtDuplicateRetry.Compile(smt, admission, Commit, toolchain);
-var mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(candidate, new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>()));
+HardwareMlirModule mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(candidate, new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>()));
 byte[] smtBytes = smt, admissionBytes = admission;
 string smtPath = Path.Combine(ModelRoot, SmtRel), admissionPath = Path.Combine(ModelRoot, AdmissionRel);
-var sourcePositions = FindMethodPositions(smtBytes, admissionBytes);
+(int SmtLine, int SmtColumn, int AdmissionLine, int AdmissionColumn) sourcePositions = FindMethodPositions(smtBytes, admissionBytes);
 byte[] semantic = JsonSerializer.SerializeToUtf8Bytes(Check(candidate), new JsonSerializerOptions { WriteIndented = true });
 string semanticHash = Hash(semantic);
 string captureIndexJson = JsonSerializer.Serialize(new
@@ -89,15 +90,15 @@ Console.WriteLine($"HWIR {candidate.CanonicalDigest}; MLIR {mlir.ContentDigest};
 static object Check(HwValidatedDesign design)
 {
     HwModule module = design.Design.Modules.Single();
-    var drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+    Dictionary<string, string> drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
     int vectors = 0;
     for (int bits = 0; bits < 256; bits++)
     {
         bool[] input = Enumerable.Range(0, 8).Select(i => (bits & (1 << i)) != 0).ToArray();
-        var values = module.Ports.Where(p => p.Direction == HwPortDirection.Input).Select((p, i) => (p.Name, Value: new BigInteger(input[i] ? 1 : 0))).ToDictionary(x => x.Name, x => x.Value, StringComparer.Ordinal);
+        Dictionary<string, BigInteger> values = module.Ports.Where(p => p.Direction == HwPortDirection.Input).Select((p, i) => (p.Name, Value: new BigInteger(input[i] ? 1 : 0))).ToDictionary(x => x.Name, x => x.Value, StringComparer.Ordinal);
         BigInteger Signal(string name)
         {
-            if (values.TryGetValue(name, out var v)) return v;
+            if (values.TryGetValue(name, out BigInteger v)) return v;
             HwNode n = module.Nodes.Single(x => x.Id == name);
             BigInteger result = n switch
             {
@@ -125,7 +126,7 @@ static object Check(HwValidatedDesign design)
         bool reject1 = retry && !commit1;
         int rejectCount = (reject0 ? 1 : 0) + (reject1 ? 1 : 0);
         int budgetCount = (first && input[6] ? 1 : 0) + (retry && input[7] ? 1 : 0);
-        var expected = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
+        Dictionary<string, BigInteger> expected = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
         {
             ["first_attempt_reached"] = first ? 1 : 0, ["duplicate_retry_reached"] = retry ? 1 : 0,
             ["first_attempt_committed"] = commit0 ? 1 : 0, ["retry_attempt_committed"] = commit1 ? 1 : 0,
@@ -133,7 +134,7 @@ static object Check(HwValidatedDesign design)
             ["attempt0_rejected"] = reject0 ? 1 : 0, ["attempt1_rejected"] = reject1 ? 1 : 0,
             ["rejection_events"] = rejectCount, ["template_budget_consumptions"] = budgetCount
         };
-        foreach (var (name, value) in expected)
+        foreach ((string? name, BigInteger value) in expected)
             if (Signal(drives[name]) != value) throw new InvalidOperationException($"Mismatch vector={bits}, output={name}, got={Signal(drives[name])}, expected={value}.");
         vectors++;
     }
@@ -144,11 +145,11 @@ static async Task Publish(string runDirectory, string workspace)
 {
     string run = Path.GetFullPath(runDirectory), target = Path.GetFullPath(workspace);
     if (!Directory.Exists(run) || !Directory.Exists(target)) throw new DirectoryNotFoundException("Run and existing artifact workspace are required.");
-    var serializer = new CanonicalHwirSerializer();
+    CanonicalHwirSerializer serializer = new CanonicalHwirSerializer();
     HwDesign design = serializer.Deserialize(await File.ReadAllBytesAsync(Path.Combine(run, "smt-duplicate-retry.hwir.json")));
     HwValidatedDesign candidate = new FailClosedHardwareIrValidator().Validate(design).Validated ?? throw new InvalidDataException("HWIR failed revalidation.");
     byte[] Read(string name) => File.ReadAllBytes(Path.Combine(run, name));
-    var supplements = new[]
+    StudioSupplementArtifact[] supplements = new[]
     {
         ("smt-duplicate-retry-mlir", StudioArtifactKind.Mlir, "smt-duplicate-retry.mlir"),
         ("smt-duplicate-retry-source-inventory", StudioArtifactKind.SourceInventory, "smt-duplicate-retry-source-inventory.json"),
@@ -157,7 +158,7 @@ static async Task Publish(string runDirectory, string workspace)
         ("smt-duplicate-retry-crosscheck", StudioArtifactKind.CandidateRunProvenance, "smt-duplicate-retry-crosscheck.json"),
         ("smt-duplicate-retry-source-pins", StudioArtifactKind.CandidateRunProvenance, "smt-duplicate-retry-source-pins.json")
     }.Select(x => { byte[] b = Read(x.Item3); return new StudioSupplementArtifact(x.Item1, x.Item2, x.Item3, b, Hash(b)); }).ToArray();
-    var stages = new[]
+    CompilationStageRecord[] stages = new[]
     {
         new CompilationStageRecord(CompilationStage.BindingAuthorization, CompilationStageStatus.NotRun, "No binding authorization stage."),
         new CompilationStageRecord(CompilationStage.SymbolResolution, CompilationStageStatus.NotRun, "No project-wide symbol closure."),
@@ -167,22 +168,22 @@ static async Task Publish(string runDirectory, string workspace)
         new CompilationStageRecord(CompilationStage.IndependentVerification, CompilationStageStatus.Completed, "Independent combinational branch oracle passed 256 input assignments for the source-guarded TypedSlotEnabled path; abstract admission outcomes, no cycle/Golden equivalence."),
         new CompilationStageRecord(CompilationStage.EvidencePromotion, CompilationStageStatus.NotRun, "StructuralOnly candidate.")
     };
-    var request = new StudioCompilerPublicationRequest("hybridcpu-smt-duplicate-retry", "HybridCPU SMT duplicate rank retry projection", "smtdupretry" + candidate.CanonicalDigest[..12], candidate,
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-smt-duplicate-retry", "HybridCPU SMT duplicate rank retry projection", "smtdupretry" + candidate.CanonicalDigest[..12], candidate,
         new HwTargetDescription("CIRCT generic", "combinational", "circt-cli"), stages, Supplements: supplements, SourceDigest: Hash(Read("smt-duplicate-retry-source-pins.json")));
-    var receipt = await new StudioSnapshotPublisher().PublishAsync(request, target);
-    var opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
+    StudioPublicationReceipt receipt = await new StudioSnapshotPublisher().PublishAsync(request, target);
+    CircuitWeave.Studio.Contracts.StudioLoadResult<StudioWorkspaceSession> opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
     if (!opened.Success || opened.Value is null) throw new InvalidDataException("Studio refused snapshot: " + opened.Error);
-    var session = opened.Value;
+    StudioWorkspaceSession session = opened.Value;
     if (session.Graph.Trust != CircuitWeave.Studio.Contracts.StudioDocumentTrust.StructuralOnly) throw new InvalidDataException("Unexpected Studio trust.");
-    var nav = GraphNavigationIndex.Create(session.Graph);
-    var roots = nav.GetRoots(0, 8);
-    var page1 = nav.GetChildren(nav.TopModuleId, 0, 20);
-    var page2 = nav.GetChildren(nav.TopModuleId, 20, 20);
+    GraphNavigationIndex nav = GraphNavigationIndex.Create(session.Graph);
+    GraphPage<GraphNavNode> roots = nav.GetRoots(0, 8);
+    GraphPage<GraphNavNode> page1 = nav.GetChildren(nav.TopModuleId, 0, 20);
+    GraphPage<GraphNavNode> page2 = nav.GetChildren(nav.TopModuleId, 20, 20);
     if (roots.TotalCount == 0 || !page1.HasMore || page1.Items.Length != 20 || page2.Items.Length == 0)
         throw new InvalidDataException("Studio hierarchy navigation/pagination failed.");
     if (!session.Graph.Nodes.Any(n => n.DisplayName.Contains("retry_attempt_committed", StringComparison.Ordinal)))
         throw new InvalidDataException("Studio graph search term was not present.");
-    var mapping = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.Contains("MicroOpScheduler.SMT.cs", StringComparison.Ordinal)) ?? throw new InvalidDataException("SMT source-map missing.");
+    StudioImportedSourceMapping mapping = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.Contains("MicroOpScheduler.SMT.cs", StringComparison.Ordinal)) ?? throw new InvalidDataException("SMT source-map missing.");
     if (CapturedNodeSource.Excerpt(session, mapping.Source)?.Contains("PackBundleIntraCoreSmt", StringComparison.Ordinal) != true) throw new InvalidDataException("Captured SMT source excerpt missing.");
     Console.WriteLine(JsonSerializer.Serialize(receipt, new JsonSerializerOptions { WriteIndented = true }));
     Console.WriteLine($"Studio API PASS: {session.Graph.Nodes.Count(n => n.Kind == CircuitWeave.Studio.Contracts.StudioGraphNodeKind.Module)} module(s), {session.Graph.Nodes.Count} nodes, {session.Graph.Edges.Count} edges; source excerpt resolved; trust={session.Graph.Trust}.");
@@ -190,10 +191,10 @@ static async Task Publish(string runDirectory, string workspace)
 
 static (int SmtLine, int SmtColumn, int AdmissionLine, int AdmissionColumn) FindMethodPositions(byte[] smt, byte[] admission)
 {
-    var smtRoot = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(smt)).GetRoot();
-    var admissionRoot = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(admission)).GetRoot();
-    var smtPos = smtRoot.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "PackBundleIntraCoreSmt").Identifier.GetLocation().GetLineSpan().StartLinePosition;
-    var admPos = admissionRoot.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "TryClassAdmission").Identifier.GetLocation().GetLineSpan().StartLinePosition;
+    Microsoft.CodeAnalysis.SyntaxNode smtRoot = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(smt)).GetRoot();
+    Microsoft.CodeAnalysis.SyntaxNode admissionRoot = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(admission)).GetRoot();
+    LinePosition smtPos = smtRoot.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "PackBundleIntraCoreSmt").Identifier.GetLocation().GetLineSpan().StartLinePosition;
+    LinePosition admPos = admissionRoot.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "TryClassAdmission").Identifier.GetLocation().GetLineSpan().StartLinePosition;
     return (smtPos.Line + 1, smtPos.Character + 1, admPos.Line + 1, admPos.Character + 1);
 }
 

@@ -6,6 +6,7 @@ using HybridCPU.Compiler.Roslyn;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 using HybridCPU.Compiler.HardwareBridge.CompilerFacts;
 using HybridCPU.Compiler.HardwareBridge.GoldenOracle;
+using System.Text.Json;
 
 internal static class BridgeSelfTests
 {
@@ -57,17 +58,17 @@ internal static class BridgeSelfTests
             Throws<ArgumentException>(() => Capture(Request(reference, "../escape.cs")), "Traversal path");
             Throws<ArgumentException>(() => Capture(Request(reference, "C:\\drive.cs")), "Absolute Windows path");
             Throws<ArgumentException>(() => Capture(Request(reference, "")), "Empty path");
-            var duplicate = source with
+            BridgeSourceRequestV1 duplicate = source with
             {
                 Documents = new[] { new BridgeSourceTextV1("src/X.cs", "x"),
                                     new BridgeSourceTextV1("src/x.cs", "y") }
             };
             Throws<ArgumentException>(() => Capture(duplicate), "Case-aliased paths");
-            var duplicateRef = source with { ReferenceImages = new ReadOnlyMemory<byte>[] { reference, reference } };
+            BridgeSourceRequestV1 duplicateRef = source with { ReferenceImages = new ReadOnlyMemory<byte>[] { reference, reference } };
             Throws<ArgumentException>(() => Capture(duplicateRef), "Duplicate reference images");
-            var both = source with { BodyReferenceIndices = new[] { 0 }, MetadataReferenceIndices = new[] { 0 } };
+            BridgeSourceRequestV1 both = source with { BodyReferenceIndices = new[] { 0 }, MetadataReferenceIndices = new[] { 0 } };
             Throws<ArgumentException>(() => Capture(both), "Body and metadata roles overlap");
-            var badRoot = source with { Roots = new[] { new BridgeRootSelectorV1(
+            BridgeSourceRequestV1 badRoot = source with { Roots = new[] { new BridgeRootSelectorV1(
                 "Fixture", "AddWord", null, new[] { "" }, Array.Empty<string>()) } };
             Throws<ArgumentException>(() => Capture(badRoot), "Empty generic argument");
             Throws<ArgumentException>(() => Capture(Request(reference, text:
@@ -75,14 +76,14 @@ internal static class BridgeSelfTests
             Throws<ArgumentException>(() => Capture(Request(Array.Empty<byte>())), "Empty reference image");
             Throws<ArgumentException>(() => Capture(Request(
                 new byte[BridgeSourceSnapshotV1.MaxReferenceBytes + 1])), "Reference byte budget");
-            using var cancelled = new CancellationTokenSource();
+            using CancellationTokenSource cancelled = new CancellationTokenSource();
             cancelled.Cancel();
             Throws<OperationCanceledException>(() => BridgeSourceSnapshotV1.Capture(source,
                 "policy", "version", "roslyn", cancelled.Token), "Source cancellation");
 
-            var trusted = TrustedAddWordOracleV1.RegisterExplicitlyTrusted(
+            TrustedAddWordOracleV1 trusted = TrustedAddWordOracleV1.RegisterExplicitlyTrusted(
                 (a, b) => unchecked(a + b), "test-only-reviewed-addword", signed: true);
-            var vectors = new[]
+            GoldenVectorV1[] vectors = new[]
             {
                 Pair(0, 0), Pair(0xFFFFFFFF, 1), Pair(0x80000000, 0x80000000),
                 Pair(0x7FFFFFFF, 1), Pair(0xFFFFFFFF, 0xFFFFFFFF),
@@ -109,7 +110,7 @@ internal static class BridgeSelfTests
             Require(trusted.Observe(TrustedAddWordOracleV1.AllowlistedAdapterId,
                 new[] { new GoldenVectorV1(new(32, false, 1), new(32, false, 1)) })
                 .Status == "Blocked", "Unsigned input accepted by signed contract.");
-            var throwing = TrustedAddWordOracleV1.RegisterExplicitlyTrusted(
+            TrustedAddWordOracleV1 throwing = TrustedAddWordOracleV1.RegisterExplicitlyTrusted(
                 (uint a, uint b) => throw new InvalidOperationException("controlled"), "test-exception", true);
             Require(throwing.Observe(TrustedAddWordOracleV1.AllowlistedAdapterId, vectors).Status == "Blocked",
                 "Golden exception treated as scalar output.");
@@ -122,24 +123,24 @@ internal static class BridgeSelfTests
                 BridgeCompilerFactsV1.Rejected(snapshot.SnapshotDigest, "HBTEST", "no compiler attached"), observed)),
                 "Sidecar nondeterministic.");
             using (JsonDocumentHolder ignored = new(BridgeSidecarCodecV1.ReadAndValidate(sidecar, digest))) { }
-            Throws<ArgumentException>(() => { using var _ = BridgeSidecarCodecV1.ReadAndValidate(sidecar, new string('0', 64)); },
+            Throws<ArgumentException>(() => { using JsonDocument _ = BridgeSidecarCodecV1.ReadAndValidate(sidecar, new string('0', 64)); },
                 "Stale sidecar");
             byte[] tampered = sidecar.ToArray(); tampered[tampered.Length - 2] ^= 1;
-            Throws<ArgumentException>(() => { using var _ = BridgeSidecarCodecV1.ReadAndValidate(tampered, digest); },
+            Throws<ArgumentException>(() => { using JsonDocument _ = BridgeSidecarCodecV1.ReadAndValidate(tampered, digest); },
                 "Tampered payload");
-            Throws<ArgumentException>(() => { using var _ = BridgeSidecarCodecV1.ReadAndValidate(
+            Throws<ArgumentException>(() => { using JsonDocument _ = BridgeSidecarCodecV1.ReadAndValidate(
                 Encoding.UTF8.GetBytes("{not-json"), digest); }, "Malformed sidecar");
 
             // An actual Companion/CIL vertical slice: no dynamic Assembly.Load, invocation or EDA.
             byte[] runtime = File.ReadAllBytes(typeof(object).Assembly.Location);
             Require(runtime.Length <= BridgeSourceSnapshotV1.MaxReferenceBytes,
                 "Current Companion runtime reference exceeds the bounded snapshot limit.");
-            var request = new CompanionSourceRequestV1("BridgeFixture",
+            CompanionSourceRequestV1 request = new CompanionSourceRequestV1("BridgeFixture",
                 new[] { new CompanionSourceDocumentV1("src/Fixture.cs",
                     "public static class Fixture { public static int AddWord(int a,int b) => unchecked(a+b); }") },
                 new ReadOnlyMemory<byte>[] { runtime });
-            var importer = new RestrictedCilImporterV1(mode: RestrictedCilImportModeV1.ScalarControlFlowV2);
-            var selectors = new[] { new RestrictedCilMethodSelectorV1("Fixture", "AddWord") };
+            RestrictedCilImporterV1 importer = new RestrictedCilImporterV1(mode: RestrictedCilImportModeV1.ScalarControlFlowV2);
+            RestrictedCilMethodSelectorV1[] selectors = new[] { new RestrictedCilMethodSelectorV1("Fixture", "AddWord") };
             BridgeCompanionExportV1 export = CompanionBridgeProjectionV1.CompileBodyWorld(request,
                 importer, selectors, Array.Empty<int>(), Array.Empty<int>());
             Require(export.Facts.Status == "Candidate", "Real Companion CIL projection refused: " +
@@ -156,9 +157,9 @@ internal static class BridgeSelfTests
             string observationSha = new('a', 64);
             string peSha = export.Facts.PeSha256!.ToLowerInvariant();
             string pdbSha = export.Facts.PdbSha256!.ToLowerInvariant();
-            var observedRoot = new BridgeObservedCscRootV1("Fixture", "AddWord",
+            BridgeObservedCscRootV1 observedRoot = new BridgeObservedCscRootV1("Fixture", "AddWord",
                 raw.Compilation!.Methods.Single().Identity.MetadataToken);
-            var importedBodies = BridgeObservedCscBodyImporterV1.Import(raw.Source.Pe!, raw.Source.Pdb!,
+            BridgeObservedCscBodyFactsV1 importedBodies = BridgeObservedCscBodyImporterV1.Import(raw.Source.Pe!, raw.Source.Pdb!,
                 observationSha, peSha, pdbSha, [observedRoot]);
             Require(importedBodies.CaptureSha256 == observationSha && importedBodies.PeSha256 == peSha &&
                     importedBodies.PdbSha256 == pdbSha && importedBodies.Methods.Single().SourceMap.PdbSha256 == pdbSha,
@@ -173,7 +174,7 @@ internal static class BridgeSelfTests
             corruptedPdb[corruptedPdb.Length - 1] ^= 0x01;
             Throws<InvalidDataException>(() => BridgeObservedCscBodyImporterV1.Import(raw.Source.Pe!, corruptedPdb,
                 observationSha, peSha, pdbSha, [observedRoot]), "Changed observed portable PDB");
-            var wrongPair = raw with { Source = raw.Source with { Pdb = corruptedPdb } };
+            ManagedSourceBodyWorldResultV1 wrongPair = raw with { Source = raw.Source with { Pdb = corruptedPdb } };
             Require(CompanionBridgeProjectionV1.Project(export.Source, wrongPair).Status == "Rejected",
                 "Wrong PE/PDB pair was not rejected.");
             Require(CompanionBridgeProjectionV1.Project(export.Source, raw with { Compilation = null }).Status == "Rejected",

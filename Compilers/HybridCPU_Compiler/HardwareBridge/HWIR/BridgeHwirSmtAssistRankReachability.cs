@@ -70,14 +70,14 @@ public static class BridgeHwirSmtAssistRankReachability
         if (commitCounters != 2) throw new InvalidDataException("Expected success-counter increment in both typed and legacy commit branches.");
 
         FileLinePositionSpan methodLocation = method.Identifier.GetLocation().GetLineSpan();
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Assist/Runtime/MicroOpScheduler.Assist.cs",
             "CircuitWeave.SmtAssistRankReachability", "YAKSys_Hybrid_CPU.Core.MicroOpScheduler", "TryInjectAssistCandidates",
             Hash(Encoding.UTF8.GetBytes("assist-rank3-reachability/v1|" + sourceHash)), HwSourceRole.Primary,
             methodLocation.StartLinePosition.Line + 1, methodLocation.StartLinePosition.Character + 1);
 
-        var bit = new HwBitVectorType(1); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("assist_enabled", HwPortDirection.Input, bit),
             new("slot_available", HwPortDirection.Input, bit),
@@ -90,7 +90,7 @@ public static class BridgeHwirSmtAssistRankReachability
             new("rank3_iteration_reached", HwPortDirection.Output, bit),
             new("rank3_index_oob_exception_condition", HwPortDirection.Output, bit)
         };
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         nodes.Add(new HwConstantNode("one", bit, "1", origin));
         nodes.Add(new HwConstantNode("four32", u32, Convert.ToString(4, 2).PadLeft(32, '0'), origin));
         nodes.Add(new HwConstantNode("four64", u64, Convert.ToString(4, 2).PadLeft(64, '0'), origin));
@@ -111,10 +111,10 @@ public static class BridgeHwirSmtAssistRankReachability
         nodes.Add(new HwOperationNode("oob_if_reached", "and", ["rank3_reached", "oob_without_owner_guard"], bit, Origin: origin));
         nodes.Add(new HwOutputDriveNode("drive_rank3_reached", "rank3_iteration_reached", "rank3_reached", origin));
         nodes.Add(new HwOutputDriveNode("drive_rank3_oob", "rank3_index_oob_exception_condition", "oob_if_reached", origin));
-        var module = new HwModule("smt_assist_rank_reachability_projection", "smt_assist_rank_reachability_projection",
+        HwModule module = new HwModule("smt_assist_rank_reachability_projection", "smt_assist_rank_reachability_projection",
             ports, nodes, [], new HwHardwareContract("scheduler.smt-assist-rank-reachability.unqualified.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("Assist rank reachability HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }

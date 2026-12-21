@@ -82,8 +82,8 @@ public static class CscWindowsTaskEventProjector
         if (eventRows.ValueKind != JsonValueKind.Array || eventRows.GetArrayLength() is < 1 or > MaximumEvents)
             throw new InvalidDataException("Missing or excessive Csc task events.");
 
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        var commands = new List<ProjectedCommand>(eventRows.GetArrayLength());
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+        List<ProjectedCommand> commands = new List<ProjectedCommand>(eventRows.GetArrayLength());
         int totalCommandCharacters = 0;
         foreach (JsonElement row in eventRows.EnumerateArray())
         {
@@ -113,7 +113,7 @@ public static class CscWindowsTaskEventProjector
                 throw new InvalidDataException("Control character in parsed command.");
 
             string[] arguments = allArguments[1..];
-            var projectedTokens = new ProjectedToken[arguments.Length];
+            ProjectedToken[] projectedTokens = new ProjectedToken[arguments.Length];
             for (int i = 0; i < arguments.Length; i++)
                 projectedTokens[i] = new(i, arguments[i], Classify(arguments[i]));
             byte[] argvBytes = JsonSerializer.SerializeToUtf8Bytes(allArguments, JsonOptions);
@@ -131,7 +131,7 @@ public static class CscWindowsTaskEventProjector
                 "TaskEventOnly"));
         }
 
-        var output = new Projection(
+        Projection output = new Projection(
             OutputSchema,
             "unqualified-software-observation",
             digest,
@@ -165,14 +165,14 @@ public static class CscWindowsTaskEventProjector
             throw new InvalidDataException("Output path already exists.");
 
         byte[] raw;
-        using (var stream = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (FileStream stream = new FileStream(input, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             if (stream.Length > MaximumBytes) throw new InvalidDataException("Task-event envelope exceeds size bound.");
             raw = new byte[checked((int)stream.Length)];
             stream.ReadExactly(raw);
         }
         byte[] projection = ProjectBytes(raw, expectedEventsSha256);
-        using (var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        using (FileStream stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None))
         {
             stream.Write(projection);
             stream.Flush(flushToDisk: true);
@@ -246,7 +246,7 @@ public static class CscWindowsTaskEventProjector
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
-            var names = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty property in element.EnumerateObject())
             {
                 if (!names.Add(property.Name)) throw new InvalidDataException("Duplicate JSON member: " + property.Name);
@@ -262,7 +262,7 @@ public static class CscWindowsTaskEventProjector
     private static void RequireObjectFields(JsonElement element, params string[] names)
     {
         if (element.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Expected a JSON object.");
-        var expected = new HashSet<string>(names, StringComparer.Ordinal);
+        HashSet<string> expected = new HashSet<string>(names, StringComparer.Ordinal);
         foreach (JsonProperty property in element.EnumerateObject())
             if (!expected.Remove(property.Name)) throw new InvalidDataException("Unexpected JSON member: " + property.Name);
         if (expected.Count != 0) throw new InvalidDataException("Missing JSON member: " + expected.First());

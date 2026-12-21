@@ -26,7 +26,7 @@ internal static class WorkspaceAuthorityProtocol
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Durable authority directory synchronization is unavailable.");
         const int readOnly = 0;
-        using var directory = new SafeFileHandle((IntPtr)OpenDirectory(Path.GetDirectoryName(destination)!, readOnly), true);
+        using SafeFileHandle directory = new SafeFileHandle((IntPtr)OpenDirectory(Path.GetDirectoryName(destination)!, readOnly), true);
         if (directory.IsInvalid) throw new IOException("Cannot open authority state directory for synchronization.");
         RandomAccess.FlushToDisk(directory);
     }
@@ -62,13 +62,13 @@ internal static class WorkspaceAuthorityProtocol
         for (DirectoryInfo? parent = new(Path.GetDirectoryName(path)!); parent is not null; parent = parent.Parent)
             if (parent.LinkTarget is not null || parent.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidDataException("Redirected authority secret directory.");
-        var info = new FileInfo(path);
+        FileInfo info = new FileInfo(path);
         if (info.LinkTarget is not null || info.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidDataException("Redirected authority secret.");
         if (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(path) &
             (UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.OtherRead | UnixFileMode.OtherWrite)) != 0)
             throw new InvalidDataException("Insecure authority secret permissions.");
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using FileStream input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (input.Length != 32) throw new InvalidDataException("Expected a dedicated 32-byte authority secret.");
         byte[] bytes = new byte[32];
         try

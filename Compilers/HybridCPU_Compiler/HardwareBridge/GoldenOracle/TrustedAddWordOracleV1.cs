@@ -69,7 +69,7 @@ public sealed class TrustedAddWordOracleV1
             return Blocked("HB3001: Vector count outside 1..512.");
         if (!string.Equals(adapterId, AllowlistedAdapterId, StringComparison.Ordinal))
             return Blocked("HB3002: No trusted adapter registered for the requested ID.");
-        var cases = new List<GoldenCaseV1>(vectors.Count);
+        List<GoldenCaseV1> cases = new List<GoldenCaseV1>(vectors.Count);
         foreach (GoldenVectorV1 vector in vectors)
         {
             cancellationToken.ThrowIfCancellationRequested();

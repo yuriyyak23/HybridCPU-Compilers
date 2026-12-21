@@ -26,8 +26,8 @@ string modelRoot = Path.GetFullPath(args[6]);
 string createOraclePath = args.Length > 7 ? Path.GetFullPath(args[7]) : "";
 Directory.CreateDirectory(output);
 byte[] sourceBytes(int index) => File.ReadAllBytes(sourcePaths[index]);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
-var design = BridgeHwirIssuePacketNonScalarPhysicalLaneMask.Compile(sourceBytes(0), sourceBytes(1),
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwValidatedDesign design = BridgeHwirIssuePacketNonScalarPhysicalLaneMask.Compile(sourceBytes(0), sourceBytes(1),
     sourceBytes(2), sourceBytes(3), expected, "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
 HwModule top = design.Design.Modules.Single(m => m.Id == design.Design.TopModule);
 HwPortContract[] inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
@@ -61,7 +61,7 @@ string[] pinnedCreate = [
 string[] pinnedMaterialization = ["8d265200a0faabc52f7c5b62eea7fa04a938f9fe1b8f61326aa3bed83bc39328", "9a46971ca2c41a52611a4c7fb65991df90c7645d1e25b21cbad63c38268b049c", "030a4262d0d57db5185b70e20ac3c61cce37bd471aa10116ce309b30971d665c"];
 if (!createHashes.SequenceEqual(pinnedCreate) || !materializationHashes.SequenceEqual(pinnedMaterialization))
     throw new InvalidDataException("Create/materialization source inputs differ from the pinned Processor model snapshot.");
-var compositionDesign = BridgeHwirIssuePacketMaterializationComposition.Compile(createPacket, createIntent, createPreparation,
+HwValidatedDesign compositionDesign = BridgeHwirIssuePacketMaterializationComposition.Compile(createPacket, createIntent, createPreparation,
     createClasses, createPlacement, createBundle, createDecode, materialization, createPacket, sourceBytes(2),
     sourceBytes(0), sourceBytes(1), createHashes, materializationHashes, expected,
     "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
@@ -95,7 +95,7 @@ if (header.RootElement.GetProperty("schema").GetString() != "circuitweave.issue-
     !header.RootElement.GetProperty("sourceInputs").EnumerateArray().Select(x => x.GetProperty("sha256").GetString()).SequenceEqual(expected, StringComparer.Ordinal))
     throw new InvalidDataException("Exact-source oracle header differs from current pinned inputs.");
 
-var createInputsByScalarIssueMask = new Dictionary<byte, JsonElement>();
+Dictionary<byte, JsonElement> createInputsByScalarIssueMask = new Dictionary<byte, JsonElement>();
 if (createOraclePath.Length > 0)
 {
     using JsonDocument createHeader = JsonDocument.Parse(File.ReadLines(createOraclePath).First());
@@ -146,8 +146,8 @@ static ulong Fact(JsonElement lane, string port)
     };
 }
 
-var vectorMemory = new StringBuilder();
-var compositionVectorMemory = new StringBuilder();
+StringBuilder vectorMemory = new StringBuilder();
+StringBuilder compositionVectorMemory = new StringBuilder();
 int vectorCount = 0;
 int compositionVectorCount = 0;
 int compositionDifferentMaskCount = 0;
@@ -158,7 +158,7 @@ foreach (string line in File.ReadLines(oraclePath).Skip(1))
 {
     using JsonDocument row = JsonDocument.Parse(line);
     JsonElement v = row.RootElement;
-    var values = new Dictionary<string, ulong>(StringComparer.Ordinal)
+    Dictionary<string, ulong> values = new Dictionary<string, ulong>(StringComparer.Ordinal)
     {
         ["dependency_summary_present"] = Number(v.GetProperty("summaryPresent")),
         ["scalar_issue_mask"] = Number(v.GetProperty("scalarIssueMask"))
@@ -282,7 +282,7 @@ string declarations = string.Join(Environment.NewLine, inputs.Select(p => $"  re
 string connections = string.Join("," + Environment.NewLine, inputs.Select(p => $"    .{p.Name}({p.Name})")) + "," + Environment.NewLine +
     $"    .{outputPort.Name}({outputPort.Name})";
 int offset = 0;
-var assignments = new List<string>();
+List<string> assignments = new List<string>();
 foreach (HwPortContract p in inputs)
 {
     assignments.Add($"      {p.Name} = vectors[i][{offset} +: {p.Type.Width}];");
@@ -323,7 +323,7 @@ string compositionDeclarations = string.Join(Environment.NewLine, compositionPor
     $"  {(p.Direction == HwPortDirection.Input ? "reg" : "wire")} [{p.Type.Width - 1}:0] {p.Name};"));
 string compositionConnections = string.Join("," + Environment.NewLine, compositionPorts.Select(p => $"    .{p.Name}({p.Name})"));
 int compositionBitOffset = 0;
-var compositionAssignments = new List<string>();
+List<string> compositionAssignments = new List<string>();
 foreach (HwPortContract p in compositionInputsForTb)
 {
     compositionAssignments.Add($"      {p.Name} = composition_vectors[i][{compositionBitOffset} +: {p.Type.Width}];");
@@ -363,7 +363,7 @@ endmodule
 """;
 File.WriteAllText(Path.Combine(output, "composition_tb.sv"), compositionTestbench, new UTF8Encoding(false));
 
-var zeroInputs = inputs.Select(p => $"input wire [{p.Type.Width - 1}:0] {p.Name}").Append($"output wire [{outputPort.Type.Width - 1}:0] {outputPort.Name}");
+IEnumerable<string> zeroInputs = inputs.Select(p => $"input wire [{p.Type.Width - 1}:0] {p.Name}").Append($"output wire [{outputPort.Type.Width - 1}:0] {outputPort.Name}");
 string zeroModule = "module issue_packet_nonscalar_physical_lane_mask(" + string.Join(",\n", zeroInputs) + ");\n" +
     $"assign {outputPort.Name} = {outputPort.Type.Width}'h00;\nendmodule\n";
 File.WriteAllText(Path.Combine(output, "resolver_zero_output.sv"), zeroModule, new UTF8Encoding(false));

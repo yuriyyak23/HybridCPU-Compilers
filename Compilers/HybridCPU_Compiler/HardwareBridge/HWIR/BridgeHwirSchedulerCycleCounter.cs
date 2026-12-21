@@ -6,6 +6,7 @@ using CircuitWeave.Contracts;
 using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -34,18 +35,18 @@ public static class BridgeHwirSchedulerCycleCounter
             toolchain with { HardwareLanguageProfile = "hwp-hwir-comb-v1" }, checkedOverflow);
 
         string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        var options = new CSharpParseOptions(LanguageVersion.Preview);
-        var schedulerTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerBytes), options);
-        var methodTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(methodBytes), options);
-        var owner = schedulerTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
+        CSharpParseOptions options = new CSharpParseOptions(LanguageVersion.Preview);
+        Microsoft.CodeAnalysis.SyntaxTree schedulerTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerBytes), options);
+        Microsoft.CodeAnalysis.SyntaxTree methodTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(methodBytes), options);
+        ClassDeclarationSyntax owner = schedulerTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(c => c.Identifier.ValueText == "MicroOpScheduler" &&
                          c.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Single().Name.ToString() == "YAKSys_Hybrid_CPU.Core" &&
                          c.Modifiers.ToString().Contains("partial", StringComparison.Ordinal));
-        var methodOwner = methodTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
+        ClassDeclarationSyntax methodOwner = methodTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(c => c.Identifier.ValueText == "MicroOpScheduler" &&
                          c.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Single().Name.ToString() == "YAKSys_Hybrid_CPU.Core" &&
                          c.Modifiers.ToString().Contains("partial", StringComparison.Ordinal));
-        var method = methodOwner.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax method = methodOwner.Members.OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "PackBundleIntraCoreSmt" && m.ParameterList.Parameters.Count == 5);
         string compactMethod = string.Concat(method.DescendantTokens().Select(t => t.Text));
         int increment = compactMethod.IndexOf("GlobalCycleCounter++", StringComparison.Ordinal);
@@ -70,15 +71,15 @@ public static class BridgeHwirSchedulerCycleCounter
             throw new InvalidDataException("Scheduler counter sources are stale.");
 
         string sourceDigest = Hash(Encoding.UTF8.GetBytes("scheduler-cycle-counter-initial-enable/v1|" + SchedulerSha256 + "|" + MethodSha256));
-        var location = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
+        LinePosition location = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Scheduling/Smt/MicroOpScheduler.SMT.cs",
             "CircuitWeave.SchedulerCycleCounter", "YAKSys_Hybrid_CPU.Core.MicroOpScheduler",
             "PackBundleIntraCoreSmt", sourceDigest, HwSourceRole.Primary, location.Line + 1, location.Character + 1);
 
-        var bit = new HwBitVectorType(1);
-        var u32 = new HwBitVectorType(32);
-        var u64 = new HwBitVectorType(64);
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u32 = new HwBitVectorType(32);
+        HwBitVectorType u64 = new HwBitVectorType(64);
         HwPortContract[] ports =
         [
             new("call_clock", HwPortDirection.Input, bit, HwSignalKind.Clock, "call_clock"),
@@ -97,11 +98,11 @@ public static class BridgeHwirSchedulerCycleCounter
                 EnablePolicy: null, InitialValue: new string('0', 64)),
             new HwOutputDriveNode("drive_count", "cycle_count", "count_q", origin)
         ];
-        var contract = new HwHardwareContract("hybridcpu.scheduler.global-cycle-counter.initial-enable.v1",
+        HwHardwareContract contract = new HwHardwareContract("hybridcpu.scheduler.global-cycle-counter.initial-enable.v1",
             HwModuleKind.Clocked, ports, new HwTimingContract(1, 1, "call_clock"));
-        var module = new HwModule("scheduler_cycle_counter", "scheduler_cycle_counter", ports, nodes, [], contract,
+        HwModule module = new HwModule("scheduler_cycle_counter", "scheduler_cycle_counter", ports, nodes, [], contract,
             origin, ClockDomains: [new HwClockDomain("call_clock", HwClockEdge.Rising, null)]);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module],
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module],
             toolchain with { HardwareLanguageProfile = "hwp-clocked-init-enable-v1" }, []);
         HwValidationResult result = new FailClosedHardwareIrValidator().Validate(design);
         if (!result.Accepted || result.Validated is null)

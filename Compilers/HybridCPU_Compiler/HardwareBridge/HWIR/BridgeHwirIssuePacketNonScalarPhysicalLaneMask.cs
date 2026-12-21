@@ -64,7 +64,7 @@ public static class BridgeHwirIssuePacketNonScalarPhysicalLaneMask
         StructDeclarationSyntax laneType = issueLane.DescendantNodes().OfType<StructDeclarationSyntax>().Single(t => t.Identifier.ValueText == "IssuePacketLane");
         StructDeclarationSyntax packetType = packet.DescendantNodes().OfType<StructDeclarationSyntax>().Single(t => t.Identifier.ValueText == "BundleIssuePacket");
         StructDeclarationSyntax summaryType = dependency.DescendantNodes().OfType<StructDeclarationSyntax>().Single(t => t.Identifier.ValueText == "DecodedBundleDependencySummary");
-        var shapeFailures = new List<string>();
+        List<string> shapeFailures = new List<string>();
         void Shape(bool condition, string label) { if (!condition) shapeFailures.Add(label); }
         Shape(laneType.Members.OfType<PropertyDeclarationSyntax>().Any(p => p.Identifier.ValueText == "IsOccupied"), "IssuePacketLane.IsOccupied");
         Shape(laneType.Members.OfType<PropertyDeclarationSyntax>().Any(p => p.Identifier.ValueText == "CountsTowardScalarProjection"), "IssuePacketLane.CountsTowardScalarProjection");
@@ -99,8 +99,8 @@ public static class BridgeHwirIssuePacketNonScalarPhysicalLaneMask
             "QueryPairHazard+ClassifyPairHazard", pairIdentity, HwSourceRole.Primary,
             Line(Pair), Column(Pair));
 
-        var bit = new HwBitVectorType(1); var u8 = new HwBitVectorType(8); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("dependency_summary_present", HwPortDirection.Input, bit),
             new("scalar_issue_mask", HwPortDirection.Input, u8)
@@ -118,7 +118,7 @@ public static class BridgeHwirIssuePacketNonScalarPhysicalLaneMask
         }
         ports.Add(new("executable_non_scalar_physical_lane_mask", HwPortDirection.Output, u8));
 
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, HwBitVectorType type, ulong value, HwSourceOrigin? origin = null) =>
             nodes.Add(new HwConstantNode(id, type, Convert.ToString(unchecked((long)value), 2).TrimStart('-').PadLeft(type.Width, '0')[^type.Width..], rootOrigin));
         void O(string id, string opcode, string a, string b, HwBitVectorType type, HwSourceOrigin? origin = null) =>
@@ -241,12 +241,12 @@ public static class BridgeHwirIssuePacketNonScalarPhysicalLaneMask
         }
         nodes.Add(new HwOutputDriveNode("drive_executable_non_scalar_physical_lane_mask",
             "executable_non_scalar_physical_lane_mask", outputMask, rootOrigin));
-        var module = new HwModule("issue_packet_nonscalar_physical_lane_mask",
+        HwModule module = new HwModule("issue_packet_nonscalar_physical_lane_mask",
             "issue_packet_nonscalar_physical_lane_mask", ports, nodes, [],
             new HwHardwareContract("scheduler.issue-packet.nonscalar-physical-lane-mask.exact-source.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), rootOrigin);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
-        var result = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(design);
         return result.Validated ?? throw new InvalidDataException("Non-scalar resolver HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Message)));
     }

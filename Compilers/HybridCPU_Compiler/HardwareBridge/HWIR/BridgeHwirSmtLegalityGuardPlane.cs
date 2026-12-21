@@ -70,15 +70,15 @@ public static class BridgeHwirSmtLegalityGuardPlane
         foreach (string token in new[] { "domainTag==0", "KernelDomainIsolation&&podDomainCert!=0", "podDomainCert==0", "(domainTag&podDomainCert)!=0" })
             if (!domainTokens.Contains(token, StringComparison.Ordinal)) throw new InvalidDataException("Domain probe rule changed: " + token);
 
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Safety/SafetyVerifier.SmtLegality.cs",
             "CircuitWeave.SmtLegalityGuardPlane", "YAKSys_Hybrid_CPU.Core.SafetyVerifier", "EvaluateSmtLegality",
             Hash(Encoding.UTF8.GetBytes("smt-legality-guard-plane/v1|" + legalityHash + "|" + guardsHash)),
             HwSourceRole.Primary, legality.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
             legality.GetLocation().GetLineSpan().StartLinePosition.Character + 1);
 
-        var bit = new HwBitVectorType(1); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("boundary_blocked", HwPortDirection.Input, bit),
             new("owner_context_known", HwPortDirection.Input, bit),
@@ -98,9 +98,9 @@ public static class BridgeHwirSmtLegalityGuardPlane
             new("structural_certificate_selected", HwPortDirection.Output, bit),
             new("legality_allowed", HwPortDirection.Output, bit)
         };
-        var one = new HwConstantNode("one", bit, "1", origin);
-        var zero64 = new HwConstantNode("zero64", u64, new string('0', 64), origin);
-        var nodes = new List<HwNode> { one, zero64 };
+        HwConstantNode one = new HwConstantNode("one", bit, "1", origin);
+        HwConstantNode zero64 = new HwConstantNode("zero64", u64, new string('0', 64), origin);
+        List<HwNode> nodes = new List<HwNode> { one, zero64 };
         void Op(string id, string opcode, string[] operands, HwBitVectorType type) => nodes.Add(new HwOperationNode(id, opcode, operands, type, Origin: origin));
         void Mux(string id, string condition, string whenTrue, string whenFalse, HwBitVectorType type) => nodes.Add(new HwMuxNode(id, condition, whenTrue, whenFalse, type, origin));
         void Drive(string id, string output, string value) => nodes.Add(new HwOutputDriveNode(id, output, value, origin));
@@ -141,10 +141,10 @@ public static class BridgeHwirSmtLegalityGuardPlane
         Drive("drive_structural_selected", "structural_certificate_selected", "structural_selected_value");
         Drive("drive_legality_allowed", "legality_allowed", "certificate_accept");
 
-        var module = new HwModule("smt_legality_guard_plane_projection", "smt_legality_guard_plane_projection", ports,
+        HwModule module = new HwModule("smt_legality_guard_plane_projection", "smt_legality_guard_plane_projection", ports,
             nodes, [], new HwHardwareContract("scheduler.smt-legality-guard-plane.unqualified.v1", HwModuleKind.Combinational,
                 ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("SMT legality guard plane HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }

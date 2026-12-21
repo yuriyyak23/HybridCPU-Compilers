@@ -7,6 +7,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -51,7 +52,7 @@ public static class BridgeHwirTypedSlotFacts
             throw new InvalidDataException("Typed-slot facts source identity differs.");
 
         string text = new UTF8Encoding(false, true).GetString(source);
-        var tree = CSharpSyntaxTree.ParseText(text);
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(text);
         if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
             throw new InvalidDataException("Typed-slot facts source contains syntax errors.");
         SyntaxNode root = tree.GetRoot();
@@ -90,18 +91,18 @@ public static class BridgeHwirTypedSlotFacts
         string sourceMethodHash = Hash(Encoding.UTF8.GetBytes(
             "typed-slot-facts-from-bundle/v1|" + expectedSha256 + "|" +
             string.Concat(method.DescendantTokens().Select(t => t.Text))));
-        var position = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin(
+        LinePosition position = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin(
             "https://github.com/yuriyyak23/HybridCPU-v2", commit, RelativePath,
             "CircuitWeave.Captured.TypedSlotFacts.Projection",
             "YAKSys_Hybrid_CPU.Core.TypedSlotBundleFacts", "FromBundle",
             sourceMethodHash, HwSourceRole.Primary, position.Line + 1,
             position.Character + 1);
 
-        var bit = new HwBitVectorType(1);
-        var byteType = new HwBitVectorType(8);
-        var intType = new HwBitVectorType(32);
-        var ports = new List<HwPortContract>(8 * 3 + 8 + 8);
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType byteType = new HwBitVectorType(8);
+        HwBitVectorType intType = new HwBitVectorType(32);
+        List<HwPortContract> ports = new List<HwPortContract>(8 * 3 + 8 + 8);
         for (int i = 0; i < 8; i++)
         {
             ports.Add(new HwPortContract($"slot{i}_occupied", HwPortDirection.Input, bit));
@@ -113,10 +114,10 @@ public static class BridgeHwirTypedSlotFacts
         ports.Add(new HwPortContract("pinning_kind_mask", HwPortDirection.Output, byteType));
         ports.Add(new HwPortContract("flexible_op_count", HwPortDirection.Output, intType));
         ports.Add(new HwPortContract("pinned_op_count", HwPortDirection.Output, intType));
-        foreach (var countedClass in CountedClasses)
+        foreach ((string Name, string Port) countedClass in CountedClasses)
             ports.Add(new HwPortContract(countedClass.Port, HwPortDirection.Output, byteType));
 
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void Constant(string id, HwBitVectorType type, byte value) =>
             nodes.Add(new HwConstantNode(id, type,
                 Convert.ToString(value, 2).PadLeft(type.Width, '0'), origin));
@@ -127,13 +128,13 @@ public static class BridgeHwirTypedSlotFacts
         Constant("zero_int", intType, 0);
         for (int i = 0; i < 8; i++)
             Constant($"slot{i}_mask_bit", byteType, (byte)(1 << i));
-        foreach (var countedClass in CountedClasses)
+        foreach ((string Name, string Port) countedClass in CountedClasses)
             Constant($"class_{countedClass.Name}", byteType, classCodes[countedClass.Name]);
 
         string pinMask = "zero_byte";
         string pinnedCount = "zero_int";
         string flexibleCount = "zero_int";
-        var classCounts = CountedClasses.ToDictionary(c => c.Name, _ => "zero_byte",
+        Dictionary<string, string> classCounts = CountedClasses.ToDictionary(c => c.Name, _ => "zero_byte",
             StringComparer.Ordinal);
         for (int i = 0; i < 8; i++)
         {
@@ -165,7 +166,7 @@ public static class BridgeHwirTypedSlotFacts
 
             pinnedCount = Accumulate("pinned", i, pinned, intType, pinnedCount);
             flexibleCount = Accumulate("flexible", i, flexible, intType, flexibleCount);
-            foreach (var countedClass in CountedClasses)
+            foreach ((string Name, string Port) countedClass in CountedClasses)
             {
                 string match = $"slot{i}_{countedClass.Name}_match";
                 nodes.Add(new HwOperationNode(match, "eq",
@@ -184,7 +185,7 @@ public static class BridgeHwirTypedSlotFacts
             flexibleCount, origin));
         nodes.Add(new HwOutputDriveNode("drive_pinned_op_count", "pinned_op_count",
             pinnedCount, origin));
-        foreach (var countedClass in CountedClasses)
+        foreach ((string Name, string Port) countedClass in CountedClasses)
             nodes.Add(new HwOutputDriveNode("drive_" + countedClass.Port,
                 countedClass.Port, classCounts[countedClass.Name], origin));
 
@@ -199,11 +200,11 @@ public static class BridgeHwirTypedSlotFacts
             return next;
         }
 
-        var module = new HwModule("typed_slot_bundle_facts_projection",
+        HwModule module = new HwModule("typed_slot_bundle_facts_projection",
             "typed_slot_bundle_facts_projection", ports, nodes, [],
             new HwHardwareContract("scheduler.typed-slot-bundle-facts.source-bounded.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(
             new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []));
         return result.Validated ?? throw new InvalidDataException(
             "Typed-slot facts HWIR refused: " +
@@ -236,7 +237,7 @@ public static class BridgeHwirTypedSlotFacts
             Property(factsType, "FlexibleOpCount").Type.ToString() != "int" ||
             Property(factsType, "PinnedOpCount").Type.ToString() != "int")
             throw new InvalidDataException("Typed-slot pinning or total-count field type changed.");
-        foreach (var countedClass in CountedClasses)
+        foreach ((string Name, string Port) countedClass in CountedClasses)
         {
             string property = countedClass.Name switch
             {
@@ -374,7 +375,7 @@ public static class BridgeHwirTypedSlotFacts
     {
         if (declaration.Identifier.ValueText != expectedName || declaration.BaseList?.Types.Single().ToString() != "byte")
             throw new InvalidDataException($"{expectedName} enum backing changed.");
-        var values = new Dictionary<string, byte>(StringComparer.Ordinal);
+        Dictionary<string, byte> values = new Dictionary<string, byte>(StringComparer.Ordinal);
         foreach (EnumMemberDeclarationSyntax member in declaration.Members)
         {
             if (member.EqualsValue?.Value is not LiteralExpressionSyntax literal ||

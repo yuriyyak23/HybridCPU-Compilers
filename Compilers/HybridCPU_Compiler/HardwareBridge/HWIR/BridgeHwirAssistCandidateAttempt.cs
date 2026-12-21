@@ -43,22 +43,22 @@ public static class BridgeHwirAssistCandidateAttempt
             IdentityDigest = identity
         };
 
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
-        var bit = new HwBitVectorType(1);
-        var attemptEnable = new HwPortContract("candidate_attempt_enable", HwPortDirection.Input, bit);
-        var isAssistCandidate = new HwPortContract("is_assist_candidate", HwPortDirection.Input, bit);
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwPortContract attemptEnable = new HwPortContract("candidate_attempt_enable", HwPortDirection.Input, bit);
+        HwPortContract isAssistCandidate = new HwPortContract("is_assist_candidate", HwPortDirection.Input, bit);
         ports.Add(attemptEnable);
         ports.Add(isAssistCandidate);
         nodes.Add(new HwConstantNode("attempt_zero", bit, "0", origin));
         nodes.Add(new HwConstantNode("attempt_one", bit, "1", origin));
         nodes.Add(new HwOperationNode("attempt_not_assist", "xor", ["is_assist_candidate", "attempt_one"], bit, Origin: origin));
         nodes.Add(new HwOperationNode("assist_reservation_enable", "and", ["candidate_attempt_enable", "is_assist_candidate"], bit, Origin: origin));
-        var admissionConnections = new Dictionary<string, string>(StringComparer.Ordinal);
-        var quotaConnections = new Dictionary<string, string>(StringComparer.Ordinal);
-        var admissionOutputSignals = new Dictionary<string, string>(StringComparer.Ordinal);
-        var quotaOutputSignals = new Dictionary<string, string>(StringComparer.Ordinal);
-        var deferredAdmissionStateOutputs = new List<(string Output, string Signal, string Current, HwBitVectorType Type)>();
+        Dictionary<string, string> admissionConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> quotaConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> admissionOutputSignals = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> quotaOutputSignals = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<(string Output, string Signal, string Current, HwBitVectorType Type)> deferredAdmissionStateOutputs = new List<(string Output, string Signal, string Current, HwBitVectorType Type)>();
 
         foreach (HwPortContract p in admissionTop.Ports.Where(p => p.Direction == HwPortDirection.Input))
         {
@@ -172,7 +172,7 @@ public static class BridgeHwirAssistCandidateAttempt
                 if (admissionVt.Type.Width > 64)
                     throw new InvalidDataException("Assist reservation candidate VT is wider than the supported range guard.");
                 nodes.Add(new HwOperationNode(converted, "trunc", [quotaVtSignal], candidateVt.Type, Origin: origin));
-                var u64 = new HwBitVectorType(64);
+                HwBitVectorType u64 = new HwBitVectorType(64);
                 nodes.Add(new HwOperationNode("candidate_vt_u64", "zext", [quotaVtSignal], u64, Origin: origin));
                 nodes.Add(new HwConstantNode("candidate_vt_four64", u64, new string('0', 61) + "100", origin));
                 nodes.Add(new HwOperationNode("candidate_vt_in_range", "ult64", ["candidate_vt_u64", "candidate_vt_four64"], new HwBitVectorType(1), Origin: origin));
@@ -243,32 +243,32 @@ public static class BridgeHwirAssistCandidateAttempt
             nodes.Add(new HwOutputDriveNode("drive_" + parentName, parentName, visibleSignal, origin));
         }
 
-        var finalCommitType = new HwBitVectorType(1);
+        HwBitVectorType finalCommitType = new HwBitVectorType(1);
         nodes.Add(new HwOperationNode("final_commit_calc", "and",
             ["admission_accepted_effective", "quota_accept_for_enable"], finalCommitType, Origin: origin));
         nodes.Add(new HwOperationNode("admission_accepted_effective", "and",
             ["candidate_attempt_enable", admissionOutputSignals["accepted"]], finalCommitType, Origin: origin));
         ports.Add(new HwPortContract("final_commit", HwPortDirection.Output, finalCommitType));
         nodes.Add(new HwOutputDriveNode("drive_final_commit", "final_commit", "final_commit_calc", origin));
-        foreach (var state in deferredAdmissionStateOutputs)
+        foreach ((string Output, string Signal, string Current, HwBitVectorType Type) state in deferredAdmissionStateOutputs)
         {
             string selected = "commit_" + state.Output;
             nodes.Add(new HwMuxNode(selected, "final_commit_calc", state.Signal, state.Current, state.Type, origin));
             nodes.Add(new HwOutputDriveNode("drive_" + state.Output, state.Output, selected, origin));
         }
 
-        var instances = new[]
+        HwInstanceNode[] instances = new[]
         {
             new HwInstanceNode("admission", admissionTop.Id, admissionConnections, new Dictionary<string, string>(), Origin: origin),
             new HwInstanceNode("assist_quota", quotaTop.Id, quotaConnections, new Dictionary<string, string>(), Origin: origin)
         };
-        var childModules = admission.Design.Modules.Concat(assistQuota.Design.Modules).ToArray();
+        HwModule[] childModules = admission.Design.Modules.Concat(assistQuota.Design.Modules).ToArray();
         if (childModules.Select(m => m.Id).Append("assist_candidate_attempt").Distinct(StringComparer.Ordinal).Count() != childModules.Length + 1)
             throw new InvalidDataException("Assist candidate composition contains duplicate module IDs.");
         HwModule top = new("assist_candidate_attempt", "assist_candidate_attempt", ports, nodes, instances,
             new HwHardwareContract("hybridcpu.assist.candidate-attempt.stage-a-b-backpressure-quota.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(
             new HwDesign("hwir/v0.1", top.Id, [top, .. childModules], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("Assist candidate attempt HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));

@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
 
@@ -41,7 +42,7 @@ public static class SourceWriteObservationV1
         ValidateIdentity(owner); ValidateIdentity(runId);
         if (!Path.IsPathFullyQualified(root)) throw new InvalidDataException("Absolute source root required.");
         root = Path.GetFullPath(root);
-        var entries = Scan(root, token);
+        SortedDictionary<string, (long Length, string Hash)> entries = Scan(root, token);
         string digest = Digest(entries);
         if (approvedBaselineSha256 is not { Length: 64 } ||
             !approvedBaselineSha256.All(Uri.IsHexDigit) ||
@@ -58,10 +59,10 @@ public static class SourceWriteObservationV1
             throw new InvalidDataException("Source observation owner or run mismatch.");
         if (Interlocked.Exchange(ref before.Completed, 1) != 0)
             throw new InvalidOperationException("Source observation already closed or interrupted.");
-        var after = Scan(before.Root, token);
+        SortedDictionary<string, (long Length, string Hash)> after = Scan(before.Root, token);
         var changes = before.Entries.Keys.Union(after.Keys, StringComparer.Ordinal)
-            .Where(key => !before.Entries.TryGetValue(key, out var a) ||
-                !after.TryGetValue(key, out var b) || a != b)
+            .Where(key => !before.Entries.TryGetValue(key, out (long Length, string Hash) a) ||
+                !after.TryGetValue(key, out (long Length, string Hash) b) || a != b)
             .Order(StringComparer.Ordinal).ToArray();
         return new("hardwarebridge/source-write-observation/v1", owner, runId, before.Root,
             before.Digest, before.Digest, Digest(after), before.Entries.Count, after.Count,
@@ -76,12 +77,12 @@ public static class SourceWriteObservationV1
     {
         ArgumentNullException.ThrowIfNull(operation);
         ArgumentNullException.ThrowIfNull(persist);
-        var before = Begin(owner, runId, root, approvedBaselineSha256, token);
+        Before before = Begin(owner, runId, root, approvedBaselineSha256, token);
         T result;
         void CloseObservation()
         {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
-            var receipt = Complete(before, owner, runId, deadline.Token);
+            using CancellationTokenSource deadline = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+            SourceWriteReceiptV1 receipt = Complete(before, owner, runId, deadline.Token);
             persist(receipt);
             if (receipt.Observation != "NoDifferenceObserved")
                 throw new InvalidDataException("Source content changed during run " + runId);
@@ -115,8 +116,8 @@ public static class SourceWriteObservationV1
     {
         // Preserve the v1 JSON array and ordinal order without retaining a
         // second inventory and the full escaped UTF-8 document in memory.
-        using var sha = SHA256.Create();
-        using var sink = new CryptoStream(Stream.Null, sha, CryptoStreamMode.Write);
+        using SHA256 sha = SHA256.Create();
+        using CryptoStream sink = new CryptoStream(Stream.Null, sha, CryptoStreamMode.Write);
         JsonSerializer.Serialize(sink, entries.Select(pair =>
             new Entry(pair.Key, pair.Value.Length, pair.Value.Hash)));
         sink.FlushFinalBlock();
@@ -134,10 +135,10 @@ public static class SourceWriteObservationV1
         for (DirectoryInfo? parent = new(root); parent != null; parent = parent.Parent)
             if ((parent.Attributes & FileAttributes.ReparsePoint) != 0)
                 throw new IOException("Reparse source directory refused: " + parent.FullName);
-        using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var entries = new SortedDictionary<string, (long, string)>(StringComparer.Ordinal);
-        var pending = new Stack<string>();
+        using SafeFileHandle rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        SortedDictionary<string, (long, string)> entries = new SortedDictionary<string, (long, string)>(StringComparer.Ordinal);
+        Stack<string> pending = new Stack<string>();
         pending.Push(root);
         int count = 0;
         long pathChars = 0;
@@ -152,17 +153,17 @@ public static class SourceWriteObservationV1
             for (DirectoryInfo? ancestor = new(directory); ancestor != null; ancestor = ancestor.Parent)
                 if ((ancestor.Attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Reparse source directory refused: " + ancestor.FullName);
-            using var directoryLease = directory == root ? null : GeneratedOutputCapture.PinDirectoryIdentity(directory);
+            using SafeFileHandle? directoryLease = directory == root ? null : GeneratedOutputCapture.PinDirectoryIdentity(directory);
             foreach (string path in Directory.EnumerateFileSystemEntries(directory))
             {
                 token.ThrowIfCancellationRequested();
                 if (++count > MaxEntries) throw new IOException("Source observation entry bound exceeded.");
                 if ((pathChars += path.Length) > 8 * 1024 * 1024) throw new IOException("Source path budget exceeded.");
-                var attributes = File.GetAttributes(path);
+                FileAttributes attributes = File.GetAttributes(path);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Reparse source entry refused: " + path);
                 if ((attributes & FileAttributes.Directory) != 0) { pending.Push(path); continue; }
-                using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+                using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
                 long length = stream.Length;
                 if (length > MaxBytes - total) throw new IOException("Source observation byte bound exceeded.");
                 total += length;

@@ -31,7 +31,7 @@ public static class BridgeHwirStageAwareFaultWinner
             throw new InvalidDataException("Winner projection requires exact active and pinned-Golden helper bytes.");
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Winner helper source has C# syntax errors.");
             return tree.GetRoot();
@@ -88,7 +88,7 @@ public static class BridgeHwirStageAwareFaultWinner
         HwBitVectorType bit = new(1), lane = new(8), stage = new(3), key = new(32, HwSignedness.Signed), signedWide = new(64, HwSignedness.Signed);
         List<HwPortContract> ports = [];
         List<HwNode> nodes = [];
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", ActiveCommit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", ActiveCommit,
             HelperPath, "CircuitWeave.StageAwareFaultWinner", "YAKSys_Hybrid_CPU.Processor.CPU_Core",
             "TryResolveStageAwareExceptionWinner", Hash(Encoding.UTF8.GetBytes("stage-aware-winner/v1|" + ActiveSha + "|" + GoldenSha + "|" + ActiveStageEnumSha + "|" + GoldenStageEnumSha)),
             HwSourceRole.Primary, 813, 13);

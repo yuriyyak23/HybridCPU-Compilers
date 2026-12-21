@@ -1,5 +1,6 @@
 // HB-INT-04 continuation: exact, non-executing scalar request/observation binding.
 // SHA-256 here is transport integrity, never an independent Golden correctness attestation.
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -78,14 +79,14 @@ public static class GoldenBoundVectorsCodecV1
         if (!ConsistentVectors(requestedVectors, observation, cancellationToken))
             throw new ArgumentException("HB4102: Unbound vector, wrong adapter, malformed case or observation mismatch.");
 
-        var docs = Array.AsReadOnly(source.Documents.ToArray());
-        var vectors = Array.AsReadOnly(requestedVectors.Select(v =>
+        ReadOnlyCollection<BridgeDocumentDigestV1> docs = Array.AsReadOnly(source.Documents.ToArray());
+        ReadOnlyCollection<GoldenVectorV1> vectors = Array.AsReadOnly(requestedVectors.Select(v =>
             new GoldenVectorV1(v.A, v.B)).ToArray());
         GoldenObservationV1 frozenObservation = observation with
         {
             Cases = Array.AsReadOnly(observation.Cases.ToArray())
         };
-        var result = new GoldenBoundVectorsV1(
+        GoldenBoundVectorsV1 result = new GoldenBoundVectorsV1(
             GoldenBoundVectorsV1.SchemaId, source.SnapshotDigest, docs,
             Hash(JsonSerializer.SerializeToUtf8Bytes(docs)),
             Hash(compiledAssemblyBytes.Span), rootIndex,
@@ -238,7 +239,7 @@ public static class GoldenBoundVectorsCodecV1
     {
         if (json.ValueKind == JsonValueKind.Object)
         {
-            var names = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty property in json.EnumerateObject())
             {
                 if (!names.Add(property.Name))

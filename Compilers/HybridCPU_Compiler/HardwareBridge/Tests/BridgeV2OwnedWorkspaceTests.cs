@@ -49,15 +49,15 @@ internal static class BridgeV2OwnedWorkspaceTests
             byte[] current = File.ReadAllBytes(sourcePath);
             string initialSha = Convert.ToHexString(SHA256.HashData(current));
             byte[] metadata = Enumerable.Range(0, 192 * 1024).Select(i => (byte)i).ToArray();
-            var inputs = new[] {
+            BridgeV2Input[] inputs = new[] {
                 new BridgeV2Input("source/Fixture.cs", "source", current),
                 new BridgeV2Input("references/metadata.bin", "metadata-only", metadata)
             };
-            var roots = new[] {
+            BridgeRootSelectorV1[] roots = new[] {
                 new BridgeRootSelectorV1("Fixture", "F", null, Array.Empty<string>(), Array.Empty<string>())
             };
             BridgeV2Transport index = BridgeSegmentIndexV2.Write(roots, inputs);
-            var live = new[] {
+            BridgeV2LiveSourcePin[] live = new[] {
                 new BridgeV2LiveSourcePin("source/Fixture.cs", "original", sourcePath)
             };
             BridgeV2PublishedWorkspace staged = BridgeV2OwnedWorkspacePublisher.Publish(
@@ -73,10 +73,10 @@ internal static class BridgeV2OwnedWorkspaceTests
                 "index bytes changed");
             Check(staged.IndexSha256 == BridgeSegmentIndexV2.Hash(index.IndexUtf8) &&
                 staged.ClosureSha256 == index.ClosureSha256, "transport identity changed");
-            foreach (var chunk in index.Chunks)
+            foreach (BridgeV2ChunkContent chunk in index.Chunks)
                 Check(File.ReadAllBytes(Path.Combine(staged.Root, chunk.Path))
                     .SequenceEqual(chunk.Bytes), "chunk bytes changed");
-            foreach (var entry in inputs)
+            foreach (BridgeV2Input? entry in inputs)
                 Check(File.ReadAllBytes(Path.Combine(staged.Root, entry.Path))
                     .SequenceEqual(entry.Bytes.ToArray()), "source/reference bytes changed");
             Check(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(sourcePath))) ==
@@ -122,7 +122,7 @@ internal static class BridgeV2OwnedWorkspaceTests
                     }), new[] { new BridgeV2Input("index.json", "source", current), inputs[1] },
                     roots, new[] { live[0] with { Path = "index.json" } }, golden));
 
-            using var cancelled = new CancellationTokenSource();
+            using CancellationTokenSource cancelled = new CancellationTokenSource();
             cancelled.Cancel();
             Refuse(BridgeV2Refusal.Cancelled, () =>
                 BridgeV2OwnedWorkspacePublisher.Publish(index, inputs, roots,
@@ -199,7 +199,7 @@ internal static class BridgeV2OwnedWorkspaceTests
                 RemoveSyntheticOutput(failed);
             }
 
-            using (var midCancel = new CancellationTokenSource())
+            using (CancellationTokenSource midCancel = new CancellationTokenSource())
             {
                 failed = null;
                 try
@@ -223,10 +223,10 @@ internal static class BridgeV2OwnedWorkspaceTests
 
             // Deterministic cancellation in the middle of a multi-block file copy,
             // before the publisher has built a full staged byte set.
-            using (var duringCopy = new CancellationTokenSource())
+            using (CancellationTokenSource duringCopy = new CancellationTokenSource())
             {
                 int copied = 0;
-                var rootsBefore = Directory.GetDirectories(Path.GetTempPath(),
+                HashSet<string> rootsBefore = Directory.GetDirectories(Path.GetTempPath(),
                     "hb-int-v2-*").ToHashSet(StringComparer.OrdinalIgnoreCase);
                 try
                 {
@@ -242,7 +242,7 @@ internal static class BridgeV2OwnedWorkspaceTests
                         BridgeV2OwnedWorkspacePublisher.Publish(index, inputs, roots,
                             live, golden, duringCopy.Token));
                     Check(copied == 1, "copy interruption did not occur at the 64KiB boundary");
-                    var rootsAfter = Directory.GetDirectories(Path.GetTempPath(),
+                    HashSet<string> rootsAfter = Directory.GetDirectories(Path.GetTempPath(),
                         "hb-int-v2-*").ToHashSet(StringComparer.OrdinalIgnoreCase);
                     Check(rootsAfter.SetEquals(rootsBefore),
                         "partially copied owned TEMP output was not cleaned");
@@ -253,7 +253,7 @@ internal static class BridgeV2OwnedWorkspaceTests
             // A real I/O exception after the first copy block must still be
             // converted to a typed refusal and leave no partial owned TEMP.
             {
-                var rootsBefore = Directory.GetDirectories(Path.GetTempPath(),
+                HashSet<string> rootsBefore = Directory.GetDirectories(Path.GetTempPath(),
                     "hb-int-v2-*").ToHashSet(StringComparer.OrdinalIgnoreCase);
                 int injected = 0;
                 try
@@ -436,10 +436,10 @@ internal static class BridgeV2OwnedWorkspaceTests
                 BridgeV2OwnedWorkspacePublisher.Publish(index, inputs,
                     new[] { roots[0], roots[0] }, live, golden));
 
-            var conflictInputs = new[] {
+            BridgeV2Input[] conflictInputs = new[] {
                 new BridgeV2Input("references", "source", current), inputs[1]
             };
-            var conflictTransport = BridgeSegmentIndexV2.Write(roots, conflictInputs);
+            BridgeV2Transport conflictTransport = BridgeSegmentIndexV2.Write(roots, conflictInputs);
             Refuse(BridgeV2Refusal.InvalidRole, () =>
                 BridgeV2OwnedWorkspacePublisher.Publish(conflictTransport, conflictInputs,
                     roots, new[] { live[0] with { Path = "references" } }, golden));

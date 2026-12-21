@@ -18,22 +18,22 @@ public sealed partial class CoreHlsSnapshotStoreV1
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            var run = request.Run;
+            CoreHlsCaptureRunV1 run = request.Run;
             request.RequireIssued(token);
-            var entry = ResolveEntry(run);
+            SnapshotEntry entry = ResolveEntry(run);
             if (run.FileObservation is not null || run.Evidence is not { } evidence ||
                 evidence.BuildRunId != observation.RunId || evidence.NodeKey != observation.ProjectNodeId ||
                 evidence.ResponseSha256 != observation.ResponseSha256 || run.CaptureSha256 != observation.ProjectCaptureSha256)
                 throw new InvalidDataException("Observation belongs to another capture lease.");
-            var retainedNodes = nodes.Take(65).ToArray();
+            CoreHlsNodeObservationV1[] retainedNodes = nodes.Take(65).ToArray();
             if (retainedNodes.Length > 64 || retainedNodes.Length != nodes.Count ||
                 retainedNodes.Any(n => n.Observation.RunManifestSha256 != observation.RunManifestSha256 ||
                     n.Observation.RunId != observation.RunId || n.Observation.ProjectCaptureSha256 != run.CaptureSha256 ||
                     n.Evidence.NodeKey != n.Observation.ProjectNodeId || n.Evidence.ResponseSha256 != n.Observation.ResponseSha256))
                 throw new InvalidDataException("CWHLS3011: inconsistent referenced compiler observation.");
-            var observed = run with { FileObservation = observation,
+            CoreHlsCaptureRunV1 observed = run with { FileObservation = observation,
                 ReferencedNodeObservations = Array.AsReadOnly(retainedNodes) };
-            var bound = CoreHlsCompilationRequestV1.Issue(this, observed, request.RequestBytes,
+            CoreHlsCompilationRequestV1 bound = CoreHlsCompilationRequestV1.Issue(this, observed, request.RequestBytes,
                 request.RequestSha256, request.Artifact);
             long bytes = observation.ReceiptByteLength + retainedNodes.Sum(node => (long)node.Observation.ReceiptByteLength);
             long retained = checked(entry.Bytes + bytes);
@@ -111,8 +111,8 @@ public static class CoreHlsCscObservationBindingV1
 
         // The staged inventory comes from the capture boundary. Freeze it before reading
         // the external receipt so caller-owned collections cannot change during validation.
-        var staged = stagedInputs.ToArray();
-        var pins = expected.Inputs.ToArray();
+        HardwareBridgeCscFileIoExpectedInputV2[] staged = stagedInputs.ToArray();
+        HardwareBridgeCscFileIoExpectedInputV2[] pins = expected.Inputs.ToArray();
         static string PathKey(string path) => path.Replace('\\', '/');
         if (staged.Length != pins.Length || staged.Length == 0 ||
             staged.Any(input => input is null) || pins.Any(input => input is null))
@@ -120,16 +120,16 @@ public static class CoreHlsCscObservationBindingV1
             error = "Observation inventory differs from the staged compiler inputs.";
             return false;
         }
-        var remaining = new Dictionary<string, HardwareBridgeCscFileIoExpectedInputV2>(StringComparer.Ordinal);
-        foreach (var input in staged)
+        Dictionary<string, HardwareBridgeCscFileIoExpectedInputV2> remaining = new Dictionary<string, HardwareBridgeCscFileIoExpectedInputV2>(StringComparer.Ordinal);
+        foreach (HardwareBridgeCscFileIoExpectedInputV2? input in staged)
             if (string.IsNullOrEmpty(input.RelativePath) || !remaining.TryAdd(PathKey(input.RelativePath), input))
             {
                 error = "Staged compiler input paths are missing or duplicated.";
                 return false;
             }
-        foreach (var pin in pins)
+        foreach (HardwareBridgeCscFileIoExpectedInputV2? pin in pins)
             if (string.IsNullOrEmpty(pin.RelativePath) ||
-                !remaining.Remove(PathKey(pin.RelativePath), out var input) ||
+                !remaining.Remove(PathKey(pin.RelativePath), out HardwareBridgeCscFileIoExpectedInputV2? input) ||
                 input.Kind != pin.Kind || input.Sha256 != pin.Sha256 || input.ByteLength != pin.ByteLength)
             {
                 error = "Observation input pins differ from the staged compiler inputs.";
@@ -278,9 +278,9 @@ public static class HardwareBridgeCscFileIoObservationV2Reader
                 throw new InvalidDataException("Input inventory is outside its bounded range.");
             if (expected.Inputs.Count is < 1 or > MaximumInputCount)
                 throw new InvalidDataException("External input allowlist is outside its bounded range.");
-            var observedInputs = new List<HardwareBridgeCscFileIoObservedInputV2>(inputsElement.GetArrayLength());
-            var expectedByPath = expected.Inputs.ToDictionary(input => NormalizeRelativePath(input.RelativePath), StringComparer.OrdinalIgnoreCase);
-            var observedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<HardwareBridgeCscFileIoObservedInputV2> observedInputs = new List<HardwareBridgeCscFileIoObservedInputV2>(inputsElement.GetArrayLength());
+            Dictionary<string, HardwareBridgeCscFileIoExpectedInputV2> expectedByPath = expected.Inputs.ToDictionary(input => NormalizeRelativePath(input.RelativePath), StringComparer.OrdinalIgnoreCase);
+            HashSet<string> observedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             long totalBytes = 0;
             long totalReadRanges = 0;
             bool responseObserved = false;

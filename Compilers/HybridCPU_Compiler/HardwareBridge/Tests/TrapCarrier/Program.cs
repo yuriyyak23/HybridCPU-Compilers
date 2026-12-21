@@ -57,7 +57,7 @@ string[] hwirPaths =
 ];
 // Validate each path against the run receipt before invoking the compiler's strict pins.
 JsonElement[] sourcePins = comparison.GetProperty("sourcePins").EnumerateArray().ToArray();
-var expectedGoldenBlobs = new Dictionary<string, string>(StringComparer.Ordinal)
+Dictionary<string, string> expectedGoldenBlobs = new Dictionary<string, string>(StringComparer.Ordinal)
 {
     ["HybridCPU_ISE/CloseToHSL/Core/Pipeline/MicroOps/Types/MicroOp.IO.cs"] = "357eeaf3c1b8e23727201b7d7356fbe787d371c3",
     ["HybridCPU_ISE/CloseToHSL/Core/Pipeline/PipelineEvent.cs"] = "75b90b36ffa424ff134252fec5297561b6ee0813",
@@ -87,7 +87,7 @@ string handler = "HybridCPU_ISE/CloseToHSL/Core/Pipeline/PipelineFsmEventHandler
 string retire = "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Retire/Evidence/CPU_Core.PipelineExecution.Retire.cs";
 string pipeline = "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Stages/Issue/CPU_Core.Pipeline.cs";
 string adapter = "HybridCPU_ISE/CloseToHSL/Core/State/LiveCpuStateAdapter.cs";
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign candidate = BridgeHwirTrapEntryProjection.Compile(
     Active(micro), Active(evt), Active(handler), Active(retire), Active(pipeline), Active(adapter),
     Golden(micro), Golden(evt), Golden(handler), Golden(retire), Golden(pipeline), Golden(adapter),
@@ -250,7 +250,7 @@ object Vector(string scenario, Dictionary<string, BigInteger> inputs, Dictionary
 
 void WriteNew(string name, byte[] bytes)
 {
-    using var stream = new FileStream(Path.Combine(output, name), FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    using FileStream stream = new FileStream(Path.Combine(output, name), FileMode.CreateNew, FileAccess.Write, FileShare.None);
     stream.Write(bytes);
 }
 

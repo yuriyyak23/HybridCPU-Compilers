@@ -48,7 +48,7 @@ public static class CscObservationV2Assembler
             string temp = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
             if (!Same(Path.GetDirectoryName(dest)!, temp) || File.Exists(dest) || Directory.Exists(dest))
                 throw new InvalidDataException("Output must be a new direct TEMP file.");
-            using (var fs = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            using (FileStream fs = new FileStream(dest, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             { fs.Write(bytes); fs.Flush(true); }
             Console.WriteLine(JsonSerializer.Serialize(new { status = "ObservedUnqualified", outputSha256 = outputHash,
                 trust = "NotAdmitted", independentAdmission = "NotAdmitted" }));
@@ -98,7 +98,7 @@ public static class CscObservationV2Assembler
         JsonElement[] rows = A(cross, "projects").EnumerateArray().ToArray();
         if (rows.Length == 0 || rows.Length != I(cross, "projectCount"))
             throw new InvalidDataException("Crosswalk project inventory is empty or inconsistent.");
-        var probes = new List<object>(); var seen = new HashSet<int>();
+        List<object> probes = new List<object>(); HashSet<int> seen = new HashSet<int>();
         foreach (JsonElement row in rows)
         {
             int pid = I(row, "probePid");
@@ -118,7 +118,7 @@ public static class CscObservationV2Assembler
             goldenRoot, isolatedRoot, generatedRoot, compilerPath, compilerSha256 = compilerSha, probes
         };
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(manifest, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
-        using (var fs = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { fs.Write(bytes); fs.Flush(true); }
+        using (FileStream fs = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { fs.Write(bytes); fs.Flush(true); }
         Console.WriteLine(JsonSerializer.Serialize(new { status = "PreparedUnqualifiedAssemblyManifest", manifestSha256 = Hash(bytes), trust = "NotAdmitted" }));
         return 0;
     }
@@ -177,7 +177,7 @@ public static class CscObservationV2Assembler
         string probePath = SafeFile(Path.Combine(toolPathArg, toolExeArg));
         if (!Eq(HashFile(probePath), S(meta, "probeSha256"))) throw new InvalidDataException("Csc launch-probe executable differs from pinned build metadata.");
 
-        var nodes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        Dictionary<string, JsonElement> nodes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (JsonElement n in A(graph, "nodes").EnumerateArray())
         {
             string id = S(n, "id"); if (!nodes.TryAdd(id, n)) throw new InvalidDataException("Duplicate graph node id.");
@@ -185,8 +185,8 @@ public static class CscObservationV2Assembler
         string rootProject = S(graph, "root");
         string primaryId = S(selector, "primaryNodeId");
         if (!nodes.TryGetValue(primaryId, out JsonElement primary) || !Same(S(primary, "project"), rootProject)) throw new InvalidDataException("Role selector primary node does not represent graph.root.");
-        var reachable = new HashSet<string>(StringComparer.Ordinal) { primaryId };
-        var queue = new Queue<string>(); queue.Enqueue(primaryId);
+        HashSet<string> reachable = new HashSet<string>(StringComparer.Ordinal) { primaryId };
+        Queue<string> queue = new Queue<string>(); queue.Enqueue(primaryId);
         while (queue.Count != 0)
         {
             JsonElement n = nodes[queue.Dequeue()];
@@ -202,13 +202,13 @@ public static class CscObservationV2Assembler
         JsonElement events = A(tasks, "events"), crossRows = A(cross, "projects"), probeRows = A(manifest, "probes");
         if (events.GetArrayLength() != nodes.Count || crossRows.GetArrayLength() != nodes.Count || I(cross, "projectCount") != nodes.Count || probeRows.GetArrayLength() != nodes.Count)
             throw new InvalidDataException("Task, crosswalk, probe and graph row counts must match exactly.");
-        var eventByProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, JsonElement> eventByProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonElement e in events.EnumerateArray())
         {
             Exact(e, "Id", "ProjectFile", "StartUtc", "FinishUtc", "CommandLine", "Succeeded", "CommandEvents");
             if (!B(e, "Succeeded") || I(e, "CommandEvents") != 1 || !eventByProject.TryAdd(Path.GetFullPath(S(e, "ProjectFile")), e)) throw new InvalidDataException("Duplicate/failed task event.");
         }
-        var crossByProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, JsonElement> crossByProject = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonElement c in crossRows.EnumerateArray())
         {
             Exact(c, "project", "taskId", "taskStartUtc", "taskFinishUtc", "taskSucceeded", "probePid", "childPid", "childExitCode", "probeUtc", "workingDirectory", "taskArgvExpandedMatchesResponse", "responsePath", "responseCopyPath", "responseBytes", "responseSha256", "responseSourceHandleLockedThroughChild", "cscArgvCount", "compileItemCount", "cscSourceCount", "compileEqualsCscSources", "sourcesMatchingPinnedGolden", "msbuildGeneratedCompileSources", "fileInputs", "generatedSourceOutputDirectory", "generatorSourceOutputs");
@@ -216,9 +216,9 @@ public static class CscObservationV2Assembler
             if (!B(c, "taskSucceeded") || !B(c, "taskArgvExpandedMatchesResponse") || !B(c, "responseSourceHandleLockedThroughChild") || I(c, "childExitCode") != 0 || !crossByProject.TryAdd(p, c)) throw new InvalidDataException("Crosswalk row incomplete/duplicate.");
         }
         if (!eventByProject.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(crossByProject.Keys)) throw new InvalidDataException("Task and crosswalk project identities differ.");
-        var probes = ReadProbeManifest(probeRows, probeDir);
+        Dictionary<int, JsonElement> probes = ReadProbeManifest(probeRows, probeDir);
 
-        var outputs = new List<ProjectOut>();
+        List<ProjectOut> outputs = new List<ProjectOut>();
         foreach (JsonElement crossRow in crossRows.EnumerateArray())
         {
             string projectBuild = Path.GetFullPath(S(crossRow, "project")); JsonElement c = crossRow, ev = eventByProject[projectBuild];
@@ -250,8 +250,8 @@ public static class CscObservationV2Assembler
             ValidateTaskRsp(ev, S(c, "responsePath"), argv);
             if (argv.Length != I(c, "cscArgvCount")) throw new InvalidDataException("Csc argv count differs from crosswalk.");
 
-            var sourceTokens = new List<string>(); var pins = new List<PinOut>(); string? generatorDir = null;
-            var inputMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            List<string> sourceTokens = new List<string>(); List<PinOut> pins = new List<PinOut>(); string? generatorDir = null;
+            Dictionary<string, string> inputMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (JsonElement f in A(c, "fileInputs").EnumerateArray())
             {
                 string path = Resolve(S(f, "path"), cwd); string kind = S(f, "kind");
@@ -259,7 +259,7 @@ public static class CscObservationV2Assembler
                 if (!Eq(HashFile(path), S(f, "sha256")) || new FileInfo(path).Length != L(f, "bytes")) throw new InvalidDataException("Csc file input bytes differ from crosswalk pin.");
                 pins.Add(new(kind, path, LowerSha(S(f, "sha256"))));
             }
-            var seenInputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seenInputs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string token in argv)
             {
                 string low = token.ToLowerInvariant();
@@ -277,8 +277,8 @@ public static class CscObservationV2Assembler
             }
             if (sourceTokens.Count != I(c, "cscSourceCount") || sourceTokens.Count != I(c, "compileItemCount") || !B(c, "compileEqualsCscSources")) throw new InvalidDataException("Csc source count/inventory mismatch.");
             if (inputMap.Count != pins.Count || !seenInputs.SetEquals(inputMap.Keys)) throw new InvalidDataException("File pin inventory differs from exact Csc argv inputs.");
-            var sourceRows = new List<SourceOut>(); var originalsSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var expectedCompile = A(node, "compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString()!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            List<SourceOut> sourceRows = new List<SourceOut>(); HashSet<string> originalsSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> expectedCompile = A(node, "compileFiles").EnumerateArray().Select(x => Path.GetFullPath(x.GetString()!)).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (string src in sourceTokens)
             {
                 string sha = HashFile(src); string original = Map(src, isolatedRoot, goldenRoot);
@@ -297,11 +297,11 @@ public static class CscObservationV2Assembler
             }
             if (!originalsSeen.SetEquals(expectedCompile)) throw new InvalidDataException("Csc omitted evaluated graph Compile items.");
             if (generatorDir is null && A(c, "generatorSourceOutputs").GetArrayLength() != 0) throw new InvalidDataException("Generated source records lack generatedfilesout switch.");
-            var generatorRows = new List<GeneratorOut>();
+            List<GeneratorOut> generatorRows = new List<GeneratorOut>();
             if (generatorDir is not null)
             {
                 if (!Under(generatorDir, generatedRoot)) throw new InvalidDataException("Generator output directory outside pinned generated root.");
-                var declared = A(c, "generatorSourceOutputs").EnumerateArray().ToDictionary(x => Path.GetFullPath(S(x, "path")), StringComparer.OrdinalIgnoreCase);
+                Dictionary<string, JsonElement> declared = A(c, "generatorSourceOutputs").EnumerateArray().ToDictionary(x => Path.GetFullPath(S(x, "path")), StringComparer.OrdinalIgnoreCase);
                 string[] actual = Directory.EnumerateFiles(generatorDir, "*.cs", SearchOption.AllDirectories).Select(SafeFile).OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToArray();
                 if (!actual.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(declared.Keys)) throw new InvalidDataException("Missing or extra generator .cs output.");
                 foreach (string f in actual)
@@ -311,18 +311,18 @@ public static class CscObservationV2Assembler
             outputs.Add(new(id, role, cwd, new(compilerPath, compilerSha), HashFile(projectOriginal), pins.ToArray(), argv, argvSha, sourceRows.ToArray(), generatorRows.ToArray()));
         }
         if (outputs.Select(x => x.nodeId).Distinct(StringComparer.Ordinal).Count() != nodes.Count) throw new InvalidDataException("Not all graph nodes have one unique Csc task observation.");
-        var output = new Output(OutputSchema, graphIn.Sha, outputs.ToArray(), "unqualified-captured-task-time-observation", OutputScope);
+        Output output = new Output(OutputSchema, graphIn.Sha, outputs.ToArray(), "unqualified-captured-task-time-observation", OutputScope);
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(output, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
         // Python's frozen producer writes LF on Windows. Normalize serializer CRLF
         // without changing JSON semantics so byte parity remains an exact test.
-        using var lf = new MemoryStream(json.Length);
+        using MemoryStream lf = new MemoryStream(json.Length);
         for (int i = 0; i < json.Length; i++) { if (json[i] == (byte)'\r' && i + 1 < json.Length && json[i + 1] == (byte)'\n') continue; lf.WriteByte(json[i]); }
         return lf.ToArray();
     }
 
     private static Dictionary<int, JsonElement> ReadProbeManifest(JsonElement rows, string probeDir)
     {
-        var result = new Dictionary<int, JsonElement>();
+        Dictionary<int, JsonElement> result = new Dictionary<int, JsonElement>();
         foreach (JsonElement row in rows.EnumerateArray())
         {
             Exact(row, "pid", "path", "sha256"); int pid = I(row, "pid"); string path = SafeFile(S(row, "path"));
@@ -333,7 +333,7 @@ public static class CscObservationV2Assembler
     private static JsonElement ReadProbeLines(string path)
     {
         using JsonDocument d = JsonDocument.Parse("[" + string.Join(',', File.ReadAllLines(path)) + "]");
-        var rows = d.RootElement.EnumerateArray().ToArray();
+        JsonElement[] rows = d.RootElement.EnumerateArray().ToArray();
         if (rows.Length != 3 || rows.Any(x => S(x, "schema") != ProbeSchema)) throw new InvalidDataException("Probe must contain exact launch/snapshot/result records.");
         string runId = S(rows[0], "runId");
         if (S(rows[0], "record") != "launch" || S(rows[1], "record") != "response-snapshot" ||
@@ -382,9 +382,9 @@ public static class CscObservationV2Assembler
     private static bool Under(string x,string root) { string a=Path.GetFullPath(x),b=Path.GetFullPath(root); return a.StartsWith(Path.TrimEndingDirectorySeparator(b)+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase); }
     private static bool Same(string a,string b) => string.Equals(Path.GetFullPath(a),Path.GetFullPath(b),StringComparison.OrdinalIgnoreCase);
     private static string HashFile(string p) => Hash(ReadOrdinary(p, 128*1024*1024));
-    private static byte[] ReadOrdinary(string p,int max) { string f=SafeFile(p); using var s=new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.Read); if(s.Length>max)throw new InvalidDataException("Input size limit exceeded."); byte[] b=new byte[(int)s.Length]; s.ReadExactly(b); return b; }
-    private static JsonInput PinnedJson(string p,string sha) { byte[] b=ReadOrdinary(p,MaxJsonBytes); if(!Eq(Hash(b),sha))throw new InvalidDataException("Input SHA-256 pin mismatch: "+p); var d=JsonDocument.Parse(b,new JsonDocumentOptions{MaxDepth=96}); RejectDuplicates(d.RootElement); return new(b,d,Hash(b)); }
-    private static void RejectDuplicates(JsonElement x) { if(x.ValueKind==JsonValueKind.Object){var s=new HashSet<string>(StringComparer.Ordinal); foreach(var p in x.EnumerateObject()){if(!s.Add(p.Name))throw new InvalidDataException("Duplicate JSON property.");RejectDuplicates(p.Value);}} else if(x.ValueKind==JsonValueKind.Array)foreach(var y in x.EnumerateArray())RejectDuplicates(y); }
+    private static byte[] ReadOrdinary(string p,int max) { string f=SafeFile(p); using FileStream s =new FileStream(f,FileMode.Open,FileAccess.Read,FileShare.Read); if(s.Length>max)throw new InvalidDataException("Input size limit exceeded."); byte[] b=new byte[(int)s.Length]; s.ReadExactly(b); return b; }
+    private static JsonInput PinnedJson(string p,string sha) { byte[] b=ReadOrdinary(p,MaxJsonBytes); if(!Eq(Hash(b),sha))throw new InvalidDataException("Input SHA-256 pin mismatch: "+p); JsonDocument d =JsonDocument.Parse(b,new JsonDocumentOptions{MaxDepth=96}); RejectDuplicates(d.RootElement); return new(b,d,Hash(b)); }
+    private static void RejectDuplicates(JsonElement x) { if(x.ValueKind==JsonValueKind.Object){ HashSet<string> s =new HashSet<string>(StringComparer.Ordinal); foreach(JsonProperty p in x.EnumerateObject()){if(!s.Add(p.Name))throw new InvalidDataException("Duplicate JSON property.");RejectDuplicates(p.Value);}} else if(x.ValueKind==JsonValueKind.Array)foreach(JsonElement y in x.EnumerateArray())RejectDuplicates(y); }
     private static void Exact(JsonElement x,params string[] keys){if(x.ValueKind!=JsonValueKind.Object||!x.EnumerateObject().Select(p=>p.Name).ToHashSet(StringComparer.Ordinal).SetEquals(keys))throw new InvalidDataException("JSON fields differ from pinned contract.");}
     private static bool Has(JsonElement x, string property) => x.ValueKind == JsonValueKind.Object && x.TryGetProperty(property, out _);
     private static JsonElement O(JsonElement x,string k)=>x.GetProperty(k).ValueKind==JsonValueKind.Object?x.GetProperty(k):throw new InvalidDataException(k+" must be object.");

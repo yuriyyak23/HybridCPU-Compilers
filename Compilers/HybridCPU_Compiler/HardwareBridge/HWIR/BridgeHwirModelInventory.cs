@@ -20,8 +20,8 @@ public static class BridgeHwirModelInventory
     {
         if (indexBytes.Length is < 1 or > 32 * 1024 * 1024)
             throw new InvalidDataException("Unsupported bounded source inventory.");
-        using var document = JsonDocument.Parse(indexBytes);
-        var index = document.RootElement;
+        using JsonDocument document = JsonDocument.Parse(indexBytes);
+        JsonElement index = document.RootElement;
         if (
             index.GetProperty("schema").GetString() != "circuitweave.source-coverage-index/v1" ||
             index.GetProperty("disposition").GetString() != "incomplete-unqualified")
@@ -29,13 +29,13 @@ public static class BridgeHwirModelInventory
         string? reportSha = index.GetProperty("semanticReportSha256").GetString();
         if (reportSha is not { Length: 64 } || reportSha.Any(c => !char.IsAsciiHexDigit(c)))
             throw new InvalidDataException("Invalid semantic report identity.");
-        var symbols = index.GetProperty("symbols");
+        JsonElement symbols = index.GetProperty("symbols");
         if (symbols.ValueKind != JsonValueKind.Array || symbols.GetArrayLength() > 100_000)
             throw new InvalidDataException("Invalid source symbol count.");
-        var identities = new HashSet<(string Assembly, string Symbol)>();
+        HashSet<(string Assembly, string Symbol)> identities = new HashSet<(string Assembly, string Symbol)>();
         int classes = 0; int structs = 0; int interfaces = 0; int enums = 0; int delegates = 0;
         int declarations = 0; int members = 0;
-        foreach (var type in symbols.EnumerateArray())
+        foreach (JsonElement type in symbols.EnumerateArray())
         {
             string assembly = Required(type, "assembly"); string symbol = Required(type, "symbol");
             if (!identities.Add((assembly, symbol))) throw new InvalidDataException("Duplicate semantic source type identity.");
@@ -48,31 +48,31 @@ public static class BridgeHwirModelInventory
                 case "Delegate": delegates++; break;
                 default: throw new InvalidDataException("Unsupported source type kind.");
             }
-            var memberArray = type.GetProperty("members"); var parts = type.GetProperty("declarations");
+            JsonElement memberArray = type.GetProperty("members"); JsonElement parts = type.GetProperty("declarations");
             if (memberArray.ValueKind != JsonValueKind.Array || memberArray.GetArrayLength() > 100_000 ||
                 parts.ValueKind != JsonValueKind.Array || parts.GetArrayLength() is < 1 or > 20_000)
                 throw new InvalidDataException("Invalid source member or declaration collection.");
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var member in memberArray.EnumerateArray())
+            HashSet<string> ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (JsonElement member in memberArray.EnumerateArray())
             {
                 if (!ids.Add(Required(member, "id"))) throw new InvalidDataException("Duplicate member identity.");
                 _ = Required(member, "kind");
-                var locations = member.GetProperty("locations");
+                JsonElement locations = member.GetProperty("locations");
                 if (locations.ValueKind != JsonValueKind.Array || locations.GetArrayLength() is < 1 or > 20_000)
                     throw new InvalidDataException("Missing member source location.");
-                foreach (var location in locations.EnumerateArray()) CheckLocation(location);
+                foreach (JsonElement location in locations.EnumerateArray()) CheckLocation(location);
                 members = checked(members + 1);
             }
-            var seenParts = new HashSet<(string Path, int Line, int Column)>();
-            foreach (var part in parts.EnumerateArray())
+            HashSet<(string Path, int Line, int Column)> seenParts = new HashSet<(string Path, int Line, int Column)>();
+            foreach (JsonElement part in parts.EnumerateArray())
             {
-                var coordinate = CheckLocation(part.GetProperty("location"));
+                (string Path, int Line, int Column) coordinate = CheckLocation(part.GetProperty("location"));
                 if (!seenParts.Add(coordinate)) throw new InvalidDataException("Duplicate partial declaration coordinate.");
-                var own = part.GetProperty("memberIds");
+                JsonElement own = part.GetProperty("memberIds");
                 if (own.ValueKind != JsonValueKind.Array || own.GetArrayLength() > memberArray.GetArrayLength())
                     throw new InvalidDataException("Invalid declaration member list.");
-                var local = new HashSet<string>(StringComparer.Ordinal);
-                foreach (var id in own.EnumerateArray())
+                HashSet<string> local = new HashSet<string>(StringComparer.Ordinal);
+                foreach (JsonElement id in own.EnumerateArray())
                     if (id.ValueKind != JsonValueKind.String || id.GetString() is not { } text || !ids.Contains(text) || !local.Add(text))
                         throw new InvalidDataException("Unknown or repeated declaration member identity.");
                 declarations = checked(declarations + 1);

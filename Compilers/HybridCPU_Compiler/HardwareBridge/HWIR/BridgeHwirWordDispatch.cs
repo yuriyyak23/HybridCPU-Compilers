@@ -19,45 +19,45 @@ public static class BridgeHwirWordDispatch
     {
         if ((includeShifts && !includeDirect) || (includeExtensions && !includeShifts) || (includeNarrow && !includeExtensions) || (includeAddress && !includeNarrow) || (includeLogic && !includeAddress) || (includeImmediate && !includeLogic) || (includeWordDivRem && !includeImmediate) || (includeCarryless && !includeWordDivRem) || (includeHighMultiply && !includeCarryless) || (includeWideDivRem && !includeHighMultiply) || (includeSignedRemainder && !includeWideDivRem))
             throw new InvalidDataException("Dispatch modes must include all prerequisite modes.");
-        var bridge = new BridgeHwirAddWordCompiler();
-        var observation = includeDirect ? ScalarWordDispatchReader.Read(alu, opcodeEnum, aluSha, enumSha, true, includeShifts, includeExtensions, includeNarrow, includeAddress, includeLogic, includeImmediate, includeWordDivRem, includeCarryless, includeHighMultiply, includeWideDivRem, includeSignedRemainder) :
+        BridgeHwirAddWordCompiler bridge = new BridgeHwirAddWordCompiler();
+        ScalarWordDispatchEvidence observation = includeDirect ? ScalarWordDispatchReader.Read(alu, opcodeEnum, aluSha, enumSha, true, includeShifts, includeExtensions, includeNarrow, includeAddress, includeLogic, includeImmediate, includeWordDivRem, includeCarryless, includeHighMultiply, includeWideDivRem, includeSignedRemainder) :
             bridge.ObserveCapturedDispatch(alu, opcodeEnum, aluSha, enumSha);
-        var add = addBinding with { Source = addBinding.Source with { Commit = baseCommit } };
-        var sub = add with { BindingId = "hybridcpu.scalar.subword.v1", Source = add.Source with { Member = "SubWord" },
+        HardwareBindingEntry add = addBinding with { Source = addBinding.Source with { Commit = baseCommit } };
+        HardwareBindingEntry sub = add with { BindingId = "hybridcpu.scalar.subword.v1", Source = add.Source with { Member = "SubWord" },
             Hardware = add.Hardware with { ModuleName = "scalar_subw", SemanticId = "scalar.subw.signextend32.wrap.v1" } };
-        var mul = add with { BindingId = "hybridcpu.scalar.multiplyword.v1", Source = add.Source with { Member = "MultiplyWord" },
+        HardwareBindingEntry mul = add with { BindingId = "hybridcpu.scalar.multiplyword.v1", Source = add.Source with { Member = "MultiplyWord" },
             Hardware = add.Hardware with { ModuleName = "scalar_mulw", SemanticId = "scalar.mulw.signextend32.wrap.v1" } };
         BridgeHwirAddWordResult[] candidates = [bridge.CompileCapturedWord(alu, add, toolchain, false, baseCommit, aluSha),
             bridge.CompileCapturedWord(alu, sub, toolchain, true, baseCommit, aluSha),
             bridge.CompileCapturedMultiplyWord(alu, mul, toolchain, baseCommit, aluSha)];
-        var u1 = new HwBitVectorType(1); var u16 = new HwBitVectorType(16); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u16 = new HwBitVectorType(16); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
         HwPortContract[] ports = [new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64),
             new("opcode", HwPortDirection.Input, u32), new("result", HwPortDirection.Output, u64), new("supported", HwPortDirection.Output, u1)];
-        var fatalCodeType = new HwBitVectorType(8);
+        HwBitVectorType fatalCodeType = new HwBitVectorType(8);
         if (includeSignedRemainder) ports = [.. ports, new("fatal_valid", HwPortDirection.Output, u1), new("fatal_code", HwPortDirection.Output, fatalCodeType)];
         if (includeImmediate) ports = [.. ports, new("immediate", HwPortDirection.Input, u64), new("instructionPc", HwPortDirection.Input, u64)];
-        var source = candidates[0].Candidate.ValidatedHwir.Design.Modules.Single().Origin!;
+        HwSourceOrigin source = candidates[0].Candidate.ValidatedHwir.Design.Modules.Single().Origin!;
         var identity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("dispatch-observation/v1|" + aluSha + "|" + enumSha))).ToLowerInvariant();
-        var origin = source with { Assembly = "CircuitWeave.Captured.WordDispatch.Projection", Member = "Compute", IdentityDigest = identity, Line = observation.ComputeLine, Column = observation.ComputeColumn };
-        var nodes = new List<HwNode> { new HwOperationNode("opcode16", "trunc", ["opcode"], u16, Origin: origin),
+        HwSourceOrigin origin = source with { Assembly = "CircuitWeave.Captured.WordDispatch.Projection", Member = "Compute", IdentityDigest = identity, Line = observation.ComputeLine, Column = observation.ComputeColumn };
+        List<HwNode> nodes = new List<HwNode> { new HwOperationNode("opcode16", "trunc", ["opcode"], u16, Origin: origin),
             new HwConstantNode("zero", u64, new string('0', 64), origin) };
-        var instances = new List<HwInstanceNode>();
-        var ids = new Dictionary<string, string>(StringComparer.Ordinal) { ["AddWord"] = "add", ["SubWord"] = "sub", ["MultiplyWord"] = "mul" };
-        var moduleNames = new Dictionary<string, string>(StringComparer.Ordinal) { ["AddWord"] = "scalar_addw", ["SubWord"] = "scalar_subw", ["MultiplyWord"] = "scalar_mulw" };
-        var shifts = new Dictionary<string, string>(StringComparer.Ordinal) { ["ShiftLeftWord"] = "shl32_mask5", ["ShiftRightLogicalWord"] = "lshr32_mask5", ["ShiftRightArithmeticWord"] = "ashr32_mask5", ["ShiftLeftWordImmediate"] = "shl32_mask5", ["ShiftRightLogicalWordImmediate"] = "lshr32_mask5", ["ShiftRightArithmeticWordImmediate"] = "ashr32_mask5" };
-        var addressMethods = new HashSet<string>(StringComparer.Ordinal) { "ShiftLeftOneAdd", "ShiftLeftTwoAdd", "ShiftLeftThreeAdd", "AddUnsignedWord", "ShiftLeftOneAddUnsignedWord", "ShiftLeftTwoAddUnsignedWord", "ShiftLeftThreeAddUnsignedWord" };
-        var logicMethods = new HashSet<string>(StringComparer.Ordinal) { "ConditionalZeroIfEqualZero", "ConditionalZeroIfNotEqualZero", "AndNot64", "OrNot64", "Xnor64" };
-        var bitMethods = new HashSet<string>(StringComparer.Ordinal) { "BitSet64", "BitClear64", "BitInvert64", "BitExtract64" };
-        var compareMethods = new HashSet<string>(StringComparer.Ordinal) { "MinSigned64", "MaxSigned64", "MinUnsigned64", "MaxUnsigned64" };
-        var countMethods = new Dictionary<string, string>(StringComparer.Ordinal) { ["CountLeadingZeros64"] = "clz64", ["CountTrailingZeros64"] = "ctz64", ["CountPopulation64"] = "popcount64" };
-        var bitTransformMethods = new Dictionary<string, string>(StringComparer.Ordinal) { ["ReverseBytes64"] = "revbytes64", ["ReverseBitsInEachByte64"] = "brev8_64" };
-        var wordDivRemMethods = new HashSet<string>(StringComparer.Ordinal) { "DivideWord", "DivideUnsignedWord", "RemainderWord", "RemainderUnsignedWord" };
-        var carrylessMethods = new HashSet<string>(StringComparer.Ordinal) { "CarryLessMultiplyLow64", "CarryLessMultiplyHigh64", "CarryLessMultiplyReverse64" };
-        var highMultiplyMethods = new HashSet<string>(StringComparer.Ordinal) { "highmul:MULH", "highmul:MULHU", "highmul:MULHSU" };
-        var wideDivRemMethods = new HashSet<string>(StringComparer.Ordinal) { "wide:DIV", "wide:DIVU", "wide:REMU", "wide:REM" };
-        var shiftModules = new List<HwModule>();
+        List<HwInstanceNode> instances = new List<HwInstanceNode>();
+        Dictionary<string, string> ids = new Dictionary<string, string>(StringComparer.Ordinal) { ["AddWord"] = "add", ["SubWord"] = "sub", ["MultiplyWord"] = "mul" };
+        Dictionary<string, string> moduleNames = new Dictionary<string, string>(StringComparer.Ordinal) { ["AddWord"] = "scalar_addw", ["SubWord"] = "scalar_subw", ["MultiplyWord"] = "scalar_mulw" };
+        Dictionary<string, string> shifts = new Dictionary<string, string>(StringComparer.Ordinal) { ["ShiftLeftWord"] = "shl32_mask5", ["ShiftRightLogicalWord"] = "lshr32_mask5", ["ShiftRightArithmeticWord"] = "ashr32_mask5", ["ShiftLeftWordImmediate"] = "shl32_mask5", ["ShiftRightLogicalWordImmediate"] = "lshr32_mask5", ["ShiftRightArithmeticWordImmediate"] = "ashr32_mask5" };
+        HashSet<string> addressMethods = new HashSet<string>(StringComparer.Ordinal) { "ShiftLeftOneAdd", "ShiftLeftTwoAdd", "ShiftLeftThreeAdd", "AddUnsignedWord", "ShiftLeftOneAddUnsignedWord", "ShiftLeftTwoAddUnsignedWord", "ShiftLeftThreeAddUnsignedWord" };
+        HashSet<string> logicMethods = new HashSet<string>(StringComparer.Ordinal) { "ConditionalZeroIfEqualZero", "ConditionalZeroIfNotEqualZero", "AndNot64", "OrNot64", "Xnor64" };
+        HashSet<string> bitMethods = new HashSet<string>(StringComparer.Ordinal) { "BitSet64", "BitClear64", "BitInvert64", "BitExtract64" };
+        HashSet<string> compareMethods = new HashSet<string>(StringComparer.Ordinal) { "MinSigned64", "MaxSigned64", "MinUnsigned64", "MaxUnsigned64" };
+        Dictionary<string, string> countMethods = new Dictionary<string, string>(StringComparer.Ordinal) { ["CountLeadingZeros64"] = "clz64", ["CountTrailingZeros64"] = "ctz64", ["CountPopulation64"] = "popcount64" };
+        Dictionary<string, string> bitTransformMethods = new Dictionary<string, string>(StringComparer.Ordinal) { ["ReverseBytes64"] = "revbytes64", ["ReverseBitsInEachByte64"] = "brev8_64" };
+        HashSet<string> wordDivRemMethods = new HashSet<string>(StringComparer.Ordinal) { "DivideWord", "DivideUnsignedWord", "RemainderWord", "RemainderUnsignedWord" };
+        HashSet<string> carrylessMethods = new HashSet<string>(StringComparer.Ordinal) { "CarryLessMultiplyLow64", "CarryLessMultiplyHigh64", "CarryLessMultiplyReverse64" };
+        HashSet<string> highMultiplyMethods = new HashSet<string>(StringComparer.Ordinal) { "highmul:MULH", "highmul:MULHU", "highmul:MULHSU" };
+        HashSet<string> wideDivRemMethods = new HashSet<string>(StringComparer.Ordinal) { "wide:DIV", "wide:DIVU", "wide:REMU", "wide:REM" };
+        List<HwModule> shiftModules = new List<HwModule>();
         static bool IsExtension(string method) => method is "SignExtendWordFromScalar" or "ZeroExtendWordFromScalar" or "SignExtendByteFromScalar" or "SignExtendHalfFromScalar" or "ZeroExtendHalfFromScalar";
-        foreach (var arm in observation.Arms)
+        foreach (ScalarWordDispatchArm arm in observation.Arms)
         {
             var direct = arm.TargetMethod.StartsWith("direct:", StringComparison.Ordinal);
             var isRotate = arm.TargetMethod is "RotateLeft64" or "RotateRight64";
@@ -80,21 +80,21 @@ public static class BridgeHwirWordDispatch
             if (direct) nodes.Add(new HwOperationNode(id + "_value", arm.TargetMethod[7..], ["op1", "op2"], u64, Origin: origin));
             else if (isWordDivRem)
             {
-                var module = BuildWordDivRemModule(arm.EnumMember, arm.TargetMethod, origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("word-divrem-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn });
+                HwModule module = BuildWordDivRemModule(arm.EnumMember, arm.TargetMethod, origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("word-divrem-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn });
                 shiftModules.Add(module);
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", module.Id, new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" }, new Dictionary<string,string>(), Origin: origin));
             }
             else if (isCarryless)
             {
-                var module = BuildCarrylessModule(arm.EnumMember, arm.TargetMethod, origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("carryless-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn });
+                HwModule module = BuildCarrylessModule(arm.EnumMember, arm.TargetMethod, origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("carryless-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn });
                 shiftModules.Add(module);
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", module.Id, new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" }, new Dictionary<string,string>(), Origin: origin));
             }
             else if (isHighMultiply)
             {
-                var module = BuildHighMultiplyModule(arm.EnumMember, arm.TargetMethod, origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("highmul-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line });
+                HwModule module = BuildHighMultiplyModule(arm.EnumMember, arm.TargetMethod, origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("highmul-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line });
                 shiftModules.Add(module);
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", module.Id, new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" }, new Dictionary<string,string>(), Origin: origin));
@@ -102,11 +102,11 @@ public static class BridgeHwirWordDispatch
             else if (isWideDivRem)
             {
                 bool signedRem = arm.TargetMethod == "wide:REM";
-                var moduleOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("wide-divrem-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line };
-                var module = signedRem ? BuildSignedRemainderModule(arm.EnumMember, moduleOrigin) : BuildWideDivRemModule(arm.EnumMember, arm.TargetMethod, moduleOrigin);
+                HwSourceOrigin moduleOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("wide-divrem-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line };
+                HwModule module = signedRem ? BuildSignedRemainderModule(arm.EnumMember, moduleOrigin) : BuildWideDivRemModule(arm.EnumMember, arm.TargetMethod, moduleOrigin);
                 shiftModules.Add(module);
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
-                var connections = new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" };
+                Dictionary<string, string> connections = new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" };
                 if (signedRem)
                 {
                     nodes.Add(new HwWireNode(id + "_fatal", u1, origin)); nodes.Add(new HwWireNode(id + "_fatal_code", fatalCodeType, origin));
@@ -116,7 +116,7 @@ public static class BridgeHwirWordDispatch
             }
             else if (isRotate)
             {
-                var rotateOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("rotate-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin rotateOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("rotate-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
                 bool immediateRotate = arm.EnumMember is "ROLI" or "RORI";
                 string amountPort = immediateRotate ? "immediate" : "op2";
                 HwPortContract[] rotatePorts = [new("op1", HwPortDirection.Input, u64), new(amountPort, HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
@@ -136,11 +136,11 @@ public static class BridgeHwirWordDispatch
             }
             else if (isBaseShift || isBaseCompare)
             {
-                var baseOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("base-integer-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line };
+                HwSourceOrigin baseOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("base-integer-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line };
                 bool usesImmediate = arm.TargetMethod is "ShiftLeft64Immediate" or "ShiftRightLogical64Immediate";
                 var secondPort = usesImmediate ? "immediate" : "op2";
                 HwPortContract[] basePorts = [new("op1", HwPortDirection.Input, u64), new(secondPort, HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-                var baseNodes = new List<HwNode>();
+                List<HwNode> baseNodes = new List<HwNode>();
                 if (isBaseShift)
                 {
                     string operation = arm.TargetMethod switch
@@ -157,7 +157,7 @@ public static class BridgeHwirWordDispatch
                     bool signedCompare = arm.TargetMethod == "CompareLessSigned64";
                     if (signedCompare)
                     {
-                        var signed64 = new HwBitVectorType(64, HwSignedness.Signed);
+                        HwBitVectorType signed64 = new HwBitVectorType(64, HwSignedness.Signed);
                         baseNodes.Add(new HwOperationNode("op1_signed", "bitcast", ["op1"], signed64, Origin: baseOrigin));
                         baseNodes.Add(new HwOperationNode("op2_signed", "bitcast", ["op2"], signed64, Origin: baseOrigin));
                     }
@@ -175,7 +175,7 @@ public static class BridgeHwirWordDispatch
             }
             else if (isBaseImmediate && !isRawNot)
             {
-                var immediateOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("base-immediate-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line };
+                HwSourceOrigin immediateOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("base-immediate-observation/v1|" + aluSha + "|" + arm.EnumMember))).ToLowerInvariant(), Line = arm.Line };
                 string operation = arm.EnumMember switch
                 {
                     "ADDI" => "add",
@@ -214,9 +214,9 @@ public static class BridgeHwirWordDispatch
             {
                 var immediateShift = arm.TargetMethod.EndsWith("Immediate", StringComparison.Ordinal);
                 var shiftIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("shift-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant();
-                var shiftOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = shiftIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
-                var s32 = new HwBitVectorType(32, HwSignedness.Signed); var s64 = new HwBitVectorType(64, HwSignedness.Signed);
-                var leafPorts = new HwPortContract[] { new("op1", HwPortDirection.Input, u64), new(immediateShift ? "immediate" : "op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64) };
+                HwSourceOrigin shiftOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = shiftIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwBitVectorType s32 = new HwBitVectorType(32, HwSignedness.Signed); HwBitVectorType s64 = new HwBitVectorType(64, HwSignedness.Signed);
+                HwPortContract[] leafPorts = new HwPortContract[] { new("op1", HwPortDirection.Input, u64), new(immediateShift ? "immediate" : "op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64) };
                 HwNode[] shiftNodes = [new HwOperationNode("data", "trunc", ["op1"], u32, Origin: shiftOrigin),
                     new HwOperationNode("amount", "trunc", [immediateShift ? "immediate" : "op2"], u32, Origin: shiftOrigin),
                     new HwOperationNode("bits", shiftOp!, ["data", "amount"], u32, Origin: shiftOrigin),
@@ -225,7 +225,7 @@ public static class BridgeHwirWordDispatch
                     new HwOperationNode("value", "bitcast", ["extend"], u64, Origin: shiftOrigin),
                     new HwOutputDriveNode("drive", "result", "value", shiftOrigin)];
                 var shiftName = "scalar_" + arm.EnumMember.ToLowerInvariant();
-                var shiftContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
+                HwHardwareContract shiftContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
                 shiftModules.Add(new HwModule(shiftName, shiftName, leafPorts, shiftNodes, [], shiftContract, shiftOrigin));
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", shiftName,
@@ -234,22 +234,22 @@ public static class BridgeHwirWordDispatch
             else if (isImmediate)
             {
                 var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("immediate-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant();
-                var leafOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = digest, Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin leafOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = digest, Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] leafPorts = [new("op1", HwPortDirection.Input, u64), new("immediate", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
                 HwNode[] leafNodes = [new HwOperationNode("low", "trunc", ["op1"], u32, Origin: leafOrigin),
                     new HwOperationNode("extended", "zext", ["low"], u64, Origin: leafOrigin),
                     new HwOperationNode("value", "shl64_mask6", ["extended", "immediate"], u64, Origin: leafOrigin),
                     new HwOutputDriveNode("drive", "result", "value", leafOrigin)];
-                var leafContract = new HwHardwareContract("scalar.slli_uw.partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
+                HwHardwareContract leafContract = new HwHardwareContract("scalar.slli_uw.partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
                 shiftModules.Add(new HwModule("scalar_slli_uw", "scalar_slli_uw", leafPorts, leafNodes, [], leafContract, leafOrigin));
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", "scalar_slli_uw", new Dictionary<string,string> { ["op1"] = "op1", ["immediate"] = "immediate", ["result"] = id + "_value" }, new Dictionary<string,string>(), Origin: origin));
             }
             else if (isWordImmediateAdd)
             {
-                var wordAddOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("addiw-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin wordAddOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("addiw-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] wordAddPorts = [new("op1", HwPortDirection.Input, u64), new("immediate", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-                var signed32 = new HwBitVectorType(32, HwSignedness.Signed); var signed64 = new HwBitVectorType(64, HwSignedness.Signed);
+                HwBitVectorType signed32 = new HwBitVectorType(32, HwSignedness.Signed); HwBitVectorType signed64 = new HwBitVectorType(64, HwSignedness.Signed);
                 HwNode[] wordAddNodes = [new HwOperationNode("op1_low", "trunc", ["op1"], u32, Origin: wordAddOrigin),
                     new HwOperationNode("immediate_low", "trunc", ["immediate"], u32, Origin: wordAddOrigin),
                     new HwOperationNode("sum", "add", ["op1_low", "immediate_low"], u32, Origin: wordAddOrigin),
@@ -262,7 +262,7 @@ public static class BridgeHwirWordDispatch
             }
             else if (isCount)
             {
-                var countOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("count-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin countOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("count-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] countPorts = [new("op1", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
                 HwNode[] countNodes = [new HwOperationNode("value", countOpcode!, ["op1"], u64, Origin: countOrigin), new HwOutputDriveNode("drive", "result", "value", countOrigin)];
                 var countName = "scalar_" + arm.EnumMember.ToLowerInvariant();
@@ -272,7 +272,7 @@ public static class BridgeHwirWordDispatch
             }
             else if (isRawNot)
             {
-                var notOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("raw-opcode-52-not/v1|" + aluSha))).ToLowerInvariant(), Line = arm.Line };
+                HwSourceOrigin notOrigin = origin with { Member = "Compute", IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("raw-opcode-52-not/v1|" + aluSha))).ToLowerInvariant(), Line = arm.Line };
                 HwPortContract[] notPorts = [new("op1", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
                 HwNode[] notNodes = [new HwConstantNode("all_ones", u64, new string('1', 64), notOrigin), new HwOperationNode("value", "xor", ["op1", "all_ones"], u64, Origin: notOrigin), new HwOutputDriveNode("drive", "result", "value", notOrigin)];
                 shiftModules.Add(new HwModule("scalar_not", "scalar_not", notPorts, notNodes, [], new HwHardwareContract("scalar.not.raw52.partial.v1", HwModuleKind.Combinational, notPorts, new HwTimingContract(0, 1)), notOrigin));
@@ -281,7 +281,7 @@ public static class BridgeHwirWordDispatch
             }
             else if (isBitTransform)
             {
-                var transformOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("bit-transform-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin transformOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("bit-transform-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] transformPorts = [new("op1", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
                 HwNode[] transformNodes = [new HwOperationNode("value", bitTransformOpcode!, ["op1"], u64, Origin: transformOrigin), new HwOutputDriveNode("drive", "result", "value", transformOrigin)];
                 var transformName = "scalar_" + arm.EnumMember.ToLowerInvariant();
@@ -291,16 +291,16 @@ public static class BridgeHwirWordDispatch
             }
             else if (isCompare)
             {
-                var compareOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("compare-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin compareOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("compare-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] leafPorts = [new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
                 var isMin = arm.EnumMember.StartsWith("MIN", StringComparison.Ordinal);
                 var signed = !arm.EnumMember.EndsWith("U", StringComparison.Ordinal);
                 string compareLeft = isMin ? "op2" : "op1";
                 string compareRight = isMin ? "op1" : "op2";
-                var compareNodes = new List<HwNode>();
+                List<HwNode> compareNodes = new List<HwNode>();
                 if (signed)
                 {
-                    var signed64 = new HwBitVectorType(64, HwSignedness.Signed);
+                    HwBitVectorType signed64 = new HwBitVectorType(64, HwSignedness.Signed);
                     compareNodes.Add(new HwOperationNode("compare_left_signed", "bitcast", [compareLeft], signed64, Origin: compareOrigin));
                     compareNodes.Add(new HwOperationNode("compare_right_signed", "bitcast", [compareRight], signed64, Origin: compareOrigin));
                     compareLeft = "compare_left_signed";
@@ -316,10 +316,10 @@ public static class BridgeHwirWordDispatch
             }
             else if (isBit)
             {
-                var bitOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("bit-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin bitOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("bit-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant(), Line = arm.MethodLine, Column = arm.MethodColumn };
                 var input = arm.EnumMember.EndsWith("I", StringComparison.Ordinal) ? "immediate" : "op2";
                 HwPortContract[] leafPorts = [new("op1", HwPortDirection.Input, u64), new(input, HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-                var bitNodes = new List<HwNode> { new HwConstantNode("one", u64, new string('0', 63) + "1", bitOrigin), new HwOperationNode("mask", arm.TargetMethod == "BitExtract64" ? "lshr64_mask6" : "shl64_mask6", [arm.TargetMethod == "BitExtract64" ? "op1" : "one", input], u64, Origin: bitOrigin) };
+                List<HwNode> bitNodes = new List<HwNode> { new HwConstantNode("one", u64, new string('0', 63) + "1", bitOrigin), new HwOperationNode("mask", arm.TargetMethod == "BitExtract64" ? "lshr64_mask6" : "shl64_mask6", [arm.TargetMethod == "BitExtract64" ? "op1" : "one", input], u64, Origin: bitOrigin) };
                 var mask = "mask";
                 if (arm.TargetMethod == "BitClear64") { bitNodes.Add(new HwConstantNode("ones", u64, new string('1', 64), bitOrigin)); bitNodes.Add(new HwOperationNode("inverted", "xor", ["mask", "ones"], u64, Origin: bitOrigin)); mask = "inverted"; }
                 bitNodes.Add(new HwOperationNode("value", arm.TargetMethod == "BitSet64" ? "or" : arm.TargetMethod is "BitClear64" or "BitExtract64" ? "and" : "xor", [arm.TargetMethod == "BitExtract64" ? "one" : "op1", mask], u64, Origin: bitOrigin));
@@ -332,9 +332,9 @@ public static class BridgeHwirWordDispatch
             else if (isLogic)
             {
                 var logicIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("logic-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant();
-                var logicOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = logicIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin logicOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = logicIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] leafPorts = [new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-                var logicNodes = new List<HwNode>();
+                List<HwNode> logicNodes = new List<HwNode>();
                 if (arm.EnumMember.StartsWith("CZERO_", StringComparison.Ordinal))
                 {
                     logicNodes.Add(new HwConstantNode("zero", u64, new string('0', 64), logicOrigin));
@@ -357,7 +357,7 @@ public static class BridgeHwirWordDispatch
                 }
                 logicNodes.Add(new HwOutputDriveNode("drive", "result", "value", logicOrigin));
                 var name = "scalar_" + arm.EnumMember.ToLowerInvariant();
-                var leafContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
+                HwHardwareContract leafContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
                 shiftModules.Add(new HwModule(name, name, leafPorts, logicNodes, [], leafContract, logicOrigin));
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", name, new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" }, new Dictionary<string,string>(), Origin: origin));
@@ -365,9 +365,9 @@ public static class BridgeHwirWordDispatch
             else if (isAddress)
             {
                 var addressIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("address-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant();
-                var addressOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = addressIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin addressOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = addressIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
                 HwPortContract[] leafPorts = [new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-                var addressNodes = new List<HwNode>(); var input = "op1";
+                List<HwNode> addressNodes = new List<HwNode>(); var input = "op1";
                 if (arm.EnumMember.EndsWith("_UW", StringComparison.Ordinal))
                 {
                     addressNodes.Add(new HwOperationNode("low", "trunc", ["op1"], u32, Origin: addressOrigin));
@@ -378,7 +378,7 @@ public static class BridgeHwirWordDispatch
                 addressNodes.Add(new HwOperationNode("value", "add", [input, "op2"], u64, Origin: addressOrigin));
                 addressNodes.Add(new HwOutputDriveNode("drive", "result", "value", addressOrigin));
                 var name = "scalar_" + arm.EnumMember.ToLowerInvariant();
-                var leafContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
+                HwHardwareContract leafContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
                 shiftModules.Add(new HwModule(name, name, leafPorts, addressNodes, [], leafContract, addressOrigin));
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", name, new Dictionary<string,string> { ["op1"] = "op1", ["op2"] = "op2", ["result"] = id + "_value" }, new Dictionary<string,string>(), Origin: origin));
@@ -386,11 +386,11 @@ public static class BridgeHwirWordDispatch
             else if (isExtension)
             {
                 var extensionIdentity = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("extension-observation/v1|" + aluSha + "|" + arm.TargetMethod))).ToLowerInvariant();
-                var extensionOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = extensionIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
+                HwSourceOrigin extensionOrigin = origin with { Member = arm.TargetMethod, IdentityDigest = extensionIdentity, Line = arm.MethodLine, Column = arm.MethodColumn };
                 var width = arm.EnumMember.EndsWith("_B", StringComparison.Ordinal) ? 8 : arm.EnumMember.EndsWith("_H", StringComparison.Ordinal) ? 16 : 32;
-                var narrowType = new HwBitVectorType(width); var signedType = new HwBitVectorType(width, HwSignedness.Signed); var s64 = new HwBitVectorType(64, HwSignedness.Signed);
+                HwBitVectorType narrowType = new HwBitVectorType(width); HwBitVectorType signedType = new HwBitVectorType(width, HwSignedness.Signed); HwBitVectorType s64 = new HwBitVectorType(64, HwSignedness.Signed);
                 HwPortContract[] leafPorts = [new("op1", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-                var extensionNodes = new List<HwNode> { new HwOperationNode("bits", "trunc", ["op1"], narrowType, Origin: extensionOrigin) };
+                List<HwNode> extensionNodes = new List<HwNode> { new HwOperationNode("bits", "trunc", ["op1"], narrowType, Origin: extensionOrigin) };
                 if (arm.EnumMember.StartsWith("SEXT_", StringComparison.Ordinal))
                 {
                     extensionNodes.Add(new HwOperationNode("signed_bits", "bitcast", ["bits"], signedType, Origin: extensionOrigin));
@@ -400,7 +400,7 @@ public static class BridgeHwirWordDispatch
                 else extensionNodes.Add(new HwOperationNode("value", "zext", ["bits"], u64, Origin: extensionOrigin));
                 extensionNodes.Add(new HwOutputDriveNode("drive", "result", "value", extensionOrigin));
                 var name = "scalar_" + arm.EnumMember.ToLowerInvariant();
-                var leafContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
+                HwHardwareContract leafContract = new HwHardwareContract("scalar." + arm.EnumMember.ToLowerInvariant() + ".partial.v1", HwModuleKind.Combinational, leafPorts, new HwTimingContract(0,1));
                 shiftModules.Add(new HwModule(name, name, leafPorts, extensionNodes, [], leafContract, extensionOrigin));
                 nodes.Add(new HwWireNode(id + "_value", u64, origin));
                 instances.Add(new HwInstanceNode(id + "_instance", name,
@@ -419,7 +419,7 @@ public static class BridgeHwirWordDispatch
         nodes.Add(new HwMuxNode("select_sub", "sub_match", "sub_value", "select_mul", u64, origin));
         nodes.Add(new HwMuxNode("select_add", "add_match", "add_value", "select_sub", u64, origin));
         var resultNode = "select_add"; var supportedNode = "any_match";
-        foreach (var arm in observation.Arms.Where(a => a.TargetMethod.StartsWith("direct:", StringComparison.Ordinal) || a.TargetMethod.StartsWith("base:", StringComparison.Ordinal) || shifts.ContainsKey(a.TargetMethod) || IsExtension(a.TargetMethod) || addressMethods.Contains(a.TargetMethod) || logicMethods.Contains(a.TargetMethod) || bitMethods.Contains(a.TargetMethod) || compareMethods.Contains(a.TargetMethod) || countMethods.ContainsKey(a.TargetMethod) || bitTransformMethods.ContainsKey(a.TargetMethod) || wordDivRemMethods.Contains(a.TargetMethod) || carrylessMethods.Contains(a.TargetMethod) || highMultiplyMethods.Contains(a.TargetMethod) || wideDivRemMethods.Contains(a.TargetMethod) || a.TargetMethod is "AddWordImmediate" or "ShiftLeftUnsignedWordImmediate" || a.TargetMethod is "ShiftLeft64Immediate" or "ShiftRightLogical64Immediate" or "ShiftRightArithmetic64" or "CompareLessSigned64" or "CompareLessUnsigned64" or "RotateLeft64" or "RotateRight64"))
+        foreach (ScalarWordDispatchArm? arm in observation.Arms.Where(a => a.TargetMethod.StartsWith("direct:", StringComparison.Ordinal) || a.TargetMethod.StartsWith("base:", StringComparison.Ordinal) || shifts.ContainsKey(a.TargetMethod) || IsExtension(a.TargetMethod) || addressMethods.Contains(a.TargetMethod) || logicMethods.Contains(a.TargetMethod) || bitMethods.Contains(a.TargetMethod) || compareMethods.Contains(a.TargetMethod) || countMethods.ContainsKey(a.TargetMethod) || bitTransformMethods.ContainsKey(a.TargetMethod) || wordDivRemMethods.Contains(a.TargetMethod) || carrylessMethods.Contains(a.TargetMethod) || highMultiplyMethods.Contains(a.TargetMethod) || wideDivRemMethods.Contains(a.TargetMethod) || a.TargetMethod is "AddWordImmediate" or "ShiftLeftUnsignedWordImmediate" || a.TargetMethod is "ShiftLeft64Immediate" or "ShiftRightLogical64Immediate" or "ShiftRightArithmetic64" or "CompareLessSigned64" or "CompareLessUnsigned64" or "RotateLeft64" or "RotateRight64"))
         {
             var id = arm.TargetMethod is "RotateLeft64" or "RotateRight64" ? "rotate_" + arm.EnumMember.ToLowerInvariant() : arm.TargetMethod == "base:NOT" ? "raw52_not" : arm.TargetMethod.StartsWith("base:", StringComparison.Ordinal) || arm.TargetMethod is "ShiftLeft64Immediate" or "ShiftRightLogical64Immediate" or "ShiftRightArithmetic64" or "CompareLessSigned64" or "CompareLessUnsigned64" ? "base_" + arm.EnumMember.ToLowerInvariant() : shifts.ContainsKey(arm.TargetMethod) ? "shift_" + arm.EnumMember.ToLowerInvariant() : IsExtension(arm.TargetMethod) ? "extension_" + arm.EnumMember.ToLowerInvariant() : addressMethods.Contains(arm.TargetMethod) ? "address_" + arm.EnumMember.ToLowerInvariant() : logicMethods.Contains(arm.TargetMethod) ? "logic_" + arm.EnumMember.ToLowerInvariant() : bitMethods.Contains(arm.TargetMethod) ? "bit_" + arm.EnumMember.ToLowerInvariant() : compareMethods.Contains(arm.TargetMethod) ? "compare_" + arm.EnumMember.ToLowerInvariant() : countMethods.ContainsKey(arm.TargetMethod) ? "count_" + arm.EnumMember.ToLowerInvariant() : bitTransformMethods.ContainsKey(arm.TargetMethod) ? "transform_" + arm.EnumMember.ToLowerInvariant() : wordDivRemMethods.Contains(arm.TargetMethod) ? "word_divrem_" + arm.EnumMember.ToLowerInvariant() : carrylessMethods.Contains(arm.TargetMethod) ? "carryless_" + arm.EnumMember.ToLowerInvariant() : highMultiplyMethods.Contains(arm.TargetMethod) ? "highmul_" + arm.EnumMember.ToLowerInvariant() : wideDivRemMethods.Contains(arm.TargetMethod) ? "wide_divrem_" + arm.EnumMember.ToLowerInvariant() : arm.TargetMethod == "ShiftLeftUnsignedWordImmediate" ? "immediate_slli_uw" : arm.TargetMethod == "AddWordImmediate" ? "immediate_addiw" : "direct_" + arm.TargetMethod[7..];
             nodes.Add(new HwMuxNode(id + "_select", id + "_match", id + "_value", resultNode, u64, origin));
@@ -430,7 +430,7 @@ public static class BridgeHwirWordDispatch
         nodes.Add(new HwOutputDriveNode("drive_supported", "supported", supportedNode, origin));
         if (includeSignedRemainder)
         {
-            var remArm = observation.Arms.Single(a => a.EnumMember == "REM");
+            ScalarWordDispatchArm remArm = observation.Arms.Single(a => a.EnumMember == "REM");
             var remId = "wide_divrem_rem";
             nodes.Add(new HwOperationNode("fatal_for_rem", "and", [remId + "_match", remId + "_fatal"], u1, Origin: origin));
             nodes.Add(new HwOutputDriveNode("drive_fatal_valid", "fatal_valid", "fatal_for_rem", origin));
@@ -438,13 +438,13 @@ public static class BridgeHwirWordDispatch
             nodes.Add(new HwMuxNode("fatal_code_for_rem", "fatal_for_rem", remId + "_fatal_code", "fatal_code_zero", fatalCodeType, origin));
             nodes.Add(new HwOutputDriveNode("drive_fatal_code", "fatal_code", "fatal_code_for_rem", origin));
         }
-        var contract = new HwHardwareContract("scalar.word-dispatch.partial.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0,1));
-        var top = new HwModule("scalar_word_dispatch_partial", "scalar_word_dispatch_partial", ports, nodes, instances, contract, origin);
-        var leafDesign = candidates[0].Candidate.ValidatedHwir.Design;
-        var design = new HwDesign("hwir/v0.1", top.Id,
+        HwHardwareContract contract = new HwHardwareContract("scalar.word-dispatch.partial.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0,1));
+        HwModule top = new HwModule("scalar_word_dispatch_partial", "scalar_word_dispatch_partial", ports, nodes, instances, contract, origin);
+        HwDesign leafDesign = candidates[0].Candidate.ValidatedHwir.Design;
+        HwDesign design = new HwDesign("hwir/v0.1", top.Id,
             [top, .. candidates.Select(x => x.Candidate.ValidatedHwir.Design.Modules.Single()), .. shiftModules],
             leafDesign.Toolchain with { HardwareLanguageProfile = "hwp-hwir-comb-v1" }, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         if (!validation.Accepted || validation.Validated is null)
             throw new InvalidDataException("Partial word dispatcher HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
         return new(validation.Validated, observation, candidates);
@@ -452,10 +452,10 @@ public static class BridgeHwirWordDispatch
 
     private static HwModule BuildWordDivRemModule(string opcodeName, string target, HwSourceOrigin origin)
     {
-        var u1 = new HwBitVectorType(1); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var s32 = new HwBitVectorType(32, HwSignedness.Signed); var s64 = new HwBitVectorType(64, HwSignedness.Signed);
-        var ports = new[] { new HwPortContract("op1", HwPortDirection.Input, u64), new HwPortContract("op2", HwPortDirection.Input, u64), new HwPortContract("result", HwPortDirection.Output, u64) };
-        var nodes = new List<HwNode>();
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        HwBitVectorType s32 = new HwBitVectorType(32, HwSignedness.Signed); HwBitVectorType s64 = new HwBitVectorType(64, HwSignedness.Signed);
+        HwPortContract[] ports = new[] { new HwPortContract("op1", HwPortDirection.Input, u64), new HwPortContract("op2", HwPortDirection.Input, u64), new HwPortContract("result", HwPortDirection.Output, u64) };
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, ulong value) => nodes.Add(new HwConstantNode(id, u64, Convert.ToString(unchecked((long)value), 2).PadLeft(64, '0'), origin));
         nodes.Add(new HwConstantNode("onebit", u1, "1", origin));
         void O(string id, string op, string a, string b, HwBitVectorType? type = null) => nodes.Add(new HwOperationNode(id, op, [a,b], type ?? u64, Origin: origin));
@@ -522,9 +522,9 @@ public static class BridgeHwirWordDispatch
 
     private static HwModule BuildWideDivRemModule(string opcodeName, string target, HwSourceOrigin origin)
     {
-        var u1 = new HwBitVectorType(1); var u64 = new HwBitVectorType(64);
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u64 = new HwBitVectorType(64);
         HwPortContract[] ports = [new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, ulong value, HwBitVectorType? type = null) => nodes.Add(new HwConstantNode(id, type ?? u64, Convert.ToString(unchecked((long)value), 2).PadLeft((type ?? u64).Width, '0'), origin));
         void O(string id, string op, string a, string b, HwBitVectorType? type = null) => nodes.Add(new HwOperationNode(id, op, [a, b], type ?? u64, Origin: origin));
         C("zero", 0); C("one", 1); C("one_bit", 1, u1); C("all_ones", ulong.MaxValue); C("sixty_three", 63);
@@ -570,9 +570,9 @@ public static class BridgeHwirWordDispatch
 
     private static HwModule BuildSignedRemainderModule(string opcodeName, HwSourceOrigin origin)
     {
-        var u1 = new HwBitVectorType(1); var u8 = new HwBitVectorType(8); var u64 = new HwBitVectorType(64);
-        var ports = new HwPortContract[] { new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64), new("fatal_valid", HwPortDirection.Output, u1), new("fatal_code", HwPortDirection.Output, u8) };
-        var nodes = new List<HwNode>();
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u64 = new HwBitVectorType(64);
+        HwPortContract[] ports = new HwPortContract[] { new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64), new("fatal_valid", HwPortDirection.Output, u1), new("fatal_code", HwPortDirection.Output, u8) };
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, ulong value, HwBitVectorType? type = null) => nodes.Add(new HwConstantNode(id, type ?? u64, Convert.ToString(unchecked((long)value), 2).PadLeft((type ?? u64).Width, '0'), origin));
         void O(string id, string op, string a, string b, HwBitVectorType? type = null) => nodes.Add(new HwOperationNode(id, op, [a, b], type ?? u64, Origin: origin));
         C("zero", 0); C("one", 1); C("one_bit", 1, u1); C("fatal_seven", 7, u8); C("dividend_min", 0x8000000000000000); C("divisor_minus_one", ulong.MaxValue);
@@ -602,9 +602,9 @@ public static class BridgeHwirWordDispatch
 
     private static HwModule BuildCarrylessModule(string opcodeName, string target, HwSourceOrigin origin)
     {
-        var u1 = new HwBitVectorType(1); var u64 = new HwBitVectorType(64);
-        var ports = new[] { new HwPortContract("op1", HwPortDirection.Input, u64), new HwPortContract("op2", HwPortDirection.Input, u64), new HwPortContract("result", HwPortDirection.Output, u64) };
-        var nodes = new List<HwNode>();
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u64 = new HwBitVectorType(64);
+        HwPortContract[] ports = new[] { new HwPortContract("op1", HwPortDirection.Input, u64), new HwPortContract("op2", HwPortDirection.Input, u64), new HwPortContract("result", HwPortDirection.Output, u64) };
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, ulong value) => nodes.Add(new HwConstantNode(id, u64, Convert.ToString(unchecked((long)value), 2).PadLeft(64, '0'), origin));
         void O(string id, string op, string a, string? b = null, HwBitVectorType? type = null) => nodes.Add(new HwOperationNode(id, op, b is null or "" ? [a] : [a, b], type ?? u64, Origin: origin));
         C("zero", 0); C("one", 1); C("all_ones", ulong.MaxValue); C("one_bit", 1); C("sixty_three", 63);
@@ -645,9 +645,9 @@ public static class BridgeHwirWordDispatch
 
     private static HwModule BuildHighMultiplyModule(string opcodeName, string target, HwSourceOrigin origin)
     {
-        var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64); var u1 = new HwBitVectorType(1);
+        HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64); HwBitVectorType u1 = new HwBitVectorType(1);
         HwPortContract[] ports = [new("op1", HwPortDirection.Input, u64), new("op2", HwPortDirection.Input, u64), new("result", HwPortDirection.Output, u64)];
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         void C(string id, ulong value) => nodes.Add(new HwConstantNode(id, u64, Convert.ToString(unchecked((long)value), 2).PadLeft(64, '0'), origin));
         void O(string id, string op, string a, string? b = null, HwBitVectorType? type = null) => nodes.Add(new HwOperationNode(id, op, b is null or "" ? [a] : [a, b], type ?? u64, Origin: origin));
         C("zero", 0); C("one", 1); C("thirty_two", 32); C("sixty_three", 63);

@@ -7,7 +7,7 @@ using HybridCPU.Compiler.HardwareBridge.Hwir;
 const string source = @"C:\Users\Yuriy\Desktop\HybridCPU ISE\HybridCPU_ISE\CloseToHSL\Core\Execution\DmaStreamCompute\VmxDmaDescriptorValidator.cs";
 const string output = @"C:\Users\Yuriy\Desktop\CircuitWeave-main\artifacts\processor-20261114\vmx-validation-current-v1";
 byte[] bytes = File.ReadAllBytes(source);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign design = BridgeHwirVmxValidationCurrent.Compile(bytes,
     "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
 byte[] hwir = new CanonicalHwirSerializer().Serialize(design);

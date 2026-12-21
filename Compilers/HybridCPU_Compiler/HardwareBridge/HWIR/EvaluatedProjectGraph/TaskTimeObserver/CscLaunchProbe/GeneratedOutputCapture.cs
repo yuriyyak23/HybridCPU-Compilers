@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
+using System.Text;
 
 internal static class GeneratedOutputCapture
 {
@@ -40,7 +41,7 @@ internal static class GeneratedOutputCapture
         ValidateNoReparseComponents(publish);
 
         if (rootLease is not null) VerifyRoot(root, rootLease);
-        var sourcePins = Inventory(root, cancellationToken);
+        List<SourcePin> sourcePins = Inventory(root, cancellationToken);
         afterInitialInventory?.Invoke();
         string token = $"generated-output-{probePid}-{childPid}-{Guid.NewGuid():N}";
         string tempCapture = Path.Combine(publish, "." + token + ".tmp");
@@ -56,9 +57,9 @@ internal static class GeneratedOutputCapture
         else Directory.CreateDirectory(tempCapture);
         try
         {
-            var files = new List<FilePin>(sourcePins.Count);
+            List<FilePin> files = new List<FilePin>(sourcePins.Count);
             long total = 0;
-            foreach (var pin in sourcePins)
+            foreach (SourcePin pin in sourcePins)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 total = checked(total + pin.Bytes);
@@ -67,14 +68,14 @@ internal static class GeneratedOutputCapture
                 string destination = Path.Combine(tempCapture, pin.RelativePath);
                 Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 ValidateNoReparseComponents(destination);
-                using var destinationDirectory = OperatingSystem.IsWindows()
+                using SafeFileHandle? destinationDirectory = OperatingSystem.IsWindows()
                     ? PinDirectoryIdentity(Path.GetDirectoryName(destination)!) : null;
                 ValidateNoReparseComponents(source);
-                using var input = OpenPinnedRead(source);
+                using FileStream input = OpenPinnedRead(source);
                 if (input.Length != pin.Bytes) throw new IOException("Generated output changed after initial inventory.");
-                using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                using FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                     65536, FileOptions.WriteThrough);
-                using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                using IncrementalHash sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 byte[] buffer = new byte[65536];
                 int read;
                 long copied = 0;
@@ -109,7 +110,7 @@ internal static class GeneratedOutputCapture
             if (rootLease is not null) VerifyRoot(root, rootLease);
             byte[] receiptBytes = SerializeReceipt(probePid, childPid, executablePath, executableSha256,
                 arguments, responseSha256, childExitCode, root, finalCapture, files);
-            using (var stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+            using (FileStream stream = new FileStream(tempReceipt, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                        65536, FileOptions.WriteThrough))
             {
                 createdReceipt = true;
@@ -120,15 +121,15 @@ internal static class GeneratedOutputCapture
             File.Move(tempReceipt, receipt);
             createdReceipt = false;
             // Reopen the published names and retain their identities through final log emission.
-            var readback = new List<FileStream>();
+            List<FileStream> readback = new List<FileStream>();
             try
             {
-                foreach (var pin in files.Select(file => (file.CapturedPath, file.Bytes, file.Sha256))
+                foreach ((string, long, string) pin in files.Select(file => (file.CapturedPath, file.Bytes, file.Sha256))
                              .Append((receipt, (long)receiptBytes.Length, Hash(receiptBytes))))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     ValidateNoReparseComponents(pin.Item1);
-                    var stream = OpenPinnedRead(pin.Item1);
+                    FileStream stream = OpenPinnedRead(pin.Item1);
                     readback.Add(stream);
                     string digest = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, cancellationToken)
                         .GetAwaiter().GetResult());
@@ -141,8 +142,8 @@ internal static class GeneratedOutputCapture
                     readback.Clear();
                 }
             }
-            finally { foreach (var stream in readback) stream.Dispose(); }
-            var publishedPinsAfterReadback = Inventory(finalCapture, cancellationToken);
+            finally { foreach (FileStream stream in readback) stream.Dispose(); }
+            List<SourcePin> publishedPinsAfterReadback = Inventory(finalCapture, cancellationToken);
             if (!SameInventory(sourcePins, publishedPinsAfterReadback, compareTimes: false))
                 throw new IOException("Published generated output membership changed during readback.");
             return new Published(receipt, finalCapture, files.ToArray(), root, Hash(receiptBytes));
@@ -251,7 +252,7 @@ internal static class GeneratedOutputCapture
         ValidateNoReparseComponents(publish);
         if (IsWithin(root, publish) || IsWithin(publish, root))
             throw new InvalidDataException("Generated output root and capture directory must be disjoint.");
-        var handle = PinDirectoryIdentity(root);
+        SafeFileHandle handle = PinDirectoryIdentity(root);
         try
         {
             ValidateFreshRoot(root);
@@ -264,7 +265,7 @@ internal static class GeneratedOutputCapture
     {
         // FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT. Omit delete
         // sharing so the compiler's output directory cannot be renamed while leased.
-        var handle = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
+        SafeFileHandle handle = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
         try
         {
             if (handle.IsInvalid) throw new IOException("Cannot lease the pre-created generated output directory.",
@@ -309,7 +310,7 @@ internal static class GeneratedOutputCapture
         // O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK. Reject a FIFO or device produced by the guest.
         int fd = Open(path, 0xA0800);
         if (fd < 0) throw new IOException("Cannot open isolated artifact.");
-        var handle = new SafeFileHandle(fd, true);
+        SafeFileHandle handle = new SafeFileHandle(fd, true);
         try
         {
             CheckRegular(handle);
@@ -325,7 +326,7 @@ internal static class GeneratedOutputCapture
         if (OperatingSystem.IsLinux())
             CheckRegular(input.SafeFileHandle);
         if (OperatingSystem.IsWindows() &&
-            (!GetFileInformationByHandle(input.SafeFileHandle, out var info) || info.Links != 1 ||
+            (!GetFileInformationByHandle(input.SafeFileHandle, out HandleInfo info) || info.Links != 1 ||
              (info.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0))
             throw new IOException("Expected a single-link generated file.");
     }
@@ -340,7 +341,7 @@ internal static class GeneratedOutputCapture
         {
             const uint genericRead = 0x80000000;
             const uint openReparsePoint = 0x00200000;
-            var handle = OpenDirectory(path, genericRead, FileShare.Read, IntPtr.Zero,
+            SafeFileHandle handle = OpenDirectory(path, genericRead, FileShare.Read, IntPtr.Zero,
                 FileMode.Open, openReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid)
             {
@@ -363,7 +364,7 @@ internal static class GeneratedOutputCapture
                 string full = Path.GetFullPath(path);
                 string expected = full.StartsWith(@"\\?\", StringComparison.Ordinal) ? full :
                     full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
-                var finalPath = new System.Text.StringBuilder(expected.Length + 1);
+                StringBuilder finalPath = new System.Text.StringBuilder(expected.Length + 1);
                 uint size = GetFinalPathNameByHandleW(stream.SafeFileHandle, finalPath, (uint)finalPath.Capacity, 0);
                 if (size == 0 || size >= finalPath.Capacity ||
                     !string.Equals(finalPath.ToString(), expected, StringComparison.OrdinalIgnoreCase))
@@ -377,9 +378,9 @@ internal static class GeneratedOutputCapture
     internal static void VerifyRoot(string root, Microsoft.Win32.SafeHandles.SafeFileHandle lease)
     {
         ValidateNoReparseComponents(root);
-        using var current = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
-        if (current.IsInvalid || !GetFileInformationByHandle(current, out var actual) ||
-            !GetFileInformationByHandle(lease, out var pinned) ||
+        using SafeFileHandle current = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
+        if (current.IsInvalid || !GetFileInformationByHandle(current, out HandleInfo actual) ||
+            !GetFileInformationByHandle(lease, out HandleInfo pinned) ||
             (actual.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != (uint)FileAttributes.Directory ||
             (actual.Volume, actual.IndexHigh, actual.IndexLow) != (pinned.Volume, pinned.IndexHigh, pinned.IndexLow))
             throw new IOException("Generated output directory identity changed.");
@@ -394,7 +395,7 @@ internal static class GeneratedOutputCapture
 
     internal static string? FindGeneratedRoot(string[] arguments, string? responseBytesText, string? workingDirectory = null)
     {
-        var found = new List<string>();
+        List<string> found = new List<string>();
         foreach (string arg in arguments)
             AddIfMatch(arg, found);
         if (responseBytesText is not null)
@@ -423,8 +424,8 @@ internal static class GeneratedOutputCapture
 
     private static List<SourcePin> Inventory(string root, CancellationToken cancellationToken)
     {
-        var result = new List<SourcePin>();
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<SourcePin> result = new List<SourcePin>();
+        HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
         Visit(root, "", 0, result, paths, ref total, cancellationToken);
         result.Sort((a, b) => StringComparer.Ordinal.Compare(a.RelativePath, b.RelativePath));
@@ -440,7 +441,7 @@ internal static class GeneratedOutputCapture
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (paths.Count >= MaxEntries) throw new InvalidDataException("Generated output exceeds directory-entry budget.");
-            var attributes = File.GetAttributes(entry);
+            FileAttributes attributes = File.GetAttributes(entry);
             if ((attributes & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Generated output contains a reparse point.");
             string name = Path.GetFileName(entry);
@@ -452,13 +453,13 @@ internal static class GeneratedOutputCapture
                 continue;
             }
             if (result.Count >= MaxFiles) throw new InvalidDataException("Generated output exceeds file count budget.");
-            var info = new FileInfo(entry);
+            FileInfo info = new FileInfo(entry);
             if (info.Length > MaxFileBytes) throw new InvalidDataException("Generated output file exceeds byte budget.");
             total = checked(total + info.Length);
             if (total > MaxTotalBytes) throw new InvalidDataException("Generated output exceeds total byte budget.");
-            using var input = OpenPinnedRead(entry);
+            using FileStream input = OpenPinnedRead(entry);
             if (input.Length != info.Length) throw new IOException("Generated output changed during inventory.");
-            using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using IncrementalHash digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] buffer = new byte[65536];
             long remaining = info.Length;
             while (remaining != 0)

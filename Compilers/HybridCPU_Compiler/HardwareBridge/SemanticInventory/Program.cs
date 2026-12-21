@@ -21,8 +21,8 @@ try
     byte[] inputBytes = File.ReadAllBytes(args[0]);
     ReadOnlyMemory<byte> jsonInput = inputBytes.AsMemory();
     if (inputBytes.AsSpan().StartsWith(new byte[] { 0xef, 0xbb, 0xbf })) jsonInput = jsonInput[3..];
-    using var doc = JsonDocument.Parse(jsonInput);
-    var root = doc.RootElement;
+    using JsonDocument doc = JsonDocument.Parse(jsonInput);
+    JsonElement root = doc.RootElement;
     if (root.GetProperty("schema").GetString() != "circuitweave.msbuild-source-byte-inventory.v1")
         throw new InvalidDataException("Unsupported input schema.");
     string projectPath = Path.GetFullPath(root.GetProperty("project").GetString() ?? throw new InvalidDataException("Missing project path."));
@@ -33,21 +33,21 @@ try
         destination.StartsWith(Path.TrimEndingDirectorySeparator(sourceRoot) + Path.DirectorySeparatorChar,
             StringComparison.OrdinalIgnoreCase))
         throw new InvalidDataException("Output inside model repository is forbidden.");
-    for (var directory = new DirectoryInfo(Path.GetDirectoryName(destination)!); directory is not null; directory = directory.Parent)
+    for (DirectoryInfo? directory = new DirectoryInfo(Path.GetDirectoryName(destination)!); directory is not null; directory = directory.Parent)
         if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
             throw new InvalidDataException("Linked output directory or ancestor is unsupported.");
-    var properties = root.GetProperty("properties");
+    JsonElement properties = root.GetProperty("properties");
     string[] defines = (properties.GetProperty("DefineConstants").GetString() ?? "")
         .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    string? language = properties.TryGetProperty("LangVersion", out var lang) ? lang.GetString() : null;
+    string? language = properties.TryGetProperty("LangVersion", out JsonElement lang) ? lang.GetString() : null;
     if (string.IsNullOrWhiteSpace(language)) throw new InvalidDataException("MSBuild language version is absent.");
-    bool languageExact = LanguageVersionFacts.TryParse(language, out var version);
+    bool languageExact = LanguageVersionFacts.TryParse(language, out LanguageVersion version);
     if (!languageExact) version = LanguageVersion.Preview;
-    var parse = new CSharpParseOptions(version, preprocessorSymbols: defines);
-    var trees = new List<SyntaxTree>();
-    var files = new List<object>();
-    var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-    foreach (var item in root.GetProperty("files").EnumerateArray())
+    CSharpParseOptions parse = new CSharpParseOptions(version, preprocessorSymbols: defines);
+    List<SyntaxTree> trees = new List<SyntaxTree>();
+    List<object> files = new List<object>();
+    HashSet<string> paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    foreach (JsonElement item in root.GetProperty("files").EnumerateArray())
     {
         string path = item.GetProperty("path").GetString() ?? throw new InvalidDataException("Missing path.");
         if (!Path.IsPathFullyQualified(path) || !paths.Add(Path.GetFullPath(path)) ||
@@ -57,8 +57,8 @@ try
         string hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
         if (hash != item.GetProperty("sha256").GetString() || bytes.LongLength != item.GetProperty("length").GetInt64())
             throw new InvalidDataException("Stale source bytes: " + path);
-        using var stream = new MemoryStream(bytes, writable: false);
-        var source = SourceText.From(stream, encoding: null, checksumAlgorithm: SourceHashAlgorithm.Sha256);
+        using MemoryStream stream = new MemoryStream(bytes, writable: false);
+        SourceText source = SourceText.From(stream, encoding: null, checksumAlgorithm: SourceHashAlgorithm.Sha256);
         trees.Add(CSharpSyntaxTree.ParseText(source, parse, path));
         files.Add(new { path, sha256 = hash, length = bytes.Length });
     }
@@ -66,9 +66,9 @@ try
         .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
     var referenceIdentities = tpa.Select(p => new { path = p,
         sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p))).ToLowerInvariant() }).ToArray();
-    var refs = tpa.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
-    var usingLines = new List<string>();
-    foreach (var item in root.GetProperty("globalUsings").EnumerateArray())
+    PortableExecutableReference[] refs = tpa.Select(p => MetadataReference.CreateFromFile(p)).ToArray();
+    List<string> usingLines = new List<string>();
+    foreach (JsonElement item in root.GetProperty("globalUsings").EnumerateArray())
     {
         string name = item.GetProperty("identity").GetString() ?? "";
         string? alias = item.GetProperty("alias").ValueKind == JsonValueKind.String ? item.GetProperty("alias").GetString() : null;
@@ -80,56 +80,56 @@ try
         usingLines.Add("global using " + (isStatic ? "static " : "") +
             (string.IsNullOrEmpty(alias) ? "" : alias + " = ") + name + ";");
     }
-    var generatedUsings = CSharpSyntaxTree.ParseText(string.Join("\n", usingLines), parse,
+    SyntaxTree generatedUsings = CSharpSyntaxTree.ParseText(string.Join("\n", usingLines), parse,
         "<MSBuild-evaluated-global-usings>");
-    var nullable = properties.TryGetProperty("Nullable", out var nullableProperty) && nullableProperty.GetString() == "enable"
+    NullableContextOptions nullable = properties.TryGetProperty("Nullable", out JsonElement nullableProperty) && nullableProperty.GetString() == "enable"
         ? NullableContextOptions.Enable : NullableContextOptions.Disable;
     // Source project references are separately evaluated snapshots, not presumed
     // current binaries. Their own project graph is built in dependency order.
-    var referenceCompilations = new Dictionary<string, CSharpCompilation>(StringComparer.OrdinalIgnoreCase);
-    var projectTrees = new Dictionary<SyntaxTree, CSharpCompilation>();
-    var projectDiagnostics = new List<object>();
+    Dictionary<string, CSharpCompilation> referenceCompilations = new Dictionary<string, CSharpCompilation>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<SyntaxTree, CSharpCompilation> projectTrees = new Dictionary<SyntaxTree, CSharpCompilation>();
+    List<object> projectDiagnostics = new List<object>();
     string? graphDigest = null;
     if (args.Length >= 4)
     {
         byte[] graphBytes = File.ReadAllBytes(args[3]);
         graphDigest = Convert.ToHexString(SHA256.HashData(graphBytes)).ToLowerInvariant();
-        using var graphDoc = JsonDocument.Parse(graphBytes);
-        var graph = graphDoc.RootElement;
+        using JsonDocument graphDoc = JsonDocument.Parse(graphBytes);
+        JsonElement graph = graphDoc.RootElement;
         if (graph.GetProperty("schema").GetString() != "hardwarebridge.msbuild-project-graph/v1" ||
             graph.GetProperty("rootInventorySha256").GetString() != Convert.ToHexString(SHA256.HashData(inputBytes)).ToLowerInvariant())
             throw new InvalidDataException("Project graph is invalid or belongs to another root inventory.");
-        var entries = graph.GetProperty("projects").EnumerateArray().ToDictionary(
+        Dictionary<string, JsonElement> entries = graph.GetProperty("projects").EnumerateArray().ToDictionary(
             p => Path.GetFullPath(p.GetProperty("project").GetString()!), p => p.Clone(), StringComparer.OrdinalIgnoreCase);
-        var inProgress = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> inProgress = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         CSharpCompilation BuildProject(string path)
         {
             path = Path.GetFullPath(path);
-            if (referenceCompilations.TryGetValue(path, out var built)) return built;
-            if (!entries.TryGetValue(path, out var entry) || !inProgress.Add(path))
+            if (referenceCompilations.TryGetValue(path, out CSharpCompilation? built)) return built;
+            if (!entries.TryGetValue(path, out JsonElement entry) || !inProgress.Add(path))
                 throw new InvalidDataException("Missing or cyclic project reference: " + path);
             string projectHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))).ToLowerInvariant();
             if (projectHash != entry.GetProperty("projectSha256").GetString())
                 throw new InvalidDataException("Stale project file: " + path);
-            var props = entry.GetProperty("properties");
+            JsonElement props = entry.GetProperty("properties");
             string? projectLanguage = props.GetProperty("LangVersion").GetString();
-            if (!LanguageVersionFacts.TryParse(projectLanguage, out var projectVersion))
+            if (!LanguageVersionFacts.TryParse(projectLanguage, out LanguageVersion projectVersion))
                 throw new InvalidDataException("Unsupported referenced project language: " + projectLanguage);
             string[] projectDefines = (props.GetProperty("DefineConstants").GetString() ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            var projectParse = new CSharpParseOptions(projectVersion, preprocessorSymbols: projectDefines);
-            var projectSources = new List<SyntaxTree>();
-            foreach (var file in entry.GetProperty("files").EnumerateArray())
+            CSharpParseOptions projectParse = new CSharpParseOptions(projectVersion, preprocessorSymbols: projectDefines);
+            List<SyntaxTree> projectSources = new List<SyntaxTree>();
+            foreach (JsonElement file in entry.GetProperty("files").EnumerateArray())
             {
                 string filePath = file.GetProperty("path").GetString()!;
                 byte[] bytes = File.ReadAllBytes(filePath);
                 if (bytes.LongLength != file.GetProperty("length").GetInt64() ||
                     Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant() != file.GetProperty("sha256").GetString())
                     throw new InvalidDataException("Stale referenced source: " + filePath);
-                using var stream = new MemoryStream(bytes, writable: false);
+                using MemoryStream stream = new MemoryStream(bytes, writable: false);
                 projectSources.Add(CSharpSyntaxTree.ParseText(SourceText.From(stream, encoding: null, checksumAlgorithm: SourceHashAlgorithm.Sha256), projectParse, filePath));
             }
-            var projectUsings = new List<string>();
-            foreach (var item in entry.GetProperty("globalUsings").EnumerateArray())
+            List<string> projectUsings = new List<string>();
+            foreach (JsonElement item in entry.GetProperty("globalUsings").EnumerateArray())
             {
                 string name = item.GetProperty("identity").GetString() ?? "";
                 string? alias = item.GetProperty("alias").ValueKind == JsonValueKind.String ? item.GetProperty("alias").GetString() : null;
@@ -138,30 +138,30 @@ try
                     throw new InvalidDataException("Invalid referenced global using.");
                 projectUsings.Add("global using " + (isStatic ? "static " : "") + (string.IsNullOrEmpty(alias) ? "" : alias + " = ") + name + ";");
             }
-            var dependencies = entry.GetProperty("projectReferences").EnumerateArray()
+            CompilationReference[] dependencies = entry.GetProperty("projectReferences").EnumerateArray()
                 .Select(x => BuildProject(x.GetString()!).ToMetadataReference()).ToArray();
-            var usingTree = CSharpSyntaxTree.ParseText(string.Join("\n", projectUsings), projectParse, "<MSBuild-evaluated-global-usings>");
-            var projectNullable = props.GetProperty("Nullable").GetString() == "enable" ? NullableContextOptions.Enable : NullableContextOptions.Disable;
+            SyntaxTree usingTree = CSharpSyntaxTree.ParseText(string.Join("\n", projectUsings), projectParse, "<MSBuild-evaluated-global-usings>");
+            NullableContextOptions projectNullable = props.GetProperty("Nullable").GetString() == "enable" ? NullableContextOptions.Enable : NullableContextOptions.Disable;
             string? nameOfAssembly = props.GetProperty("AssemblyName").GetString();
             built = CSharpCompilation.Create(string.IsNullOrWhiteSpace(nameOfAssembly) ? Path.GetFileNameWithoutExtension(path) : nameOfAssembly,
                 projectSources.Append(usingTree), refs.Cast<MetadataReference>().Concat(dependencies),
                 new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: projectNullable));
             referenceCompilations[path] = built;
-            foreach (var tree in projectSources) projectTrees.Add(tree, built);
+            foreach (SyntaxTree tree in projectSources) projectTrees.Add(tree, built);
             var errors = built.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error)
                 .GroupBy(d => d.Id).Select(g => new { id = g.Key, count = g.Count(), example = g.First().ToString() }).ToArray();
             projectDiagnostics.Add(new { project = path, sourceCount = projectSources.Count, diagnostics = errors });
             inProgress.Remove(path);
             return built;
         }
-        foreach (var reference in root.GetProperty("projectReferences").EnumerateArray()) BuildProject(reference.GetString()!);
+        foreach (JsonElement reference in root.GetProperty("projectReferences").EnumerateArray()) BuildProject(reference.GetString()!);
     }
     // SDK-style projects expose transitive ProjectReference assemblies to the
     // root compilation. They remain separate compilations and retain provenance.
-    var directReferences = referenceCompilations.Values.Select(c => c.ToMetadataReference());
-    string rootAssembly = properties.TryGetProperty("AssemblyName", out var assemblyProperty) &&
+    IEnumerable<CompilationReference> directReferences = referenceCompilations.Values.Select(c => c.ToMetadataReference());
+    string rootAssembly = properties.TryGetProperty("AssemblyName", out JsonElement assemblyProperty) &&
         !string.IsNullOrWhiteSpace(assemblyProperty.GetString()) ? assemblyProperty.GetString()! : "HardwareBridge.Inventory";
-    var compilation = CSharpCompilation.Create(rootAssembly, trees.Append(generatedUsings),
+    CSharpCompilation compilation = CSharpCompilation.Create(rootAssembly, trees.Append(generatedUsings),
         refs.Cast<MetadataReference>().Concat(directReferences),
         new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: nullable));
     object? generatorProvenance = null;
@@ -170,8 +170,8 @@ try
         // This opt-in runs only the named, byte-pinned framework generator in the
         // installed .NET reference pack, not arbitrary project analyzers.
         byte[] manifestBytes = File.ReadAllBytes(args[5]);
-        using var manifestDoc = JsonDocument.Parse(manifestBytes);
-        var generatorManifest = manifestDoc.RootElement;
+        using JsonDocument manifestDoc = JsonDocument.Parse(manifestBytes);
+        JsonElement generatorManifest = manifestDoc.RootElement;
         if (generatorManifest.GetProperty("schema").GetString() != "hardwarebridge.sdk-json-generator/v1")
             throw new InvalidDataException("Invalid generator manifest.");
         string generatorPath = Path.GetFullPath(generatorManifest.GetProperty("path").GetString()!);
@@ -183,12 +183,12 @@ try
         string generatorHash = Convert.ToHexString(SHA256.HashData(generatorBytes)).ToLowerInvariant();
         if (generatorHash != generatorManifest.GetProperty("sha256").GetString())
             throw new InvalidDataException("Stale SDK generator bytes.");
-        var reference = new AnalyzerFileReference(generatorPath, new SdkAnalyzerLoader());
-        var generators = reference.GetGenerators(LanguageNames.CSharp);
+        AnalyzerFileReference reference = new AnalyzerFileReference(generatorPath, new SdkAnalyzerLoader());
+        System.Collections.Immutable.ImmutableArray<ISourceGenerator> generators = reference.GetGenerators(LanguageNames.CSharp);
         if (generators.Length == 0) throw new InvalidDataException("SDK JSON generator is not loadable.");
         GeneratorDriver driver = CSharpGeneratorDriver.Create(generators, parseOptions: parse);
-        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var updated, out var driverDiagnostics);
-        var run = driver.GetRunResult();
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out Compilation? updated, out System.Collections.Immutable.ImmutableArray<Diagnostic> driverDiagnostics);
+        GeneratorDriverRunResult run = driver.GetRunResult();
         var generated = run.Results.SelectMany(result => result.GeneratedSources.Select(source => new {
             generator = result.Generator.GetType().FullName,
             hintName = source.HintName,
@@ -198,27 +198,27 @@ try
         })).ToArray();
         string[] generatorDiagnostics = driverDiagnostics.Concat(run.Diagnostics).Select(d => d.ToString()).Distinct().ToArray();
         compilation = (CSharpCompilation)updated;
-        foreach (var tree in compilation.SyntaxTrees.Except(trees).Where(t => t != generatedUsings))
+        foreach (SyntaxTree? tree in compilation.SyntaxTrees.Except(trees).Where(t => t != generatedUsings))
             projectTrees.Add(tree, compilation);
         generatorProvenance = new { manifestSha256 = Convert.ToHexString(SHA256.HashData(manifestBytes)).ToLowerInvariant(),
             path = generatorPath, sha256 = generatorHash, status = "opt-in-unqualified", generated, diagnostics = generatorDiagnostics };
     }
-    foreach (var tree in trees) projectTrees.Add(tree, compilation);
-    var groups = new Dictionary<INamedTypeSymbol, List<TypeDeclarationSyntax>>(SymbolEqualityComparer.Default);
-    foreach (var (tree, owner) in projectTrees)
+    foreach (SyntaxTree tree in trees) projectTrees.Add(tree, compilation);
+    Dictionary<INamedTypeSymbol, List<TypeDeclarationSyntax>> groups = new Dictionary<INamedTypeSymbol, List<TypeDeclarationSyntax>>(SymbolEqualityComparer.Default);
+    foreach ((SyntaxTree? tree, CSharpCompilation? owner) in projectTrees)
     {
-        var model = owner.GetSemanticModel(tree);
-        foreach (var decl in tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>())
+        SemanticModel model = owner.GetSemanticModel(tree);
+        foreach (TypeDeclarationSyntax decl in tree.GetRoot().DescendantNodes().OfType<TypeDeclarationSyntax>())
         {
             if (model.GetDeclaredSymbol(decl) is not INamedTypeSymbol symbol ||
                 symbol.TypeKind is not (TypeKind.Class or TypeKind.Struct)) continue;
-            if (!groups.TryGetValue(symbol, out var list)) groups[symbol] = list = [];
+            if (!groups.TryGetValue(symbol, out List<TypeDeclarationSyntax>? list)) groups[symbol] = list = [];
             list.Add(decl);
         }
     }
     object Position(Location location)
     {
-        var line = location.GetLineSpan();
+        FileLinePositionSpan line = location.GetLineSpan();
         return new { file = line.Path, startLine = line.StartLinePosition.Line + 1,
             startColumn = line.StartLinePosition.Character + 1,
             endLine = line.EndLinePosition.Line + 1, endColumn = line.EndLinePosition.Character + 1 };
@@ -228,16 +228,16 @@ try
         (s.Kind + ":" + s.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat));
     object[] MemberDependencies(ISymbol member)
     {
-        var edges = new Dictionary<string, object>(StringComparer.Ordinal);
-        foreach (var reference in member.DeclaringSyntaxReferences)
+        Dictionary<string, object> edges = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (SyntaxReference reference in member.DeclaringSyntaxReferences)
         {
-            var syntax = reference.GetSyntax();
-            if (!projectTrees.TryGetValue(syntax.SyntaxTree, out var owner)) continue;
-            var model = owner.GetSemanticModel(syntax.SyntaxTree);
+            SyntaxNode syntax = reference.GetSyntax();
+            if (!projectTrees.TryGetValue(syntax.SyntaxTree, out CSharpCompilation? owner)) continue;
+            SemanticModel model = owner.GetSemanticModel(syntax.SyntaxTree);
             // Type declarations have their own inventory entry. Do not attribute
             // an entire nested type's references to its containing member/type.
             if (member is INamedTypeSymbol) continue;
-            foreach (var node in syntax.DescendantNodesAndSelf(n => n == syntax || n is not TypeDeclarationSyntax))
+            foreach (SyntaxNode node in syntax.DescendantNodesAndSelf(n => n == syntax || n is not TypeDeclarationSyntax))
             {
                 string? kind = node switch
                 {
@@ -247,7 +247,7 @@ try
                     _ => null
                 };
                 if (kind is null) continue;
-                var target = model.GetSymbolInfo(node).Symbol;
+                ISymbol? target = model.GetSymbolInfo(node).Symbol;
                 if (target is IMethodSymbol method && kind is "invocation" or "construction")
                     target = (method.ReducedFrom ?? method).OriginalDefinition;
                 else if (kind == "member-reference" && target is IFieldSymbol or IPropertySymbol or IEventSymbol)
@@ -263,16 +263,16 @@ try
         }
         return edges.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => e.Value).ToArray();
     }
-    var results = new List<object>();
-    foreach (var (symbol, declarations) in groups.OrderBy(p => SymbolName(p.Key), StringComparer.Ordinal))
+    List<object> results = new List<object>();
+    foreach ((INamedTypeSymbol? symbol, List<TypeDeclarationSyntax>? declarations) in groups.OrderBy(p => SymbolName(p.Key), StringComparer.Ordinal))
     {
-        var dependencies = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var decl in declarations)
+        HashSet<string> dependencies = new HashSet<string>(StringComparer.Ordinal);
+        foreach (TypeDeclarationSyntax? decl in declarations)
         {
-            var model = projectTrees[decl.SyntaxTree].GetSemanticModel(decl.SyntaxTree);
-            foreach (var syntax in decl.DescendantNodes(n => n == decl || n is not TypeDeclarationSyntax).OfType<TypeSyntax>())
+            SemanticModel model = projectTrees[decl.SyntaxTree].GetSemanticModel(decl.SyntaxTree);
+            foreach (TypeSyntax syntax in decl.DescendantNodes(n => n == decl || n is not TypeDeclarationSyntax).OfType<TypeSyntax>())
             {
-                var type = model.GetTypeInfo(syntax).Type;
+                ITypeSymbol? type = model.GetTypeInfo(syntax).Type;
                 if (type is INamedTypeSymbol named && named.TypeKind != TypeKind.Error &&
                     !SymbolEqualityComparer.Default.Equals(named.OriginalDefinition, symbol.OriginalDefinition))
                     dependencies.Add(SymbolName(named));
@@ -324,7 +324,7 @@ try
         args.Length >= 4 && string.Equals(destination, Path.GetFullPath(args[3]), StringComparison.OrdinalIgnoreCase) ||
         args.Length == 6 && string.Equals(destination, Path.GetFullPath(args[5]), StringComparison.OrdinalIgnoreCase))
         throw new InvalidDataException("Output overlaps input.");
-    using (var outputFile = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) outputFile.Write(json);
+    using (FileStream outputFile = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None)) outputFile.Write(json);
     Console.WriteLine($"Inventoried {results.Count} class/struct symbols from {trees.Count} byte-verified trees; {diagnostics.Sum(d => d.count)} compilation errors. INCOMPLETE/UNQUALIFIED.");
     return 0;
 }

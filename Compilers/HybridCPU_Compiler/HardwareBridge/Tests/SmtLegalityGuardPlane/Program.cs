@@ -29,9 +29,9 @@ if (!output.StartsWith(BridgeRoot + Path.DirectorySeparatorChar, StringCompariso
     throw new InvalidOperationException("Output must be an existing directory under HardwareBridge.");
 byte[] legality = await File.ReadAllBytesAsync(Path.Combine(ModelRoot, LegalityRel));
 byte[] guards = await File.ReadAllBytesAsync(Path.Combine(ModelRoot, GuardsRel));
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign design = BridgeHwirSmtLegalityGuardPlane.Compile(legality, guards, toolchain);
-var vectors = BuildVectors();
+List<Case> vectors = BuildVectors();
 int passed = Crosscheck(design, vectors);
 byte[] mlir = Encoding.UTF8.GetBytes(new HierarchicalCirctMlirLowerer().LowerToMlir(design,
     new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>())).Text);
@@ -109,7 +109,7 @@ Console.WriteLine($"SMT legality guard-plane HWIR PASS: {design.CanonicalDigest}
 static List<Case> BuildVectors()
 {
     ulong[] domains = [0, 1, 2, 3, 4, 8, 0x8000000000000000, ulong.MaxValue];
-    var result = new List<Case>();
+    List<Case> result = new List<Case>();
     foreach (int boundary in Bits()) foreach (int known in Bits()) foreach (int equal in Bits())
     foreach (int kernel in Bits()) foreach (ulong candidateDomain in domains) foreach (ulong pod in domains)
     foreach (int phaseValid in Bits()) foreach (int matches in Bits()) foreach (int certAllowed in Bits())
@@ -125,7 +125,7 @@ static int[] Bits() => [0, 1];
 static int Crosscheck(HwValidatedDesign design, IReadOnlyList<Case> vectors)
 {
     HwModule module = design.Design.Modules.Single(m => m.Id == design.Design.TopModule);
-    var drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+    Dictionary<string, string> drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
     foreach (Case c in vectors)
     {
         Dictionary<string, BigInteger> values = Evaluate(module, c);
@@ -137,7 +137,7 @@ static int Crosscheck(HwValidatedDesign design, IReadOnlyList<Case> vectors)
         bool domainReject = c.Boundary == 0 && !contextMismatch && domainMismatch;
         bool checkedCertificate = c.Boundary == 0 && !contextMismatch && !domainMismatch;
         bool replaySelected = checkedCertificate && c.PhaseValid != 0 && c.TemplateMatches != 0;
-        var expected = new Dictionary<string, BigInteger>
+        Dictionary<string, BigInteger> expected = new Dictionary<string, BigInteger>
         {
             ["boundary_reject"] = c.Boundary, ["owner_context_reject"] = ownerReject ? 1 : 0,
             ["domain_reject"] = domainReject ? 1 : 0, ["certificate_checked"] = checkedCertificate ? 1 : 0,
@@ -145,7 +145,7 @@ static int Crosscheck(HwValidatedDesign design, IReadOnlyList<Case> vectors)
             ["structural_certificate_selected"] = checkedCertificate && !replaySelected ? 1 : 0,
             ["legality_allowed"] = checkedCertificate && c.CertificateAllowed != 0 ? 1 : 0
         };
-        foreach (var pair in expected)
+        foreach (KeyValuePair<string, BigInteger> pair in expected)
             if (values[drives[pair.Key]] != pair.Value)
                 throw new InvalidOperationException($"Oracle mismatch at {pair.Key}; vector {c} actual={values[drives[pair.Key]]} expected={pair.Value}.");
     }
@@ -154,7 +154,7 @@ static int Crosscheck(HwValidatedDesign design, IReadOnlyList<Case> vectors)
 
 static Dictionary<string, BigInteger> Evaluate(HwModule module, Case c)
 {
-    var v = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
+    Dictionary<string, BigInteger> v = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
     {
         ["boundary_blocked"] = c.Boundary, ["owner_context_known"] = c.OwnerKnown,
         ["owner_context"] = c.OwnerContext, ["candidate_owner_context"] = c.CandidateContext,
@@ -178,7 +178,7 @@ static Dictionary<string, BigInteger> Evaluate(HwModule module, Case c)
 
 static string BuildTestbench(IReadOnlyList<Case> vectors)
 {
-    var b = new StringBuilder();
+    StringBuilder b = new StringBuilder();
     b.AppendLine("module smt_legality_guard_plane_tb;");
     b.AppendLine("reg boundary_blocked, owner_context_known, kernel_domain_isolation, phase_key_valid, phase_template_matches, selected_certificate_allowed;");
     b.AppendLine("reg [31:0] owner_context, candidate_owner_context;"); b.AppendLine("reg [63:0] candidate_domain, owner_domain_certificate;");
@@ -217,7 +217,7 @@ static async Task Publish(string runDirectory, string workspace)
     HwValidatedDesign candidate = new FailClosedHardwareIrValidator().Validate(design).Validated ?? throw new InvalidDataException("Published HWIR failed validation.");
     byte[] Read(string name) => File.ReadAllBytes(Path.Combine(run, name));
     string Sha(byte[] data) => Hash(data);
-    var supplements = new[]
+    StudioSupplementArtifact[] supplements = new[]
     {
         ("smt-legality-guard-plane-mlir", ArtifactKind.Mlir, "smt-legality-guard-plane.mlir"),
         ("smt-legality-guard-plane-rtl", ArtifactKind.SystemVerilog, "smt-legality-guard-plane.sv"),
@@ -256,7 +256,7 @@ static async Task Publish(string runDirectory, string workspace)
             throw new InvalidDataException("RTL simulation receipt is stale or disagrees with emitted artifacts/tool pins.");
     }
     byte[] pins = Read("smt-legality-guard-plane-source-pins.json");
-    var stages = new[]
+    CompilationStageRecord[] stages = new[]
     {
         new CompilationStageRecord(CompilationStage.BindingAuthorization, CompilationStageStatus.NotRun, "No binding authorization stage was executed."),
         new CompilationStageRecord(CompilationStage.SymbolResolution, CompilationStageStatus.NotRun, "Only explicit SafetyVerifier members were source-mapped."),
@@ -266,17 +266,17 @@ static async Task Publish(string runDirectory, string workspace)
         new CompilationStageRecord(CompilationStage.IndependentVerification, rtlSimulationPassed ? CompilationStageStatus.Completed : CompilationStageStatus.NotRun, rtlSimulationPassed ? "Independent C# oracle passed 12,288 HWIR vectors and pinned Icarus passed 12,288 RTL vectors; certificate content/cache refresh and Golden/cycle proof remain outside scope." : "Independent C# HWIR oracle passed; no validated RTL simulation receipt."),
         new CompilationStageRecord(CompilationStage.EvidencePromotion, CompilationStageStatus.NotRun, "Candidate remains StructuralOnly.")
     };
-    var request = new StudioCompilerPublicationRequest("hybridcpu-smt-legality-guard-plane", "HybridCPU SMT legality guard plane", "smtguard" + candidate.CanonicalDigest[..16], candidate,
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-smt-legality-guard-plane", "HybridCPU SMT legality guard plane", "smtguard" + candidate.CanonicalDigest[..16], candidate,
         new HwTargetDescription("CIRCT generic", "combinational", "circt-cli"), stages, Supplements: supplements, SourceDigest: Sha(pins));
     await new StudioSnapshotPublisher().PublishAsync(request, target);
-    var opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
+    StudioLoadResult<StudioWorkspaceSession> opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
     if (!opened.Success || opened.Value is null) throw new InvalidDataException("Studio rejected guard-plane publication: " + opened.Error);
-    var session = opened.Value;
+    StudioWorkspaceSession session = opened.Value;
     if (session.Graph.Nodes.Count(n => n.Kind == GraphNodeKind.Module) != 1 || session.Graph.Trust != DocumentTrust.StructuralOnly)
         throw new InvalidDataException("Unexpected Studio guard-plane module count or trust.");
-    var nav = GraphNavigationIndex.Create(session.Graph);
+    GraphNavigationIndex nav = GraphNavigationIndex.Create(session.Graph);
     if (nav.GetRoots(0, 8).TotalCount == 0) throw new InvalidDataException("Studio graph navigation root missing.");
-    var map = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.Contains("SafetyVerifier.SmtLegality.cs", StringComparison.Ordinal))
+    StudioImportedSourceMapping map = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.Contains("SafetyVerifier.SmtLegality.cs", StringComparison.Ordinal))
         ?? throw new InvalidDataException("Studio source-map lost active legality source.");
     string? excerpt = CapturedNodeSource.Excerpt(session, map.Source);
     if (excerpt?.Contains("EvaluateSmtLegality", StringComparison.Ordinal) != true)

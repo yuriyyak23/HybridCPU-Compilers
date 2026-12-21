@@ -138,7 +138,7 @@ public static class CoreCSharpHlsRequestV2
             throw new InvalidDataException("Core HLS source/reference count is outside bounds.");
         List<WireFile> sources = Files(input.Sources, MaxSources, MaxSourceBytes, MaxSourceTotal, cancellationToken, requireUtf8Source: true, requireGlobalUsings: input.ImplicitUsingsMode == "enable");
         List<WireFile> references = Files(input.MetadataReferences, MaxReferences, MaxReferenceBytes, MaxReferenceTotal, cancellationToken);
-        var sourcePaths = input.Sources.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> sourcePaths = input.Sources.Select(f => f.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (input.MetadataReferences.Any(f => sourcePaths.Contains(f.Path)))
             throw new InvalidDataException("Source and metadata virtual paths must not collide across roles.");
         if (!sourcePaths.Contains(input.PrimarySourcePath) || input.Sources.Count(f =>
@@ -191,7 +191,7 @@ public static class CoreCSharpHlsRequestV2
             throw new InvalidDataException("Optional CIRCT executable path/SHA pin is incomplete or malformed.");
         CoreHlsToolchainV1 toolchain = input.Toolchain with
         { CirctExecutableSha256 = input.Toolchain.CirctExecutableSha256?.ToLowerInvariant() };
-        var companionPayload = new CoreHlsCompanionPayloadV1(
+        CoreHlsCompanionPayloadV1 companionPayload = new CoreHlsCompanionPayloadV1(
             Convert.ToHexString(SHA256.HashData(companion)).ToLowerInvariant(), Convert.ToBase64String(companion));
         cancellationToken.ThrowIfCancellationRequested();
         IReadOnlyList<CoreHlsProjectNodeInputV1> projectReferences = input.ProjectReferences ?? [];
@@ -205,8 +205,8 @@ public static class CoreCSharpHlsRequestV2
         HashSet<string> graphIds = new(StringComparer.Ordinal);
         // An execution receipt belongs to one node even when two compilations
         // emit the same sources (including the empty manifest).
-        var executionReceipts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var executionDocuments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> executionReceipts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> executionDocuments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (input.CaptureSha256 is not null && input.GeneratorAttestation is { } rootAttestation)
         {
             executionReceipts.Add(rootAttestation.IsolationReceiptSha256);
@@ -216,7 +216,7 @@ public static class CoreCSharpHlsRequestV2
         int remainingNodes = 64;
         void CheckShape(IReadOnlyList<CoreHlsProjectNodeInputV1> children, int depth)
         {
-            foreach (var child in children)
+            foreach (CoreHlsProjectNodeInputV1 child in children)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (depth > 6 || --remainingNodes < 0 || child?.ProjectReferences is null)
@@ -316,7 +316,7 @@ public static class CoreCSharpHlsRequestV2
         if (graphCount > 64 || graphFileCount > 2048 || graphSourceBytes > MaxSourceTotal || graphMetadataBytes > MaxReferenceTotal)
             throw new InvalidDataException("Project-reference graph exceeds Core count or byte limits.");
         object snapshot = BuildSnapshot(input, sources, references, projectRows, schema, generatedSchema, cancellationToken);
-        var artifact = new CoreHlsRequestArtifactV2(schema, profile, input.Configuration,
+        CoreHlsRequestArtifactV2 artifact = new CoreHlsRequestArtifactV2(schema, profile, input.Configuration,
             snapshot, input.Root, input.Intent, input.Target, toolchain, input.SourceIdentity, companionPayload,
             "", "CandidateOnly", "NotAdmitted");
         return WriteEnvelope(artifact, hasCaptureIdentity ? input.CaptureSha256!.ToLowerInvariant() : null,
@@ -342,19 +342,19 @@ public static class CoreCSharpHlsRequestV2
             // its exact UTF-8 (including escapes) and serialize only the scalar fields.
             request["snapshot"] = null;
             byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(request, CoreWireJson);
-            var reader = new Utf8JsonReader(envelope);
+            Utf8JsonReader reader = new Utf8JsonReader(envelope);
             while (reader.Read())
             {
                 if (reader.CurrentDepth != 1 || reader.TokenType != JsonTokenType.PropertyName ||
                     !reader.ValueTextEquals("snapshot"u8)) continue;
                 if (!reader.Read() || reader.TokenType != JsonTokenType.Null) break;
                 ReadOnlySpan<byte> graph = System.Runtime.InteropServices.JsonMarshal.GetRawUtf8Value(frozen);
-                var prefix = envelope.AsSpan(0, checked((int)reader.TokenStartIndex));
-                var suffix = envelope.AsSpan(checked((int)reader.BytesConsumed));
+                Span<byte> prefix = envelope.AsSpan(0, checked((int)reader.TokenStartIndex));
+                Span<byte> suffix = envelope.AsSpan(checked((int)reader.BytesConsumed));
                 if (graph.Length > MaxRequestBytes - prefix.Length - suffix.Length)
                     throw new InvalidDataException("Rebound request exceeds the Core byte limit.");
                 byte[] result = GC.AllocateUninitializedArray<byte>(prefix.Length + graph.Length + suffix.Length);
-                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 int offset = 0;
                 void Append(ReadOnlySpan<byte> value)
                 {
@@ -362,7 +362,7 @@ public static class CoreCSharpHlsRequestV2
                     {
                         token.ThrowIfCancellationRequested();
                         int count = Math.Min(65536, value.Length);
-                        var block = result.AsSpan(offset, count);
+                        Span<byte> block = result.AsSpan(offset, count);
                         value[..count].CopyTo(block);
                         hash.AppendData(block);
                         offset += count;
@@ -378,9 +378,9 @@ public static class CoreCSharpHlsRequestV2
             }
             throw new InvalidDataException("Missing compiler snapshot slot in scalar envelope.");
         }
-        using var buffer = new RequestBuffer(token);
+        using RequestBuffer buffer = new RequestBuffer(token);
         JsonSerializer.Serialize(buffer, request, CoreWireJson);
-        var (bytes, sha) = buffer.Finish();
+        (byte[]? bytes, string? sha) = buffer.Finish();
         return (bytes, sha, artifact with { RequestSha256 = sha });
     }
 
@@ -389,7 +389,7 @@ public static class CoreCSharpHlsRequestV2
     internal static string HashJson<T>(T value, CancellationToken token, int limit = MaxRequestBytes,
         JsonSerializerOptions? options = null)
     {
-        using var buffer = new RequestBuffer(token, limit, digestOnly: true);
+        using RequestBuffer buffer = new RequestBuffer(token, limit, digestOnly: true);
         JsonSerializer.Serialize(buffer, value, options);
         return buffer.FinishDigest();
     }
@@ -398,10 +398,10 @@ public static class CoreCSharpHlsRequestV2
         int limit, CancellationToken token, bool digestOnly = false)
     {
         token.ThrowIfCancellationRequested();
-        using var buffer = new RequestBuffer(token, limit, digestOnly);
+        using RequestBuffer buffer = new RequestBuffer(token, limit, digestOnly);
         // Same property names, order and standard base64 as the persisted v1
         // envelope. Flush between segments so the writer never buffers a whole payload.
-        using (var writer = new Utf8JsonWriter(buffer))
+        using (Utf8JsonWriter writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
             writer.WritePropertyName(nameof(artifact.Payload));
@@ -496,9 +496,9 @@ public static class CoreCSharpHlsRequestV2
         bool requireGlobalUsings = false, bool allowEmpty = false, bool sorted = false)
     {
         if (files.Count is < 1 || files.Count > maxCount) throw new InvalidDataException("File count outside bounds.");
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool hasGlobalUsings = false;
-        var result = new List<WireFile>(files.Count); long total = 0;
+        List<WireFile> result = new List<WireFile>(files.Count); long total = 0;
         foreach (CoreHlsFileV1 file in files)
         {
             token.ThrowIfCancellationRequested();
@@ -540,7 +540,7 @@ public static class CoreCSharpHlsRequestV2
     private static object BuildSnapshot(CoreHlsRequestInputV2 input, List<WireFile> sources,
         List<WireFile> references, List<object> projectRows, string schema, bool generatedSchema, CancellationToken token)
     {
-        var fields = new Dictionary<string, object?>
+        Dictionary<string, object?> fields = new Dictionary<string, object?>
         {
             ["coverage"] = input.Coverage, ["assemblyName"] = input.AssemblyName,
             ["primarySourcePath"] = input.PrimarySourcePath, ["sources"] = sources,
@@ -591,7 +591,7 @@ public static class CoreCSharpHlsRequestV2
             return rows.Count == 0 ? [] :
                 Files(rows, maxCount, maxFile, maxTotal, token, allowEmpty: prefix != "analyzers", sorted: true);
         }
-        var result = new Dictionary<string, object?>
+        Dictionary<string, object?> result = new Dictionary<string, object?>
         {
             ["analyzers"] = Rows(inputs.Analyzers, "analyzers", 256, 32 * 1024 * 1024, 64 * 1024 * 1024),
             ["additionalFiles"] = Rows(inputs.AdditionalFiles, "additional", 2048, 16 * 1024 * 1024, 16 * 1024 * 1024),
@@ -629,13 +629,13 @@ public static class CoreCSharpHlsRequestV2
         CoreHlsGeneratorObservationInputV1? observation, CoreHlsGeneratorAttestationInputV1? attestation,
         bool pinnedCapture, CancellationToken token)
     {
-        var outputs = fields.GetValueOrDefault("generatedSources") as CoreHlsGeneratedSourceInputV1[] ?? [];
+        CoreHlsGeneratedSourceInputV1[] outputs = fields.GetValueOrDefault("generatedSources") as CoreHlsGeneratedSourceInputV1[] ?? [];
         if (observation is not null && (outputs.Length != 0 || observation.GeneratedSourceCount != 0 ||
             !Digest(observation.InputSnapshotSha256) || !Digest(observation.SandboxRequestSha256) ||
             observation.Evidence != "StructuralOnly" || observation.Execution != "NotEstablished"))
             throw new InvalidDataException("CWHLS1017: generator observation is reserved for a zero-output execution.");
-        var inputs = fields.GetValueOrDefault("generatorInputs") as Dictionary<string, object?>;
-        var analyzerRows = inputs?.GetValueOrDefault("analyzers") as List<WireFile>;
+        Dictionary<string, object?>? inputs = fields.GetValueOrDefault("generatorInputs") as Dictionary<string, object?>;
+        List<WireFile>? analyzerRows = inputs?.GetValueOrDefault("analyzers") as List<WireFile>;
         if (pinnedCapture && (outputs.Length != 0 || observation is not null) && analyzerRows is not { Count: > 0 })
             throw new InvalidDataException("CWHLS1017: generator execution has no captured inputs on this project node.");
         if (analyzerRows is { Count: > 0 } && outputs.Length == 0 && observation is null)
@@ -643,13 +643,13 @@ public static class CoreCSharpHlsRequestV2
         if (pinnedCapture && analyzerRows is { Count: > 0 } && attestation is null)
             throw new InvalidDataException($"CWHLS1017: {fields["assemblyName"]} requires its own signed generator manifest, including for zero outputs.");
         string? snapshot = observation?.InputSnapshotSha256, request = observation?.SandboxRequestSha256;
-        var byPath = outputs.Length == 0 ? null : sources.ToDictionary(file => file.Path, StringComparer.Ordinal);
+        Dictionary<string, WireFile>? byPath = outputs.Length == 0 ? null : sources.ToDictionary(file => file.Path, StringComparer.Ordinal);
         if (outputs.Length != 0)
         {
-            var analyzers = analyzerRows?.ToDictionary(
+            Dictionary<string, string>? analyzers = analyzerRows?.ToDictionary(
                 file => file.Path, file => file.Sha256, StringComparer.Ordinal);
             string? previous = null;
-            foreach (var row in outputs)
+            foreach (CoreHlsGeneratedSourceInputV1? row in outputs)
             {
                 token.ThrowIfCancellationRequested();
                 if (row is null || !SafePath(row.Path) || !row.Path.EndsWith(".cs", StringComparison.Ordinal) ||
@@ -657,7 +657,7 @@ public static class CoreCSharpHlsRequestV2
                     row.GeneratorTypeIdentity is not { Length: > 0 and <= 1024 } || row.GeneratorTypeIdentity.Any(char.IsControl) ||
                     !SafePath(row.AnalyzerPath) || !row.AnalyzerPath.StartsWith("analyzers/", StringComparison.Ordinal) ||
                     !Digest(row.AnalyzerSha256) || !Digest(row.Sha256) ||
-                    !byPath!.TryGetValue(row.Path, out var source) || source.Sha256 != row.Sha256 ||
+                    !byPath!.TryGetValue(row.Path, out WireFile? source) || source.Sha256 != row.Sha256 ||
                     analyzers is not null && analyzers.GetValueOrDefault(row.AnalyzerPath) != row.AnalyzerSha256 ||
                     !Digest(row.InputSnapshotSha256) || !Digest(row.SandboxRequestSha256) ||
                     row.Evidence != "StructuralOnly" || row.Execution != "NotEstablished" ||
@@ -778,7 +778,7 @@ public static class CoreCSharpHlsRequestV2
     {
         string[] symbols = value.Split(';');
         if (symbols.Length is < 1 or > 32) return false;
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? previous = null;
         foreach (var symbol in symbols)
         {
@@ -859,7 +859,7 @@ public static class CoreCSharpHlsRequestV2
                 generatedSchema, includeGeneratorV2, includeCompilerProfile, includeLanguageVersion, includeOutputType,
                 includeNuGetBuildEffects, includeProjectEdgeMetadata, includeFrameworkReferenceProfile,
                 includeIncomingGlobalProperties, pinnedCapture, token));
-        var row = new Dictionary<string, object?>
+        Dictionary<string, object?> row = new Dictionary<string, object?>
         {
             ["projectId"] = node.ProjectId, ["sourceRoot"] = node.SourceRoot,
             ["assemblyName"] = node.AssemblyName, ["projectSha256"] = node.ProjectSha256.ToLowerInvariant(),
@@ -940,7 +940,7 @@ public static class CoreCSharpHlsRequestV2
 
     private static string FrameworkReferenceClosureSha256(IReadOnlyList<CoreHlsFileV1> references)
     {
-        var canonical = new StringBuilder("CircuitWeave/csharp-hls-framework-reference-closure/v1\n");
+        StringBuilder canonical = new StringBuilder("CircuitWeave/csharp-hls-framework-reference-closure/v1\n");
         foreach (CoreHlsFileV1 file in references.OrderBy(file => file.Path, StringComparer.Ordinal))
         {
             if (!file.Path.StartsWith("refs/netstandard2.0/", StringComparison.Ordinal))

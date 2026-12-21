@@ -73,7 +73,7 @@ else if (args.Length == 7)
 string modelRoot = Directory.GetParent(Path.GetDirectoryName(projectPath)!)!.FullName;
 if (output.StartsWith(Path.TrimEndingDirectorySeparator(modelRoot) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
     throw new InvalidOperationException("Output inside model tree is forbidden.");
-for (var parent = new DirectoryInfo(Path.GetDirectoryName(output)!); parent is not null; parent = parent.Parent)
+for (DirectoryInfo? parent = new DirectoryInfo(Path.GetDirectoryName(output)!); parent is not null; parent = parent.Parent)
     if ((parent.Attributes & FileAttributes.ReparsePoint) != 0) throw new InvalidOperationException("Linked output directory is forbidden.");
 if (File.Exists(output)) throw new InvalidOperationException("Output already exists.");
 if (!File.Exists(Path.Combine(sdk, "MSBuild.dll")) || !Directory.Exists(Path.Combine(sdk, "Sdks")))
@@ -88,12 +88,12 @@ Environment.SetEnvironmentVariable("MSBuildSDKsPath", Path.Combine(sdk, "Sdks"))
 Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdk, "MSBuild.dll"));
 var capture = (string projectFile, string? framework, IReadOnlyDictionary<string, string>? capturedProperties = null, JsonElement? expectedCscFiles = null) =>
 {
-    var globalProperties = new Dictionary<string, string> { ["Configuration"] = configuration };
+    Dictionary<string, string> globalProperties = new Dictionary<string, string> { ["Configuration"] = configuration };
     if (!string.IsNullOrWhiteSpace(framework)) globalProperties["TargetFramework"] = framework;
     if (capturedProperties is not null)
         foreach ((string key, string value) in capturedProperties) globalProperties[key] = value;
-    using var collection = new ProjectCollection(globalProperties);
-    var project = collection.LoadProject(projectFile);
+    using ProjectCollection collection = new ProjectCollection(globalProperties);
+    Project project = collection.LoadProject(projectFile);
     string[] paths = project.Imports.Select(x => x.ImportedProject.FullPath).Append(project.FullPath)
         .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray();
     var files = paths.Select(path =>
@@ -127,7 +127,7 @@ JsonElement sourceCaptureRoot = default;
 string? sourceCaptureSha256 = null;
 if (sourceCapturePath is not null)
 {
-    var captureInfo = new FileInfo(sourceCapturePath);
+    FileInfo captureInfo = new FileInfo(sourceCapturePath);
     if (!captureInfo.Exists || captureInfo.Length is < 1 or > 32 * 1024 * 1024 || (captureInfo.Attributes & FileAttributes.ReparsePoint) != 0)
         throw new InvalidDataException("Matched source capture missing, linked or oversized.");
     byte[] captureBytes = File.ReadAllBytes(sourceCapturePath);
@@ -154,18 +154,18 @@ object result = root;
 if (graphPath is not null)
 {
     byte[] graphBytes = File.ReadAllBytes(graphPath);
-    using var graph = JsonDocument.Parse(graphBytes);
+    using JsonDocument graph = JsonDocument.Parse(graphBytes);
     if (graph.RootElement.GetProperty("schema").GetString() != "hardwarebridge.msbuild-project-graph/v1")
         throw new InvalidDataException("Unsupported project graph.");
-    var projects = graph.RootElement.GetProperty("projects");
+    JsonElement projects = graph.RootElement.GetProperty("projects");
     if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() > 100)
         throw new InvalidDataException("Project graph exceeds limits.");
-    var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { projectPath };
+    HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { projectPath };
     var references = projects.EnumerateArray().Select(entry =>
     {
         string path = Path.GetFullPath(entry.GetProperty("project").GetString()!);
         if (!seen.Add(path)) throw new InvalidDataException("Duplicate project in graph.");
-        string? framework = entry.GetProperty("properties").TryGetProperty("TargetFramework", out var frameworkElement)
+        string? framework = entry.GetProperty("properties").TryGetProperty("TargetFramework", out JsonElement frameworkElement)
             ? frameworkElement.GetString() : targetFramework;
         return sourceCapture is null ? capture(path, framework) : capture(path, framework,
             CapturedProperties(entry.GetProperty("properties")), entry.GetProperty("files"));
@@ -177,7 +177,7 @@ if (graphPath is not null)
             ? "Separate MSBuild evaluations; no target execution, no proof of absent conditional imports, generator closure or later freshness."
             : "Separate MSBuild evaluations seeded with the matched Csc-captured Configuration, TargetFramework, DefineConstants, LangVersion and nullable properties; Compile lists and imports are evaluated independently, but those global compiler properties are inputs rather than independently inferred facts; no target execution or generator completeness claim." };
 }
-using var stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+using FileStream stream = new FileStream(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
 JsonSerializer.Serialize(stream, result, new JsonSerializerOptions { WriteIndented = true });
 sourceCapture?.Dispose();
 Console.WriteLine($"Captured {root.files.Length} root project/import identities" + (graphPath is not null ? " plus project-reference evaluations" : "") + $" in {configuration}; no target execution or completeness claim.");

@@ -4,10 +4,10 @@ using YAKSys_Hybrid_CPU.Core.Registers;
 
 if (args.Length != 2) throw new ArgumentException("Usage: RuntimeOracle <csr-register-inventory.json> <output.json>");
 using JsonDocument inventoryDoc = JsonDocument.Parse(await File.ReadAllBytesAsync(args[0]));
-var addresses = inventoryDoc.RootElement.EnumerateArray().Select(x =>
+(string Name, ushort Address)[] addresses = inventoryDoc.RootElement.EnumerateArray().Select(x =>
     (Name: x.GetProperty("AddressMember").GetString()!, Address: x.GetProperty("Address").GetUInt16())).ToArray();
-var schedule = new List<(int Valid, ushort Address, uint Privilege, int Operation, ulong Data)>();
-foreach (var item in addresses)
+List<(int Valid, ushort Address, uint Privilege, int Operation, ulong Data)> schedule = new List<(int Valid, ushort Address, uint Privilege, int Operation, ulong Data)>();
+foreach ((string Name, ushort Address) item in addresses)
 foreach (uint privilege in new uint[] { 3, 1, 0, 0x80000000 })
 foreach (int operation in new[] { 1, 2, 0, 3, 4 })
     schedule.Add((schedule.Count % 19 == 7 ? 0 : 1, item.Address, privilege, operation,
@@ -21,7 +21,7 @@ schedule.Add((1, 0x0300, 3, 7,
 schedule.Add((1, 0x0c00, 0, 7,
     unchecked(0x9E3779B97F4A7C15UL * (ulong)(schedule.Count + 1))));
 
-var callbackLog = new List<string>();
+List<string> callbackLog = new List<string>();
 #if ACTIVE_MODEL
 var file = new CsrFile(kind =>
 {
@@ -30,12 +30,12 @@ var file = new CsrFile(kind =>
     return new AccessLease(() => callbackLog.Add("dispose:" + name));
 });
 #else
-var file = new CsrFile();
+CsrFile file = new CsrFile();
 #endif
-var results = new List<object>(schedule.Count);
+List<object> results = new List<object>(schedule.Count);
 for (int index = 0; index < schedule.Count; index++)
 {
-    var e = schedule[index];
+    (int Valid, ushort Address, uint Privilege, int Operation, ulong Data) e = schedule[index];
     object? value = null;
     object? fault = null;
     bool skipped = e.Valid == 0 || e.Operation is < 0 or > 4;
@@ -65,8 +65,8 @@ for (int index = 0; index < schedule.Count; index++)
         }
     }
     string[] operationCallbacks = callbackLog.Skip(callbacksStart).ToArray();
-    var state = new Dictionary<string, ulong>(StringComparer.Ordinal);
-    foreach (var item in addresses) state[item.Name] = file.DirectRead(item.Address);
+    Dictionary<string, ulong> state = new Dictionary<string, ulong>(StringComparer.Ordinal);
+    foreach ((string Name, ushort Address) item in addresses) state[item.Name] = file.DirectRead(item.Address);
     callbackLog.Clear();
     results.Add(new { index, valid = e.Valid, address = e.Address, privilege = e.Privilege,
         operation = e.Operation, writeData = e.Data, skipped, value, fault,

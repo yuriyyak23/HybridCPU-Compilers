@@ -66,7 +66,7 @@ byte[] goldenClassifierBytes = Read(goldenClassifier);
 byte[] goldenPipelineControlBytes = Read(goldenControlPath);
 byte[] goldenPipelineRetireBytes = Read(goldenRetirePath);
 byte[] goldenPipelineStateBytes = Read(goldenStatePath);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign vectorCandidate = BridgeHwirVectorPodCsr.Compile(
     activeVectorBytes, activeControlBytes, activeStateBytes, activeAddressBytes,
     goldenVectorBytes, goldenControlBytes, goldenStateBytes,
@@ -98,13 +98,13 @@ catch (InvalidDataException) { staleSourceRejected = true; }
 if (!staleSourceRejected) throw new InvalidOperationException("Changed source bytes were not refused.");
 HwModule readModule = candidate.Design.Modules.Single(m => m.Id == "vector_pod_csr_read_projection");
 HwModule writeModule = candidate.Design.Modules.Single(m => m.Id == "vector_pod_csr_write_projection");
-var backendOptions = new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>());
+HardwareBackendOptions backendOptions = new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>());
 HardwareMlirModule mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(candidate, backendOptions);
 
 Dictionary<string, BigInteger> Evaluate(HwModule module, Dictionary<string, BigInteger> inputValues)
 {
-    var drivers = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
-    var nodes = module.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
+    Dictionary<string, string> drivers = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+    Dictionary<string, HwNode> nodes = module.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
     BigInteger Mask(int width) => (BigInteger.One << width) - BigInteger.One;
     BigInteger Signal(string id)
     {
@@ -142,17 +142,17 @@ Dictionary<string, BigInteger> Evaluate(HwModule module, Dictionary<string, BigI
 (long Count, string VectorFile) RunOracleVectors(string path)
 {
     long count = 0;
-    using var vectors = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), new UTF8Encoding(false));
+    using StreamWriter vectors = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), new UTF8Encoding(false));
     void Check(uint address, bool write, ulong writeValue, byte stateMask, ushort statePriority)
     {
-        var inputs = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
+        Dictionary<string, BigInteger> inputs = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
         {
             ["csr_addr"] = address, ["write_enable"] = write ? 1 : 0,
             ["write_value"] = writeValue, ["state_mask"] = stateMask,
             ["state_priority"] = statePriority
         };
-        var actualWrite = Evaluate(writeModule, new Dictionary<string, BigInteger>(inputs, StringComparer.Ordinal));
-        var actualRead = Evaluate(readModule, new Dictionary<string, BigInteger>(inputs, StringComparer.Ordinal));
+        Dictionary<string, BigInteger> actualWrite = Evaluate(writeModule, new Dictionary<string, BigInteger>(inputs, StringComparer.Ordinal));
+        Dictionary<string, BigInteger> actualRead = Evaluate(readModule, new Dictionary<string, BigInteger>(inputs, StringComparer.Ordinal));
         byte expectedMask = write && address == 0x900 ? (byte)((byte)writeValue & 0x1F) : stateMask;
         ushort expectedPriority = statePriority;
         if (write && address == 0x901)
@@ -207,7 +207,7 @@ Dictionary<string, BigInteger> Evaluate(HwModule module, Dictionary<string, BigI
     foreach (uint address in new uint[] { 0x900, 0x901 })
     foreach (bool write in new[] { false, true }) Check(address, write, value, mask, state);
 
-    var random = new Random(0x56504353);
+    Random random = new Random(0x56504353);
     byte[] buffer = new byte[18];
     for (int i = 0; i < 100_000; i++)
     {
@@ -230,7 +230,7 @@ static long RunCounterOracleVectors(HwModule module, string path)
                        !module.Ports.Any(p => p.Name == "next_" + n && p.Direction == HwPortDirection.Output)))
         throw new InvalidDataException("Retire counter transition interface/provenance is incomplete.");
     long count = 0;
-    using var vectors = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), new UTF8Encoding(false));
+    using StreamWriter vectors = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), new UTF8Encoding(false));
     void Check(bool effectPresent, bool clearFlag, uint[] current)
     {
         bool applyClear = effectPresent && clearFlag;
@@ -245,7 +245,7 @@ static long RunCounterOracleVectors(HwModule module, string path)
     foreach (bool present in new[] { false, true })
     foreach (bool clear in new[] { false, true })
         Check(present, clear, names.Select((_, i) => unchecked(value + (uint)(i * 0x01020304))).ToArray());
-    var random = new Random(0x52544343);
+    Random random = new Random(0x52544343);
     byte[] bytes = new byte[22];
     for (int i = 0; i < 20_000; i++)
     {
@@ -264,7 +264,7 @@ static long RunCsrClearRetirePathVectors(HwModule module, string path)
         module.Origin?.Member != "ApplyCapturedRetireWindowBatch")
         throw new InvalidDataException("CSR_CLEAR decode-to-retire top is missing its three source-bound hierarchical stages.");
     long count = 0;
-    using var vectors = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), new UTF8Encoding(false));
+    using StreamWriter vectors = new StreamWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None), new UTF8Encoding(false));
     for (int opcode = 0; opcode <= ushort.MaxValue; opcode++)
     for (int instructionValid = 0; instructionValid <= 1; instructionValid++)
     for (int retireBatchApply = 0; retireBatchApply <= 1; retireBatchApply++)
@@ -343,7 +343,7 @@ Console.WriteLine($"HWIR={candidate.CanonicalDigest} MLIR={mlir.ContentDigest} C
 
 static void WriteNew(string path, byte[] bytes)
 {
-    using var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+    using FileStream file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
     file.Write(bytes);
 }
 
@@ -406,7 +406,7 @@ static async Task PublishExistingCandidate(string hwirPath, string evidenceDirec
             runtimeReceipt.GetProperty("simulationLogSha256").GetString() != Sha(File.ReadAllBytes(Path.Combine(fullWorkspace, "csr-clear-retire-path-simulation.log"))))
             throw new InvalidDataException("Active/Golden CSR_CLEAR runtime/RTL evidence is stale, missing, or inconsistent.");
         files = [.. files, "verification-receipt-v3.json", "csr-clear-runtime-to-rtl-receipt.json"];
-        foreach (var (id, file) in new[]
+        foreach ((string? id, string? file) in new[]
         {
             ("csr-clear-runtime-comparison", "comparison.json"),
             ("csr-clear-active-runtime-trace", "active-trace.json"),
@@ -506,7 +506,7 @@ static async Task PublishExistingCandidate(string hwirPath, string evidenceDirec
                     : "CIRCT-exported candidate passed 363584 CSR, 20036 counter transition, and 262144 decode-to-retire call-event finite Icarus vectors; this is not Golden equivalence.",
                 _ => "Not run for this bounded combinational candidate."
             })).ToArray();
-    var request = new StudioCompilerPublicationRequest("hybridcpu-vector-pod-csr",
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-vector-pod-csr",
         "HybridCPU Vector CSR combinational candidate", "vector-pod-csr-" + validated.CanonicalDigest[..12], validated,
         new HwTargetDescription("combinational", "generic", "circt", "HWIR comb candidate"), stages,
         Supplements: supplements, SourceDigest: inventoryBytes is null ? validated.CanonicalDigest : Sha(inventoryBytes));

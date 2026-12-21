@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -113,7 +114,7 @@ internal sealed class TargetInputCapture : IDisposable
         if (header[9] != "hardwarebridge.csc-launch-probe/v1")
             throw new InvalidDataException("Target-input producer identity does not match this HardwareBridge probe profile.");
 
-        var targetEvents = new Dictionary<string, (int? Start, int? End, bool Success, List<ItemRow> Items)>(StringComparer.Ordinal)
+        Dictionary<string, (int? Start, int? End, bool Success, List<ItemRow> Items)> targetEvents = new Dictionary<string, (int? Start, int? End, bool Success, List<ItemRow> Items)>(StringComparer.Ordinal)
         {
             ["ResolveTargetingPackAssets"] = (null, null, false, []),
             ["ResolveLockFileAnalyzers"] = (null, null, false, [])
@@ -129,7 +130,7 @@ internal sealed class TargetInputCapture : IDisposable
                 throw new InvalidDataException("Target-input journal row is malformed or contains an unescaped delimiter.");
             if (fields[0] == "TARGET" && fields.Length is 3 or 6)
             {
-                if (!targetEvents.TryGetValue(fields[1], out var state))
+                if (!targetEvents.TryGetValue(fields[1], out (int? Start, int? End, bool Success, List<ItemRow> Items) state))
                     throw new InvalidDataException("Target-input journal names an unsupported target.");
                 int sequence = checked(++eventSequence);
                 if (fields[2] == "Start" && fields.Length == 3 && state.Start is null)
@@ -146,7 +147,7 @@ internal sealed class TargetInputCapture : IDisposable
                 int expectedItemFieldCount = finalCompileItem ? 7 : 5;
                 if (fields.Length != expectedItemFieldCount)
                     throw new InvalidDataException("Target-input item row has the wrong field count for its target boundary.");
-                if (!targetEvents.TryGetValue(fields[1], out var state) || state.Start is null || state.End is not null ||
+                if (!targetEvents.TryGetValue(fields[1], out (int? Start, int? End, bool Success, List<ItemRow> Items) state) || state.Start is null || state.End is not null ||
                     fields[2] is not ("Analyzer" or "AnalyzerDependency"))
                     throw new InvalidDataException("Target item row is outside a successful target observation.");
                 string identity = Bounded(fields[3], 4096, "item identity");
@@ -161,7 +162,7 @@ internal sealed class TargetInputCapture : IDisposable
             else
                 throw new InvalidDataException("Target-input journal contains an unknown row type.");
         }
-        var observed = targetEvents.OrderBy(pair => pair.Value.Start).ToArray();
+        KeyValuePair<string, (int? Start, int? End, bool Success, List<ItemRow> Items)>[] observed = targetEvents.OrderBy(pair => pair.Value.Start).ToArray();
         if (finalItemsObserved && observed[^1].Key != "BeforeCoreCompile")
             throw new InvalidDataException("BeforeCoreCompile must be the final task input boundary.");
         if (observed.Any(pair => pair.Value.Start is null || pair.Value.End is null || !pair.Value.Success ||
@@ -189,18 +190,18 @@ internal sealed class TargetInputCapture : IDisposable
             string inputDirectory = Path.Combine(stage, "inputs");
             Directory.CreateDirectory(inputDirectory);
             long totalBytes = 0;
-            var project = CaptureArtifact(projectPath, "inputs/project", inputDirectory, ref totalBytes, 32L * 1024 * 1024, token: cancellationToken);
-            var assets = CaptureArtifact(assetsPath, "inputs/project.assets.json", inputDirectory, ref totalBytes, 32L * 1024 * 1024, token: cancellationToken);
-            var producer = CaptureArtifact(Path.GetFullPath(producerPath), "inputs/csc-launch-probe.exe", inputDirectory, ref totalBytes, token: cancellationToken);
+            Artifact project = CaptureArtifact(projectPath, "inputs/project", inputDirectory, ref totalBytes, 32L * 1024 * 1024, token: cancellationToken);
+            Artifact assets = CaptureArtifact(assetsPath, "inputs/project.assets.json", inputDirectory, ref totalBytes, 32L * 1024 * 1024, token: cancellationToken);
+            Artifact producer = CaptureArtifact(Path.GetFullPath(producerPath), "inputs/csc-launch-probe.exe", inputDirectory, ref totalBytes, token: cancellationToken);
             if (producer.ByteLength != new FileInfo(producerPath).Length || producer.Sha256 != expectedProducerSha)
                 throw new InvalidDataException("Probe executable differs from its pinned launch image.");
 
-            var targets = new List<TargetRow>();
+            List<TargetRow> targets = new List<TargetRow>();
             for (int targetIndex = 0; targetIndex < observed.Length; targetIndex++)
             {
                 string name = observed[targetIndex].Key;
-                var state = observed[targetIndex].Value;
-                var itemArtifacts = new List<ItemArtifact>();
+                (int? Start, int? End, bool Success, List<ItemRow> Items) state = observed[targetIndex].Value;
+                List<ItemArtifact> itemArtifacts = new List<ItemArtifact>();
                 for (int itemIndex = 0; itemIndex < state.Items.Count; itemIndex++)
                 {
                     ItemRow item = state.Items[itemIndex];
@@ -212,7 +213,7 @@ internal sealed class TargetInputCapture : IDisposable
                 targets.Add(new(name, state.Start!.Value, state.End!.Value, "Success", 0, true, itemArtifacts.ToArray()));
             }
 
-            var roots = new Artifact[analyzerPaths.Length];
+            Artifact[] roots = new Artifact[analyzerPaths.Length];
             for (int rootIndex = 0; rootIndex < analyzerPaths.Length; rootIndex++)
             {
                 string relative = $"inputs/csc-analyzer-root-{rootIndex:D4}.bin";
@@ -270,7 +271,7 @@ internal sealed class TargetInputCapture : IDisposable
         });
         if (bytes.Length > MaximumManifestBytes)
             throw new InvalidDataException("Target-input receipt exceeds the 2 MiB limit.");
-        using (var stream = new FileStream(_receiptPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+        using (FileStream stream = new FileStream(_receiptPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                    bufferSize: 65536, FileOptions.WriteThrough))
         {
             stream.Write(bytes);
@@ -283,17 +284,17 @@ internal sealed class TargetInputCapture : IDisposable
         // The compiler ran between staging and this rename. Authenticate the
         // published copies against the original pins before reporting Captured.
         // Never delete a published directory on failed readback.
-        var items = _targets.SelectMany(target => target.Items)
+        IEnumerable<Artifact> items = _targets.SelectMany(target => target.Items)
             .Select(item => new Artifact(item.FullPath, item.CapturedPath, item.ByteLength, item.Sha256));
         string leaf = Path.GetFileName(_receiptPath);
         string receiptDigest = Hash(bytes);
-        foreach (var pin in new[] { _project, _assets, _producer }.Concat(items).Concat(_analyzerRoots)
+        foreach (Artifact? pin in new[] { _project, _assets, _producer }.Concat(items).Concat(_analyzerRoots)
                      .Append(new Artifact(_receiptPath, leaf, bytes.Length, receiptDigest)))
         {
             token.ThrowIfCancellationRequested();
             string path = Path.Combine(_finalDirectory, pin.CapturedPath);
             RejectReparsePath(path);
-            var file = GeneratedOutputCapture.OpenPinnedRead(path);
+            FileStream file = GeneratedOutputCapture.OpenPinnedRead(path);
             _publishedLeases.Add(file);
             if (file.Length != pin.ByteLength ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(file, token).GetAwaiter().GetResult()) != pin.Sha256)
@@ -308,14 +309,14 @@ internal sealed class TargetInputCapture : IDisposable
     internal void ValidateAnalyzerLeases(IEnumerable<(string Path, long Length, string Sha)> leases)
     {
         if (!_inputSchema.EndsWith("/v2", StringComparison.Ordinal)) return;
-        var final = FinalAnalyzers;
+        ILookup<string, ItemArtifact> final = FinalAnalyzers;
         int index = 0;
-        foreach (var (path, length, sha) in leases)
+        foreach ((string? path, long length, string? sha) in leases)
         {
             if (index >= _analyzerRoots.Length)
                 throw new InvalidDataException("Unexpected analyzer outside the captured response.");
-            var root = _analyzerRoots[index++];
-            var items = final[path];
+            Artifact root = _analyzerRoots[index++];
+            IEnumerable<ItemArtifact> items = final[path];
             if (!PathComparer.Equals(Path.GetFullPath(root.FullPath), path) ||
                 root.ByteLength != length || root.Sha256 != sha ||
                 !items.Any() || items.Any(item => item.ByteLength != length || item.Sha256 != sha))
@@ -340,7 +341,7 @@ internal sealed class TargetInputCapture : IDisposable
     public void Dispose()
     {
         // The host disposes us only after flushing the final log record.
-        foreach (var lease in _publishedLeases) lease.Dispose();
+        foreach (FileStream lease in _publishedLeases) lease.Dispose();
         _publishedLeases.Clear();
         if (_completed) return;
         _completed = true;
@@ -349,14 +350,14 @@ internal sealed class TargetInputCapture : IDisposable
 
     internal void HoldProjectInputs(List<FileStream> leases, CancellationToken token)
     {
-        var dependencies = _targets.Where(target => target.Name == "BeforeCoreCompile")
+        IEnumerable<Artifact> dependencies = _targets.Where(target => target.Name == "BeforeCoreCompile")
             .SelectMany(target => target.Items).Where(item => item.ItemKind == "AnalyzerDependency")
             .Select(item => new Artifact(item.FullPath, item.CapturedPath, item.ByteLength, item.Sha256));
-        foreach (var pin in new[] { _project, _assets, _producer }.Concat(dependencies))
+        foreach (Artifact? pin in new[] { _project, _assets, _producer }.Concat(dependencies))
         {
             token.ThrowIfCancellationRequested();
             RejectReparsePath(pin.FullPath);
-            var input = GeneratedOutputCapture.OpenPinnedRead(pin.FullPath);
+            FileStream input = GeneratedOutputCapture.OpenPinnedRead(pin.FullPath);
             leases.Add(input);
             if (input.Length != pin.ByteLength ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(input, token).GetAwaiter().GetResult()) != pin.Sha256)
@@ -369,7 +370,7 @@ internal sealed class TargetInputCapture : IDisposable
     {
         RejectReparsePath(path);
         string canonical = Path.GetFullPath(path);
-        using var source = GeneratedOutputCapture.OpenPinnedRead(canonical);
+        using FileStream source = GeneratedOutputCapture.OpenPinnedRead(canonical);
         long expectedLength = source.Length;
         if (expectedLength < 1 || expectedLength > maximumFileBytes)
             throw new InvalidDataException("Target input length is outside its per-file bound.");
@@ -379,11 +380,11 @@ internal sealed class TargetInputCapture : IDisposable
         string destination = Path.Combine(Directory.GetParent(inputDirectory)!.FullName,
             relative.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        using var destinationDirectory = OperatingSystem.IsWindows()
+        using SafeFileHandle? destinationDirectory = OperatingSystem.IsWindows()
             ? GeneratedOutputCapture.PinDirectoryIdentity(Path.GetDirectoryName(destination)!) : null;
-        using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+        using FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None,
             bufferSize: 65536, FileOptions.WriteThrough);
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[65536];
         long copied = 0;
         while (true)
@@ -412,19 +413,19 @@ internal sealed class TargetInputCapture : IDisposable
 
     private object BuildAnalyzerRootCrosswalk()
     {
-        var final = FinalAnalyzers;
+        ILookup<string, ItemArtifact> final = FinalAnalyzers;
         int itemCount = final.Sum(group => group.Count());
         int extraItems = itemCount;
-        var countedPaths = new HashSet<string>(PathComparer);
-        var rows = new List<object>(_analyzerRoots.Length);
+        HashSet<string> countedPaths = new HashSet<string>(PathComparer);
+        List<object> rows = new List<object>(_analyzerRoots.Length);
         int matched = 0;
         foreach (Artifact root in _analyzerRoots)
         {
             // ParseAnalyzerPaths requires distinct roots under PathComparer.
-            var matches = final[Path.GetFullPath(root.FullPath)];
+            IEnumerable<ItemArtifact> matches = final[Path.GetFullPath(root.FullPath)];
             int count = matches.Count();
             if (countedPaths.Add(Path.GetFullPath(root.FullPath))) extraItems -= count;
-            var item = count == 1 ? matches.First() : null;
+            ItemArtifact? item = count == 1 ? matches.First() : null;
             bool exact = item is not null && item.ByteLength == root.ByteLength &&
                          StringComparer.Ordinal.Equals(item.Sha256, root.Sha256);
             if (exact) matched++;
@@ -475,7 +476,7 @@ internal sealed class TargetInputCapture : IDisposable
 
     internal static string[] ParseAnalyzerPaths(byte[] response, string cwd)
     {
-        var roots = new List<string>();
+        List<string> roots = new List<string>();
         foreach (string argument in ResponseArguments(response))
         {
             if (argument.StartsWith('@')) throw new InvalidDataException("Nested response files are outside this capture profile.");
@@ -514,7 +515,7 @@ internal sealed class TargetInputCapture : IDisposable
     private static byte[] ReadBounded(string path, int maximum, string label)
     {
         RejectReparsePath(path);
-        using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+        using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
         if (stream.Length is < 1 || stream.Length > maximum)
             throw new InvalidDataException($"{label} length is outside its bound.");
         byte[] bytes = new byte[checked((int)stream.Length)];

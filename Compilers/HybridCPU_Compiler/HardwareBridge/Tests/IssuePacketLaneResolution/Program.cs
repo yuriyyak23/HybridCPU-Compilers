@@ -19,11 +19,11 @@ string[] paths = new[]
 };
 byte[][] bytes = paths.Select(File.ReadAllBytes).ToArray();
 string[] hashes = bytes.Select(b => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant()).ToArray();
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
-var design = BridgeHwirIssuePacketLaneResolution.Compile(bytes[0], bytes[3], bytes[5], [hashes[0], hashes[3], hashes[5]],
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwValidatedDesign design = BridgeHwirIssuePacketLaneResolution.Compile(bytes[0], bytes[3], bytes[5], [hashes[0], hashes[3], hashes[5]],
     "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
 Console.WriteLine($"Validated candidate: {design.CanonicalDigest}; inputs={string.Join(',', hashes)}");
-var createDesign = BridgeHwirIssuePacketCreateAllocation.Compile(
+HwValidatedDesign createDesign = BridgeHwirIssuePacketCreateAllocation.Compile(
     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], hashes,
     "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
 Console.WriteLine($"Validated sequential Create projection: {createDesign.CanonicalDigest}; modules={createDesign.Design.Modules.Count}");

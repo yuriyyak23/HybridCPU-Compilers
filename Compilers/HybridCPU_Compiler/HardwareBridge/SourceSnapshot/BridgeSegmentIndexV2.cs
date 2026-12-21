@@ -39,8 +39,8 @@ public static class BridgeSegmentIndexV2
         cancellationToken.ThrowIfCancellationRequested();
         if (roots.Count is < 1 or > 32 || inputs.Count is < 1 or > MaxRows)
             throw new ArgumentException("HBINT03_V2_COUNT: root/input limit.");
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        var selectedRoots = new List<BridgeRootSelectorV1>(roots.Count);
+        HashSet<string> keys = new HashSet<string>(StringComparer.Ordinal);
+        List<BridgeRootSelectorV1> selectedRoots = new List<BridgeRootSelectorV1>(roots.Count);
         foreach (BridgeRootSelectorV1 root in roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -52,7 +52,7 @@ public static class BridgeSegmentIndexV2
                 root.MetadataToken is null &&
                 (root.TypeArguments.Count != 0 || root.MethodArguments.Count != 0))
                 throw new ArgumentException("HBINT03_V2_ROOT: unsafe or ambiguous root.");
-            var copy = new BridgeRootSelectorV1(root.TypeName, root.MethodName, root.MetadataToken,
+            BridgeRootSelectorV1 copy = new BridgeRootSelectorV1(root.TypeName, root.MethodName, root.MetadataToken,
                 Array.AsReadOnly(root.TypeArguments.ToArray()),
                 Array.AsReadOnly(root.MethodArguments.ToArray()));
             string key = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(copy)));
@@ -65,8 +65,8 @@ public static class BridgeSegmentIndexV2
             selectedRoots.Count(y => y.TypeName == x.TypeName && y.MethodName == x.MethodName) != 1))
             throw new ArgumentException("HBINT03_V2_ROOT: untokened overload.");
 
-        var rows = new List<BridgeV2FileRow>(inputs.Count);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<BridgeV2FileRow> rows = new List<BridgeV2FileRow>(inputs.Count);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long total = 0;
         int sources = 0;
         if (inputs.Any(x => x is null))
@@ -98,10 +98,10 @@ public static class BridgeSegmentIndexV2
         if (sources == 0)
             throw new ArgumentException("HBINT03_V2_SOURCE: at least one source is required.");
 
-        var chunks = new List<BridgeV2ChunkContent>();
-        var descriptors = new List<BridgeV2ChunkDescriptor>();
-        using var closure = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        using var buffer = new MemoryStream();
+        List<BridgeV2ChunkContent> chunks = new List<BridgeV2ChunkContent>();
+        List<BridgeV2ChunkDescriptor> descriptors = new List<BridgeV2ChunkDescriptor>();
+        using IncrementalHash closure = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        using MemoryStream buffer = new MemoryStream();
         int chunkRows = 0;
         long chunkManifestBytes = 0;
         void Flush()

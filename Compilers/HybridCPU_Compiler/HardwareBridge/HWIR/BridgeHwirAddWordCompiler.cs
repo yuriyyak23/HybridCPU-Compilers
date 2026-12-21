@@ -61,8 +61,8 @@ public sealed class BridgeHwirAddWordCompiler
         // input retains the frontend's existing refusal semantics.
         var core = File.ReadAllBytes(typeof(object).Assembly.Location);
         var metadataSha = Convert.ToHexString(SHA256.HashData(core)).ToLowerInvariant();
-        var compiler = new GoldenAddWordCandidateCompiler();
-        var candidate = isMultiplyWord ? (baseCommit is not null && sourceSha256 is not null
+        GoldenAddWordCandidateCompiler compiler = new GoldenAddWordCandidateCompiler();
+        GoldenAddWordCandidate candidate = isMultiplyWord ? (baseCommit is not null && sourceSha256 is not null
             ? compiler.CompileCapturedMultiplyWord(source, binding, toolchain, baseCommit, sourceSha256, cancellationToken, core)
             : compiler.CompileMultiplyWord(source, binding, toolchain, cancellationToken, core))
             : baseCommit is not null && sourceSha256 is not null
@@ -70,7 +70,7 @@ public sealed class BridgeHwirAddWordCompiler
             : isSubWord ? compiler.CompileSubWord(source, binding, toolchain, cancellationToken, core)
             : compiler.Compile(source, binding, toolchain, cancellationToken, core);
         var text = new UTF8Encoding(false, true).GetString(source);
-        var capture = BridgeSourceSnapshotV1.Capture(new BridgeSourceRequestV1(
+        BridgeSourceSnapshotV1 capture = BridgeSourceSnapshotV1.Capture(new BridgeSourceRequestV1(
             candidate.ValidatedHwir.Design.Modules.Single().Origin!.Assembly,
             baseCommit is null ? "roslyn-pinned-source-projection" : "roslyn-captured-working-tree",
             [new BridgeSourceTextV1(GoldenAddWordCandidateCompiler.GoldenPath, text)],
@@ -83,7 +83,7 @@ public sealed class BridgeHwirAddWordCompiler
         if (!capture.HasConsistentDigest() || capture.Documents.Single().Sha256 != sourceSha)
             throw new InvalidOperationException("Bridge capture does not match original source bytes.");
         // Freeze and report the runtime CoreLib identity separately from source/root capture.
-        var replay = new ScalarCombinationalHardwareIrValidator().Validate(candidate.ValidatedHwir.Design, cancellationToken);
+        HwValidationResult replay = new ScalarCombinationalHardwareIrValidator().Validate(candidate.ValidatedHwir.Design, cancellationToken);
         if (!replay.Accepted || replay.Validated is null ||
             replay.Validated.CanonicalDigest != candidate.ValidatedHwir.CanonicalDigest)
             throw new InvalidOperationException("HardwareBridge HWIR replay differs from frontend output.");

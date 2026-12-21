@@ -6,6 +6,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using CircuitWeave.Contracts;
 using CircuitWeave.HWIR;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -27,7 +28,7 @@ public static class BridgeHwirSingleLaneStoreAdmission
         if (Hash(sourceBytes) != SourceSha256 || toolchain.HardwareLanguageProfile != "hwp-hwir-comb-v1")
             throw new InvalidDataException("Single-lane store admission source bytes or HWIR profile differ from pinned active inputs.");
 
-        var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(sourceBytes).TrimStart('\uFEFF'));
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(sourceBytes).TrimStart('\uFEFF'));
         if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
             throw new InvalidDataException("MemoryCycleController source contains C# syntax errors.");
         MethodDeclarationSyntax method = tree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
@@ -62,17 +63,17 @@ public static class BridgeHwirSingleLaneStoreAdmission
             return Convert.ToHexString(SHA1.HashData(body)).ToLowerInvariant();
         }
 
-        var start = method.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition start = method.GetLocation().GetLineSpan().StartLinePosition;
         string identity = Hash(Encoding.UTF8.GetBytes("TryAcceptScalarStore|" + SourceSha256 + "|" + tokens));
-        var origin = new HwSourceOrigin(
+        HwSourceOrigin origin = new HwSourceOrigin(
             "urn:circuitweave:dirty-source-capture:sha256:" + SourceSha256,
             blobId(), SourceRelativePath, "CircuitWeave.SingleLaneStoreAdmission",
             "HybridCPU_ISE.CloseToHSL.Memory.Timing.MemoryCycleController", "TryAcceptScalarStore",
             identity, HwSourceRole.Primary, start.Line + 1, start.Character + 1);
 
-        var bit = new HwBitVectorType(1);
-        var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("size_u64", HwPortDirection.Input, u64),
             new("data_length_u64", HwPortDirection.Input, u64),
@@ -82,7 +83,7 @@ public static class BridgeHwirSingleLaneStoreAdmission
             new("rejected", HwPortDirection.Output, bit),
             new("request_id_valid", HwPortDirection.Output, bit)
         };
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         foreach ((string id, ulong value) in new[]
         {
             ("one_u64", 1UL), ("two_u64", 2UL), ("four_u64", 4UL),
@@ -109,11 +110,11 @@ public static class BridgeHwirSingleLaneStoreAdmission
         nodes.Add(new HwOutputDriveNode("drive_rejected", "rejected", "input_invalid", origin));
         nodes.Add(new HwOutputDriveNode("drive_request_id_valid", "request_id_valid", "accepted_value", origin));
 
-        var module = new HwModule("single_lane_scalar_store_admission", "single_lane_scalar_store_admission",
+        HwModule module = new HwModule("single_lane_scalar_store_admission", "single_lane_scalar_store_admission",
             ports, nodes, [], new HwHardwareContract("memory-controller.single-lane-scalar-store-admission.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException(
             "Single-lane store admission HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Message)));
     }

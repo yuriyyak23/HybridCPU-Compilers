@@ -85,8 +85,8 @@ internal static class WindowsAppContainerV1
 
     private static void VerifyToken(nint process, nint expectedSid)
     {
-        using var borrowed = new SafeProcessHandle(process, false);
-        if (!OpenProcessToken(borrowed, 0x0008, out var token)) throw new Win32Exception();
+        using SafeProcessHandle borrowed = new SafeProcessHandle(process, false);
+        if (!OpenProcessToken(borrowed, 0x0008, out SafeAccessTokenHandle? token)) throw new Win32Exception();
         using (token)
         {
             byte[] Query(int kind)
@@ -159,7 +159,7 @@ internal static class WindowsAppContainerV1
     {
         static string Quote(string value)
         {
-            var result = new StringBuilder("\"");
+            StringBuilder result = new StringBuilder("\"");
             int slashes = 0;
             foreach (char c in value)
             {
@@ -172,7 +172,7 @@ internal static class WindowsAppContainerV1
             return result.Append('\\', slashes * 2).Append('"').ToString();
         }
 
-        var command = new StringBuilder();
+        StringBuilder command = new StringBuilder();
         foreach (var value in new[] { image }.Concat(arguments))
         {
             if (value is null || value.Length > 32766 || value.Contains('\0'))
@@ -215,19 +215,19 @@ internal static class WindowsAppContainerV1
             if (!UpdateProcThreadAttribute(list, 0, 0x00020009, caps,
                 (nuint)Marshal.SizeOf<SecurityCapabilities>(), 0, 0)) throw new Win32Exception();
             if (start.Arguments.Length != 0) throw new InvalidDataException("ArgumentList required.");
-            var command = new StringBuilder(CommandLine(start.FileName, start.ArgumentList));
+            StringBuilder command = new StringBuilder(CommandLine(start.FileName, start.ArgumentList));
             string environment = string.Join("\0", start.Environment.OrderBy(p => p.Key, StringComparer.OrdinalIgnoreCase)
                 .Select(p => p.Key + "=" + p.Value)) + "\0\0";
             env = Marshal.StringToHGlobalUni(environment);
-            var startup = new Startup { Size = Marshal.SizeOf<Startup>(), Attributes = list };
+            Startup startup = new Startup { Size = Marshal.SizeOf<Startup>(), Attributes = list };
             const uint flags = 0x00080000 | 0x00000004 | 0x00000400;
-            if (!CreateProcess(start.FileName, command, 0, 0, false, flags, env, start.WorkingDirectory, ref startup, out var child))
+            if (!CreateProcess(start.FileName, command, 0, 0, false, flags, env, start.WorkingDirectory, ref startup, out ProcessInfo child))
                 throw new Win32Exception();
             try { VerifyToken(child.Process, sid); }
             catch
             {
-                using var process = new SafeProcessHandle(child.Process, true);
-                using var thread = new SafeWaitHandle(child.Thread, true);
+                using SafeProcessHandle process = new SafeProcessHandle(child.Process, true);
+                using SafeWaitHandle thread = new SafeWaitHandle(child.Thread, true);
                 StopSuspended(process);
                 throw;
             }

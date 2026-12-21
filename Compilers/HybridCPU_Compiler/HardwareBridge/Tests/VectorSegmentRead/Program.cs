@@ -18,8 +18,8 @@ string gitDir = Path.Combine(Path.GetTempPath(), "cw-golden-6946ccab-20261114");
 string activePath = Path.Combine(modelRoot, "CloseToHSL", "Memory", "Timing", "MemoryCycleController.cs");
 byte[] active = File.ReadAllBytes(activePath);
 byte[] golden = ReadGoldenBlob(gitDir, goldenCommit, BridgeHwirVectorSegmentReadAdmission.RelativePath);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
-HwValidatedDesign design = BridgeHwirVectorSegmentReadAdmission.Compile(active, golden, activeModelCommit, toolchain, out var methodEvidence);
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwValidatedDesign design = BridgeHwirVectorSegmentReadAdmission.Compile(active, golden, activeModelCommit, toolchain, out IReadOnlyList<BridgeHwirVectorSegmentReadAdmission.MethodEvidence>? methodEvidence);
 byte[] hwir = new CanonicalHwirSerializer().Serialize(design);
 HwValidatedDesign lifecycle = BridgeHwirVectorSegmentReadAdmission.CompileLifecycle(active, golden, activeModelCommit, toolchain, out _);
 byte[] lifecycleHwir = new CanonicalHwirSerializer().Serialize(lifecycle);
@@ -27,7 +27,7 @@ string lifecycleMlir = new HierarchicalCirctMlirLowerer().LowerToMlir(
     lifecycle,
     new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>())).Text;
 string oracleVectorsPath = Path.Combine(Path.GetTempPath(), "vector-segment-read-rtl-vectors.jsonl");
-var oracleResult = VectorSegmentReadOracle.Crosscheck(lifecycle.Design.Modules.Single(), seed: 0x5eed182, maxEvents: 4096, oracleVectorsPath);
+VectorSegmentReadOracle.Result oracleResult = VectorSegmentReadOracle.Crosscheck(lifecycle.Design.Modules.Single(), seed: 0x5eed182, maxEvents: 4096, oracleVectorsPath);
 
 bool activeMutationRejected = RejectMutation(active, golden, goldenCommit, toolchain);
 bool goldenMutationRejected = RejectMutation(active, golden, goldenCommit, toolchain, mutateGolden: true);
@@ -132,9 +132,9 @@ var receipt = new
 };
 byte[] receiptBytes = JsonSerializer.SerializeToUtf8Bytes(receipt, new JsonSerializerOptions { WriteIndented = true });
 File.WriteAllBytes(Path.Combine(output, "receipt.json"), receiptBytes);
-var combinedDesign = new HwDesign("hwir/v0.1", lifecycle.Design.TopModule,
+HwDesign combinedDesign = new HwDesign("hwir/v0.1", lifecycle.Design.TopModule,
     [design.Design.Modules.Single(), lifecycle.Design.Modules.Single()], toolchain, []);
-var combinedResult = new FailClosedHardwareIrValidator().Validate(combinedDesign);
+HwValidationResult combinedResult = new FailClosedHardwareIrValidator().Validate(combinedDesign);
 HwValidatedDesign combined = combinedResult.Validated ?? throw new InvalidDataException("Combined vector segment design refused: " + string.Join("; ", combinedResult.Diagnostics.Select(d => d.Code + " " + d.Message)));
 string semanticReportPath = Path.Combine(@"C:\Users\Yuriy\Desktop\CircuitWeave-main", "artifacts", "processor-20261114", "inventory-refresh-v1", "semantic-report-v2-fresh.json");
 byte[] semanticReport = File.ReadAllBytes(semanticReportPath);
@@ -198,7 +198,7 @@ byte[] capturedSourcesBytes = JsonSerializer.SerializeToUtf8Bytes(new
     files = new[] { new { path = activePath, bytes = Convert.ToBase64String(active) } }
 }, new JsonSerializerOptions { WriteIndented = true });
 StudioSupplementArtifact Supplement(string id, StudioArtifactKind kind, string file, byte[] bytes) => new(id, kind, file, bytes, Sha(bytes));
-var supplements = new List<StudioSupplementArtifact>
+List<StudioSupplementArtifact> supplements = new List<StudioSupplementArtifact>
 {
     Supplement("vector-segment-source-inventory", StudioArtifactKind.SourceInventory, "vector-segment-source-inventory.json", sourceInventoryBytes),
     Supplement("vector-segment-captured-sources", StudioArtifactKind.CapturedSources, "vector-segment-captured-sources.json", capturedSourcesBytes),
@@ -224,7 +224,7 @@ if (runtimeTraceVerified)
     supplements.Add(Supplement("vector-segment-active-runtime-test-log", StudioArtifactKind.CandidateRunProvenance, "vector-segment-active-runtime-test.log", File.ReadAllBytes(Path.Combine(runtimeRoot, "active-test.log"))));
     supplements.Add(Supplement("vector-segment-golden-runtime-test-log", StudioArtifactKind.CandidateRunProvenance, "vector-segment-golden-runtime-test.log", File.ReadAllBytes(Path.Combine(runtimeRoot, "golden-test.log"))));
 }
-var publicationRequest = new StudioCompilerPublicationRequest(
+StudioCompilerPublicationRequest publicationRequest = new StudioCompilerPublicationRequest(
     "hybridcpu-vector-segment-read-v1",
     "HybridCPU vector-segment read lifecycle (StructuralOnly)",
     "vector-segment-read-20261116",
@@ -243,7 +243,7 @@ var publicationRequest = new StudioCompilerPublicationRequest(
     ],
     Supplements: supplements,
     SourceDigest: Sha(active.Concat(golden).ToArray()));
-var publication = await new StudioSnapshotPublisher().PublishAsync(publicationRequest, output);
+StudioPublicationReceipt publication = await new StudioSnapshotPublisher().PublishAsync(publicationRequest, output);
 Console.WriteLine($"Vector segment HWIR + software oracle PASS: admission={design.CanonicalDigest}; lifecycle={lifecycle.CanonicalDigest}; oracle={oracleResult.Vectors} vectors/{oracleResult.Mismatches} mismatches; guarded methods={methodEvidence.Count}; RTL={(rtlVerified ? "Icarus PASS" : "not run")}; active/Golden runtime={(runtimeTraceVerified ? "46-event Rf106 trace PASS" : "not run")}; Studio candidate={publication.StableManifestPath}; StructuralOnly, no RTL equivalence");
 Console.WriteLine(output);
 
@@ -257,7 +257,7 @@ static bool RejectMutation(byte[] active, byte[] golden, string commit, HwToolch
 
 static byte[] ReadGoldenBlob(string gitDir, string commit, string path)
 {
-    var list = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+    ProcessStartInfo list = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
     list.ArgumentList.Add("--git-dir=" + gitDir);
     list.ArgumentList.Add("ls-tree"); list.ArgumentList.Add(commit); list.ArgumentList.Add("--"); list.ArgumentList.Add(path);
     using Process ls = Process.Start(list) ?? throw new InvalidOperationException("Could not start git ls-tree.");
@@ -266,10 +266,10 @@ static byte[] ReadGoldenBlob(string gitDir, string commit, string path)
     string[] fields = entry.Split('\t', StringSplitOptions.RemoveEmptyEntries)[0]
         .Split(' ', StringSplitOptions.RemoveEmptyEntries);
     if (fields.Length < 3 || fields[1] != "blob") throw new InvalidDataException("Golden source blob not found: " + path);
-    var cat = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+    ProcessStartInfo cat = new ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
     cat.ArgumentList.Add("--git-dir=" + gitDir); cat.ArgumentList.Add("cat-file"); cat.ArgumentList.Add("blob"); cat.ArgumentList.Add(fields[2]);
     using Process process = Process.Start(cat) ?? throw new InvalidOperationException("Could not start git cat-file.");
-    using var bytes = new MemoryStream(); process.StandardOutput.BaseStream.CopyTo(bytes);
+    using MemoryStream bytes = new MemoryStream(); process.StandardOutput.BaseStream.CopyTo(bytes);
     string catError = process.StandardError.ReadToEnd(); process.WaitForExit();
     if (process.ExitCode != 0) throw new InvalidOperationException("git cat-file failed: " + catError);
     return bytes.ToArray();

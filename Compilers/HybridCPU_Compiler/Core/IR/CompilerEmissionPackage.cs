@@ -515,7 +515,7 @@ public sealed class CarrierImageValidator : ICarrierImageValidator
     {
         ArgumentNullException.ThrowIfNull(carrier);
         const int size = HybridCpuBundleSerializer.BundleSizeBytes;
-        var image = carrier.Image;
+        VliwCarrierImage image = carrier.Image;
         bool sizeMatches = image is { SerializedImage: not null, Bundles: not null } &&
             image.BundleWidth == HybridCpuInstructionBundle.SlotCount &&
             image.BundleSizeBytes == size && image.SlotSizeBytes == size / HybridCpuInstructionBundle.SlotCount &&

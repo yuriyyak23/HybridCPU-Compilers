@@ -48,7 +48,7 @@ internal static class ExactEvaluationV1
                 throw Refuse("OUTPUT_EXISTS", "Evidence-pack destination must be new.");
             string outputParent = Path.GetDirectoryName(outputRoot)!;
             if (!Directory.Exists(outputParent)) throw Refuse("OUTPUT_PARENT_MISSING", "Evidence-pack parent directory must already exist.");
-            for (var directory = new DirectoryInfo(outputParent); directory is not null; directory = directory.Parent)
+            for (DirectoryInfo? directory = new DirectoryInfo(outputParent); directory is not null; directory = directory.Parent)
                 if ((directory.Attributes & FileAttributes.ReparsePoint) != 0)
                     throw Refuse("OUTPUT_LINKED_ANCESTOR", "Evidence-pack output has a linked ancestor.");
 
@@ -81,7 +81,7 @@ internal static class ExactEvaluationV1
             if (!File.Exists(msbuildPath)) throw Refuse("SDK_MISSING", "Pinned SDK is missing Microsoft.Build.dll.");
             string sdkVersion = Path.GetFileName(sdkDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
-            var globalProperties = ReadStringMap(manifest.GetProperty("globalProperties"));
+            Dictionary<string, string> globalProperties = ReadStringMap(manifest.GetProperty("globalProperties"));
             if (globalProperties.Keys.Any(key => key is not ("Configuration" or "Platform" or "TargetFramework" or "RuntimeIdentifier" or "DefineConstants" or "LangVersion" or "Nullable" or "UseSdkRoslynForCompanion") &&
                 (!sdkMode || key is not ("EnableInternalTestHooks" or "SolutionPath" or "BaseIntermediateOutputPath" or
                     "MSBuildProjectExtensionsPath" or "BaseOutputPath" or "OutputPath" or "IntermediateOutputPath" or "ProjectAssetsFile"))))
@@ -123,19 +123,19 @@ internal static class ExactEvaluationV1
             if (!loadedMsbuildBytes.AsSpan().SequenceEqual(pinnedMsbuildBytes))
                 throw Refuse("MSBUILD_BINARY_MISMATCH", "Loaded Microsoft.Build.dll bytes differ from the selected SDK binary.");
 
-            var expectedPins = new Dictionary<string, Pin>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, Pin> expectedPins = new Dictionary<string, Pin>(StringComparer.OrdinalIgnoreCase);
             foreach (Pin pin in pins)
                 if (!expectedPins.TryAdd(pin.Path, pin))
                     throw Refuse("PIN_DUPLICATE", "Input pins contain duplicate paths.");
             byte[] buffer = new byte[65536];
             Pin Observe(string path, bool allowEmpty, Stream? copy = null)
             {
-                using var source = OpenBounded(path, MaximumInputBytes, allowEmpty);
+                using FileStream source = OpenBounded(path, MaximumInputBytes, allowEmpty);
                 long length = source.Length;
-                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 for (long left = length; left > 0;)
                 {
-                    var block = buffer.AsSpan(0, (int)Math.Min(left, buffer.Length));
+                    Span<byte> block = buffer.AsSpan(0, (int)Math.Min(left, buffer.Length));
                     source.ReadExactly(block);
                     hash.AppendData(block);
                     copy?.Write(block);
@@ -160,9 +160,9 @@ internal static class ExactEvaluationV1
             if (!SamePath(loadedMsbuildPath, pinnedMsbuildPath) && !expectedPins.ContainsKey(loadedMsbuildPath))
                 throw Refuse("PREFLIGHT_CLOSURE_MISSING", "Loaded Microsoft.Build.dll must be pinned before project evaluation: " + loadedMsbuildPath);
 
-            using var preflightCollection = new ProjectCollection();
-            var preflightedProjects = new Dictionary<string, ProjectRootElement>(StringComparer.OrdinalIgnoreCase);
-            var preflightImports = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            using ProjectCollection preflightCollection = new ProjectCollection();
+            Dictionary<string, ProjectRootElement> preflightedProjects = new Dictionary<string, ProjectRootElement>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, string?> preflightImports = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
 
             string? PreflightApprovedImport(ProjectRootElement projectRoot, string projectPath)
             {
@@ -208,7 +208,7 @@ internal static class ExactEvaluationV1
                 if (preflightedProjects.Count >= 100)
                     throw Refuse("GRAPH_LIMIT", "Preflight exceeds 100 reachable projects.");
                 if (!expectedPins.ContainsKey(path)) throw Refuse("PROJECT_UNPINNED", "A reachable ProjectReference is absent from the preflight pin set: " + path);
-                var root = ProjectRootElement.Open(path, preflightCollection);
+                ProjectRootElement root = ProjectRootElement.Open(path, preflightCollection);
                 if (!string.IsNullOrEmpty(root.Sdk) || root.ChooseElements.Any())
                     throw Refuse("UNREVIEWED_IMPORT", "Candidate fixture projects cannot declare SDK attributes or Choose blocks: " + path);
                 string? importPath = PreflightApprovedImport(root, path);
@@ -262,11 +262,11 @@ internal static class ExactEvaluationV1
 
             Environment.SetEnvironmentVariable("MSBuildSDKsPath", Path.Combine(sdkRoot, "Sdks"));
             Environment.SetEnvironmentVariable("MSBUILD_EXE_PATH", Path.Combine(sdkRoot, "MSBuild.dll"));
-            using var closure = sdkMode ? SdkImportClosureV1.Open(FullPath(args[3][sdkManifest.Length..]),
+            using SdkImportClosureV1? closure = sdkMode ? SdkImportClosureV1.Open(FullPath(args[3][sdkManifest.Length..]),
                 args[4][sdkDigest.Length..], rootProject, sdkRoot, globalProperties) : null;
             if (closure is not null)
             {
-                foreach (var pin in pins)
+                foreach (Pin pin in pins)
                     if (closure.PinnedFile(pin.Path) != (pin.ByteLength, pin.Sha256))
                         throw Refuse("SDK_PIN_MISMATCH", "Exact input differs from the leased SDK manifest: " + pin.Path);
                 if (globalProperties.TryGetValue("SolutionPath", out var solution))
@@ -276,8 +276,8 @@ internal static class ExactEvaluationV1
                         throw Refuse("SDK_SOLUTION", "Expected pinned solution, platform and output outside the solution tree.");
                 }
             }
-            using var collection = new ProjectCollection(globalProperties);
-            var graph = new ProjectGraph(new ProjectGraphEntryPoint(rootProject, globalProperties), collection);
+            using ProjectCollection collection = new ProjectCollection(globalProperties);
+            ProjectGraph graph = new ProjectGraph(new ProjectGraphEntryPoint(rootProject, globalProperties), collection);
             if (graph.ProjectNodes.Count is < 1 or > 100)
                 throw Refuse("GRAPH_LIMIT", "Project graph node count is outside supported limits.");
             if (graph.EntryPointNodes.Count != 1 || !SamePath(graph.EntryPointNodes.Single().ProjectInstance.FullPath, rootProject) ||
@@ -285,14 +285,14 @@ internal static class ExactEvaluationV1
                     .SetEquals(graph.ProjectNodes.Select(n => n.ProjectInstance.FullPath)))
                 throw Refuse("GRAPH_PARITY", "Evaluated projects differ from the preflighted root and reference closure.");
 
-            var discovered = new Dictionary<string, (string Kind, int Order, string LogicalPath)>(StringComparer.OrdinalIgnoreCase);
-            var importRows = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
-            var generatorInputsByNode = new Dictionary<string, List<GeneratorInputIdentity>>(StringComparer.OrdinalIgnoreCase);
-            var updatesByNode = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
-            var packagesByNode = new Dictionary<string, IReadOnlyList<object>>(StringComparer.OrdinalIgnoreCase);
-            var unrepresentedCompilerItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, (string Kind, int Order, string LogicalPath)> discovered = new Dictionary<string, (string Kind, int Order, string LogicalPath)>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, object[]> importRows = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, List<GeneratorInputIdentity>> generatorInputsByNode = new Dictionary<string, List<GeneratorInputIdentity>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, List<object>> updatesByNode = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, IReadOnlyList<object>> packagesByNode = new Dictionary<string, IReadOnlyList<object>>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> unrepresentedCompilerItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool conditionalReferences = false;
-            var graphNodes = graph.ProjectNodes.OrderBy(node => ProjectIdentity(node.ProjectInstance.FullPath,
+            ProjectGraphNode[] graphNodes = graph.ProjectNodes.OrderBy(node => ProjectIdentity(node.ProjectInstance.FullPath,
                 node.ProjectInstance.GlobalProperties), StringComparer.OrdinalIgnoreCase).ToArray();
             if (graphNodes.Any(n => n.ProjectInstance.FullPath.Contains('|') ||
                 n.ProjectInstance.GlobalProperties.Any(p => p.Key.IndexOfAny(['|', ';', '=']) >= 0 ||
@@ -306,7 +306,7 @@ internal static class ExactEvaluationV1
                 string full = FullPath(path);
                 if (!discovered.TryAdd(full, (kind, order, logicalPath)))
                 {
-                    var previous = discovered[full];
+                    (string Kind, int Order, string LogicalPath) previous = discovered[full];
                     if (previous.Kind != kind && !(previous.Kind == "project" && kind == "import"))
                         throw Refuse("INPUT_KIND_CONFLICT", "One exact input path has incompatible roles: " + full);
                     return;
@@ -322,7 +322,7 @@ internal static class ExactEvaluationV1
             {
                 string identity = ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties);
                 packagesByNode.Add(identity, packages);
-                var updateRows = new List<object>();
+                List<object> updateRows = new List<object>();
                 updatesByNode.Add(identity, updateRows);
                 if (IsUnder(outputRoot, Path.GetDirectoryName(project.FullPath)!))
                     throw Refuse("OUTPUT_IN_PROJECT", "Evidence destination lies inside a referenced project: " + project.FullPath);
@@ -338,7 +338,7 @@ internal static class ExactEvaluationV1
                     throw Refuse("PROJECT_EVALUATION_PARITY", "Repeated evaluation differs from the ProjectGraph node: " + identity);
 
                 AddInput(project.FullPath, "project", Path.GetFileName(project.FullPath), discovered.Count);
-                var observedImports = sdkMode ? project.ImportsIncludingDuplicates : project.Imports;
+                IList<ResolvedImport> observedImports = sdkMode ? project.ImportsIncludingDuplicates : project.Imports;
                 var imports = observedImports.Select((item, index) => new
                 {
                     order = index,
@@ -363,10 +363,10 @@ internal static class ExactEvaluationV1
                 // A reference in an imported file can be conditional through
                 // its import even when the item and ItemGroup have no condition.
                 // The current graph contract cannot express that distinction.
-                var children = observedImports.ToLookup(i => i.ImportingElement.ContainingProject.FullPath,
+                ILookup<string, string> children = observedImports.ToLookup(i => i.ImportingElement.ContainingProject.FullPath,
                     i => i.ImportedProject.FullPath, StringComparer.Ordinal);
-                var conditionalOwners = new HashSet<string>(StringComparer.Ordinal);
-                var pendingOwners = new Queue<string>(observedImports.Where(i =>
+                HashSet<string> conditionalOwners = new HashSet<string>(StringComparer.Ordinal);
+                Queue<string> pendingOwners = new Queue<string>(observedImports.Where(i =>
                     !string.IsNullOrEmpty(i.ImportingElement.Condition) ||
                     !string.IsNullOrEmpty(i.ImportingElement.Parent?.Condition))
                     .Select(i => i.ImportedProject.FullPath));
@@ -400,15 +400,15 @@ internal static class ExactEvaluationV1
                 }
                 if (updateRows.Count != 0) ObserveUpdateEffects(project, updateRows);
 
-                var compilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var item in node.ProjectInstance.GetItems("Compile"))
+                HashSet<string> compilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (ProjectItemInstance? item in node.ProjectInstance.GetItems("Compile"))
                 {
                     string source = RequiredItemPath(item);
                     if (!compilePaths.Add(source))
                         throw Refuse("DUPLICATE_COMPILE_SOURCE", "Repeated Compile in one project instance: " + source);
                     AddInput(source, "compile-source", Path.GetFileName(source), discovered.Count);
                 }
-                foreach (var item in node.ProjectInstance.GetItems("Reference"))
+                foreach (ProjectItemInstance? item in node.ProjectInstance.GetItems("Reference"))
                 {
                     string referencePath = ReferencePath(node.ProjectInstance, item);
                     if (string.IsNullOrWhiteSpace(referencePath) || !File.Exists(referencePath))
@@ -416,7 +416,7 @@ internal static class ExactEvaluationV1
                     AddInput(referencePath, "metadata-reference", Path.GetFileName(referencePath), discovered.Count);
                 }
                 List<GeneratorInputIdentity> generatorInputs = [];
-                var generatorItemTypes = new (string ItemType, string Kind)[]
+                (string ItemType, string Kind)[] generatorItemTypes = new (string ItemType, string Kind)[]
                 {
                     ("Analyzer", "analyzer"), ("AdditionalFiles", "additional-file"),
                     ("AnalyzerConfigFiles", "analyzer-config"), ("EditorConfigFiles", "analyzer-config"),
@@ -425,7 +425,7 @@ internal static class ExactEvaluationV1
                 foreach ((string itemType, string kind) in generatorItemTypes)
                 {
                     int itemOrder = 0;
-                    foreach (var item in node.ProjectInstance.GetItems(itemType))
+                    foreach (ProjectItemInstance? item in node.ProjectInstance.GetItems(itemType))
                     {
                         string itemPath = item.GetMetadataValue("FullPath");
                         if (string.IsNullOrWhiteSpace(itemPath))
@@ -467,7 +467,7 @@ internal static class ExactEvaluationV1
             if (closure is not null)
             {
                 closure.CheckSolutionSelection(graph);
-                var selected = graph.EntryPointNodes.Single().ProjectInstance;
+                ProjectInstance selected = graph.EntryPointNodes.Single().ProjectInstance;
                 string framework = selected.GetPropertyValue("TargetFramework");
                 if (string.IsNullOrWhiteSpace(framework) || framework.Contains(';') ||
                     new[] { "Configuration", "Platform", "TargetFramework", "RuntimeIdentifier" }.Any(name =>
@@ -477,9 +477,9 @@ internal static class ExactEvaluationV1
                     throw Refuse("SDK_SELECTION", "SDK selection differs from the approved configuration, framework or hook policy.");
                 closure.Verify(graph, CaptureNode);
             }
-            else foreach (var node in graphNodes)
+            else foreach (ProjectGraphNode? node in graphNodes)
             {
-                using var nodeCollection = new ProjectCollection(
+                using ProjectCollection nodeCollection = new ProjectCollection(
                     new Dictionary<string, string>(node.ProjectInstance.GlobalProperties, StringComparer.OrdinalIgnoreCase));
                 CaptureNode(node, nodeCollection.LoadProject(node.ProjectInstance.FullPath), []);
             }
@@ -488,47 +488,47 @@ internal static class ExactEvaluationV1
             if (!sdkMode && missingUpdateTrace)
                 throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "Compiler item Update lacks an exact probe trace.");
 
-            var emptyAllowed = generatorInputsByNode.Values.SelectMany(items => items)
+            HashSet<string> emptyAllowed = generatorInputsByNode.Values.SelectMany(items => items)
                 .GroupBy(item => Path.GetFullPath(item.Path), StringComparer.OrdinalIgnoreCase)
                 .Where(group => group.All(item => item.ItemType != "Analyzer"))
                 .Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            var actualPins = new List<Pin>();
-            foreach ((string path, var identity) in discovered.OrderBy(pair => pair.Value.Order))
+            List<Pin> actualPins = new List<Pin>();
+            foreach ((string path, (string Kind, int Order, string LogicalPath) identity) in discovered.OrderBy(pair => pair.Value.Order))
             {
                 if (!expectedPins.TryGetValue(path, out Pin? expected) || expected.Path != path ||
                     expected.ByteLength == 0 && !emptyAllowed.Contains(path))
                     throw Refuse("INPUT_PIN_MISMATCH", "Missing or noncanonical exact input pin: " + path);
-                var actual = closure is null ? Observe(path, emptyAllowed.Contains(path)) : expected;
+                Pin actual = closure is null ? Observe(path, emptyAllowed.Contains(path)) : expected;
                 if (expected != actual)
                     throw Refuse("INPUT_PIN_MISMATCH", "A discovered dependency is absent from or differs from the independent pin set: " + path);
                 actualPins.Add(actual);
             }
             if (actualPins.Count != expectedPins.Count)
                 throw Refuse("UNUSED_PIN", "The exact pin set contains bytes not observed by this evaluation.");
-            var byPath = actualPins.ToDictionary(pin => pin.Path, StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, Pin> byPath = actualPins.ToDictionary(pin => pin.Path, StringComparer.OrdinalIgnoreCase);
 
             stagingRoot = Path.Combine(outputParent, "." + Path.GetFileName(outputRoot) + ".staging-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingRoot);
             string inputDirectory = Path.Combine(stagingRoot, "inputs");
             Directory.CreateDirectory(inputDirectory);
-            var outputInputs = new List<Input>();
+            List<Input> outputInputs = new List<Input>();
             for (int index = 0; index < actualPins.Count; index++)
             {
                 Pin pin = actualPins[index];
                 string relative = "inputs/" + index.ToString("D5", System.Globalization.CultureInfo.InvariantCulture) + "-" +
                     Sanitize(Path.GetFileName(pin.Path));
                 string destination = Path.Combine(stagingRoot, relative.Replace('/', Path.DirectorySeparatorChar));
-                using (var stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (FileStream stream = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     if (Observe(pin.Path, emptyAllowed.Contains(pin.Path), stream) != pin)
                         throw Refuse("INPUT_CHANGED", "Input changed after evaluation: " + pin.Path);
                     stream.Flush(true);
                 }
-                var copied = Observe(destination, emptyAllowed.Contains(pin.Path));
+                Pin copied = Observe(destination, emptyAllowed.Contains(pin.Path));
                 if (copied.ByteLength != pin.ByteLength || copied.Sha256 != pin.Sha256)
                     throw Refuse("COPY_VERIFY_FAILED", "Evidence-pack copy differs from pinned input: " + pin.Path);
-                var detail = discovered[pin.Path];
+                (string Kind, int Order, string LogicalPath) detail = discovered[pin.Path];
                 outputInputs.Add(new Input(pin.Path, detail.LogicalPath, detail.Kind, detail.Order,
                     pin.ByteLength, pin.Sha256, relative));
             }
@@ -636,7 +636,7 @@ internal static class ExactEvaluationV1
                 };
             }).ToArray();
 
-            var nodeIds = nodeRows.Select(row => row.id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> nodeIds = nodeRows.Select(row => row.id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var edgeRows = graphNodes.SelectMany(node => node.ProjectReferences.Select((reference, order) =>
             {
                 string path = FullPath(reference.ProjectInstance.FullPath);
@@ -646,7 +646,7 @@ internal static class ExactEvaluationV1
                     throw Refuse("GRAPH_EDGE_AMBIGUOUS", "Cannot associate graph edge with a unique evaluated ProjectReference: " +
                         ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties) + " -> " + path);
                 ProjectItemInstance item = candidates[0];
-                var metadata = item.Metadata.ToDictionary(value => value.Name, value => value.EvaluatedValue, StringComparer.Ordinal);
+                Dictionary<string, string> metadata = item.Metadata.ToDictionary(value => value.Name, value => value.EvaluatedValue, StringComparer.Ordinal);
                 return new
                 {
                     kind = "ProjectReference",
@@ -669,7 +669,7 @@ internal static class ExactEvaluationV1
             // Preserve a diagnostic pack when discovery succeeds but the current
             // reader cannot admit the evaluated semantics. Never label SDK globs
             // as explicit includes, or an Update declaration as an observed match.
-            var missing = new List<string>();
+            List<string> missing = new List<string>();
             if (missingUpdateTrace) missing.Add("ordered-update-match-trace");
             if (conditionalReferences) missing.Add("Core-conditional-project-reference-verifier");
             if (sdkMode && generatorInputsByNode.Values.SelectMany(rows => rows).Any(row => row.EvaluatedMetadata.Count != 0))
@@ -724,7 +724,7 @@ internal static class ExactEvaluationV1
             };
 
             string sidecarPath = Path.Combine(stagingRoot, "evaluation.json");
-            using (var stream = new EvaluationOutput(sidecarPath, 64L << 20))
+            using (EvaluationOutput stream = new EvaluationOutput(sidecarPath, 64L << 20))
             {
                 JsonSerializer.Serialize(stream, output, new JsonSerializerOptions
                 {
@@ -736,7 +736,7 @@ internal static class ExactEvaluationV1
             foreach (Input input in outputInputs)
             {
                 string copiedPath = Path.Combine(stagingRoot, input.ArtifactPath.Replace('/', Path.DirectorySeparatorChar));
-                var copied = Observe(copiedPath,
+                Pin copied = Observe(copiedPath,
                     allowEmpty: input.Kind == "generator-input" && input.ByteLength == 0);
                 if (copied.ByteLength != input.ByteLength || copied.Sha256 != input.Sha256)
                     throw Refuse("INPUT_CHANGED_BEFORE_PUBLISH", "Evidence-pack input changed before atomic publish: " + input.ArtifactPath);
@@ -765,7 +765,7 @@ internal static class ExactEvaluationV1
 
     private static byte[] ReadBounded(string path, long limit, bool allowEmpty = false)
     {
-        using var stream = OpenBounded(path, limit, allowEmpty);
+        using FileStream stream = OpenBounded(path, limit, allowEmpty);
         byte[] bytes = new byte[checked((int)stream.Length)];
         stream.ReadExactly(bytes);
         if (stream.ReadByte() != -1 || stream.Length != bytes.Length)
@@ -775,7 +775,7 @@ internal static class ExactEvaluationV1
 
     private static FileStream OpenBounded(string path, long limit, bool allowEmpty)
     {
-        var info = new FileInfo(path);
+        FileInfo info = new FileInfo(path);
         if (!info.Exists || info.Length < (allowEmpty ? 0 : 1) || info.Length > limit || (info.Attributes & FileAttributes.ReparsePoint) != 0)
             throw Refuse("FILE_BOUNDS", "File is missing, linked, empty or oversized: " + path);
         for (DirectoryInfo? directory = info.Directory; directory is not null; directory = directory.Parent)
@@ -783,7 +783,7 @@ internal static class ExactEvaluationV1
                 throw Refuse("LINKED_ANCESTOR", "File has a linked ancestor: " + path);
         // Check the opened handle as well as the preflight path. A replacement
         // between stat and open must not redirect evaluation or pack readback.
-        var stream = SdkImportClosureV1.OpenFile(path);
+        FileStream stream = SdkImportClosureV1.OpenFile(path);
         try
         {
             if (stream.Length != info.Length) throw Refuse("FILE_CHANGED", "File length changed during open: " + path);
@@ -877,7 +877,7 @@ internal static class ExactEvaluationV1
     private static Dictionary<string, string> ReadStringMap(JsonElement element)
     {
         if (element.ValueKind != JsonValueKind.Object) throw Refuse("GLOBAL_PROPERTIES_SHAPE", "globalProperties must be an object.");
-        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonProperty property in element.EnumerateObject())
             if (property.Value.ValueKind != JsonValueKind.String || !result.TryAdd(property.Name, property.Value.GetString()!))
                 throw Refuse("GLOBAL_PROPERTIES_SHAPE", "Global properties must have unique string values.");
@@ -976,20 +976,20 @@ internal static class ExactEvaluationV1
         foreach (string kind in UpdateKinds.Order(StringComparer.Ordinal))
         {
             int index = -1;
-            foreach (var item in project.GetItems(kind))
+            foreach (ProjectItem? item in project.GetItems(kind))
             {
                 index++;
-                foreach (var metadata in item.Metadata.OrderBy(m => m.Name, StringComparer.Ordinal))
+                foreach (ProjectMetadata? metadata in item.Metadata.OrderBy(m => m.Name, StringComparer.Ordinal))
                 {
                     if (metadata.Xml?.Parent is not ProjectItemElement && metadata.Predecessor is null) continue;
-                    var chain = new Stack<ProjectMetadata>();
+                    Stack<ProjectMetadata> chain = new Stack<ProjectMetadata>();
                     for (ProjectMetadata? step = metadata; step is not null; step = step.Predecessor)
                     {
                         if (chain.Count >= 128) throw Refuse("INPUT_LIMIT", "Update history exceeds bounds.");
                         chain.Push(step);
                     }
                     int sequence = 0;
-                    foreach (var step in chain)
+                    foreach (ProjectMetadata step in chain)
                     {
                         sequence++;
                         if (step.Xml?.Parent is not ProjectItemElement owner || string.IsNullOrEmpty(owner.Update)) continue;

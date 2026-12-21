@@ -1,4 +1,5 @@
 // HB-INT-04: bounded, non-executable Golden raw trace interchange. No hardware authority.
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -97,7 +98,7 @@ public static class GoldenRawTraceCodecV1
         for (int i = 0; i < source.Documents.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var document = source.Documents[i];
+            BridgeDocumentDigestV1 document = source.Documents[i];
             ReadOnlyMemory<byte> bytes = originalDocumentBytes[i];
             if (bytes.Length != document.Utf8Bytes ||
                 !string.Equals(Hash(bytes.Span), document.Sha256, StringComparison.Ordinal))
@@ -112,11 +113,11 @@ public static class GoldenRawTraceCodecV1
                 s.Events.Count > MaxEventsPerStep || s.Choices.Count > MaxChoices ||
                 s.Choices.Any(c => c is null || c.Allowed is null || c.Allowed.Count > 16)))
             throw new ArgumentException("HB4002: Raw trace collection budget or null field.");
-        var documents = Array.AsReadOnly(source.Documents.ToArray());
+        ReadOnlyCollection<BridgeDocumentDigestV1> documents = Array.AsReadOnly(source.Documents.ToArray());
         string sourceSetHash = Hash(JsonSerializer.SerializeToUtf8Bytes(documents));
         string assemblyHash = Hash(compiledAssemblyBytes.Span);
-        var initial = FreezeCells(initialState);
-        var steps = Array.AsReadOnly(recordedSteps.Select(FreezeStep).ToArray());
+        IReadOnlyList<GoldenTraceCellV1> initial = FreezeCells(initialState);
+        ReadOnlyCollection<GoldenTraceStepV1> steps = Array.AsReadOnly(recordedSteps.Select(FreezeStep).ToArray());
         // The Bridge MUST NOT infer reset polarity, physical cycles, memory arbitration or rank4.
         string? failure = requestedScope != GoldenRawTraceV1.RawScope
             ? "HB4001: Unsupported CPU cycle/reset/memory arbitration/rank4 semantics; external Core contract required."
@@ -418,7 +419,7 @@ public static class GoldenRawTraceCodecV1
     {
         if (element.ValueKind == JsonValueKind.Object)
         {
-            var names = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty property in element.EnumerateObject())
             {
                 if (!names.Add(property.Name))

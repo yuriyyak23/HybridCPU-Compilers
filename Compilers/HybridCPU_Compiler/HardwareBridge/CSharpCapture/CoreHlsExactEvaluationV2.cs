@@ -17,12 +17,12 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
     {
         // The caller has validated the full graph and its file inventory.
         string project = Text(graph, "root");
-        var instance = graph.GetProperty("nodes").EnumerateArray().Single(node => Text(node, "project") == project);
-        var proof = closure.GetProperty("nodes").EnumerateArray().Single(node => Text(node, "path") == project);
-        var inventory = closure.GetProperty("files").EnumerateArray()
+        JsonElement instance = graph.GetProperty("nodes").EnumerateArray().Single(node => Text(node, "project") == project);
+        JsonElement proof = closure.GetProperty("nodes").EnumerateArray().Single(node => Text(node, "path") == project);
+        Dictionary<string, string> inventory = closure.GetProperty("files").EnumerateArray()
             .ToDictionary(file => Text(file, "path"), file => Text(file, "sha256"), StringComparer.Ordinal);
-        var imports = new List<ExactEvaluationImportV2>();
-        var items = new List<ExactEvaluationItemV2>();
+        List<ExactEvaluationImportV2> imports = new List<ExactEvaluationImportV2>();
+        List<ExactEvaluationItemV2> items = new List<ExactEvaluationItemV2>();
         int remaining = MaxIndexBytes;
         int rows = 0;
 
@@ -41,26 +41,26 @@ internal sealed record CoreHlsExactEvaluationV2(string Schema, string BuildRunId
             rowsOfKind.Add(row);
         }
 
-        foreach (var import in proof.GetProperty("imports").EnumerateArray())
+        foreach (JsonElement import in proof.GetProperty("imports").EnumerateArray())
         {
             string path = Bounded(Text(import, "path"));
             string role = string.IsNullOrEmpty(import.GetProperty("sdk").GetString()) ? "EvaluatedImport" : "SdkImport";
             AddRow(imports, new(import.GetProperty("order").GetInt32(), path, inventory[path], role));
         }
-        foreach (var item in proof.GetProperty("items").EnumerateArray())
+        foreach (JsonElement item in proof.GetProperty("items").EnumerateArray())
         {
             AddRow(items, new(Bounded(Text(item, "kind")), Bounded(Text(item, "include")),
                 Bounded(Text(item, "definingProject")), item.GetProperty("order").GetInt32()));
         }
 
-        var gaps = closure.GetProperty("remainingEvidence").EnumerateArray()
+        List<string> gaps = closure.GetProperty("remainingEvidence").EnumerateArray()
             .Select(gap => Bounded(gap.GetString()!)).ToList();
         gaps.Add("ordered-update-effects-not-fully-observed");
         gaps.Add("removed-items-not-observed");
         // The restored graph records package SHA-512. The v2 content field needs SHA-256 of exact package bytes.
         if (proof.GetProperty("packages").GetArrayLength() > 0) gaps.Add("package-content-sha256-unavailable");
 
-        var index = new CoreHlsExactEvaluationV2("hardwarebridge.exact-evaluation/v2", Text(graph, "buildRunId"),
+        CoreHlsExactEvaluationV2 index = new CoreHlsExactEvaluationV2("hardwarebridge.exact-evaluation/v2", Text(graph, "buildRunId"),
             Bounded(Text(instance, "id")), Text(closure, "manifestSha256"), "Incomplete", imports, [], items, [], gaps);
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(index, Wire);
         if (bytes.Length > MaxIndexBytes)

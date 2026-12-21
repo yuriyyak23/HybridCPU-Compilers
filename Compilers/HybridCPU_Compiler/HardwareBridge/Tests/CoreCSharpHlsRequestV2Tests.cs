@@ -10,12 +10,12 @@ internal static class CoreCSharpHlsRequestV2Tests
 {
     private static void CheckPackedContracts(CoreHlsRequestInputV2 input)
     {
-        var root = new CoreHlsRootV1("Example.State", "Step", ["Example.State"], "System.UInt32");
-        var intent = new CoreHlsIntentV1("step", "step-id", 8, "unsigned", "wrap", 1, 1);
+        CoreHlsRootV1 root = new CoreHlsRootV1("Example.State", "Step", ["Example.State"], "System.UInt32");
+        CoreHlsIntentV1 intent = new CoreHlsIntentV1("step", "step-id", 8, "unsigned", "wrap", 1, 1);
         JsonObject Fixture(int version)
         {
             bool objectState = version == 3;
-            var value = new JsonObject
+            JsonObject value = new JsonObject
             {
                 ["schema"] = "circuitweave.packed-transition/v" + version,
                 ["moduleName"] = "step", ["semanticId"] = "step-id",
@@ -51,48 +51,48 @@ internal static class CoreCSharpHlsRequestV2Tests
         Validate(Fixture(3), root);
         for (int version = 1; version <= 3; version++)
         {
-            var signature = version == 3 ? root : root with { ReturnType = "System.Void" };
+            CoreHlsRootV1 signature = version == 3 ? root : root with { ReturnType = "System.Void" };
             Validate(Fixture(version), signature);
             Refuse(Fixture(version), signature with { GenericArity = 1 }, "generic arity");
             if (version < 3) Refuse(Fixture(version), root, "non-void legacy return");
-            var missingReset = Fixture(version);
+            JsonObject missingReset = Fixture(version);
             missingReset.Remove("resetBits");
             Refuse(missingReset, signature, "missing resetBits");
-            var nullReset = Fixture(version);
+            JsonObject nullReset = Fixture(version);
             nullReset["resetBits"] = null;
             if (version == 1) Refuse(nullReset, signature, "null shared reset");
             if (version > 1)
             {
-                var nullControls = Fixture(version);
+                JsonObject nullControls = Fixture(version);
                 nullControls["registerControls"] = null;
                 Refuse(nullControls, signature, "null register controls");
-                var nullField = Fixture(version);
+                JsonObject nullField = Fixture(version);
                 nullField["selection"]!["fields"]![0] = null;
                 Refuse(nullField, signature, "null field");
             }
-            var badReset = Fixture(version);
+            JsonObject badReset = Fixture(version);
             badReset["resetBits"] = version == 1 ? "000" : "00000000";
             Refuse(badReset, signature, "contradictory shared reset");
             if (version > 1)
             {
-                var badWidth = Fixture(version);
+                JsonObject badWidth = Fixture(version);
                 badWidth["registerControls"]!["word"]!["resetBits"] = "000";
                 Refuse(badWidth, signature, "reset width");
             }
         }
-        var missingReturn = Fixture(3);
+        JsonObject missingReturn = Fixture(3);
         missingReturn.Remove("returnPort");
         Refuse(missingReturn, root, "missing return port");
-        var nullReturn = Fixture(3);
+        JsonObject nullReturn = Fixture(3);
         nullReturn["returnPort"] = null;
         Refuse(nullReturn, root, "null return port");
-        var duplicateReturn = Fixture(3);
+        JsonObject duplicateReturn = Fixture(3);
         duplicateReturn["returnPort"] = "word_out";
         Refuse(duplicateReturn, root, "duplicate return port");
         Refuse(Fixture(3), root with { ReturnType = "System.Void" }, "void return with port");
-        foreach (var (module, semantic) in new[] { ("bad.name", "step-id"), ("step", "invalid id"), ("step", new string('a', 129)) })
+        foreach ((string? module, string? semantic) in new[] { ("bad.name", "step-id"), ("step", "invalid id"), ("step", new string('a', 129)) })
         {
-            var invalid = Fixture(3);
+            JsonObject invalid = Fixture(3);
             invalid["moduleName"] = module;
             invalid["semanticId"] = semantic;
             bool refused = false;
@@ -110,12 +110,12 @@ internal static class CoreCSharpHlsRequestV2Tests
         static string Sha(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
         byte[] analyzer = "test analyzer"u8.ToArray(), generated = "class Generated {}"u8.ToArray();
         string path = $"generated/{Sha(analyzer)[..16]}/{Sha("Example.Generator"u8.ToArray())[..16]}/Output.cs";
-        var output = new CoreHlsGeneratedSourceInputV1(path, "Output.cs", "Example.Generator",
+        CoreHlsGeneratedSourceInputV1 output = new CoreHlsGeneratedSourceInputV1(path, "Output.cs", "Example.Generator",
             "analyzers/test.dll", Sha(analyzer), Sha(generated), fixture.InputSnapshotSha256,
             fixture.RequestDigest, "StructuralOnly", "NotEstablished");
-        var inputs = new CoreHlsGeneratorInputsInputV1([new(output.AnalyzerPath, analyzer)], [], [], []);
-        var result = fixture with { GeneratedSourceCount = 1 };
-        var request = input with { Sources = [.. input.Sources, new(path, generated)], GeneratorInputs = inputs,
+        CoreHlsGeneratorInputsInputV1 inputs = new CoreHlsGeneratorInputsInputV1([new(output.AnalyzerPath, analyzer)], [], [], []);
+        CoreHlsGeneratorAttestationInputV1 result = fixture with { GeneratedSourceCount = 1 };
+        CoreHlsRequestInputV2 request = input with { Sources = [.. input.Sources, new(path, generated)], GeneratorInputs = inputs,
             GeneratedSources = [output], GeneratorAttestation = result };
         _ = CoreCSharpHlsRequestV2.Write(request);
         static void Reject(CoreHlsRequestInputV2 candidate)
@@ -130,26 +130,26 @@ internal static class CoreCSharpHlsRequestV2Tests
         Reject(request with { GeneratorInputs = inputs with { Analyzers = [new(output.AnalyzerPath, generated)] } });
         Reject(request with { GeneratorObservation = new(fixture.InputSnapshotSha256, fixture.RequestDigest,
             1, "StructuralOnly", "NotEstablished") });
-        var refs = new[] { new CoreHlsFileV1("refs/net11.0/reference.dll", analyzer) };
-        var child = new CoreHlsProjectNodeInputV1("child", "C:/fixture/child", "Example.Child",
+        CoreHlsFileV1[] refs = new[] { new CoreHlsFileV1("refs/net11.0/reference.dll", analyzer) };
+        CoreHlsProjectNodeInputV1 child = new CoreHlsProjectNodeInputV1("child", "C:/fixture/child", "Example.Child",
             Sha(analyzer), "net11.0", "Release", "SdkDefaults", [new(path, generated)], refs,
             ["RELEASE"], [], inputs, [output], null, result);
-        var project = input with { Coverage = "ProjectEvaluated", Configuration = "Release",
+        CoreHlsRequestInputV2 project = input with { Coverage = "ProjectEvaluated", Configuration = "Release",
             TargetFramework = "net11.0", CompileItemMode = "SdkDefaults", ProjectSha256 = Sha(generated),
             MetadataReferences = refs, Defines = ["RELEASE"], ProjectReferences = [child] };
         _ = CoreCSharpHlsRequestV2.Write(project);
-        var extraFiles = new CoreHlsGeneratorInputsInputV1([], [new("additional/empty.txt", Array.Empty<byte>())], [], []);
+        CoreHlsGeneratorInputsInputV1 extraFiles = new CoreHlsGeneratorInputsInputV1([], [new("additional/empty.txt", Array.Empty<byte>())], [], []);
         _ = CoreCSharpHlsRequestV2.Write(project with { GeneratorInputs = extraFiles });
         Reject(project with { GeneratorInputs = extraFiles with
             { AdditionalFiles = [new("additional/z", analyzer), new("additional/a", analyzer)] } });
-        var profile = project with { ProjectReferences = [], CaptureSha256 = Sha(analyzer),
+        CoreHlsRequestInputV2 profile = project with { ProjectReferences = [], CaptureSha256 = Sha(analyzer),
             NullableMode = "enable", ImplicitUsingsMode = "enable" };
         Reject(profile);
         _ = CoreCSharpHlsRequestV2.Write(profile with
             { Sources = [.. profile.Sources, new("sdk-generated/App.GlobalUsings.g.cs", "global using System;"u8.ToArray())] });
         Reject(project with { ProjectReferences = [child with { GeneratorAttestation =
             result with { RequestDigest = Sha(generated) } }] });
-        var cycle = new List<CoreHlsProjectNodeInputV1>();
+        List<CoreHlsProjectNodeInputV1> cycle = new List<CoreHlsProjectNodeInputV1>();
         cycle.Add(child with { ProjectReferences = cycle });
         Reject(project with { ProjectReferences = cycle });
         Console.WriteLine("Root and ProjectReference generator wire checks PASS");
@@ -162,10 +162,10 @@ internal static class CoreCSharpHlsRequestV2Tests
         byte[] reference = File.ReadAllBytes(typeof(object).Assembly.Location);
         const string assembly = "CW_INT06_TestOnly_GoldenShapes";
         const string sourcePath = "owned/Words.cs";
-        var sources = new[] { new CoreHlsFileV1(sourcePath, source), new CoreHlsFileV1("owned/Supplement.cs", companionSource) };
-        var references = new[] { new CoreHlsFileV1("refs/core.dll", reference) };
+        CoreHlsFileV1[] sources = new[] { new CoreHlsFileV1(sourcePath, source), new CoreHlsFileV1("owned/Supplement.cs", companionSource) };
+        CoreHlsFileV1[] references = new[] { new CoreHlsFileV1("refs/core.dll", reference) };
         var defines = Array.Empty<string>();
-        var toolchain = new CoreHlsToolchainV1("11.0.100", "15.0", "5.12.0.0");
+        CoreHlsToolchainV1 toolchain = new CoreHlsToolchainV1("11.0.100", "15.0", "5.12.0.0");
         string snapshotDigest = ComputeCoreSnapshotDigest(sourcePath, assembly, sources, references, defines, toolchain,
             "ExplicitFilesOnly", "unspecified", null, "ExplicitFilesOnly", null);
         const string declaration = "public static uint AddWord(uint a, uint b) => unchecked(a + b);";
@@ -185,7 +185,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                 signedness = "unsigned", overflow = "wrap", latencyCycles = 0, initiationInterval = 1
             } }
         });
-        var input = new CoreHlsRequestInputV2(assembly, "C:/fixture/project", sourcePath, sources, references, defines,
+        CoreHlsRequestInputV2 input = new CoreHlsRequestInputV2(assembly, "C:/fixture/project", sourcePath, sources, references, defines,
             new("GoldenShape.Words", "AddWord", ["System.UInt32", "System.UInt32"], "System.UInt32"),
             new("test_AddWord", "test-only-AddWord", 32, "unsigned"),
             new("test-target", "generic"), toolchain,
@@ -196,8 +196,8 @@ internal static class CoreCSharpHlsRequestV2Tests
             return;
         }
         CheckPackedContracts(input);
-        var written = CoreCSharpHlsRequestV2.Write(input);
-        var linuxPinned = CoreCSharpHlsRequestV2.Write(input with
+        (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) written = CoreCSharpHlsRequestV2.Write(input);
+        (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) linuxPinned = CoreCSharpHlsRequestV2.Write(input with
         {
             Toolchain = toolchain with
             {
@@ -218,11 +218,11 @@ internal static class CoreCSharpHlsRequestV2Tests
             written.Artifact.Status != "CandidateOnly" || written.Artifact.Admission != "NotAdmitted")
             throw new InvalidOperationException("Core HLS request positive serialization invariant failed.");
         string digestFixture = new string('a', 64);
-        var signedAttestation = new CoreHlsGeneratorAttestationInputV1(
+        CoreHlsGeneratorAttestationInputV1 signedAttestation = new CoreHlsGeneratorAttestationInputV1(
             "circuitweave.roslyn-generator-execution-attestation/v1", "fixture-key",
             digestFixture, digestFixture, digestFixture, digestFixture, digestFixture, digestFixture,
             0, "fixture-host", "fixture-kernel", "2026-11-28T00:00:00Z", Convert.ToBase64String(new byte[64]));
-        var signedRequest = CoreCSharpHlsRequestV2.Write(input with
+        (byte[] RequestBytes, string Sha256, CoreHlsRequestArtifactV2 Artifact) signedRequest = CoreCSharpHlsRequestV2.Write(input with
         {
             GeneratorObservation = new(digestFixture, digestFixture, 0, "StructuralOnly", "NotEstablished"),
             GeneratorAttestation = signedAttestation
@@ -290,7 +290,7 @@ internal static class CoreCSharpHlsRequestV2Tests
             { Sources = Enumerable.Range(0, 2049).Select(i => new CoreHlsFileV1($"owned/S{i}.cs", source)).ToArray() }); }
         catch (InvalidDataException) { fileCountRefused = true; }
         if (!fileCountRefused) throw new InvalidOperationException("Source count above Core's 2048 bound was accepted.");
-        using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
+        using CancellationTokenSource cancelled = new CancellationTokenSource(); cancelled.Cancel();
         bool cancellationObserved = false;
         try { _ = CoreCSharpHlsRequestV2.Write(input, cancelled.Token); } catch (OperationCanceledException) { cancellationObserved = true; }
         if (!cancellationObserved) throw new InvalidOperationException("Pre-cancelled request was processed.");
@@ -356,7 +356,7 @@ internal static class CoreCSharpHlsRequestV2Tests
             CheckWorkspace(context, captureBytes, captureSha);
             return;
         }
-        using var store = new CoreHlsSnapshotStoreV1(capacity: 1);
+        using CoreHlsSnapshotStoreV1 store = new CoreHlsSnapshotStoreV1(capacity: 1);
         CoreHlsCompilationRequestV1 imported = store.Import("capture-run-a", captureBytes, captureSha, context);
         if (imported.Run.RunId != "capture-run-a" || imported.Run.CaptureSha256 != captureSha ||
             imported.RequestSha256 != Convert.ToHexString(SHA256.HashData(imported.RequestBytes)).ToLowerInvariant() ||
@@ -379,7 +379,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                     context.Target with { Name = "test-target-rebound" }, companion).RequestBytes))
             throw new InvalidOperationException("Snapshot reuse did not preserve run pins or deterministic rebound bytes.");
 
-        using (var graphReuseStore = new CoreHlsSnapshotStoreV1(capacity: 2))
+        using (CoreHlsSnapshotStoreV1 graphReuseStore = new CoreHlsSnapshotStoreV1(capacity: 2))
         {
             JsonNode secondCompanionNode = JsonNode.Parse(companion) ?? throw new InvalidOperationException();
             secondCompanionNode["roots"]![0]!["rootId"] = "fixture-addword-second";
@@ -409,7 +409,7 @@ internal static class CoreCSharpHlsRequestV2Tests
             graphReuseStore.Release(secondRun.Run);
         }
 
-        using (var quotaStore = new CoreHlsSnapshotStoreV1(2,
+        using (CoreHlsSnapshotStoreV1 quotaStore = new CoreHlsSnapshotStoreV1(2,
                    Math.Max(captureBytes.LongLength, imported.RequestBytes.LongLength)))
         {
             CoreHlsCompilationRequestV1 quotaOwner = quotaStore.Import("quota-owner-run", captureBytes, captureSha, context);
@@ -430,10 +430,10 @@ internal static class CoreCSharpHlsRequestV2Tests
             context.Target, JsonSerializer.SerializeToUtf8Bytes(alteredCompanion)),
             "changed companion snapshot identity");
 
-        using (var cancelled = new CancellationTokenSource())
+        using (CancellationTokenSource cancelled = new CancellationTokenSource())
         {
             cancelled.Cancel();
-            using var emptyStore = new CoreHlsSnapshotStoreV1(capacity: 1);
+            using CoreHlsSnapshotStoreV1 emptyStore = new CoreHlsSnapshotStoreV1(capacity: 1);
             bool importCancelled = false;
             try { _ = emptyStore.Import("capture-run-cancelled", captureBytes, captureSha, context, cancelled.Token); }
             catch (OperationCanceledException) { importCancelled = true; }
@@ -462,10 +462,10 @@ internal static class CoreCSharpHlsRequestV2Tests
     private static void CheckLeaseRevocation(CoreHlsRequestInputV2 context, byte[] capture,
         string captureSha, byte[] companion, long requestSize)
     {
-        using var store = new CoreHlsSnapshotStoreV1(1, Math.Max(capture.LongLength, requestSize));
-        var lease = store.Import("lease-run", capture, captureSha, context).Run;
-        using var first = new BlockingCompanion(companion);
-        using var second = new BlockingCompanion(companion);
+        using CoreHlsSnapshotStoreV1 store = new CoreHlsSnapshotStoreV1(1, Math.Max(capture.LongLength, requestSize));
+        CoreHlsCaptureRunV1 lease = store.Import("lease-run", capture, captureSha, context).Run;
+        using BlockingCompanion first = new BlockingCompanion(companion);
+        using BlockingCompanion second = new BlockingCompanion(companion);
         Task Read(BlockingCompanion memory) => Task.Run(() =>
         {
             try
@@ -502,7 +502,7 @@ internal static class CoreCSharpHlsRequestV2Tests
             second.Resume.Set();
             Task.WhenAll(one, two).GetAwaiter().GetResult();
         }
-        var replacement = store.Import(lease.RunId, capture, captureSha, context).Run;
+        CoreHlsCaptureRunV1 replacement = store.Import(lease.RunId, capture, captureSha, context).Run;
         if (replacement.LeaseId == lease.LeaseId)
             throw new InvalidOperationException("Re-import reused the revoked lease.");
         ExpectStoreRefusal(() => store.CreateRequest(lease, context.Root, context.Intent,
@@ -544,13 +544,13 @@ internal static class CoreCSharpHlsRequestV2Tests
         string temp = Directory.CreateTempSubdirectory("hb-retention-").FullName;
         string workspace = Directory.CreateDirectory(Path.Combine(temp, "store")).FullName;
         byte[] response = "fixture Csc response bytes\n"u8.ToArray();
-        var (log, receipt) = CreateCscBindingEvidence(response);
+        (byte[]? log, byte[]? receipt) = CreateCscBindingEvidence(response);
         CoreHlsCompilationRequestV1 Bind(CoreHlsCaptureEngineV1 engine) =>
             engine.CaptureAndBindWithResponse(log, Sha(log), receipt, response, capture, captureSha, context);
-        var shared = new CoreHlsCompilerStageArtifactV1("shared"u8.ToArray(), []);
-        var a = new CoreHlsCompilerStageArtifactV1("variant-a"u8.ToArray(), [shared.ComputeSha256()]);
-        var b = new CoreHlsCompilerStageArtifactV1("variant-b"u8.ToArray(), [shared.ComputeSha256()]);
-        var root = new CoreHlsCompilerStageRootV1("checkpoint", Sha(a.Payload), a.ComputeSha256());
+        CoreHlsCompilerStageArtifactV1 shared = new CoreHlsCompilerStageArtifactV1("shared"u8.ToArray(), []);
+        CoreHlsCompilerStageArtifactV1 a = new CoreHlsCompilerStageArtifactV1("variant-a"u8.ToArray(), [shared.ComputeSha256()]);
+        CoreHlsCompilerStageArtifactV1 b = new CoreHlsCompilerStageArtifactV1("variant-b"u8.ToArray(), [shared.ComputeSha256()]);
+        CoreHlsCompilerStageRootV1 root = new CoreHlsCompilerStageRootV1("checkpoint", Sha(a.Payload), a.ComputeSha256());
         try
         {
             CoreHlsProjectRetentionV1 pins;
@@ -562,9 +562,9 @@ internal static class CoreCSharpHlsRequestV2Tests
                 Consumed = Enumerable.Range(0, 65535).Select(i => Sha(Encoding.UTF8.GetBytes("prior-" + i)))
             });
             File.WriteAllBytes(Path.Combine(workspace, "authority.v1"), [.. HMACSHA256.HashData(key, legacy), .. legacy]);
-            using (var engine = new CoreHlsCaptureEngineV1(workspace, key, false))
+            using (CoreHlsCaptureEngineV1 engine = new CoreHlsCaptureEngineV1(workspace, key, false))
             {
-                var bound = Bind(engine);
+                CoreHlsCompilationRequestV1 bound = Bind(engine);
                 byte[] wire = JsonSerializer.SerializeToUtf8Bytes(bound.CreateCaptureBindingReceipt(),
                     new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
                 CoreHlsProjectRetentionV1 Publish(byte[] bytes) => engine.PublishProjectBinding("project", bound.Run,
@@ -576,7 +576,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                 ExpectStoreRefusal(() => engine.PublishCompilerStageGraph(pins, root, [b]), "unreachable retry");
                 ExpectStoreRefusal(() => engine.PublishCompilerStageGraph(pins, root with
                     { StageKeySha256 = Sha(b.Payload) }, [a]), "incorrect checkpoint key");
-                var other = root with { StageKeySha256 = Sha(b.Payload), ArtifactSha256 = b.ComputeSha256() };
+                CoreHlsCompilerStageRootV1 other = root with { StageKeySha256 = Sha(b.Payload), ArtifactSha256 = b.ComputeSha256() };
                 try
                 {
                     engine.PublishCompilerStageGraph(pins, other, [b], new CancellationToken(true));
@@ -588,11 +588,11 @@ internal static class CoreCSharpHlsRequestV2Tests
                 engine.Release(bound.Run);
                 engine.CollectUnleasedCaptures();
             }
-            using var reopened = new CoreHlsCaptureEngineV1(workspace, key, false);
+            using CoreHlsCaptureEngineV1 reopened = new CoreHlsCaptureEngineV1(workspace, key, false);
             ExpectStoreRefusal(() => Bind(reopened), "consumed run after restart");
             ExpectStoreRefusal(() => reopened.GetCompilerStageRoots(pins with
                 { CompilerGraphSha256 = Sha(a.Payload) }), "stale graph");
-            var lease = reopened.ReopenProject(pins, context);
+            CoreHlsCompilationRequestV1 lease = reopened.ReopenProject(pins, context);
             if (lease.Run.Evidence is not null || lease.Run.FileObservation is not null ||
                 lease.Run.ReferencedNodeObservations.Count != 0 || reopened.GetCompilerStageRoots(pins).Count != 2 ||
                 !reopened.WithRetainedCompilerCheckpoint(pins, root.StageKeySha256, bytes =>
@@ -603,12 +603,12 @@ internal static class CoreCSharpHlsRequestV2Tests
             string archive = Directory.GetFiles(workspace, "*.run-keys").Single();
             if (new FileInfo(archive).Length != 65536 * 32) throw new InvalidOperationException("Segment not rotated.");
             ExpectStoreRefusal(() => Bind(reopened), "archived run replay");
-            var (nextLog, nextReceipt) = CreateCscBindingEvidence(response, captureRunId: new string('d', 32));
+            (byte[]? nextLog, byte[]? nextReceipt) = CreateCscBindingEvidence(response, captureRunId: new string('d', 32));
             byte[] nextCapture = [.. capture, (byte)'\n'];
-            var next = reopened.CaptureAndBindWithResponse(nextLog, Sha(nextLog), nextReceipt, response,
+            CoreHlsCompilationRequestV1 next = reopened.CaptureAndBindWithResponse(nextLog, Sha(nextLog), nextReceipt, response,
                 nextCapture, Sha(nextCapture), context);
             reopened.CheckProjectUpdate("project", next.Run.CaptureSha256, (pins.SnapshotSha256, pins.CaptureSha256));
-            var replacement = reopened.RetainProject("project", next.Run, (pins.SnapshotSha256, pins.CaptureSha256));
+            CoreHlsProjectRetentionV1 replacement = reopened.RetainProject("project", next.Run, (pins.SnapshotSha256, pins.CaptureSha256));
             ExpectStoreRefusal(() => reopened.RetainProject("project", lease.Run,
                 (pins.SnapshotSha256, pins.CaptureSha256)), "stale replacement");
             ExpectStoreRefusal(() => reopened.ReopenProject(pins, context), "superseded project");
@@ -618,7 +618,7 @@ internal static class CoreCSharpHlsRequestV2Tests
             reopened.RetainProject("project", lease.Run, (replacement.SnapshotSha256, replacement.CaptureSha256));
             reopened.Release(lease.Run);
             byte changed = (byte)(File.ReadAllBytes(archive)[0] ^ 1);
-            using (var stream = File.OpenWrite(archive)) stream.WriteByte(changed);
+            using (FileStream stream = File.OpenWrite(archive)) stream.WriteByte(changed);
             ExpectStoreRefusal(reopened.CollectUnleasedCaptures, "archive corruption");
             Console.WriteLine("Synthetic retained project, shared DAG, replay, lease and GC PASS");
         }
@@ -636,7 +636,7 @@ internal static class CoreCSharpHlsRequestV2Tests
         (byte[] log, byte[] receipt) = CreateCscBindingEvidence(response);
         string firstBindingSha;
         string firstSnapshotSha;
-        using (var engine = new CoreHlsCaptureEngineV1())
+        using (CoreHlsCaptureEngineV1 engine = new CoreHlsCaptureEngineV1())
         {
             CoreHlsCompilationRequestV1 bound = engine.CaptureAndBindWithResponse(log,
                 Convert.ToHexString(SHA256.HashData(log)).ToLowerInvariant(), receipt, response,
@@ -649,7 +649,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                 throw new InvalidOperationException("Capture engine did not preserve the synthetic fresh-run binding pins.");
             firstBindingSha = bound.CaptureBindingSha256 ?? throw new InvalidOperationException("Capture binding digest is absent.");
             firstSnapshotSha = bound.Run.SnapshotSha256;
-            var badEvidence = CreateCscBindingEvidence(response, receiptNodeKey: "mutated-node");
+            (byte[] Log, byte[] Receipt) badEvidence = CreateCscBindingEvidence(response, receiptNodeKey: "mutated-node");
             bool refused = false;
             try
             {
@@ -658,7 +658,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                     response, captureBytes, captureSha, context);
             }
             catch (InvalidDataException) { refused = true; }
-            using var cancelledBind = new CancellationTokenSource();
+            using CancellationTokenSource cancelledBind = new CancellationTokenSource();
             cancelledBind.Cancel();
             bool cancelled = false;
             try
@@ -686,7 +686,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                 changedResponse, captureBytes, captureSha, context), "released run with changed payload");
             (byte[] freshLog, byte[] freshReceipt) = CreateCscBindingEvidence(response,
                 captureRunId: "fedcba9876543210fedcba9876543210");
-            using (var cancellation = new CancellationTokenSource())
+            using (CancellationTokenSource cancellation = new CancellationTokenSource())
             {
                 cancellation.Cancel();
                 bool cancelledFresh = false;
@@ -696,7 +696,7 @@ internal static class CoreCSharpHlsRequestV2Tests
                 catch (OperationCanceledException) { cancelledFresh = true; }
                 if (!cancelledFresh) throw new InvalidOperationException("Cancelled fresh run was accepted.");
             }
-            var fresh = engine.CaptureAndBindWithResponse(freshLog,
+            CoreHlsCompilationRequestV1 fresh = engine.CaptureAndBindWithResponse(freshLog,
                 Convert.ToHexString(SHA256.HashData(freshLog)).ToLowerInvariant(), freshReceipt,
                 response, captureBytes, captureSha, context);
             if (fresh.Run.SnapshotSha256 != firstSnapshotSha || fresh.CaptureBindingSha256 == firstBindingSha)
@@ -705,7 +705,7 @@ internal static class CoreCSharpHlsRequestV2Tests
         }
         (byte[] nextLog, byte[] nextReceipt) = CreateCscBindingEvidence(response,
             captureRunId: "fedcba9876543210fedcba9876543210");
-        using (var nextEngine = new CoreHlsCaptureEngineV1())
+        using (CoreHlsCaptureEngineV1 nextEngine = new CoreHlsCaptureEngineV1())
         {
             CoreHlsCompilationRequestV1 next = nextEngine.CaptureAndBindWithResponse(nextLog,
                 Convert.ToHexString(SHA256.HashData(nextLog)).ToLowerInvariant(), nextReceipt, response,
@@ -743,7 +743,7 @@ internal static class CoreCSharpHlsRequestV2Tests
         bool legacyMetadataOnlyRefused = false;
         try
         {
-            using var legacyEngine = new CoreHlsCaptureEngineV1();
+            using CoreHlsCaptureEngineV1 legacyEngine = new CoreHlsCaptureEngineV1();
             _ = legacyEngine.CaptureAndBind(log, Convert.ToHexString(SHA256.HashData(log)).ToLowerInvariant(),
                 receipt, captureBytes, captureSha, context);
         }
@@ -758,7 +758,7 @@ internal static class CoreCSharpHlsRequestV2Tests
     private static void RunFailedTransitionLeaseRollbackChecks(CoreHlsRequestInputV2 context,
         byte[] captureBytes, string captureSha, byte[] response)
     {
-        using var engine = new CoreHlsCaptureEngineV1(maxPinnedSnapshots: 2);
+        using CoreHlsCaptureEngineV1 engine = new CoreHlsCaptureEngineV1(maxPinnedSnapshots: 2);
         (byte[] acceptedLog, byte[] acceptedReceipt) = CreateCscBindingEvidence(response,
             captureRunId: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         CoreHlsCompilationRequestV1 accepted = engine.CaptureAndBindWithResponse(acceptedLog,
@@ -804,7 +804,7 @@ internal static class CoreCSharpHlsRequestV2Tests
     private static void RunCancelledTransitionLeaseRollbackChecks(CoreHlsRequestInputV2 context,
         byte[] captureBytes, string captureSha, byte[] response)
     {
-        using var engine = new CoreHlsCaptureEngineV1(maxPinnedSnapshots: 2);
+        using CoreHlsCaptureEngineV1 engine = new CoreHlsCaptureEngineV1(maxPinnedSnapshots: 2);
         (byte[] acceptedLog, byte[] acceptedReceipt) = CreateCscBindingEvidence(response,
             captureRunId: "dddddddddddddddddddddddddddddddd");
         CoreHlsCompilationRequestV1 accepted = engine.CaptureAndBindWithResponse(acceptedLog,
@@ -818,8 +818,8 @@ internal static class CoreCSharpHlsRequestV2Tests
 
         (byte[] cancelledLog, byte[] cancelledReceipt) = CreateCscBindingEvidence(response,
             captureRunId: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
-        using var cancellation = new CancellationTokenSource();
-        var transition = new CoreHlsTransitionV1("test_AddWord", "test-only-AddWord", "clock", "reset",
+        using CancellationTokenSource cancellation = new CancellationTokenSource();
+        CoreHlsTransitionV1 transition = new CoreHlsTransitionV1("test_AddWord", "test-only-AddWord", "clock", "reset",
             new string('0', 32), "enable",
             new CancelOnEnumerationList<CoreHlsStateResultV1>(
                 new("fixture-addword", "state", "output"), cancellation.Cancel));
@@ -867,7 +867,7 @@ internal static class CoreCSharpHlsRequestV2Tests
     private static void ExpectCaptureEngineRefusal(CoreHlsRequestInputV2 context, byte[] captureBytes,
         string captureSha, (byte[] Log, byte[] Receipt) evidence, byte[] response, string label)
     {
-        using var engine = new CoreHlsCaptureEngineV1();
+        using CoreHlsCaptureEngineV1 engine = new CoreHlsCaptureEngineV1();
         try
         {
             _ = engine.CaptureAndBindWithResponse(evidence.Log,

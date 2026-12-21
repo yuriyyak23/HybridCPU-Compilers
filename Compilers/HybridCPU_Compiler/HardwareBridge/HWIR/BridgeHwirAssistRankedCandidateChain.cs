@@ -36,8 +36,8 @@ public static class BridgeHwirAssistRankedCandidateChain
         // make Studio source navigation appear more authoritative than it is.
         HwSourceOrigin origin = childOrigin;
 
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>
         {
             new HwConstantNode("typed_slot_enabled_one", new HwBitVectorType(1), "1", origin),
             new HwConstantNode("legacy_path_fact_zero", new HwBitVectorType(1), "0", origin),
@@ -57,8 +57,8 @@ public static class BridgeHwirAssistRankedCandidateChain
 
         HwPortContract ControlPort(string name, HwPortDirection direction) => controlTop.Ports.Single(p => p.Name == name && p.Direction == direction);
         HwPortContract AttemptPort(string name, HwPortDirection direction) => attemptTop.Ports.Single(p => p.Name == name && p.Direction == direction);
-        var controlConnections = new Dictionary<string, string>(StringComparer.Ordinal);
-        var controlOutputWires = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> controlConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> controlOutputWires = new Dictionary<string, string>(StringComparer.Ordinal);
 
         foreach (HwPortContract p in controlTop.Ports.Where(p => p.Direction == HwPortDirection.Input))
         {
@@ -138,10 +138,10 @@ public static class BridgeHwirAssistRankedCandidateChain
             ? mapped
             : "control_" + signal;
 
-        var attemptOutputWires = new Dictionary<(int Rank, string Port), string>();
-        var attemptConnections = new List<IReadOnlyDictionary<string, string>>();
-        var stateInputToOutput = BuildStateMap(attemptTop);
-        var stateOutputType = new Dictionary<string, HwBitVectorType>(StringComparer.Ordinal);
+        Dictionary<(int Rank, string Port), string> attemptOutputWires = new Dictionary<(int Rank, string Port), string>();
+        List<IReadOnlyDictionary<string, string>> attemptConnections = new List<IReadOnlyDictionary<string, string>>();
+        Dictionary<string, string> stateInputToOutput = BuildStateMap(attemptTop);
+        Dictionary<string, HwBitVectorType> stateOutputType = new Dictionary<string, HwBitVectorType>(StringComparer.Ordinal);
         foreach (HwPortContract input in attemptTop.Ports.Where(p => p.Direction == HwPortDirection.Input))
         {
             if (!stateInputToOutput.TryGetValue(input.Name, out string? outputName)) continue;
@@ -160,7 +160,7 @@ public static class BridgeHwirAssistRankedCandidateChain
         for (int rank = 0; rank < 4; rank++)
         {
             string prefix = $"rank{rank}_";
-            var connections = new Dictionary<string, string>(StringComparer.Ordinal);
+            Dictionary<string, string> connections = new Dictionary<string, string>(StringComparer.Ordinal);
             int factBusIndex = 0;
             int factBusUsedBits = 0;
             foreach (HwPortContract p in attemptTop.Ports.Where(p => p.Direction == HwPortDirection.Input))
@@ -194,7 +194,7 @@ public static class BridgeHwirAssistRankedCandidateChain
                     }
                     else
                     {
-                        var u32 = new HwBitVectorType(32);
+                        HwBitVectorType u32 = new HwBitVectorType(32);
                         string prior = "assist_prior_count_zero";
                         for (int earlier = 0; earlier < rank; earlier++)
                         {
@@ -287,7 +287,7 @@ public static class BridgeHwirAssistRankedCandidateChain
             }
         }
 
-        foreach (var state in stateInputToOutput)
+        foreach (KeyValuePair<string, string> state in stateInputToOutput)
         {
             string finalName = "final_state_" + state.Key;
             HwPortContract stateInput = AttemptPort(state.Key, HwPortDirection.Input);
@@ -295,15 +295,15 @@ public static class BridgeHwirAssistRankedCandidateChain
             nodes.Add(new HwOutputDriveNode("drive_" + finalName, finalName, attemptOutputWires[(3, state.Value)], origin));
         }
 
-        var instances = new List<HwInstanceNode>();
+        List<HwInstanceNode> instances = new List<HwInstanceNode>();
         for (int rank = 0; rank < 4; rank++)
             instances.Add(new HwInstanceNode("attempt_rank" + rank, attemptTop.Id, attemptConnections[rank], new Dictionary<string, string>(), Origin: origin));
 
-        var childModules = control.Design.Modules.Where(m => m.Id != controlTop.Id).Concat(attempt.Design.Modules).ToArray();
+        HwModule[] childModules = control.Design.Modules.Where(m => m.Id != controlTop.Id).Concat(attempt.Design.Modules).ToArray();
         if (childModules.Select(m => m.Id).Append(TopModuleId).Distinct(StringComparer.Ordinal).Count() != childModules.Length + 1)
             throw new InvalidDataException("Assist ranked composition has duplicate child module IDs.");
 
-        var outputs = nodes.OfType<HwOutputDriveNode>().Select(n => n.OutputPort).ToHashSet(StringComparer.Ordinal);
+        HashSet<string> outputs = nodes.OfType<HwOutputDriveNode>().Select(n => n.OutputPort).ToHashSet(StringComparer.Ordinal);
         foreach (string state in stateInputToOutput.Keys)
         {
             for (int rank = 0; rank < 4; rank++)
@@ -321,7 +321,7 @@ public static class BridgeHwirAssistRankedCandidateChain
         HwModule top = new(TopModuleId, TopModuleId, ports, nodes, instances,
             new HwHardwareContract("hybridcpu.assist.ordered-typed-candidate-chain.sampled-facts.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(
             new HwDesign("hwir/v0.1", top.Id, [top, .. childModules], toolchain, []));
         string portBreakdown = string.Join(",", Enumerable.Range(0, 4).Select(i => $"rank{i}Facts={top.Ports.Count(p => p.Name.StartsWith($"rank{i}_fact_", StringComparison.Ordinal))}")) +
             $",initialState={top.Ports.Count(p => p.Name.StartsWith("initial_state_", StringComparison.Ordinal))},control={top.Ports.Count(p => !p.Name.StartsWith("rank", StringComparison.Ordinal) && !p.Name.StartsWith("initial_state_", StringComparison.Ordinal) && !p.Name.StartsWith("final_state_", StringComparison.Ordinal))}";
@@ -347,9 +347,9 @@ public static class BridgeHwirAssistRankedCandidateChain
 
     private static Dictionary<string, string> BuildStateMap(HwModule attemptTop)
     {
-        var inputs = attemptTop.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(p => p.Name, StringComparer.Ordinal);
-        var outputs = attemptTop.Ports.Where(p => p.Direction == HwPortDirection.Output).ToDictionary(p => p.Name, StringComparer.Ordinal);
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, HwPortContract> inputs = attemptTop.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Dictionary<string, HwPortContract> outputs = attemptTop.Ports.Where(p => p.Direction == HwPortDirection.Output).ToDictionary(p => p.Name, StringComparer.Ordinal);
+        Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (HwPortContract input in inputs.Values)
         {
             string? nextOutput = input.Name switch

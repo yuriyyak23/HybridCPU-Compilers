@@ -44,7 +44,7 @@ public static class BridgeHwirPageFaultDeliveryComposition
         string[] winnerOutputs = ["winner_valid", "winner_stage", "winner_lane"];
         Dictionary<string, string> winnerOutputNets = new(StringComparer.Ordinal)
         { ["winner_valid"] = "winner_valid_net", ["winner_stage"] = "winner_stage_net", ["winner_lane"] = "winner_lane_net" };
-        var winnerConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> winnerConnections = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (HwPortContract port in winnerModule.Ports)
             winnerConnections[port.Name] = port.Direction == HwPortDirection.Input ? port.Name : winnerOutputNets[port.Name];
         instances.Add(new("resolve_stage_winner", winnerModule.Id, winnerConnections, new Dictionary<string, string>(), Origin: origin));

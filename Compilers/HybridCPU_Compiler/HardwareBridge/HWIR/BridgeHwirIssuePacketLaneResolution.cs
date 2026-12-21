@@ -33,7 +33,7 @@ public static class BridgeHwirIssuePacketLaneResolution
             throw new InvalidDataException("Issue-packet lane resolver source identity differs.");
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Issue-packet source has syntax errors.");
             return tree.GetRoot();
@@ -42,9 +42,9 @@ public static class BridgeHwirIssuePacketLaneResolution
             .SequenceEqual(right.DescendantTokens().Select(t => t.Text), StringComparer.Ordinal);
 
         SyntaxNode packetRoot = Parse(packetSource);
-        var packetType = packetRoot.DescendantNodes().OfType<StructDeclarationSyntax>()
+        StructDeclarationSyntax packetType = packetRoot.DescendantNodes().OfType<StructDeclarationSyntax>()
             .Single(t => t.Identifier.ValueText == "BundleIssuePacket");
-        var resolver = packetType.Members.OfType<MethodDeclarationSyntax>().Single(m =>
+        MethodDeclarationSyntax resolver = packetType.Members.OfType<MethodDeclarationSyntax>().Single(m =>
             m.Identifier.ValueText == "TryResolvePacketLane" && m.ParameterList.Parameters.Count == 3 &&
             m.ParameterList.Parameters[0].Type?.ToString() == "ScalarClusterIssueEntry");
         const string expectedResolver = """
@@ -101,25 +101,25 @@ public static class BridgeHwirIssuePacketLaneResolution
             throw new InvalidDataException("Scalar issue-entry lane resolver body changed.");
 
         SyntaxNode classRoot = Parse(classSource);
-        var classes = classRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(e => e.Identifier.ValueText == "SlotClass");
-        var enumValues = new Dictionary<string, byte>(StringComparer.Ordinal);
-        foreach (var member in classes.Members)
+        EnumDeclarationSyntax classes = classRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(e => e.Identifier.ValueText == "SlotClass");
+        Dictionary<string, byte> enumValues = new Dictionary<string, byte>(StringComparer.Ordinal);
+        foreach (EnumMemberDeclarationSyntax member in classes.Members)
         {
             if (member.EqualsValue?.Value is not LiteralExpressionSyntax literal || !byte.TryParse(literal.Token.ValueText, out byte value))
                 throw new InvalidDataException("SlotClass must retain explicit byte values for lane projection.");
             enumValues.Add(member.Identifier.ValueText, value);
         }
-        var mapType = classRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(c => c.Identifier.ValueText == "SlotClassLaneMap");
-        var getMask = mapType.Members.OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "GetLaneMask");
+        ClassDeclarationSyntax mapType = classRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(c => c.Identifier.ValueText == "SlotClassLaneMap");
+        MethodDeclarationSyntax getMask = mapType.Members.OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "GetLaneMask");
         const string expectedMap = "slotClass switch { SlotClass.AluClass => AluMask, SlotClass.LsuClass => LsuMask, SlotClass.DmaStreamClass => DmaStreamMask, SlotClass.MatrixTileStreamClass => MatrixTileStreamMask, SlotClass.BranchControl => BranchMask, SlotClass.SystemSingleton => SystemMask, SlotClass.Unclassified => UnclassifiedMask, _ => throw new ArgumentOutOfRangeException(nameof(slotClass), slotClass, \"Unknown SlotClass value.\") }";
         if (getMask.ExpressionBody is null || !Same(getMask.ExpressionBody.Expression, SyntaxFactory.ParseExpression(expectedMap)) ||
             classes.BaseList?.Types.Single().ToString() != "byte" || !enumValues.TryGetValue("Unclassified", out byte unclassified))
             throw new InvalidDataException("SlotClass.GetLaneMask or enum backing changed.");
-        var constants = mapType.Members.OfType<FieldDeclarationSyntax>().SelectMany(f => f.Declaration.Variables.Select(v =>
+        Dictionary<string, string?> constants = mapType.Members.OfType<FieldDeclarationSyntax>().SelectMany(f => f.Declaration.Variables.Select(v =>
             (Name: v.Identifier.ValueText, Value: v.Initializer?.Value.ToString().Replace("_", "", StringComparison.Ordinal))))
             .ToDictionary(x => x.Name, x => x.Value, StringComparer.Ordinal);
-        var classMasks = new Dictionary<byte, byte>();
-        foreach (var pair in new[] { ("AluClass", "AluMask"), ("LsuClass", "LsuMask"), ("DmaStreamClass", "DmaStreamMask"),
+        Dictionary<byte, byte> classMasks = new Dictionary<byte, byte>();
+        foreach ((string, string) pair in new[] { ("AluClass", "AluMask"), ("LsuClass", "LsuMask"), ("DmaStreamClass", "DmaStreamMask"),
                      ("MatrixTileStreamClass", "MatrixTileStreamMask"), ("BranchControl", "BranchMask"),
                      ("SystemSingleton", "SystemMask"), ("Unclassified", "UnclassifiedMask") })
         {
@@ -130,28 +130,28 @@ public static class BridgeHwirIssuePacketLaneResolution
             classMasks.Add(code, mask);
         }
         SyntaxNode bundleRoot = Parse(bundleMetadataSource);
-        var bundleType = bundleRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Single(c => c.Identifier.ValueText == "BundleMetadata");
-        var widthProperty = bundleType.Members.OfType<FieldDeclarationSyntax>().SelectMany(f => f.Declaration.Variables)
+        TypeDeclarationSyntax bundleType = bundleRoot.DescendantNodes().OfType<TypeDeclarationSyntax>().Single(c => c.Identifier.ValueText == "BundleMetadata");
+        VariableDeclaratorSyntax widthProperty = bundleType.Members.OfType<FieldDeclarationSyntax>().SelectMany(f => f.Declaration.Variables)
             .Single(v => v.Identifier.ValueText == "BundleSlotCount");
         if (widthProperty.Initializer?.Value.ToString() != "8") throw new InvalidDataException("BundleMetadata.BundleSlotCount is not eight.");
 
-        var span = resolver.Identifier.GetLocation().GetLineSpan();
+        FileLinePositionSpan span = resolver.Identifier.GetLocation().GetLineSpan();
         string identity = Hash(Encoding.UTF8.GetBytes("issue-packet-lane-resolve/scalar/v1|" + expectedSha256[0] + "|" +
             string.Concat(resolver.DescendantTokens().Select(t => t.Text))));
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, PacketPath,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, PacketPath,
             "CircuitWeave.Captured.IssuePacketLaneProjection", "YAKSys_Hybrid_CPU.Core.BundleIssuePacket",
             "TryResolvePacketLane(ScalarClusterIssueEntry)", identity, HwSourceRole.Primary,
             span.StartLinePosition.Line + 1, span.StartLinePosition.Character + 1);
-        var mapSpan = getMask.Identifier.GetLocation().GetLineSpan();
+        FileLinePositionSpan mapSpan = getMask.Identifier.GetLocation().GetLineSpan();
         string mapIdentity = Hash(Encoding.UTF8.GetBytes("issue-packet-slot-class-lane-map/v1|" + expectedSha256[1] + "|" +
             string.Concat(getMask.DescendantTokens().Select(t => t.Text))));
-        var mapOrigin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, ClassPath,
+        HwSourceOrigin mapOrigin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", commit, ClassPath,
             "CircuitWeave.Captured.IssuePacketLaneProjection", "YAKSys_Hybrid_CPU.Core.SlotClassLaneMap",
             "GetLaneMask", mapIdentity, HwSourceRole.Primary,
             mapSpan.StartLinePosition.Line + 1, mapSpan.StartLinePosition.Character + 1);
 
-        var bit = new HwBitVectorType(1); var u3 = new HwBitVectorType(3); var u8 = new HwBitVectorType(8); var u32 = new HwBitVectorType(32);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u3 = new HwBitVectorType(3); HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType u32 = new HwBitVectorType(32);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("issued_present", HwPortDirection.Input, bit), new("issued_current", HwPortDirection.Input, bit),
             new("issued_lane_signed_bits", HwPortDirection.Input, u32), new("hard_pinned", HwPortDirection.Input, bit),
@@ -159,7 +159,7 @@ public static class BridgeHwirIssuePacketLaneResolution
             new("occupied_lane_mask", HwPortDirection.Input, u8),
             new("accepted", HwPortDirection.Output, bit), new("physical_lane_index", HwPortDirection.Output, u8)
         };
-        var nodes = new List<HwNode>();
+        List<HwNode> nodes = new List<HwNode>();
         nodes.Add(new HwWireNode("class_lane_mask_internal", u8, origin));
         nodes.Add(new HwWireNode("class_map_defined_internal", bit, origin));
         void C(string id, HwBitVectorType type, uint value) => nodes.Add(new HwConstantNode(id, type,
@@ -168,17 +168,17 @@ public static class BridgeHwirIssuePacketLaneResolution
         C("unclassified_code", u8, unclassified);
         // Keep the class map in a separately-provenanced child module.
         string[] classNames = new[] { "AluClass", "LsuClass", "DmaStreamClass", "MatrixTileStreamClass", "BranchControl", "SystemSingleton", "Unclassified" };
-        var mapPorts = new HwPortContract[]
+        HwPortContract[] mapPorts = new HwPortContract[]
         {
             new("slot_class", HwPortDirection.Input, u8),
             new("defined", HwPortDirection.Output, bit),
             new("lane_mask", HwPortDirection.Output, u8)
         };
-        var mapNodes = new List<HwNode>();
+        List<HwNode> mapNodes = new List<HwNode>();
         void MC(string id, HwBitVectorType type, uint value) => mapNodes.Add(new HwConstantNode(id, type,
             Convert.ToString(value, 2).PadLeft(type.Width, '0'), mapOrigin));
         MC("map_zero1", bit, 0); MC("map_zero8", u8, 0); MC("map_unclassified_mask", u8, classMasks[unclassified]);
-        var classMatchNames = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> classMatchNames = new Dictionary<string, string>(StringComparer.Ordinal);
         string mapDefined = "map_zero1", mapLaneMask = "map_unclassified_mask";
         foreach (string className in classNames)
         {
@@ -197,7 +197,7 @@ public static class BridgeHwirIssuePacketLaneResolution
         }
         mapNodes.Add(new HwOutputDriveNode("map_drive_defined", "defined", mapDefined, mapOrigin));
         mapNodes.Add(new HwOutputDriveNode("map_drive_lane_mask", "lane_mask", mapLaneMask, mapOrigin));
-        var mapModule = new HwModule("issue_packet_slot_class_lane_map_projection", "issue_packet_slot_class_lane_map_projection",
+        HwModule mapModule = new HwModule("issue_packet_slot_class_lane_map_projection", "issue_packet_slot_class_lane_map_projection",
             mapPorts, mapNodes, [], new HwHardwareContract("scheduler.slot-class-lane-map.source-bounded.v1",
             HwModuleKind.Combinational, mapPorts, new HwTimingContract(0, 1)), mapOrigin);
         string issuedValid = "zero1", pinnedValid = "zero1", issuedLaneOut = "invalid_lane", pinnedLaneOut = "invalid_lane";
@@ -245,7 +245,7 @@ public static class BridgeHwirIssuePacketLaneResolution
         nodes.Add(new HwOutputDriveNode("drive_accepted", "accepted", "accept_result", origin));
         nodes.Add(new HwOutputDriveNode("drive_lane", "physical_lane_index", "final_lane_result", origin));
 
-        var instances = new[]
+        HwInstanceNode[] instances = new[]
         {
             new HwInstanceNode("slot_class_lane_map", mapModule.Id,
                 new Dictionary<string, string> { ["slot_class"] = "slot_class", ["defined"] = "class_map_defined_internal", ["lane_mask"] = "class_lane_mask_internal" },
@@ -255,10 +255,10 @@ public static class BridgeHwirIssuePacketLaneResolution
         ports.Add(new HwPortContract("class_lane_mask", HwPortDirection.Output, u8));
         nodes.Add(new HwOutputDriveNode("drive_class_map_defined", "class_map_defined", "class_map_defined_internal", origin));
         nodes.Add(new HwOutputDriveNode("drive_class_lane_mask", "class_lane_mask", "class_lane_mask_internal", origin));
-        var module = new HwModule("issue_packet_scalar_lane_resolution_projection", "issue_packet_scalar_lane_resolution_projection",
+        HwModule module = new HwModule("issue_packet_scalar_lane_resolution_projection", "issue_packet_scalar_lane_resolution_projection",
             ports, nodes, instances, new HwHardwareContract("scheduler.issue-packet.scalar-lane-resolution.source-bounded.v1",
             HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module, mapModule], toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", module.Id, [module, mapModule], toolchain, []));
         return result.Validated ?? throw new InvalidDataException("Issue-packet lane resolver HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Message)));
 

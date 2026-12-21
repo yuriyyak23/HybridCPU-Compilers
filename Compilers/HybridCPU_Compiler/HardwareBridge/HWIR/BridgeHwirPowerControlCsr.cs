@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -28,32 +29,32 @@ public static class BridgeHwirPowerControlCsr
 
         SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)) throw new InvalidDataException("Invalid pinned C# syntax.");
             return tree.GetRoot();
         }
-        var helperRoot = Parse(helperBytes); var stateRoot = Parse(stateBytes); var addressRoot = Parse(addressBytes);
-        var helper = helperRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "PowerControlCsr");
+        SyntaxNode helperRoot = Parse(helperBytes); SyntaxNode stateRoot = Parse(stateBytes); SyntaxNode addressRoot = Parse(addressBytes);
+        ClassDeclarationSyntax helper = helperRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "PowerControlCsr");
         MethodDeclarationSyntax Method(string name) => helper.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == name);
         foreach (string name in new[] { "IsPerformanceState", "ResolveTargetCsr", "EncodeState", "DecodePowerState", "DecodePerformanceLevel" }) _ = Method(name);
-        var powerEnum = stateRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CorePowerState");
-        var enumValues = powerEnum.Members.ToDictionary(x => x.Identifier.ValueText, x => x.EqualsValue?.Value.ToString(), StringComparer.Ordinal);
-        foreach (var pair in new[] { ("C0_Active", "0"), ("C1_Halt", "1"), ("C2_StopClock", "2"), ("C3_Sleep", "3"), ("C6_DeepPowerDown", "6"), ("P0_MaxPerformance", "100"), ("P1_HighPerformance", "101"), ("Pn_MinPerformance", "115"), ("ErrorState", "0xFFFFFFFF") })
+        EnumDeclarationSyntax powerEnum = stateRoot.DescendantNodes().OfType<EnumDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CorePowerState");
+        Dictionary<string, string?> enumValues = powerEnum.Members.ToDictionary(x => x.Identifier.ValueText, x => x.EqualsValue?.Value.ToString(), StringComparer.Ordinal);
+        foreach ((string, string) pair in new[] { ("C0_Active", "0"), ("C1_Halt", "1"), ("C2_StopClock", "2"), ("C3_Sleep", "3"), ("C6_DeepPowerDown", "6"), ("P0_MaxPerformance", "100"), ("P1_HighPerformance", "101"), ("Pn_MinPerformance", "115"), ("ErrorState", "0xFFFFFFFF") })
             if (!enumValues.TryGetValue(pair.Item1, out string? value) || value != pair.Item2) throw new InvalidDataException("CorePowerState mapping changed: " + pair.Item1);
-        var addressFields = addressRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CsrAddresses").Members.OfType<FieldDeclarationSyntax>()
+        Dictionary<string, string?> addressFields = addressRoot.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(x => x.Identifier.ValueText == "CsrAddresses").Members.OfType<FieldDeclarationSyntax>()
             .SelectMany(f => f.Declaration.Variables.Select(v => (v.Identifier.ValueText, Value: v.Initializer?.Value.ToString()))).ToDictionary(x => x.ValueText, x => x.Value, StringComparer.Ordinal);
         if (addressFields.GetValueOrDefault("MpowerState") != "0x345" || addressFields.GetValueOrDefault("MperfLevel") != "0x346") throw new InvalidDataException("Power CSR addresses changed.");
 
         string identity = string.Join("|", "power-control-csr/v1", Hash(helperBytes), Hash(stateBytes), Hash(addressBytes));
         string identityDigest = Hash(Encoding.UTF8.GetBytes(identity));
-        var location = Method("ResolveTargetCsr").Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
+        LinePosition location = Method("ResolveTargetCsr").Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", baseCommit,
             "HybridCPU_ISE/Arch/PowerControlCsr.cs", "CircuitWeave.PowerControlCsr",
             "YAKSys_Hybrid_CPU.Arch.PowerControlCsr", "ResolveTargetCsr", identityDigest,
             HwSourceRole.Primary, location.Line + 1, location.Character + 1);
 
-        var ports = new List<HwPortContract>(); var nodes = new List<HwNode>(); int serial = 0;
-        var constants = new Dictionary<(ulong, int), string>(); var operations = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<HwPortContract> ports = new List<HwPortContract>(); List<HwNode> nodes = new List<HwNode>(); int serial = 0;
+        Dictionary<(ulong, int), string> constants = new Dictionary<(ulong, int), string>(); Dictionary<string, string> operations = new Dictionary<string, string>(StringComparer.Ordinal);
         HwBitVectorType T(int width) => new(width);
         string Input(string name, int width) { ports.Add(new(name, HwPortDirection.Input, T(width))); return name; }
         string C(ulong value, int width)
@@ -92,9 +93,9 @@ public static class BridgeHwirPowerControlCsr
         Output("performance_level", Op("trunc", 32, raw));
 
         const string moduleName = "power_control_csr";
-        var module = new HwModule(moduleName, moduleName, ports, nodes, [],
+        HwModule module = new HwModule(moduleName, moduleName, ports, nodes, [],
             new HwHardwareContract("system.power-control-csr.source-projection.v1", HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, [module], toolchain, []));
         return validation.Validated ?? throw new InvalidDataException("PowerControlCsr HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(x => x.Code + " " + x.Message)));
     }
 

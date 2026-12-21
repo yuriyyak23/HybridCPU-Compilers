@@ -35,10 +35,10 @@ public static class BridgeHwirIssuePacketMaterializationComposition
         HwModule eligibilityTop = eligibility.Design.Modules.Single(m => m.Id == eligibility.Design.TopModule)!;
         HwModule resolverTop = resolver.Design.Modules.Single(m => m.Id == resolver.Design.TopModule)!;
         HwSourceOrigin origin = createTop.Origin!;
-        var ports = createTop.Ports.ToList();
+        List<HwPortContract> ports = createTop.Ports.ToList();
         if (ports.Any(p => p.Name == "materializable_lane_mask" || p.Name == "dependency_summary_present"))
             throw new InvalidDataException("Composition port collides with Create allocation contract.");
-        var u8 = new HwBitVectorType(8); var bit = new HwBitVectorType(1);
+        HwBitVectorType u8 = new HwBitVectorType(8); HwBitVectorType bit = new HwBitVectorType(1);
         foreach (HwPortContract p in resolverTop.Ports.Where(p => p.Direction == HwPortDirection.Input && p.Name != "scalar_issue_mask"))
         {
             if (ports.Any(existing => existing.Name == p.Name)) throw new InvalidDataException("Resolver input collides with Create allocation contract: " + p.Name);
@@ -46,8 +46,8 @@ public static class BridgeHwirIssuePacketMaterializationComposition
         }
         ports.Add(new HwPortContract("materializable_lane_mask", HwPortDirection.Output, u8));
 
-        var nodes = new List<HwNode>();
-        var createConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<HwNode> nodes = new List<HwNode>();
+        Dictionary<string, string> createConnections = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (HwPortContract p in createTop.Ports)
         {
             if (p.Direction == HwPortDirection.Input) createConnections.Add(p.Name, p.Name);
@@ -68,12 +68,12 @@ public static class BridgeHwirIssuePacketMaterializationComposition
             }
         }
         // Occupancy is bound exclusively to allocation's assigned-lane result.
-        var instances = new List<HwInstanceNode>
+        List<HwInstanceNode> instances = new List<HwInstanceNode>
         {
             new("create_allocation", createTop.Id, createConnections, new Dictionary<string,string>(), Origin: origin)
         };
         nodes.Add(new HwWireNode("resolved_executable_non_scalar_mask", u8, origin));
-        var resolverConnections = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> resolverConnections = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (HwPortContract p in resolverTop.Ports)
         {
             if (p.Direction == HwPortDirection.Input)
@@ -103,7 +103,7 @@ public static class BridgeHwirIssuePacketMaterializationComposition
                 ["lane" + lane + "_assigned_nonzero", "lane" + lane + "_one"], bit, Origin: origin));
             occupancy = "lane" + lane + "_occupancy";
             nodes.Add(new HwWireNode(result, bit, origin));
-            var eligibilityConnections = new Dictionary<string, string>(StringComparer.Ordinal)
+            Dictionary<string, string> eligibilityConnections = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["lane_index"] = laneIndex,
                 ["occupied"] = occupancy,
@@ -130,17 +130,17 @@ public static class BridgeHwirIssuePacketMaterializationComposition
         }
         nodes.Add(new HwOutputDriveNode("drive_materializable_lane_mask", "materializable_lane_mask", packed, origin));
 
-        var top = new HwModule("issue_packet_create_materialization_composition",
+        HwModule top = new HwModule("issue_packet_create_materialization_composition",
             "issue_packet_create_materialization_composition", ports, nodes, instances,
             new HwHardwareContract("scheduler.issue-packet.create-materialization-composition.source-bounded.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var modules = create.Design.Modules.Where(m => m.Id != createTop.Id)
+        HwModule[] modules = create.Design.Modules.Where(m => m.Id != createTop.Id)
             .Concat(eligibility.Design.Modules.Where(m => m.Id != eligibilityTop.Id))
             .Concat(resolver.Design.Modules.Where(m => m.Id != resolverTop.Id))
             .Append(createTop).Append(eligibilityTop).Append(resolverTop).Append(top)
             .GroupBy(m => m.Id, StringComparer.Ordinal).Select(g => g.First()).ToArray();
-        var design = new HwDesign("hwir/v0.1", top.Id, modules, toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", top.Id, modules, toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException(
             "Issue-packet composition HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Message)));
     }

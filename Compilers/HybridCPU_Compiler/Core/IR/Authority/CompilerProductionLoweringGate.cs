@@ -297,7 +297,7 @@ public static class CompilerProductionLoweringGateEvaluator
         if (!IsProductionContour(contour) || package.Identity is null || package.Identity.ContourKind != contour ||
             package.Identity.PackageId == Guid.Empty || !IsProductionIntent(package.Identity.IntentKind))
             return false;
-        var present = new HashSet<CompilerProductionArtifactEnvelopeKind>();
+        HashSet<CompilerProductionArtifactEnvelopeKind> present = new HashSet<CompilerProductionArtifactEnvelopeKind>();
         if (package.Carrier is { EmissionClass: CompilerEmissionClass.CarrierCandidate, Image.Bundles.Count: > 0 })
             present.Add(CompilerProductionArtifactEnvelopeKind.Carrier);
         if (package.Sideband is { IsEmptyCompatibilitySideband: false, BundleAnnotations.Count: > 0 })

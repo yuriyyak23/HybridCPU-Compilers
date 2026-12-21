@@ -209,7 +209,7 @@ public static class BridgeExecutedCscLinkV1
             throw Refuse(BridgeCscLinkRefusal.WrongArguments,
                 "Executed argv does not select the reported PE, PDB and portable debug mode.");
 
-        var pins = new List<BridgeCscBytePinV1>();
+        List<BridgeCscBytePinV1> pins = new List<BridgeCscBytePinV1>();
         void Pin(string role, string origin, string consumer, string path, byte[] bytes)
         {
             pins.Add(new(role, origin, consumer, path, Hash(bytes), bytes.LongLength));
@@ -221,8 +221,8 @@ public static class BridgeExecutedCscLinkV1
         if (snapshot.Documents.Count != e.Sources.Count ||
             snapshot.References.Count != e.References.Count)
             throw Refuse(BridgeCscLinkRefusal.StaleSource, "Csc input inventory count differs.");
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenPhysical = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seenPhysical = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (e.Sources.Any(item => item is null) ||
             e.References.Any(item => item is null))
             throw Refuse(BridgeCscLinkRefusal.StaleSource,
@@ -282,7 +282,7 @@ public static class BridgeExecutedCscLinkV1
 
         try
         {
-            using var pe = new PEReader(new MemoryStream(e.PeImage, writable: false));
+            using PEReader pe = new PEReader(new MemoryStream(e.PeImage, writable: false));
             if (!pe.HasMetadata)
                 throw Refuse(BridgeCscLinkRefusal.WrongPePdb, "PE metadata missing.");
             MetadataReader md = pe.GetMetadataReader();
@@ -294,13 +294,13 @@ public static class BridgeExecutedCscLinkV1
             // The PDB content ID is 20 bytes: CodeView GUID AND stamp, not only GUID.
             // MVID is read from the actual PE, never from a caller-supplied DTO.
             Guid mvid = md.GetGuid(md.GetModuleDefinition().Mvid);
-            var codeviews = pe.ReadDebugDirectory().Where(d => d.Type == DebugDirectoryEntryType.CodeView).ToArray();
+            DebugDirectoryEntry[] codeviews = pe.ReadDebugDirectory().Where(d => d.Type == DebugDirectoryEntryType.CodeView).ToArray();
             if (mvid == Guid.Empty || codeviews.Length != 1 ||
                 !codeviews[0].IsPortableCodeView || pdb.DebugMetadataHeader is not { } pdbHeader ||
                 pdbHeader.Id.Length != 20)
                 throw Refuse(BridgeCscLinkRefusal.WrongPePdb,
                     "Missing MVID or a unique portable CodeView/PDB identity.");
-            var cv = pe.ReadCodeViewDebugDirectoryData(codeviews[0]);
+            CodeViewDebugDirectoryData cv = pe.ReadCodeViewDebugDirectoryData(codeviews[0]);
             Span<byte> expectedPdbId = stackalloc byte[20];
             cv.Guid.TryWriteBytes(expectedPdbId);
             BinaryPrimitives.WriteUInt32LittleEndian(expectedPdbId[16..], codeviews[0].Stamp);
@@ -312,7 +312,7 @@ public static class BridgeExecutedCscLinkV1
             // refused even when no Companion map happens to mention them.
             if (pdb.Documents.Count is < 1 or > 128)
                 throw Refuse(BridgeCscLinkRefusal.Oversized, "PDB document budget exceeded.");
-            var pdbPaths = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> pdbPaths = new HashSet<string>(StringComparer.Ordinal);
             foreach (DocumentHandle documentHandle in pdb.Documents)
             {
                 ct.ThrowIfCancellationRequested();
@@ -327,10 +327,10 @@ public static class BridgeExecutedCscLinkV1
                         "PDB document is duplicate, foreign, or checksum-forged.");
             }
 
-            var usedTokens = new HashSet<int>();
-            var ilCalls = new Dictionary<string, List<(int Offset, int Token)>>();
-            var stableIds = new HashSet<string>(StringComparer.Ordinal);
-            var links = new List<BridgeCscMethodLinkV1>();
+            HashSet<int> usedTokens = new HashSet<int>();
+            Dictionary<string, List<(int Offset, int Token)>> ilCalls = new Dictionary<string, List<(int Offset, int Token)>>();
+            HashSet<string> stableIds = new HashSet<string>(StringComparer.Ordinal);
+            List<BridgeCscMethodLinkV1> links = new List<BridgeCscMethodLinkV1>();
             foreach (BridgeMethodFactV1 fact in facts.Methods.OrderBy(m => m.StableIdentity, StringComparer.Ordinal))
             {
                 ct.ThrowIfCancellationRequested();
@@ -384,7 +384,7 @@ public static class BridgeExecutedCscLinkV1
                         "Primary method needs a bounded PDB source map.");
                 MethodDebugInformation debug = pdb.GetMethodDebugInformation(
                     MetadataTokens.MethodDebugInformationHandle(MetadataTokens.GetRowNumber(handle)));
-                var points = debug.GetSequencePoints().Where(p => !p.IsHidden).ToArray();
+                SequencePoint[] points = debug.GetSequencePoints().Where(p => !p.IsHidden).ToArray();
                 if (points.Length == 0)
                     throw Refuse(BridgeCscLinkRefusal.WrongSourceMap, "No visible PDB sequence points.");
                 if (points.Length > 2048)
@@ -436,12 +436,12 @@ public static class BridgeExecutedCscLinkV1
                 facts.Edges.Select(edge => edge.StableId)
                     .Distinct(StringComparer.Ordinal).Count() != facts.Edges.Count)
                 throw Refuse(BridgeCscLinkRefusal.StaleMethodGraph, "Invalid bounded edge graph.");
-            var factsByToken = facts.Methods.ToDictionary(f => f.MetadataToken);
+            Dictionary<int, BridgeMethodFactV1> factsByToken = facts.Methods.ToDictionary(f => f.MetadataToken);
             foreach (BridgeMethodFactV1 fact in facts.Methods)
             {
                 ct.ThrowIfCancellationRequested();
-                var expected = new List<(int Offset, int Token, string Callee)>();
-                foreach (var call in ilCalls[fact.StableIdentity])
+                List<(int Offset, int Token, string Callee)> expected = new List<(int Offset, int Token, string Callee)>();
+                foreach ((int Offset, int Token) call in ilCalls[fact.StableIdentity])
                 {
                     // v1 has no independently resolved body for MemberRef or
                     // MethodSpec: refuse instead of silently dropping the call.
@@ -516,7 +516,7 @@ public static class BridgeExecutedCscLinkV1
 
     internal static List<(int Offset, int Token)> ParseIlCalls(byte[] il)
     {
-        var result = new List<(int Offset, int Token)>();
+        List<(int Offset, int Token)> result = new List<(int Offset, int Token)>();
         int offset = 0;
         while (offset < il.Length)
         {
@@ -642,7 +642,7 @@ public static class BridgeExecutedCscLinkV1
         ct.ThrowIfCancellationRequested();
         if (element.ValueKind == JsonValueKind.Object)
         {
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (JsonProperty property in element.EnumerateObject())
             {
                 if (!seen.Add(property.Name))

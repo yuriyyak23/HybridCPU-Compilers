@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -57,14 +58,14 @@ public static class BridgeHwirSmtCertificatePredicate
         if (!metadataRoot.DescendantNodes().OfType<ParameterSyntax>().Any(p => p.Identifier.ValueText == "RegisterHazardMask" && p.Type?.ToString() == "uint"))
             throw new InvalidDataException("RegisterHazardMask source projection changed.");
 
-        var pos = predicate.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition pos = predicate.Identifier.GetLocation().GetLineSpan().StartLinePosition;
         string originDigest = Hash(Encoding.UTF8.GetBytes("smt-certificate-predicate/v1|" + CertificateSha256 + "|" + AdmissionMetadataSha256));
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit,
             "HybridCPU_ISE/CloseToHSL/Core/Pipeline/Certificates/BundleResourceCertificate4Way.cs",
             "CircuitWeave.SmtCertificatePredicate", "YAKSys_Hybrid_CPU.Core.BundleResourceCertificate4Way",
             "CanInjectWithReason", originDigest, HwSourceRole.Primary, pos.Line + 1, pos.Character + 1);
-        var bit = new HwBitVectorType(1); var u2 = new HwBitVectorType(2); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1); HwBitVectorType u2 = new HwBitVectorType(2); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("candidate_shared_low",HwPortDirection.Input,u64), new("candidate_shared_high",HwPortDirection.Input,u64),
             new("candidate_register_hazard_mask",HwPortDirection.Input,u32), new("candidate_virtual_thread_id",HwPortDirection.Input,u32),
@@ -80,7 +81,7 @@ public static class BridgeHwirSmtCertificatePredicate
             ports.Add(new($"bundle_vt{i}_mask",HwPortDirection.Input,u32));
             ports.Add(new($"phase_vt{i}_mask",HwPortDirection.Input,u32));
         }
-        var nodes = new List<HwNode>
+        List<HwNode> nodes = new List<HwNode>
         {
             new HwConstantNode("one1",bit,"1",origin), new HwConstantNode("zero1",bit,"0",origin),
             new HwConstantNode("zero2",u2,"00",origin), new HwConstantNode("one2",u2,"01",origin),
@@ -132,9 +133,9 @@ public static class BridgeHwirSmtCertificatePredicate
         nodes.Add(new HwOutputDriveNode("drive_register_conflict","register_conflict","register_conflict_value",origin));
         nodes.Add(new HwOutputDriveNode("drive_reject_detail","reject_detail","detail_value",origin));
         nodes.Add(new HwOutputDriveNode("drive_allowed","allowed","allowed_value",origin));
-        var module = new HwModule("smt_bundle_certificate_predicate_projection","smt_bundle_certificate_predicate_projection",ports,nodes,[],
+        HwModule module = new HwModule("smt_bundle_certificate_predicate_projection","smt_bundle_certificate_predicate_projection",ports,nodes,[],
             new HwHardwareContract("scheduler.smt-certificate-predicate.unqualified.v1",HwModuleKind.Combinational,ports,new HwTimingContract(0,1)),origin);
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1",module.Id,[module],toolchain,[]));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1",module.Id,[module],toolchain,[]));
         return result.Validated ?? throw new InvalidDataException("SMT certificate predicate HWIR refused: " + string.Join("; ",result.Diagnostics.Select(d=>d.Code+" "+d.Message)));
     }
 

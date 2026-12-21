@@ -55,10 +55,10 @@ byte[] srfSource = await File.ReadAllBytesAsync(srfModel);
 byte[] smtSource = await File.ReadAllBytesAsync(smtModel);
 byte[] safetyTypesSource = await File.ReadAllBytesAsync(safetyTypesModel);
 byte[] certificateSource = await File.ReadAllBytesAsync(certificateModel);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign design = BridgeHwirAssistQuota.Compile(source, assistSource, schedulerSource, admissionSource, reasonEnumSource, schedulerCoreSource, backpressureSource, srfSource, smtSource, safetyTypesSource, certificateSource, "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
 HwModule m = design.Design.Modules.Single(x => x.Id == design.Design.TopModule);
-var drivers = m.Nodes.OfType<HwOutputDriveNode>().ToDictionary(x => x.OutputPort, x => x.Value, StringComparer.Ordinal);
+Dictionary<string, string> drivers = m.Nodes.OfType<HwOutputDriveNode>().ToDictionary(x => x.OutputPort, x => x.Value, StringComparer.Ordinal);
 int vectors = 0;
 bool quick = args.Contains("--quick", StringComparer.Ordinal);
 ulong[] lengths = quick ? [0,33,ulong.MaxValue] : [0,1,31,32,33,63,64,65,255,256,ulong.MaxValue-31,ulong.MaxValue];
@@ -83,7 +83,7 @@ for (int lines = 0; lines <= (quick ? 3 : 7); lines++)
     byte legalityRejectKind = (byte)((vectors / 9) % 4);
     byte certificateRejectDetail = (byte)((vectors / 27) % 3);
     byte candidateSlotClass = (byte)(vectors % 6);
-    var values = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
+                                Dictionary<string, BigInteger> values = new Dictionary<string, BigInteger>(StringComparer.Ordinal)
     {
         ["remaining_issue_credits"] = issue, ["remaining_line_credits"] = lines, ["prefetch_length"] = length,
         ["stage_a_reject_reason"] = stageAReason, ["stage_b_reject_reason"] = stageBReason, ["candidate_vt"] = (ulong)targetVt,
@@ -116,7 +116,7 @@ for (int lines = 0; lines <= (quick ? 3 : 7); lines++)
     };
     foreach (HwPortContract input in m.Ports.Where(p => p.Direction == HwPortDirection.Input)) values.TryAdd(input.Name, BigInteger.Zero);
     foreach (HwConstantNode c in m.Nodes.OfType<HwConstantNode>()) values[c.Id] = ParseBits(c.BitPattern);
-    var pending = m.Nodes.Where(n => n is HwOperationNode or HwMuxNode).ToList();
+                                List<HwNode> pending = m.Nodes.Where(n => n is HwOperationNode or HwMuxNode).ToList();
     while (pending.Count != 0)
     {
         bool changed = false;
@@ -224,7 +224,7 @@ static async Task EmitCandidate(string output, HwValidatedDesign design, int vec
 {
     Directory.CreateDirectory(output);
     HwModule module = design.Design.Modules.Single(x => x.Id == design.Design.TopModule);
-    var mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(design,
+    HardwareMlirModule mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(design,
         new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>()));
     byte[] hwirBytes = new CanonicalHwirSerializer().Serialize(design);
     byte[] semantic = JsonSerializer.SerializeToUtf8Bytes(new
@@ -251,7 +251,7 @@ static async Task EmitCandidate(string output, HwValidatedDesign design, int vec
         .DescendantNodes().OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "TryInjectAssistCandidates")
         .Identifier.GetLocation().GetLineSpan();
     int line = location.StartLinePosition.Line + 1, column = location.StartLinePosition.Character + 1;
-    var supportingSymbols = new List<object>();
+    List<object> supportingSymbols = new List<object>();
     void AddMethodSymbol(int captureIndex, string methodName, int parameterCount, string symbolId)
     {
         SyntaxNode root = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(sourceBytes[captureIndex])).GetRoot();
@@ -328,7 +328,7 @@ static async Task EmitCandidate(string output, HwValidatedDesign design, int vec
 
 static string BuildTestbench(HwModule module)
 {
-    var b = new StringBuilder();
+    StringBuilder b = new StringBuilder();
     b.AppendLine("module assist_reservation_directed_tb;");
     foreach (HwPortContract p in module.Ports)
     {
@@ -356,7 +356,7 @@ static string BuildTestbench(HwModule module)
     }
     Dictionary<string, ulong> Base(ulong issue, ulong lineCredits, bool dma, bool srfFile, ulong srfLoading)
     {
-        var d = new Dictionary<string, ulong>(StringComparer.Ordinal) {
+        Dictionary<string, ulong> d = new Dictionary<string, ulong>(StringComparer.Ordinal) {
             ["remaining_issue_credits"] = issue, ["remaining_line_credits"] = lineCredits, ["prefetch_length"] = 32,
             ["hot_line_cap"] = 1, ["cold_line_cap"] = 1, ["bp_state_valid"] = 0,
             ["bp_shared_current"] = 9, ["lsu_carrier_current"] = 9, ["dma_carrier_current"] = 9,
@@ -388,7 +388,7 @@ static string BuildTestbench(HwModule module)
         ("reject_issue",1,0), ("next_bp_shared_credits",8,2), ("next_dma_carrier_credits",8,1),
         ("next_outstanding_count_vt0",8,0), ("next_smt_rejections_count",64,10), ("next_assist_rejects",64,11),
         ("next_assist_backpressure_rejects",64,21), ("next_assist_backpressure_dma_srf_rejects",64,51), ("next_assist_quota_rejects",64,60));
-    var earlyA = Base(1, 2, false, false, 0); earlyA["stage_a_reject_reason"] = 3; earlyA["stage_b_reject_reason"] = 13; earlyA["candidate_vt"] = 2; earlyA["last_legality_reject_kind"] = 2; earlyA["last_certificate_reject_detail"] = 2; earlyA["candidate_slot_class"] = 2; Setup(earlyA);
+    Dictionary<string, ulong> earlyA = Base(1, 2, false, false, 0); earlyA["stage_a_reject_reason"] = 3; earlyA["stage_b_reject_reason"] = 13; earlyA["candidate_vt"] = 2; earlyA["last_legality_reject_kind"] = 2; earlyA["last_certificate_reject_detail"] = 2; earlyA["candidate_slot_class"] = 2; Setup(earlyA);
     Expect("Stage A rejection dominates Stage B and skips reservations", ("backpressure_accepted",1,0), ("accept",1,0),
         ("next_bp_shared_credits",8,2), ("next_lsu_carrier_credits",8,1), ("next_outstanding_count_vt0",8,0),
         ("next_issue_credits",8,1), ("next_line_credits",16,2), ("reject_outstanding",1,0), ("reject_issue",1,0),
@@ -398,7 +398,7 @@ static string BuildTestbench(HwModule module)
         ("next_smt_owner_context_guard_rejects",64,1), ("next_smt_register_group_certificate_rejects",64,1),
         ("next_smt_legality_reject_by_dma_stream_class",64,1), ("next_certificate_reject_by_dma_stream_class",64,1),
         ("next_reg_group_conflicts_vt2",64,1));
-    var unrecognizedTelemetry = Base(1, 2, false, false, 0);
+    Dictionary<string, ulong> unrecognizedTelemetry = Base(1, 2, false, false, 0);
     unrecognizedTelemetry["stage_a_reject_reason"] = 3;
     unrecognizedTelemetry["candidate_vt"] = 2;
     unrecognizedTelemetry["last_legality_reject_kind"] = 7;
@@ -417,26 +417,26 @@ static string BuildTestbench(HwModule module)
         ("next_certificate_reject_by_dma_stream_class",64,0), ("next_certificate_reject_by_matrix_tile_stream_class",64,0),
         ("next_certificate_reject_by_branch_control",64,0), ("next_certificate_reject_by_system_singleton",64,0),
         ("next_reg_group_conflicts_vt2",64,0));
-    var earlyB = Base(1, 2, false, false, 0); earlyB["stage_b_reject_reason"] = 13; earlyB["candidate_vt"] = 3; Setup(earlyB);
+    Dictionary<string, ulong> earlyB = Base(1, 2, false, false, 0); earlyB["stage_b_reject_reason"] = 13; earlyB["candidate_vt"] = 3; Setup(earlyB);
     Expect("Stage B rejection skips reservations", ("backpressure_accepted",1,0), ("accept",1,0),
         ("next_bp_shared_credits",8,2), ("next_lsu_carrier_credits",8,1), ("next_outstanding_count_vt0",8,0),
         ("next_smt_rejections_count",64,10), ("next_assist_rejects",64,11), ("next_assist_backpressure_rejects",64,20),
         ("next_assist_quota_rejects",64,60), ("next_invalid_pinned_lane_rejects",64,1), ("next_rejections_vt3",64,1));
-    var staticReject = Base(1, 2, false, false, 0); staticReject["stage_a_reject_reason"] = 1; Setup(staticReject);
+    Dictionary<string, ulong> staticReject = Base(1, 2, false, false, 0); staticReject["stage_a_reject_reason"] = 1; Setup(staticReject);
     Expect("Static class overcommit counters", ("next_class_capacity_rejects",64,1), ("next_static_class_overcommit_rejects",64,1),
         ("next_dynamic_class_exhaustion_rejects",64,0), ("next_nop_due_to_no_class_capacity",64,1),
         ("next_smt_rejections_count",64,10), ("next_assist_rejects",64,11), ("next_rejections_vt0",64,1));
-    var dynamicReject = Base(1, 2, false, false, 0); dynamicReject["stage_a_reject_reason"] = 2; dynamicReject["candidate_vt"] = 1; Setup(dynamicReject);
+    Dictionary<string, ulong> dynamicReject = Base(1, 2, false, false, 0); dynamicReject["stage_a_reject_reason"] = 2; dynamicReject["candidate_vt"] = 1; Setup(dynamicReject);
     Expect("Dynamic class exhaustion counters", ("next_class_capacity_rejects",64,1), ("next_static_class_overcommit_rejects",64,0),
         ("next_dynamic_class_exhaustion_rejects",64,1), ("next_nop_due_to_no_class_capacity",64,1),
         ("next_smt_rejections_count",64,10), ("next_rejections_vt1",64,1));
-    var domainReject = Base(1, 2, false, false, 0); domainReject["stage_a_reject_reason"] = 4; Setup(domainReject);
+    Dictionary<string, ulong> domainReject = Base(1, 2, false, false, 0); domainReject["stage_a_reject_reason"] = 4; Setup(domainReject);
     Expect("Domain rejection counters", ("next_typed_slot_domain_rejects",64,1), ("next_smt_rejections_count",64,10),
         ("next_assist_rejects",64,11), ("next_rejections_vt0",64,1));
-    var pinnedReject = Base(1, 2, false, false, 0); pinnedReject["stage_b_reject_reason"] = 11; Setup(pinnedReject);
+    Dictionary<string, ulong> pinnedReject = Base(1, 2, false, false, 0); pinnedReject["stage_b_reject_reason"] = 11; Setup(pinnedReject);
     Expect("Pinned lane conflict counters", ("next_lane_conflict_rejects",64,1), ("next_pinned_lane_conflicts",64,1),
         ("next_nop_due_to_pinned_constraint",64,1), ("next_smt_rejections_count",64,10), ("next_rejections_vt0",64,1));
-    var lateReject = Base(1, 2, false, false, 0); lateReject["stage_b_reject_reason"] = 12; Setup(lateReject);
+    Dictionary<string, ulong> lateReject = Base(1, 2, false, false, 0); lateReject["stage_b_reject_reason"] = 12; Setup(lateReject);
     Expect("Late binding conflict counters", ("next_lane_conflict_rejects",64,1), ("next_pinned_lane_conflicts",64,0),
         ("next_late_binding_conflicts",64,1), ("next_nop_due_to_pinned_constraint",64,0),
         ("next_smt_rejections_count",64,10), ("next_rejections_vt0",64,1));
@@ -456,7 +456,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
     HwValidatedDesign design = new FailClosedHardwareIrValidator().Validate(sourceDesign).Validated
         ?? throw new InvalidDataException("Published Assist HWIR no longer validates.");
     byte[] Read(string name) => File.ReadAllBytes(Path.Combine(run, name));
-    var supplements = new[] {
+    StudioSupplementArtifact[] supplements = new[] {
         ("assist-reservation-mlir",StudioArtifactKind.Mlir,"assist-reservation.mlir"),
         ("assist-reservation-rtl",StudioArtifactKind.SystemVerilog,"assist-reservation.sv"),
         ("assist-reservation-testbench",StudioArtifactKind.SystemVerilog,"assist-reservation.tb.sv"),
@@ -473,7 +473,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
     }.Where(x => File.Exists(Path.Combine(run,x.Item3)) && new FileInfo(Path.Combine(run,x.Item3)).Length>0)
       .Select(x => { byte[] data=Read(x.Item3); return new StudioSupplementArtifact(x.Item1,x.Item2,x.Item3,data,Hash(data)); }).ToArray();
     bool simulated = File.Exists(Path.Combine(run,"assist-reservation-simulation-receipt.json"));
-    var stages = new[] {
+    CompilationStageRecord[] stages = new[] {
         new CompilationStageRecord(CompilationStage.SourceAdmission,CompilationStageStatus.NotRun,"Only eleven explicit Assist reservation inputs were captured; no project-wide admission ran."),
         new CompilationStageRecord(CompilationStage.HardwareIrValidation,CompilationStageStatus.Completed,"Source-pinned sampled-state reservation passed fail-closed HWIR validation and the independent vector evaluator; vector count is recorded in the semantic crosscheck artifact."),
         new CompilationStageRecord(CompilationStage.RtlEmission,simulated?CompilationStageStatus.Completed:CompilationStageStatus.NotRun,simulated?"Pinned CIRCT emitted candidate combinational RTL and Icarus ran directed reservation scenarios; no cycle or Golden equivalence is implied.":"No RTL receipt supplied."),
@@ -481,20 +481,20 @@ static async Task PublishCandidate(string runDirectory, string workspace)
         new CompilationStageRecord(CompilationStage.EvidencePromotion,CompilationStageStatus.NotRun,"StructuralOnly; runtime identity, SRF inventory array, and temporal contracts remain sampled or open.")
     };
     byte[] pins=Read("assist-reservation-source-pins.json");
-    var request = new StudioCompilerPublicationRequest("hybridcpu-assist-reservation","HybridCPU Assist reservation, backpressure, SRF summary and quota", "assistreserve"+design.CanonicalDigest[..16], design,
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-assist-reservation","HybridCPU Assist reservation, backpressure, SRF summary and quota", "assistreserve"+design.CanonicalDigest[..16], design,
         new HwTargetDescription("CIRCT generic","combinational","circt-cli"),stages,Supplements:supplements,SourceDigest:Hash(pins));
     StudioPublicationReceipt receipt=await new StudioSnapshotPublisher().PublishAsync(request,target);
     Console.WriteLine(JsonSerializer.Serialize(receipt,new JsonSerializerOptions{WriteIndented=true}));
-    var opened=await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target,"studio.project.json"));
+    StudioLoadResult<StudioWorkspaceSession> opened =await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target,"studio.project.json"));
     if(!opened.Success||opened.Value is null) throw new InvalidDataException("Studio API refused Assist reservation publication: "+opened.Error);
-    var session=opened.Value; var nav=GraphNavigationIndex.Create(session.Graph);
+    StudioWorkspaceSession session =opened.Value; GraphNavigationIndex nav =GraphNavigationIndex.Create(session.Graph);
     if(session.Graph.Nodes.Count(n=>n.Kind==StudioGraphNodeKind.Module)!=1||session.Graph.Trust!=StudioDocumentTrust.StructuralOnly)
         throw new InvalidDataException("Assist publication must load as one StructuralOnly module.");
     if(nav.GetRoots(0,8).Items.Length==0||nav.GetChildren(nav.TopModuleId,0,16).Items.Length==0)
         throw new InvalidDataException("Assist Studio hierarchy paging failed.");
-    var search=SourceInventorySearch.Find(session.SourceInventory?.Symbols??Array.Empty<StudioSourceInventorySymbol>(),"TryInjectAssistCandidates");
+    IReadOnlyList<SourceInventorySearch.Match> search =SourceInventorySearch.Find(session.SourceInventory?.Symbols??Array.Empty<StudioSourceInventorySymbol>(),"TryInjectAssistCandidates");
     if(search.Count==0) throw new InvalidDataException("Studio source inventory search missed the Assist scheduler call-path symbol.");
-    var mapping=session.SourceMap?.Mappings.FirstOrDefault(m=>m.Source.Commit==commit&&m.Source.RelativePath.EndsWith("MicroOpScheduler.Assist.cs",StringComparison.Ordinal))
+    StudioImportedSourceMapping mapping =session.SourceMap?.Mappings.FirstOrDefault(m=>m.Source.Commit==commit&&m.Source.RelativePath.EndsWith("MicroOpScheduler.Assist.cs",StringComparison.Ordinal))
         ??throw new InvalidDataException("Studio source map omitted the captured Assist scheduler entry method.");
     if(!nav.TryGetNode(mapping.GraphNodeId,out _)||string.IsNullOrWhiteSpace(CapturedNodeSource.Excerpt(session,mapping.Source)))
         throw new InvalidDataException("Assist source map selection or captured excerpt failed.");

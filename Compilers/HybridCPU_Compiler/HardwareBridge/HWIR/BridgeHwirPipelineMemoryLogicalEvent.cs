@@ -29,7 +29,7 @@ public static class BridgeHwirPipelineMemoryLogicalEvent
         if (Hash(stageFlowSource) != StageFlowSha256)
             throw new InvalidDataException("Pipeline-step source bytes changed.");
 
-        var flowRoot = Parse(stageFlowSource);
+        SyntaxNode flowRoot = Parse(stageFlowSource);
         MethodDeclarationSyntax flowMethod = flowRoot.DescendantNodes().OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "ExecuteUnparkedPipelineCycle");
         string flow = string.Concat(flowMethod.DescendantTokens().Select(t => t.Text));

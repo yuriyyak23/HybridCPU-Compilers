@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Text.Json;
+using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
 namespace HardwareBridge.CscLaunchProbe;
 
@@ -32,8 +33,8 @@ public static class CscCaptureHost
         Mutex? generatedRootGate = null;
         bool ownsGeneratedRootGate = false;
         Microsoft.Win32.SafeHandles.SafeFileHandle? pinnedGeneratedRoot = null;
-        var compilerLeases = new List<FileStream>();
-        var compilerInputs = new List<CompilerInput>();
+        List<FileStream> compilerLeases = new List<FileStream>();
+        List<CompilerInput> compilerInputs = new List<CompilerInput>();
         string[]? capturedArguments = null;
         FileStream? log = null;
         var childStarted = false;
@@ -122,14 +123,14 @@ public static class CscCaptureHost
                         throw new InvalidDataException("Missing manifest parent."));
             }
             var logDirectory = Path.GetFullPath(RequiredEnvironment("CW_CSC_PROBE_LOG_DIRECTORY"));
-            using var tempReservation = launchParent is null ? null : ReserveTemp(childTemp!);
-            using var tempLease = launchParent is null ? null :
+            using Semaphore? tempReservation = launchParent is null ? null : ReserveTemp(childTemp!);
+            using SafeFileHandle? tempLease = launchParent is null ? null :
                 GeneratedOutputCapture.PinFreshRoot(Path.GetFullPath(childTemp!), logDirectory);
             var targetPath = Path.GetFullPath(targetPathRaw);
             var expectedPath = Path.GetFullPath(expectedPathRaw);
             var ownPid = Environment.ProcessId;
-            using var ownProcess = Process.GetCurrentProcess();
-            var timestamp = DateTimeOffset.UtcNow;
+            using Process ownProcess = Process.GetCurrentProcess();
+            DateTimeOffset timestamp = DateTimeOffset.UtcNow;
             var responseDirectoryRaw = Environment.GetEnvironmentVariable("CW_CSC_PROBE_RSP_DIRECTORY");
             if (!string.IsNullOrWhiteSpace(responseDirectoryRaw))
             {
@@ -221,14 +222,14 @@ public static class CscCaptureHost
             if (responseCaptureFailure is not null)
                 throw new InvalidOperationException(responseCaptureFailure);
 
-            using var responseDirectoryLease = launchParent is not null && responsePath is not null
+            using SafeFileHandle? responseDirectoryLease = launchParent is not null && responsePath is not null
                 ? GeneratedOutputCapture.PinDirectoryIdentity(Path.GetDirectoryName(responsePath)!) : null;
             if (responsePath is not null)
             {
                 if (launchParent is not null)
                     _ = ResponseObservationPath(cwd, responsePath, responseCopyPath!, true);
                 TargetInputCapture.RejectReparsePath(responsePath);
-                var attributes = File.GetAttributes(responsePath);
+                FileAttributes attributes = File.GetAttributes(responsePath);
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Response input is a reparse point.");
                 pinnedResponse = GeneratedOutputCapture.OpenPinnedRead(responsePath);
@@ -239,7 +240,7 @@ public static class CscCaptureHost
                 pinnedResponse.ReadExactly(responseBytes);
                 if (pinnedResponse.ReadByte() != -1) throw new IOException("Csc response grew during capture.");
                 responseSha256 = Convert.ToHexStringLower(SHA256.HashData(responseBytes));
-                using (var responseCopy = new FileStream(responseCopyPath!, FileMode.CreateNew,
+                using (FileStream responseCopy = new FileStream(responseCopyPath!, FileMode.CreateNew,
                            FileAccess.Write, FileShare.Read, bufferSize: 65536, FileOptions.WriteThrough))
                 {
                     responseCopy.Write(responseBytes);
@@ -310,7 +311,7 @@ public static class CscCaptureHost
                      .Any(name => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(name))))
                 throw new InvalidDataException("Target-input capture environment must be supplied as a complete set.");
 
-            var startInfo = new ProcessStartInfo
+            ProcessStartInfo startInfo = new ProcessStartInfo
             {
                 FileName = targetPath,
                 WorkingDirectory = cwd,
@@ -324,7 +325,7 @@ public static class CscCaptureHost
                 // Do not inherit MSBuild, NuGet, profiler, startup hook or probe
                 // configuration into an isolated compiler process. The launcher
                 // remains responsible for pinning the runtime installation.
-                var environment = startInfo.Environment;
+                IDictionary<string, string?> environment = startInfo.Environment;
                 foreach (string key in environment.Keys.ToArray())
                     if (key.ToUpperInvariant() is not ("SYSTEMROOT" or "WINDIR" or "SYSTEMDRIVE" or
                         "PROCESSOR_ARCHITECTURE" or "NUMBER_OF_PROCESSORS"))
@@ -401,12 +402,12 @@ public static class CscCaptureHost
             // Suspend before assignment so the compiler cannot race containment.
             if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("Compiler capture requires Windows Job containment and independently established filesystem/network isolation. No qualified Linux executor is configured.");
-            using var job = CompilerJob.Create();
+            using SafeFileHandle job = CompilerJob.Create();
             startInfo.StartSuspended = true;
             cancellationToken.ThrowIfCancellationRequested();
-            using var sandbox = appContainerSid is null ? null :
+            using WindowsAppContainerV1.SuspendedChild? sandbox = appContainerSid is null ? null :
                 HybridCPU.Compiler.HardwareBridge.CSharpCapture.WindowsAppContainerV1.Start(startInfo, appContainerSid);
-            using var child = sandbox?.Process ?? new Process { StartInfo = startInfo };
+            using Process child = sandbox?.Process ?? new Process { StartInfo = startInfo };
             if (sandbox is null && !child.Start())
                 throw new InvalidOperationException("Process.Start returned false.");
 
@@ -420,7 +421,7 @@ public static class CscCaptureHost
                 childPid = child.Id;
                 childCreationFileTimeUtc = TryGetCreationFileTimeUtc(child);
                 childStartedUtc = DateTimeOffset.UtcNow;
-                using var childDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                using CancellationTokenSource childDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 childDeadline.CancelAfter(timeout);
                 try
                 {
@@ -532,7 +533,7 @@ public static class CscCaptureHost
                 {
                     if (childExitCode != 0)
                         throw new InvalidDataException("Failed Csc execution cannot publish generated output evidence.");
-                    var published = GeneratedOutputCapture.Capture(generatedRoot, generatedCaptureDirectory,
+                    GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(generatedRoot, generatedCaptureDirectory,
                         ownPid, child.Id, childExitCode.Value, targetPath, observedSha!, commandArguments, responseSha256,
                         null, pinnedGeneratedRoot ?? throw new IOException("Generated directory lease is missing."), cancellationToken,
                         compilerLeases);
@@ -551,7 +552,7 @@ public static class CscCaptureHost
                 }
             }
             cancellationToken.ThrowIfCancellationRequested();
-            var completed = new Dictionary<string, object?>
+            Dictionary<string, object?> completed = new Dictionary<string, object?>
             {
                 ["schema"] = "hybridcpu.csc-launch-probe/v1",
                 ["record"] = "result",
@@ -650,7 +651,7 @@ public static class CscCaptureHost
                 if (ownsGeneratedRootGate) generatedRootGate.ReleaseMutex();
                 generatedRootGate.Dispose();
             }
-            foreach (var lease in compilerLeases) lease.Dispose();
+            foreach (FileStream lease in compilerLeases) lease.Dispose();
             pinnedCopy?.Dispose();
             pinnedResponse?.Dispose();
             pinnedExecutable?.Dispose();
@@ -679,7 +680,7 @@ public static class CscCaptureHost
         string id = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.Unicode.GetBytes(canonical)));
         // Existence, not the semaphore count, reserves the launcher-owned directory.
         // Last handle close also releases the reservation after abnormal process exit.
-        var reservation = new Semaphore(0, 1, @"Global\CircuitWeave.CscTemp." + id, out bool created);
+        Semaphore reservation = new Semaphore(0, 1, @"Global\CircuitWeave.CscTemp." + id, out bool created);
         if (created) return reservation;
         reservation.Dispose();
         throw new IOException("Compiler TEMP is already reserved by another launch.");
@@ -722,17 +723,17 @@ public static class CscCaptureHost
 
         internal static SafeFileHandle Create()
         {
-            var job = CreateJobObjectW(0, 0);
+            SafeFileHandle job = CreateJobObjectW(0, 0);
             // Bound aggregate committed memory, including analyzer descendants.
             // KILL_ON_JOB_CLOSE | JOB_MEMORY | ACTIVE_PROCESS, no breakaway.
-            var limits = new Limits
+            Limits limits = new Limits
             {
                 Flags = 0x2208,
                 ActiveProcessLimit = 32,
                 JobMemory = (nuint)(Environment.Is64BitProcess ? 4L << 30 : 2L << 30)
             };
             if (!job.IsInvalid && SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf<Limits>()) &&
-                QueryJobLimits(job, 9, out var applied, Marshal.SizeOf<Limits>(), 0))
+                QueryJobLimits(job, 9, out Limits applied, Marshal.SizeOf<Limits>(), 0))
             {
                 const uint breakaway = 0x0800 | 0x1000;
                 if ((applied.Flags & (limits.Flags | breakaway)) == limits.Flags &&
@@ -741,7 +742,7 @@ public static class CscCaptureHost
                 job.Dispose();
                 throw new InvalidDataException("CWHLS3011: applied compiler job limits differ from the requested isolation.");
             }
-            var error = new Win32Exception(Marshal.GetLastWin32Error());
+            Win32Exception error = new Win32Exception(Marshal.GetLastWin32Error());
             job.Dispose();
             throw error;
         }
@@ -751,7 +752,7 @@ public static class CscCaptureHost
         {
             if (!AssignProcessToJobObject(job, child.SafeHandle))
             {
-                var error = new Win32Exception(Marshal.GetLastWin32Error());
+                Win32Exception error = new Win32Exception(Marshal.GetLastWin32Error());
                 try
                 {
                     if (!child.HasExited) child.Kill();
@@ -789,14 +790,14 @@ public static class CscCaptureHost
 
         internal static bool Empty(SafeFileHandle job)
         {
-            if (!QueryInformationJobObject(job, 1, out var info, Marshal.SizeOf<Accounting>(), 0))
+            if (!QueryInformationJobObject(job, 1, out Accounting info, Marshal.SizeOf<Accounting>(), 0))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return info.Active == 0;
         }
 
         internal static bool WaitForEmpty(SafeFileHandle job)
         {
-            var clock = Stopwatch.StartNew();
+            Stopwatch clock = Stopwatch.StartNew();
             while (!Empty(job))
             {
                 if (clock.ElapsedMilliseconds >= 30_000) return false;
@@ -813,9 +814,9 @@ public static class CscCaptureHost
     // compiler exits. Parent project-reference bindings consume these identities.
     internal static List<(string Role, string Path)> CompilerOutputPaths(string cwd, string[] arguments, string outputRoot, bool reserve)
     {
-        var outputs = new List<(string Role, string Path)>();
-        var switches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<(string Role, string Path)> outputs = new List<(string Role, string Path)>();
+        HashSet<string> switches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string? assembly = null;
         void CheckDestination(string path)
         {
@@ -857,16 +858,16 @@ public static class CscCaptureHost
     private static CompilerOutputPin[] CaptureCompilerOutputs(string cwd, string outputRoot, string[] arguments,
         List<FileStream> leases, CancellationToken token)
     {
-        var outputs = CompilerOutputPaths(cwd, arguments, outputRoot, reserve: false);
-        var pins = new List<CompilerOutputPin>(outputs.Count);
+        List<(string Role, string Path)> outputs = CompilerOutputPaths(cwd, arguments, outputRoot, reserve: false);
+        List<CompilerOutputPin> pins = new List<CompilerOutputPin>(outputs.Count);
         long total = 0;
-        foreach (var (role, path) in outputs)
+        foreach ((string? role, string? path) in outputs)
         {
             string local = Path.GetRelativePath(outputRoot, path);
             if (Path.IsPathRooted(local) || local == ".." || local.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
                 throw new InvalidDataException("Csc output is outside the captured working directory.");
             TargetInputCapture.RejectReparsePath(path);
-            var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+            FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
             leases.Add(stream);
             if (stream.Length is < 1 or > 128L * 1024 * 1024)
                 throw new InvalidDataException("Csc output length is outside its capture bound.");
@@ -886,12 +887,12 @@ public static class CscCaptureHost
         List<CompilerInput> inputs, CancellationToken token)
     {
         long total = 0;
-        foreach (var (kind, relative) in CompilerInputPaths(cwd, arguments, token))
+        foreach ((string? kind, string? relative) in CompilerInputPaths(cwd, arguments, token))
         {
             string path = Path.GetFullPath(relative, cwd);
 
             TargetInputCapture.RejectReparsePath(path);
-            var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+            FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
             leases.Add(stream);
             long length = stream.Length;
             total = checked(total + length);
@@ -947,7 +948,7 @@ public static class CscCaptureHost
     internal static IEnumerable<(string Kind, string RelativePath)> CompilerInputPaths(
         string cwd, string[] arguments, CancellationToken token)
     {
-        var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int inputCount = 0;
         foreach (string argument in arguments)
         {
@@ -1023,7 +1024,7 @@ public static class CscCaptureHost
 
     private static string HashFileSha256(string path, CancellationToken token)
     {
-        using var stream = GeneratedOutputCapture.OpenPinnedRead(path);
+        using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
         return Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
     }
 

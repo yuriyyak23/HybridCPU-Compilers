@@ -54,7 +54,7 @@ public sealed partial class CoreHlsCaptureEngineV1
         byte[] bytes = CoreHlsCompilationRequestV1.CopyPinned(statement, statementSha256, 32768,
             "protected deployment", token);
         CoreHlsExecutionEvidenceV1.VerifyDetached(bytes, governanceKeySha256, governanceSpki, signature);
-        var approval = JsonSerializer.Deserialize<CoreHlsDeploymentApprovalV1>(bytes, ApprovalWire);
+        CoreHlsDeploymentApprovalV1? approval = JsonSerializer.Deserialize<CoreHlsDeploymentApprovalV1>(bytes, ApprovalWire);
         if (approval is not { Schema: DeploymentApprovalSchema, BridgeRef: "refs/heads/master", RefProtected: true } ||
             approval.BridgeCommit != bridgeCommit || approval.CoreCommit != coreCommit ||
             approval.InvocationSha256 != DeploymentInvocationSha256(challenge) || approval.Capabilities != Capabilities ||
@@ -77,9 +77,9 @@ public sealed partial class CoreHlsCaptureEngineV1
         string bridgeCommit, string coreCommit, ReadOnlyMemory<byte> manifest, string manifestSha256,
         string executorPath, string probePath, string compilerPath, CancellationToken token = default)
     {
-        var approval = VerifyProtectedDeployment(challenge, statement, statementSha256, governanceKeySha256,
+        CoreHlsDeploymentApprovalV1 approval = VerifyProtectedDeployment(challenge, statement, statementSha256, governanceKeySha256,
             governanceSpki, signature, bridgeCommit, coreCommit, manifestSha256, token);
-        var lease = new InputLease(challenge, manifest, manifestSha256, executorPath, probePath,
+        InputLease lease = new InputLease(challenge, manifest, manifestSha256, executorPath, probePath,
             compilerPath, token, approval);
         try
         {

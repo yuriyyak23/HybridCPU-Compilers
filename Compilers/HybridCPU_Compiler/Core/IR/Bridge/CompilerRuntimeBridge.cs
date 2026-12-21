@@ -204,14 +204,14 @@ public sealed class CompilerRuntimeBridge : ICompilerRuntimeBridge
         int? count = package.Carrier?.Image.Bundles.Count;
         if (package.Sideband is { } sideband)
         {
-            var report = AcceptSideband(sideband);
+            BridgeAcceptanceReport report = AcceptSideband(sideband);
             if (report.Status != BridgeIngressStatus.BridgeIngressAccepted) return report;
             if (count.HasValue && sideband.BundleAnnotations.Count != 0 && sideband.BundleAnnotations.Count != count)
                 return Rejected(BridgeIngressStatus.SidebandRejected, "Sideband must align with carrier bundles.");
         }
         if (package.Descriptor is { } descriptor)
         {
-            var report = AcceptDescriptor(descriptor);
+            BridgeAcceptanceReport report = AcceptDescriptor(descriptor);
             if (report.Status != BridgeIngressStatus.BridgeIngressAccepted) return report;
             if (descriptor.ContourKind != package.Identity.ContourKind ||
                 descriptor.SidebandRequirement is not (SidebandRequirement.OptionalCompatibility or SidebandRequirement.Forbidden) &&

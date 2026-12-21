@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using HybridCPU.Compiler.Core.IR.Artifacts;
 using HybridCPU.Compiler.Core.IR.Authority;
+using HybridCPU.Compiler.Core.IR.Bridge;
 using HybridCPU.Compiler.Core.IR.Contours;
 using HybridCPU.Compiler.Core.IR.Intent;
 
@@ -112,7 +113,7 @@ public sealed record CompilerProductionLoweringResult(
                 "The emitted package, telemetry or no-fallback proof does not match the production gates.");
 
         // Check the actual envelopes after emission. Preflight describes the provider's proposed artifacts.
-        var ingress = Bridge.CompilerRuntimeBridge.Instance.AcceptEmissionPackage(package);
+        BridgeAcceptanceReport ingress = Bridge.CompilerRuntimeBridge.Instance.AcceptEmissionPackage(package);
         if (ingress.Status != Bridge.BridgeIngressStatus.BridgeIngressAccepted)
             throw new InvalidOperationException($"Production package rejected by bridge ({ingress.Status}): {ingress.Reason}");
 

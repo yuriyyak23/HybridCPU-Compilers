@@ -105,7 +105,7 @@ internal static class CoreHlsCaptureProjectGraphChecks
 
     private static JsonDocument Evaluate(string repositoryRoot, string projectPath, string? customImport)
     {
-        var start = new ProcessStartInfo
+        ProcessStartInfo start = new ProcessStartInfo
         {
             FileName = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") is { Length: > 0 } hostPath
                 ? hostPath : "dotnet",
@@ -207,7 +207,7 @@ internal static class CoreHlsCaptureProjectGraphChecks
     {
         JsonElement properties = root.GetProperty("Properties");
         JsonElement items = root.GetProperty("Items");
-        var canonical = new SortedDictionary<string, object?>(StringComparer.Ordinal)
+        SortedDictionary<string, object?> canonical = new SortedDictionary<string, object?>(StringComparer.Ordinal)
         {
             ["sdkVersion"] = properties.GetProperty("NETCoreSdkVersion").GetString(),
             ["sdkPath"] = properties.GetProperty("MSBuildSDKsPath").GetString(),

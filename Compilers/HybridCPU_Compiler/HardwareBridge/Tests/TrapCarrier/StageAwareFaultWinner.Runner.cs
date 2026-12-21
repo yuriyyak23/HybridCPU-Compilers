@@ -35,7 +35,7 @@ byte[] goldenTranslationFault = File.ReadAllBytes(Path.Combine(goldenRoot, trans
 byte[] activeCpuCoreState = File.ReadAllBytes(Path.Combine(activeRoot, cpuCoreStateRelative.Replace('/', Path.DirectorySeparatorChar)));
 byte[] goldenCpuCoreState = File.ReadAllBytes(Path.Combine(goldenRoot, cpuCoreStateRelative.Replace('/', Path.DirectorySeparatorChar)));
 string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign design = BridgeHwirStageAwareFaultWinner.Compile(active, golden, activeStageEnum, goldenStageEnum, toolchain);
 HwValidatedDesign payloadDesign = BridgeHwirFaultWinnerPayloadMux.Compile(active, golden, activeStageEnum, goldenStageEnum,
     activeWriteBackLane, goldenWriteBackLane, activeMemoryLane, goldenMemoryLane, activeExecuteLane, goldenExecuteLane,

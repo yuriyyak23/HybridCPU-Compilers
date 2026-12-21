@@ -27,7 +27,7 @@ byte[] goldenHelpers = Read(goldenRoot, helperRelative);
 byte[] goldenStageEnum = Read(goldenRoot, stageEnumRelative);
 string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign candidate = BridgeHwirPageFaultDeliveryProjection.Compile(
     activeExceptions, activeHelpers, activeStageEnum, goldenExceptions, goldenHelpers, goldenStageEnum, toolchain);
 byte[] hwir = new CanonicalHwirSerializer().Serialize(candidate);

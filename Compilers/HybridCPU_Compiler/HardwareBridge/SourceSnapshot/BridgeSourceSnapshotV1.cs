@@ -102,8 +102,8 @@ public sealed record BridgeSourceSnapshotV1(
             input.Roots.Count is < 1 or > MaxRoots)
             throw new ArgumentException("HardwareBridge source/reference/root count budget exceeded.");
 
-        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var documents = new List<BridgeDocumentDigestV1>(input.Documents.Count);
+        HashSet<string> seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<BridgeDocumentDigestV1> documents = new List<BridgeDocumentDigestV1>(input.Documents.Count);
         long totalBytes = 0;
         foreach (BridgeSourceTextV1 document in input.Documents)
         {
@@ -122,8 +122,8 @@ public sealed record BridgeSourceSnapshotV1(
         int[] metadata = CopyIndices(input.MetadataReferenceIndices, input.ReferenceImages.Count, "metadata");
         if (body.Intersect(metadata).Any())
             throw new ArgumentException("Body and metadata-only reference selections must be disjoint.");
-        var seenImages = new HashSet<string>(StringComparer.Ordinal);
-        var references = new List<BridgeReferenceDigestV1>(input.ReferenceImages.Count);
+        HashSet<string> seenImages = new HashSet<string>(StringComparer.Ordinal);
+        List<BridgeReferenceDigestV1> references = new List<BridgeReferenceDigestV1>(input.ReferenceImages.Count);
         for (int i = 0; i < input.ReferenceImages.Count; ++i)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -140,8 +140,8 @@ public sealed record BridgeSourceSnapshotV1(
             references.Add(new(i, hash, image.Length, role));
         }
 
-        var roots = new List<BridgeRootSelectorV1>(input.Roots.Count);
-        var rootKeys = new HashSet<string>(StringComparer.Ordinal);
+        List<BridgeRootSelectorV1> roots = new List<BridgeRootSelectorV1>(input.Roots.Count);
+        HashSet<string> rootKeys = new HashSet<string>(StringComparer.Ordinal);
         foreach (BridgeRootSelectorV1 root in input.Roots)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -162,11 +162,11 @@ public sealed record BridgeSourceSnapshotV1(
 
         if (roots.Count == 0 || roots.Count != input.Roots.Count)
             throw new ArgumentException("Root selection changed during capture.");
-        var sourceRows = Array.AsReadOnly(documents.ToArray());
-        var refRows = Array.AsReadOnly(references.ToArray());
-        var rootRows = Array.AsReadOnly(roots.ToArray());
-        var bodyRows = Array.AsReadOnly(body);
-        var metadataRows = Array.AsReadOnly(metadata);
+        ReadOnlyCollection<BridgeDocumentDigestV1> sourceRows = Array.AsReadOnly(documents.ToArray());
+        ReadOnlyCollection<BridgeReferenceDigestV1> refRows = Array.AsReadOnly(references.ToArray());
+        ReadOnlyCollection<BridgeRootSelectorV1> rootRows = Array.AsReadOnly(roots.ToArray());
+        ReadOnlyCollection<int> bodyRows = Array.AsReadOnly(body);
+        ReadOnlyCollection<int> metadataRows = Array.AsReadOnly(metadata);
         var preimage = new {
             Schema = SchemaId, input.AssemblyName, input.LanguageHostMode, AdmissionPolicy = admissionPolicy,
             CompilerVersion = compilerVersion, RoslynVersion = roslynVersion,

@@ -15,7 +15,7 @@ using HybridCPU.Compiler.HardwareBridge.Hwir;
 
 const string modelRoot = @"C:\Users\Yuriy\Desktop\HybridCPU ISE\HybridCPU_ISE";
 const string commit = "1bfe41a49cf11c80fa6c6aee87accb54b78b331f";
-var tc = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity tc = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 string Read(string relative) => Path.Combine(modelRoot, relative);
 byte[] Bytes(string relative) => File.ReadAllBytes(Read(relative));
 string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -138,8 +138,8 @@ if (!rankedTop.Nodes.OfType<HwOperationNode>().Any(n => n.Id.StartsWith("control
     !rankedTop.Nodes.OfType<HwOperationNode>().Any(n => n.Operands.Contains("typed_slot_enabled_one")) ||
     rankedTop.Instances.Any(i => i.Id == "attempt_control"))
     throw new InvalidDataException("Inlined four-rank control does not consume composed Stage A/B results and typed-slot mode.");
-var rank0Instance = rankedTop.Instances.Single(i => i.Id == "attempt_rank0");
-var rank1Instance = rankedTop.Instances.Single(i => i.Id == "attempt_rank1");
+HwInstanceNode rank0Instance = rankedTop.Instances.Single(i => i.Id == "attempt_rank0");
+HwInstanceNode rank1Instance = rankedTop.Instances.Single(i => i.Id == "attempt_rank1");
 if (rank0Instance.PortConnections.GetValueOrDefault("candidate_attempt_enable") != "control_rank0_candidate_reached" ||
     rank1Instance.PortConnections.GetValueOrDefault("candidate_attempt_enable") != "control_rank1_candidate_reached" ||
     rank1Instance.PortConnections.GetValueOrDefault("admission_template_remaining") != rank0Instance.PortConnections.GetValueOrDefault("admission_template_next") ||
@@ -160,14 +160,14 @@ if (args.Length != 0)
     {
         string output = Path.GetFullPath(args[1]);
         Directory.CreateDirectory(output);
-        var mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(composed,
+        HardwareMlirModule mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(composed,
             new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>()));
         File.WriteAllBytes(Path.Combine(output, "assist-candidate-attempt.hwir.json"),
             new CanonicalHwirSerializer().Serialize(composed));
         File.WriteAllText(Path.Combine(output, "assist-candidate-attempt.mlir"), mlir.Text, new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(output, "assist-candidate-attempt-digest.txt"), composed.CanonicalDigest + Environment.NewLine, new UTF8Encoding(false));
         Console.WriteLine($"Assist candidate attempt MLIR emitted: {mlir.ContentDigest}");
-        var rankedMlir = new HierarchicalCirctMlirLowerer().LowerToMlir(rankedComposition,
+        HardwareMlirModule rankedMlir = new HierarchicalCirctMlirLowerer().LowerToMlir(rankedComposition,
             new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>()));
         File.WriteAllBytes(Path.Combine(output, "assist-ranked-candidate-chain.hwir.json"),
             new CanonicalHwirSerializer().Serialize(rankedComposition));
@@ -351,9 +351,9 @@ if (args.Length != 0)
         string rtlText = new UTF8Encoding(false, true).GetString(rtlBytes);
         string toolchainJson = "{\"schema\":\"circuitweave.assist-ranked-toolchain/v1\",\"firtoolVersion\":\"firtool-1.160.0\",\"firtoolSha256\":\"187c0c0f0f1464a58997a3e99ca96560cc002b97276cc38c12c28addf0112c4e\",\"iverilogVersion\":\"Icarus 12.0\",\"iverilogSha256\":\"a6681e0b577dcfc4ea83d1591a5714710b0b3535ebb36491ee8177553bab9631\"}";
         byte[] toolchainBytes = Encoding.UTF8.GetBytes(toolchainJson);
-        var target = new HwTargetDescription("combinational", "generic", "circt-cli", "hwp-hwir-comb-v1",
+        HwTargetDescription target = new HwTargetDescription("combinational", "generic", "circt-cli", "hwp-hwir-comb-v1",
             Hash(toolchainBytes));
-        var backend = new HardwareBackendResult(true,
+        HardwareBackendResult backend = new HardwareBackendResult(true,
             [new RtlSourceFile("assist-ranked-candidate-chain.sv", rtlText, Hash(rtlBytes))], [], Hash(rankedMlirBytes));
         StudioSupplementArtifact[] supplements =
         [
@@ -379,7 +379,7 @@ if (args.Length != 0)
             new(CompilationStage.RtlEmission, CompilationStageStatus.Completed, "Pinned CIRCT emitted RTL; Icarus compiled and executed the generated crosscheck testbench and wrote the attached VCD."),
             new(CompilationStage.IndependentVerification, CompilationStageStatus.Completed, $"A separately implemented recursive HWIR interpreter matched {crosscheckComparisons} emitted RTL outputs over {crosscheckVectors} deterministic vectors in Icarus, including directed rank-0 Stage A, Stage B, backpressure, quota and commit acceptance. This checks combinational lowering only; the interpreter consumes the same HWIR and is not source-level, Golden, or cycle-level verification.")
         ];
-        var request = new StudioCompilerPublicationRequest("hybridcpu-assist-ranked-candidate-chain",
+        StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-assist-ranked-candidate-chain",
             "HybridCPU Assist four-rank typed candidate chain", "assist-ranked-" + rankedComposition.CanonicalDigest[..16],
             rankedComposition, target, stages, backend, supplements, SourceDigest: null);
         StudioPublicationReceipt publication = await new StudioSnapshotPublisher().PublishAsync(request, workspace);
@@ -394,9 +394,9 @@ if (args.Length != 0)
 static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDesign design, int randomCases)
 {
     HwModule top = design.Design.Modules.Single(m => m.Id == design.Design.TopModule);
-    var inputPorts = top.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
-    var outputPorts = top.Ports.Where(p => p.Direction == HwPortDirection.Output).ToArray();
-    var cases = new List<(string Name, Dictionary<string, ulong> Inputs)>
+    HwPortContract[] inputPorts = top.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
+    HwPortContract[] outputPorts = top.Ports.Where(p => p.Direction == HwPortDirection.Output).ToArray();
+    List<(string Name, Dictionary<string, ulong> Inputs)> cases = new List<(string Name, Dictionary<string, ulong> Inputs)>
     {
         ("all_zero", Vector()),
         ("assist_disabled", Vector(("rank0_defined", 1), ("rank0_port_valid", 1), ("rank0_port_nonnull", 1))),
@@ -409,11 +409,11 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
         ("entry_open_dense_facts", DenseFacts()),
         ("rank0_hardpinned_dma_commit", SourceSupportedRank0Commit())
     };
-    var random = new Random(0x417131);
+    Random random = new Random(0x417131);
     for (int index = 0; index < randomCases; index++)
     {
         Dictionary<string, ulong> input = Vector();
-        foreach (var port in inputPorts)
+        foreach (HwPortContract? port in inputPorts)
         {
             ulong value = ((ulong)(uint)random.Next() << 32) | (uint)random.Next();
             input[port.Name] = value & Mask(port.Type.Width);
@@ -421,19 +421,19 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
         cases.Add(("random_" + index.ToString("D2"), input));
     }
 
-    var expectations = new List<Dictionary<string, ulong>>(cases.Count);
-    foreach (var item in cases) expectations.Add(EvaluateDesign(design.Design, item.Inputs));
-    var b = new StringBuilder("`timescale 1ns/1ps\nmodule assist_ranked_candidate_chain_tb;\n");
-    foreach (var port in inputPorts) b.AppendLine(Declaration("logic", port.Name, port.Type.Width));
-    foreach (var port in outputPorts) b.AppendLine(Declaration("wire", port.Name, port.Type.Width));
+    List<Dictionary<string, ulong>> expectations = new List<Dictionary<string, ulong>>(cases.Count);
+    foreach ((string Name, Dictionary<string, ulong> Inputs) item in cases) expectations.Add(EvaluateDesign(design.Design, item.Inputs));
+    StringBuilder b = new StringBuilder("`timescale 1ns/1ps\nmodule assist_ranked_candidate_chain_tb;\n");
+    foreach (HwPortContract? port in inputPorts) b.AppendLine(Declaration("logic", port.Name, port.Type.Width));
+    foreach (HwPortContract? port in outputPorts) b.AppendLine(Declaration("wire", port.Name, port.Type.Width));
     b.AppendLine("assist_ordered_candidate_chain dut (.*);\ninitial begin");
     b.AppendLine("  $dumpfile(\"assist-ranked-candidate-chain.vcd\"); $dumpvars(0, assist_ranked_candidate_chain_tb);");
     for (int index = 0; index < cases.Count; index++)
     {
-        foreach (var port in inputPorts)
+        foreach (HwPortContract? port in inputPorts)
             b.AppendLine($"  {port.Name} = {Literal(port.Type.Width, cases[index].Inputs[port.Name])};");
         b.AppendLine("  #1;");
-        foreach (var port in outputPorts)
+        foreach (HwPortContract? port in outputPorts)
         {
             ulong expected = expectations[index][port.Name];
             string literal = Literal(port.Type.Width, expected);
@@ -442,7 +442,7 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
         b.AppendLine($"  $display(\"PASS {cases[index].Name}\");");
     }
     b.AppendLine("  $display(\"PASS all ranked RTL crosscheck vectors\"); $finish;\nend\nendmodule");
-    var commitCounts = Enumerable.Range(0, 4).ToDictionary(rank => "rank" + rank, rank => expectations.Count(values => values[$"rank{rank}_attempt_final_commit"] != 0));
+    Dictionary<string, int> commitCounts = Enumerable.Range(0, 4).ToDictionary(rank => "rank" + rank, rank => expectations.Count(values => values[$"rank{rank}_attempt_final_commit"] != 0));
     return (b.ToString(), new
     {
         schema = "circuitweave.assist-ranked-hwir-rtl-crosscheck/v1",
@@ -478,7 +478,7 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
 
     Dictionary<string, ulong> Vector(params (string Name, ulong Value)[] overrides)
     {
-        var result = inputPorts.ToDictionary(port => port.Name, _ => 0UL, StringComparer.Ordinal);
+        Dictionary<string, ulong> result = inputPorts.ToDictionary(port => port.Name, _ => 0UL, StringComparer.Ordinal);
         foreach ((string name, ulong value) in overrides)
         {
             HwPortContract port = inputPorts.Single(candidate => candidate.Name == name);
@@ -494,7 +494,7 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
             ("rank1_defined", 1), ("rank1_vt", 1), ("rank1_port_valid", 1), ("rank1_port_nonnull", 1),
             ("rank2_defined", 1), ("rank2_vt", 2), ("rank2_port_valid", 1), ("rank2_port_nonnull", 1),
             ("rank3_defined", 1), ("rank3_vt", 0), ("rank3_port_valid", 1), ("rank3_port_nonnull", 1));
-        foreach (var port in inputPorts.Where(port => port.Name.StartsWith("rank", StringComparison.Ordinal) && port.Name.Contains("_facts_", StringComparison.Ordinal)))
+        foreach (HwPortContract? port in inputPorts.Where(port => port.Name.StartsWith("rank", StringComparison.Ordinal) && port.Name.Contains("_facts_", StringComparison.Ordinal)))
             result[port.Name] = ulong.MaxValue;
         return result;
     }
@@ -504,7 +504,7 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
         // Exact fact-bus words were derived from the composed child-port packing and
         // independently probed against the emitted RTL; see source test vectors in
         // SmtRankTailHwir and AssistQuota plus the accompanying fact-bus layout.
-        var result = Vector(("assist_enabled", 1), ("slot_available", 1), ("owner_vt", 3),
+        Dictionary<string, ulong> result = Vector(("assist_enabled", 1), ("slot_available", 1), ("owner_vt", 3),
             ("rank0_defined", 1), ("rank0_vt", 0), ("rank0_port_valid", 1), ("rank0_port_nonnull", 1),
             ("rank0_is_assist_op", 1), ("initial_state_admission_template_remaining", 1),
             ("initial_state_quota_remaining_issue_credits", 1), ("initial_state_quota_remaining_line_credits", 16),
@@ -527,17 +527,17 @@ static (string Testbench, object Receipt) BuildRankedRtlCrosscheck(HwValidatedDe
 
 static Dictionary<string, ulong> EvaluateDesign(HwDesign design, Dictionary<string, ulong> inputs)
 {
-    var modules = design.Modules.ToDictionary(module => module.Id, StringComparer.Ordinal);
+    Dictionary<string, HwModule> modules = design.Modules.ToDictionary(module => module.Id, StringComparer.Ordinal);
     return EvaluateModule(modules[design.TopModule], inputs, new HashSet<string>(StringComparer.Ordinal));
 
     Dictionary<string, ulong> EvaluateModule(HwModule module, IReadOnlyDictionary<string, ulong> input, HashSet<string> active)
     {
-        var nodes = module.Nodes.ToDictionary(node => node.Id, StringComparer.Ordinal);
-        var drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(node => node.OutputPort, node => node.Value, StringComparer.Ordinal);
-        var cache = new Dictionary<string, ulong>(input, StringComparer.Ordinal);
-        var moduleInstances = module.Instances.ToArray();
-        var instanceOutputNets = new Dictionary<string, (HwInstanceNode Instance, HwPortContract Port)>(StringComparer.Ordinal);
-        var evaluatedInstances = new Dictionary<string, Dictionary<string, ulong>>(StringComparer.Ordinal);
+        Dictionary<string, HwNode> nodes = module.Nodes.ToDictionary(node => node.Id, StringComparer.Ordinal);
+        Dictionary<string, string> drives = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(node => node.OutputPort, node => node.Value, StringComparer.Ordinal);
+        Dictionary<string, ulong> cache = new Dictionary<string, ulong>(input, StringComparer.Ordinal);
+        HwInstanceNode[] moduleInstances = module.Instances.ToArray();
+        Dictionary<string, (HwInstanceNode Instance, HwPortContract Port)> instanceOutputNets = new Dictionary<string, (HwInstanceNode Instance, HwPortContract Port)>(StringComparer.Ordinal);
+        Dictionary<string, Dictionary<string, ulong>> evaluatedInstances = new Dictionary<string, Dictionary<string, ulong>>(StringComparer.Ordinal);
         foreach (HwInstanceNode instance in moduleInstances)
         {
             HwModule child = modules[instance.ModuleReference];
@@ -558,12 +558,12 @@ static Dictionary<string, ulong> EvaluateDesign(HwDesign design, Dictionary<stri
             {
                 ulong value;
                 int width;
-                if (instanceOutputNets.TryGetValue(name, out var driver))
+                if (instanceOutputNets.TryGetValue(name, out (HwInstanceNode Instance, HwPortContract Port) driver))
                 {
                     HwModule child = modules[driver.Instance.ModuleReference];
                     if (!evaluatedInstances.TryGetValue(driver.Instance.Id, out Dictionary<string, ulong>? childOutputs))
                     {
-                        var childInputs = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                        Dictionary<string, ulong> childInputs = new Dictionary<string, ulong>(StringComparer.Ordinal);
                         foreach (HwPortContract port in child.Ports.Where(port => port.Direction == HwPortDirection.Input))
                             childInputs.Add(port.Name, Signal(driver.Instance.PortConnections[port.Name]));
                         childOutputs = EvaluateModule(child, childInputs, active);
@@ -605,7 +605,7 @@ static Dictionary<string, ulong> EvaluateDesign(HwDesign design, Dictionary<stri
             };
         }
 
-        var result = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        Dictionary<string, ulong> result = new Dictionary<string, ulong>(StringComparer.Ordinal);
         foreach (HwPortContract port in module.Ports.Where(port => port.Direction == HwPortDirection.Output))
         {
             string drivenSignal = drives.GetValueOrDefault(port.Name, port.Name);

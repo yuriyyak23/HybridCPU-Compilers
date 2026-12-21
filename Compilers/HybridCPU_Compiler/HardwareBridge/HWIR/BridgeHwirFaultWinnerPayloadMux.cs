@@ -51,7 +51,7 @@ public static class BridgeHwirFaultWinnerPayloadMux
             throw new InvalidDataException("Fault payload mux requires exact active and pinned-Golden source bytes.");
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Fault payload source contains C# syntax errors.");
             return tree.GetRoot();
@@ -177,7 +177,7 @@ public static class BridgeHwirFaultWinnerPayloadMux
         MethodDeclarationSyntax metadataResolver = active.DescendantNodes().OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "TryResolveStageAwareExceptionWinnerMetadata");
         FileLinePositionSpan metadataSpan = metadataResolver.Identifier.GetLocation().GetLineSpan();
-        var origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit, Path,
+        HwSourceOrigin origin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit, Path,
             "CircuitWeave.FaultWinnerPayloadMux", "YAKSys_Hybrid_CPU.Processor.CPU_Core",
             "TryResolveStageAwareExceptionWinnerMetadata", Hash(Encoding.UTF8.GetBytes(string.Join("|", "winner-metadata/v3",
                 ActiveSha, GoldenSha, ActiveStageSha, GoldenStageSha,
@@ -243,13 +243,13 @@ public static class BridgeHwirFaultWinnerPayloadMux
         string zeroBit = Const("zero_bit", bit, 0), zeroAddr = Const("zero_address", address, 0);
         string wbSel = Eq("winner_stage", wb), memSel = Eq("winner_stage", mem), exSel = Eq("winner_stage", ex);
         string zeroSigned = Const("zero_signed32", signed32, 0);
-        var selected = new Dictionary<string, string>(StringComparer.Ordinal)
+        Dictionary<string, string> selected = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["fault_address"] = zeroAddr, ["fault_is_write"] = zeroBit,
             ["owner_thread_id"] = zeroSigned, ["virtual_thread_id"] = zeroSigned,
             ["pc"] = zeroAddr, ["has_cpu_translation_fault"] = zeroBit
         };
-        var fieldTypes = new Dictionary<string, HwBitVectorType>(StringComparer.Ordinal)
+        Dictionary<string, HwBitVectorType> fieldTypes = new Dictionary<string, HwBitVectorType>(StringComparer.Ordinal)
         {
             ["fault_address"] = address, ["fault_is_write"] = bit,
             ["owner_thread_id"] = signed32, ["virtual_thread_id"] = signed32,
@@ -260,7 +260,7 @@ public static class BridgeHwirFaultWinnerPayloadMux
         // carried as part of the active model; Golden source pins do not declare
         // them, so this is payload transport rather than active/Golden semantic
         // equivalence. Nullable GPA is represented by a separate presence bit.
-        var translationFaultFields = new Dictionary<string, HwBitVectorType>(StringComparer.Ordinal)
+        Dictionary<string, HwBitVectorType> translationFaultFields = new Dictionary<string, HwBitVectorType>(StringComparer.Ordinal)
         {
             ["reason"] = new(8), ["scope_domain_id"] = new(64),
             ["scope_context_id"] = signed32, ["scope_virtual_thread_id"] = signed32,
@@ -320,7 +320,7 @@ public static class BridgeHwirFaultWinnerPayloadMux
         if (activeSmtWaysValue != "4" || goldenSmtWaysValue != "4" || Tokens(activeSmtWays) != Tokens(goldenSmtWays))
             throw new InvalidDataException("Pinned active/Golden CPU_Core.SmtWays contract changed.");
         FileLinePositionSpan smtWaysSpan = activeSmtWays.Declaration.Variables.Single(v => v.Identifier.ValueText == "SmtWays").Identifier.GetLocation().GetLineSpan();
-        var smtWaysOrigin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit, CpuCoreStatePath,
+        HwSourceOrigin smtWaysOrigin = new HwSourceOrigin("https://github.com/yuriyyak23/HybridCPU-v2", Commit, CpuCoreStatePath,
             "CircuitWeave.FaultWinnerPayloadMux", "YAKSys_Hybrid_CPU.Processor.CPU_Core", "SmtWays",
             Hash(Encoding.UTF8.GetBytes(string.Join("|", "fault-winner-smtways/v1", ActiveCpuCoreStateSha, GoldenCpuCoreStateSha, "4"))),
             HwSourceRole.Primary, smtWaysSpan.StartLinePosition.Line + 1, smtWaysSpan.StartLinePosition.Character + 1);

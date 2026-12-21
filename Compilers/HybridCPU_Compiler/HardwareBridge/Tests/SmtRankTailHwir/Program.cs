@@ -12,6 +12,7 @@ using CircuitWeave.Visualization;
 using CircuitWeave.Studio.Integration;
 using CircuitWeave.Studio.GraphNavigation;
 using HybridCPU.Compiler.HardwareBridge.Hwir;
+using System.Diagnostics;
 
 const string ModelRoot = @"C:\Users\Yuriy\Desktop\HybridCPU ISE\HybridCPU_ISE";
 const string BridgeRoot = @"C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\HybridCPU_Compiler\HardwareBridge";
@@ -55,9 +56,9 @@ byte[] Read(string relative) => File.ReadAllBytes(Path.Combine(ModelRoot, relati
 string Hash(byte[] b) => Convert.ToHexString(SHA256.HashData(b)).ToLowerInvariant();
 string Git(params string[] gitArgs)
 {
-    var start = new System.Diagnostics.ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+    ProcessStartInfo start = new System.Diagnostics.ProcessStartInfo("git") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
     foreach (string arg in gitArgs) start.ArgumentList.Add(arg);
-    using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("Could not start git.");
+    using Process process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("Could not start git.");
     string stdout = process.StandardOutput.ReadToEnd(); string stderr = process.StandardError.ReadToEnd(); process.WaitForExit();
     if (process.ExitCode != 0) throw new InvalidOperationException("git failed: " + stderr);
     return stdout.TrimEnd('\r', '\n');
@@ -71,13 +72,13 @@ string dirtyInputStatus = Git("-C", ModelRoot, "status", "--short", "--", Admiss
     GuardRel, GuardsRel, MicroOpRel, PlacementRel, CertificateRel, AdmissionMetadataRel, LoadStoreRel, AtomicRel, OccupancyRel);
 string[] dirtyInputPaths = dirtyInputStatus.Split('\n', StringSplitOptions.RemoveEmptyEntries);
 string modelTreeState = dirtyInputPaths.Length == 0 ? "listed-inputs-clean-at-base-commit" : "dirty-working-tree-listed-inputs-captured";
-var tc = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity tc = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 string[] sourceHashes = new[] { Hash(smt), Hash(scheduler), Hash(admission) };
 byte[] classes = Read(@"CloseToHSL\Core\Pipeline\Scheduling\SlotLegality\SlotClassDefinitions.cs");
 byte[] capacitySource = Read(@"CloseToHSL\Core\Pipeline\Scheduling\SlotLegality\SlotClassCapacity.cs");
 byte[] laneIdSource = Read(@"CloseToHSL\Core\Pipeline\Scheduling\LaneId.cs");
 byte[] chooserSource = Read(@"CloseToHSL\Core\Pipeline\Scheduling\LaneChoice\DeterministicLaneChooser.cs");
-var pinnedSources = new (string Name, string RelativePath, byte[] Bytes)[]
+(string Name, string RelativePath, byte[] Bytes)[] pinnedSources = new (string Name, string RelativePath, byte[] Bytes)[]
 {
     ("admission", AdmissionRel, admission), ("scoreboard", ScoreboardRel, scoreboard), ("infrastructure", InfrastructureRel, infrastructure), ("scheduler", SchedulerRel, scheduler), ("smt", SmtRel, smt),
     ("assist", AssistRel, assist), ("classes", @"CloseToHSL\Core\Pipeline\Scheduling\SlotLegality\SlotClassDefinitions.cs", classes),
@@ -116,16 +117,16 @@ HwValidatedDesign projectedMemoryState = BridgeHwirProjectedMemoryState.Compile(
 candidate = BridgeHwirProjectedMemoryState.Attach(candidate, projectedMemoryState);
 string FullCapturedPath(string sourcePath)
 {
-    var match = pinnedSources.SingleOrDefault(s => ("HybridCPU_ISE/" + s.RelativePath.Replace('\\', '/')).EndsWith(sourcePath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase));
+    (string Name, string RelativePath, byte[] Bytes) match = pinnedSources.SingleOrDefault(s => ("HybridCPU_ISE/" + s.RelativePath.Replace('\\', '/')).EndsWith(sourcePath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase));
     if (match.Bytes is null) throw new InvalidDataException("No captured source input for HWIR origin " + sourcePath);
     return Path.GetFullPath(Path.Combine(ModelRoot, match.RelativePath));
 }
-var sourceOrigins = candidate.Design.Modules.SelectMany(m => m.Nodes.Select(n => n.Origin).Append(m.Origin))
+IGrouping<string, HwSourceOrigin>[] sourceOrigins = candidate.Design.Modules.SelectMany(m => m.Nodes.Select(n => n.Origin).Append(m.Origin))
     .Where(o => o is not null && o.Commit == Commit && pinnedSources.Any(s => ("HybridCPU_ISE/" + s.RelativePath.Replace('\\', '/')).EndsWith(o.Path.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase)))
     .Select(o => o!).GroupBy(o => o.Type + "." + o.Member, StringComparer.Ordinal).ToArray();
 object[] sourceSymbols = sourceOrigins.Select(group =>
 {
-    var origins = group.GroupBy(o => (FullCapturedPath(o.Path), o.Line, o.Column)).Select(g => g.First()).ToArray();
+    HwSourceOrigin[] origins = group.GroupBy(o => (FullCapturedPath(o.Path), o.Line, o.Column)).Select(g => g.First()).ToArray();
     string symbol = group.Key;
     string memberId = "M:" + symbol + "()";
     var locations = origins.Select(o => new { file = FullCapturedPath(o.Path), startLine = o.Line, startColumn = o.Column }).ToArray();
@@ -155,12 +156,12 @@ File.WriteAllBytes(Path.Combine(output, "smt-rank-tail-captured-sources.json"), 
     schema = "circuitweave.captured-sources/v1", inventorySha256 = sourceInventoryHash,
     files = pinnedSources.Select(s => new { path = Path.GetFullPath(Path.Combine(ModelRoot, s.RelativePath)), bytes = Convert.ToBase64String(s.Bytes) }).ToArray()
 }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-var mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(candidate,
+HardwareMlirModule mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(candidate,
     new HardwareBackendOptions("circt-cli", "", null, new Dictionary<string, string>()));
 File.WriteAllBytes(Path.Combine(output, "smt-rank-tail.hwir.json"), new CanonicalHwirSerializer().Serialize(candidate));
 File.WriteAllText(Path.Combine(output, "smt-rank-tail.tb.sv"), BuildDirectedRtlTestbench(candidate), new UTF8Encoding(false));
 File.WriteAllText(Path.Combine(output, "smt-rank-tail.mlir"), mlir.Text, new UTF8Encoding(false));
-var semantic = RunCompositionVectors(candidate, fourCandidateAdmission, outerGate);
+(long Vectors, string Oracle, string Status, string Scope) semantic = RunCompositionVectors(candidate, fourCandidateAdmission, outerGate);
 File.WriteAllText(Path.Combine(output, "smt-rank-tail-semantic-crosscheck.json"),
     System.Text.Json.JsonSerializer.Serialize(new { vectors = semantic.Vectors, oracle = semantic.Oracle, status = semantic.Status, scope = semantic.Scope }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }) + Environment.NewLine,
     new UTF8Encoding(false));
@@ -186,8 +187,8 @@ Console.WriteLine(Path.Combine(output, "smt-rank-tail.mlir"));
 
 static (long Vectors, string Oracle, string Status, string Scope) RunCompositionVectors(HwValidatedDesign design, HwValidatedDesign fourCandidateAdmission, HwValidatedDesign outerGate)
 {
-    var modules = design.Design.Modules.ToDictionary(m => m.Id, StringComparer.Ordinal);
-    var top = modules[design.Design.TopModule];
+    Dictionary<string, HwModule> modules = design.Design.Modules.ToDictionary(m => m.Id, StringComparer.Ordinal);
+    HwModule top = modules[design.Design.TopModule];
     long cases = 0;
     int[][] creditPatterns =
     [
@@ -200,7 +201,7 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
     for (int seed = 0; seed < creditPatterns.Length; seed++)
     for (int tailIx = 0; tailIx < tails.Length; tailIx++)
     {
-        var inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input)
+                    Dictionary<string, BigInteger> inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input)
             .ToDictionary(p => p.Name, _ => BigInteger.Zero, StringComparer.Ordinal);
         inputs["owner_vt"] = owner;
         inputs["fairness_enabled"] = BigInteger.One;
@@ -216,7 +217,7 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
             inputs[$"vt{vt}_is_loadstore"] = (vt & 1) == 0 ? BigInteger.One : BigInteger.Zero;
             inputs[$"vt{vt}_bank_id"] = (uint)(vt + seed);
         }
-        var actual = EvaluateModule(top, inputs);
+                    Dictionary<string, BigInteger> actual = EvaluateModule(top, inputs);
         int[] ranked = Enumerable.Range(0, 4).Where(v => owner >= 4 || v != (int)owner).ToArray();
         Array.Sort(ranked, (a, b) =>
         {
@@ -246,7 +247,7 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
         for (int mode = 0; mode < 4; mode++)
         for (int pattern = 0; pattern < 256; pattern++)
         {
-            var inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input)
+                Dictionary<string, BigInteger> inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input)
                 .ToDictionary(p => p.Name, _ => BigInteger.Zero, StringComparer.Ordinal);
             int slotPresenceMask = mode == 0 ? pattern : 255;
             int nopMask = mode switch { 0 => 0, 1 or 2 => pattern, _ => 255 };
@@ -264,7 +265,7 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
             }
             inputs["bundle_is_nop_mask"] = nopMask;
             inputs["bundle_stealable_mask"] = stealableMask;
-            var actual = EvaluateModule(top, inputs);
+                Dictionary<string, BigInteger> actual = EvaluateModule(top, inputs);
             if (actual["initial_occupancy"] != expectedOccupancy || actual["initial_empty_slot_mask"] != expectedEmpty ||
                 actual["initial_reference_opportunity_mask"] != expectedReference || actual["final_next_occupancy"] != expectedOccupancy ||
                 actual["final_empty_slot_mask"] != expectedEmpty || actual["final_reference_opportunity_mask"] != expectedReference)
@@ -280,7 +281,7 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
     {
         Dictionary<string, BigInteger> Inputs(bool firstLegal, byte initialOccupancy)
         {
-            var x = top.Ports.Where(p => p.Direction == HwPortDirection.Input)
+            Dictionary<string, BigInteger> x = top.Ports.Where(p => p.Direction == HwPortDirection.Input)
                 .ToDictionary(p => p.Name, _ => BigInteger.Zero, StringComparer.Ordinal);
             x["owner_vt"] = 3; x["fairness_enabled"] = 1; x["cycle"] = 1; x["unwritten_tail"] = 0;
             x["credit0"] = 16; x["credit1"] = 8; x["credit2"] = 4; x["credit3"] = 0;
@@ -327,8 +328,8 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
         static BigInteger RejectedAttemptCount(IReadOnlyDictionary<string, BigInteger> actual) =>
             Enumerable.Range(0, 4).Count(i => actual[$"c{i}_reject_reason"] != BigInteger.Zero);
 
-        var successInputs = Inputs(firstLegal: true, initialOccupancy: 0);
-        var success = EvaluateModule(top, successInputs);
+        Dictionary<string, BigInteger> successInputs = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> success = EvaluateModule(top, successInputs);
         Require(success, "ranked_vt0", 0); Require(success, "ranked_vt3", 0); Require(success, "collected_count", 4);
         Require(success, "c0_accepted", 1); Require(success, "c0_selected_lane", 6); Require(success, "c0_stage_b_evaluated", 1);
         Require(success, "c3_accepted", 0); Require(success, "c3_stage_b_evaluated", 0);
@@ -336,39 +337,39 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
         Require(success, "final_budget2", 0); Require(success, "final_injections", 1);
         cases++;
 
-        var sharedCascade = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> sharedCascade = Inputs(firstLegal: true, initialOccupancy: 0);
         sharedCascade["snapshot_memory_issue_budget"] = 1;
         sharedCascade["budget2"] = 2;
         foreach (int vt in new[] { 0, 1 }) { sharedCascade[$"vt{vt}_is_memory"] = 1; sharedCascade[$"vt{vt}_is_loadstore"] = 1; sharedCascade[$"vt{vt}_is_load"] = 1; sharedCascade[$"vt{vt}_bank_id"] = 6; }
         sharedCascade["vt1_pinned_lane"] = 5; sharedCascade["vt1_permitted_lanes"] = 1 << 5;
-        var sharedCascadeResult = EvaluateModule(top, sharedCascade);
+        Dictionary<string, BigInteger> sharedCascadeResult = EvaluateModule(top, sharedCascade);
         Require(sharedCascadeResult, "c0_accepted", 1); Require(sharedCascadeResult, "c1_accepted", 0); Require(sharedCascadeResult, "c1_reject_reason", 7);
         Require(sharedCascadeResult, "final_remaining_memory_issue_budget", 0); Require(sharedCascadeResult, "final_remaining_read_issue_budget", 1);
         Require(sharedCascadeResult, "final_consumed_memory_budget_by_bank", 1 << 12); Require(sharedCascadeResult, "final_consumed_read_budget_by_bank", 1 << 12);
         cases++;
 
-        var failedStageBCascade = Inputs(firstLegal: true, initialOccupancy: 64);
+        Dictionary<string, BigInteger> failedStageBCascade = Inputs(firstLegal: true, initialOccupancy: 64);
         failedStageBCascade["snapshot_memory_issue_budget"] = 1; failedStageBCascade["vt0_is_memory"] = 1; failedStageBCascade["vt0_is_loadstore"] = 1; failedStageBCascade["vt0_is_load"] = 1; failedStageBCascade["vt0_bank_id"] = 6;
-        var failedStageBCascadeResult = EvaluateModule(top, failedStageBCascade);
+        Dictionary<string, BigInteger> failedStageBCascadeResult = EvaluateModule(top, failedStageBCascade);
         Require(failedStageBCascadeResult, "c0_accepted", 0); Require(failedStageBCascadeResult, "c0_reject_reason", 11);
         Require(failedStageBCascadeResult, "final_remaining_memory_issue_budget", 1); Require(failedStageBCascadeResult, "final_consumed_memory_budget_by_bank", 0);
         cases++;
 
-        var bundleBudgetSeed = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> bundleBudgetSeed = Inputs(firstLegal: true, initialOccupancy: 0);
         bundleBudgetSeed["vt0_is_memory"] = 1; bundleBudgetSeed["vt0_is_loadstore"] = 1; bundleBudgetSeed["vt0_is_load"] = 1; bundleBudgetSeed["vt0_bank_id"] = 6;
         bundleBudgetSeed["bundle_slot0_present"] = 1; bundleBudgetSeed["bundle_slot0_is_loadstore"] = 1; bundleBudgetSeed["bundle_slot0_is_load"] = 1; bundleBudgetSeed["bundle_slot0_bank_id"] = 6;
         bundleBudgetSeed["bundle_slot1_present"] = 1; bundleBudgetSeed["bundle_slot1_is_loadstore"] = 1; bundleBudgetSeed["bundle_slot1_is_store"] = 1; bundleBudgetSeed["bundle_slot1_bank_id"] = 6;
         bundleBudgetSeed["bundle_slot2_present"] = 1; bundleBudgetSeed["bundle_slot2_is_loadstore"] = 1; bundleBudgetSeed["bundle_slot2_is_load"] = 1; bundleBudgetSeed["bundle_slot2_bank_id"] = 6;
         bundleBudgetSeed["bundle_slot3_present"] = 1; bundleBudgetSeed["bundle_slot3_is_loadstore"] = 1; bundleBudgetSeed["bundle_slot3_is_load"] = 1; bundleBudgetSeed["bundle_slot3_bank_id"] = 6;
-        var bundleBudgetSeedResult = EvaluateModule(top, bundleBudgetSeed);
+        Dictionary<string, BigInteger> bundleBudgetSeedResult = EvaluateModule(top, bundleBudgetSeed);
         Require(bundleBudgetSeedResult, "c0_accepted", 0); Require(bundleBudgetSeedResult, "c0_reject_reason", 7);
         Require(bundleBudgetSeedResult, "final_remaining_memory_issue_budget", 0); Require(bundleBudgetSeedResult, "final_remaining_read_issue_budget", 0); Require(bundleBudgetSeedResult, "final_remaining_write_issue_budget", 1);
         Require(bundleBudgetSeedResult, "final_consumed_memory_budget_by_bank", 3 << 12); Require(bundleBudgetSeedResult, "final_consumed_read_budget_by_bank", 3 << 12); Require(bundleBudgetSeedResult, "final_consumed_write_budget_by_bank", 1 << 12);
         cases++;
 
-        var legalityFailureInputs = Inputs(firstLegal: false, initialOccupancy: 64);
+        Dictionary<string, BigInteger> legalityFailureInputs = Inputs(firstLegal: false, initialOccupancy: 64);
         legalityFailureInputs["bundle_slot6_class"] = 2;
-        var legalityFailure = EvaluateModule(top, legalityFailureInputs);
+        Dictionary<string, BigInteger> legalityFailure = EvaluateModule(top, legalityFailureInputs);
         Require(legalityFailure, "c0_accepted", 0); Require(legalityFailure, "c0_reject_reason", 3);
         Require(legalityFailure, "c3_accepted", 0); Require(legalityFailure, "c3_stage_b_evaluated", 0);
         Require(legalityFailure, "c3_reject_reason", 1); Require(legalityFailure, "final_budget2", 0);
@@ -376,8 +377,8 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
         Require(legalityFailure, "final_injections", 0);
         cases++;
 
-        var laneConflictInputs = Inputs(firstLegal: true, initialOccupancy: 64);
-        var laneConflict = EvaluateModule(top, laneConflictInputs);
+        Dictionary<string, BigInteger> laneConflictInputs = Inputs(firstLegal: true, initialOccupancy: 64);
+        Dictionary<string, BigInteger> laneConflict = EvaluateModule(top, laneConflictInputs);
         Require(laneConflict, "c0_accepted", 0); Require(laneConflict, "c0_reject_reason", 11);
         Require(laneConflict, "c0_stage_b_evaluated", 1); Require(laneConflict, "c3_accepted", 0);
         Require(laneConflict, "c3_stage_b_evaluated", 1); Require(laneConflict, "c3_reject_reason", 11);
@@ -385,36 +386,36 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
         Require(laneConflict, "final_next_occupied2", 0); Require(laneConflict, "final_injections", 0);
         cases++;
 
-        var boundaryInputs = Inputs(firstLegal: true, initialOccupancy: 0); boundaryInputs["boundary_blocked"] = 1;
-        var boundary = EvaluateModule(top, boundaryInputs);
+        Dictionary<string, BigInteger> boundaryInputs = Inputs(firstLegal: true, initialOccupancy: 0); boundaryInputs["boundary_blocked"] = 1;
+        Dictionary<string, BigInteger> boundary = EvaluateModule(top, boundaryInputs);
         Require(boundary, "c0_accepted", 0); cases++;
 
-        var ownerInputs = Inputs(firstLegal: true, initialOccupancy: 0); ownerInputs["vt0_owner_context_id"] = 8;
-        var owner = EvaluateModule(top, ownerInputs);
+        Dictionary<string, BigInteger> ownerInputs = Inputs(firstLegal: true, initialOccupancy: 0); ownerInputs["vt0_owner_context_id"] = 8;
+        Dictionary<string, BigInteger> owner = EvaluateModule(top, ownerInputs);
         Require(owner, "c0_accepted", 0); cases++;
 
-        var domainInputs = Inputs(firstLegal: true, initialOccupancy: 0); domainInputs["vt0_domain_tag"] = 2; domainInputs["owner_domain_certificate"] = 1;
-        var domain = EvaluateModule(top, domainInputs);
+        Dictionary<string, BigInteger> domainInputs = Inputs(firstLegal: true, initialOccupancy: 0); domainInputs["vt0_domain_tag"] = 2; domainInputs["owner_domain_certificate"] = 1;
+        Dictionary<string, BigInteger> domain = EvaluateModule(top, domainInputs);
         Require(domain, "c0_accepted", 0); cases++;
 
-        var rarInputs = Inputs(firstLegal: true, initialOccupancy: 0); rarInputs["vt0_candidate_register_hazard_mask"] = 1; rarInputs["bundle_vt0_mask"] = 1;
-        var rar = EvaluateModule(top, rarInputs); Require(rar, "c0_accepted", 1); cases++;
-        foreach (var (candidateMask, bundleMask) in new[] { (1, 65536), (65536, 1), (65536, 65536) })
+        Dictionary<string, BigInteger> rarInputs = Inputs(firstLegal: true, initialOccupancy: 0); rarInputs["vt0_candidate_register_hazard_mask"] = 1; rarInputs["bundle_vt0_mask"] = 1;
+        Dictionary<string, BigInteger> rar = EvaluateModule(top, rarInputs); Require(rar, "c0_accepted", 1); cases++;
+        foreach ((int candidateMask, int bundleMask) in new[] { (1, 65536), (65536, 1), (65536, 65536) })
         {
-            var hazardInputs = Inputs(firstLegal: true, initialOccupancy: 0); hazardInputs["vt0_candidate_register_hazard_mask"] = candidateMask; hazardInputs["bundle_vt0_mask"] = bundleMask;
-            var hazard = EvaluateModule(top, hazardInputs); Require(hazard, "c0_accepted", 0); Require(hazard, "c0_certificate_reject_detail", 2); cases++;
+            Dictionary<string, BigInteger> hazardInputs = Inputs(firstLegal: true, initialOccupancy: 0); hazardInputs["vt0_candidate_register_hazard_mask"] = candidateMask; hazardInputs["bundle_vt0_mask"] = bundleMask;
+            Dictionary<string, BigInteger> hazard = EvaluateModule(top, hazardInputs); Require(hazard, "c0_accepted", 0); Require(hazard, "c0_certificate_reject_detail", 2); cases++;
         }
-        var sharedCommitInputs = Inputs(firstLegal: true, initialOccupancy: 0); sharedCommitInputs["vt0_candidate_shared_low"] = 1; sharedCommitInputs["vt1_candidate_shared_low"] = 1;
-        var sharedCommit = EvaluateModule(top, sharedCommitInputs); Require(sharedCommit, "c0_accepted", 1); Require(sharedCommit, "c1_accepted", 0); Require(sharedCommit, "c1_certificate_reject_detail", 1); cases++;
-        var replayMissInputs = Inputs(firstLegal: true, initialOccupancy: 0); replayMissInputs["vt0_candidate_shared_low"] = 1; replayMissInputs["bundle_shared_low"] = 1; replayMissInputs["attempt0_phase_key_valid"] = 1; replayMissInputs["attempt0_phase_template_matches"] = 0;
-        var replayMiss = EvaluateModule(top, replayMissInputs); Require(replayMiss, "c0_accepted", 0); cases++;
-        var replayHitInputs = Inputs(firstLegal: true, initialOccupancy: 0); replayHitInputs["vt0_candidate_shared_low"] = 1; replayHitInputs["attempt0_phase_key_valid"] = 1; replayHitInputs["attempt0_phase_template_matches"] = 1; replayHitInputs["attempt0_phase_shared_low"] = 1;
-        var replayHit = EvaluateModule(top, replayHitInputs); Require(replayHit, "c0_accepted", 0); cases++;
+        Dictionary<string, BigInteger> sharedCommitInputs = Inputs(firstLegal: true, initialOccupancy: 0); sharedCommitInputs["vt0_candidate_shared_low"] = 1; sharedCommitInputs["vt1_candidate_shared_low"] = 1;
+        Dictionary<string, BigInteger> sharedCommit = EvaluateModule(top, sharedCommitInputs); Require(sharedCommit, "c0_accepted", 1); Require(sharedCommit, "c1_accepted", 0); Require(sharedCommit, "c1_certificate_reject_detail", 1); cases++;
+        Dictionary<string, BigInteger> replayMissInputs = Inputs(firstLegal: true, initialOccupancy: 0); replayMissInputs["vt0_candidate_shared_low"] = 1; replayMissInputs["bundle_shared_low"] = 1; replayMissInputs["attempt0_phase_key_valid"] = 1; replayMissInputs["attempt0_phase_template_matches"] = 0;
+        Dictionary<string, BigInteger> replayMiss = EvaluateModule(top, replayMissInputs); Require(replayMiss, "c0_accepted", 0); cases++;
+        Dictionary<string, BigInteger> replayHitInputs = Inputs(firstLegal: true, initialOccupancy: 0); replayHitInputs["vt0_candidate_shared_low"] = 1; replayHitInputs["attempt0_phase_key_valid"] = 1; replayHitInputs["attempt0_phase_template_matches"] = 1; replayHitInputs["attempt0_phase_shared_low"] = 1;
+        Dictionary<string, BigInteger> replayHit = EvaluateModule(top, replayHitInputs); Require(replayHit, "c0_accepted", 0); cases++;
 
         // A3 bit 5 uses explicit sampled state ports in the composed projection.
         // The rank/collection path only nominates non-owner VTs, so same-owner
         // bypass is checked in the independent predicate truth table below.
-        foreach (var (enabled, memory, ownerVt, candidateVt, budget, expectedReject) in new[]
+        foreach ((bool enabled, bool memory, int ownerVt, int candidateVt, int budget, bool expectedReject) in new[]
         {
             (true,  true,  3, 0,  0, true),
             (true,  true,  3, 0,  1, false),
@@ -427,18 +428,18 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
             bool sourcePredicate = enabled && memory && ownerVt >= 0 && candidateVt != ownerVt && budget <= 0;
             if (sourcePredicate != expectedReject)
                 throw new InvalidOperationException("Independent A3 speculation predicate oracle mismatch.");
-            var speculationInputs = Inputs(firstLegal: true, initialOccupancy: 0);
+            Dictionary<string, BigInteger> speculationInputs = Inputs(firstLegal: true, initialOccupancy: 0);
             speculationInputs["owner_vt"] = ownerVt < 0 ? uint.MaxValue : ownerVt;
             speculationInputs[$"vt{candidateVt}_is_memory"] = memory ? 1 : 0;
             speculationInputs["speculation_budget_enabled"] = enabled ? 1 : 0;
             speculationInputs["speculation_budget"] = unchecked((uint)budget);
-            var speculationResult = EvaluateModule(top, speculationInputs);
+            Dictionary<string, BigInteger> speculationResult = EvaluateModule(top, speculationInputs);
             Require(speculationResult, "c0_accepted", expectedReject ? 0 : 1);
             if (expectedReject) Require(speculationResult, "c0_reject_reason", 8);
             cases++;
         }
-        var directGate = outerGate.Design.Modules.Single(m => m.Id == outerGate.Design.TopModule);
-        var directGateInputs = directGate.Ports.Where(p => p.Direction == HwPortDirection.Input)
+        HwModule directGate = outerGate.Design.Modules.Single(m => m.Id == outerGate.Design.TopModule);
+        Dictionary<string, BigInteger> directGateInputs = directGate.Ports.Where(p => p.Direction == HwPortDirection.Input)
             .ToDictionary(p => p.Name, _ => BigInteger.Zero, StringComparer.Ordinal);
         directGateInputs["candidate_virtual_thread_id"] = 2;
         directGateInputs["owner_vt"] = 2;
@@ -446,12 +447,12 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
         directGateInputs["speculation_budget_enabled"] = 1;
         directGateInputs["speculation_budget"] = 0;
         directGateInputs["projected_capacity_vt2"] = 1;
-        var sameOwnerGate = EvaluateModule(directGate, directGateInputs);
+        Dictionary<string, BigInteger> sameOwnerGate = EvaluateModule(directGate, directGateInputs);
         Require(sameOwnerGate, "allowed", 1); Require(sameOwnerGate, "reject_reason", 0); cases++;
         directGateInputs["owner_vt"] = 3;
-        var crossOwnerGate = EvaluateModule(directGate, directGateInputs);
+        Dictionary<string, BigInteger> crossOwnerGate = EvaluateModule(directGate, directGateInputs);
         Require(crossOwnerGate, "allowed", 0); Require(crossOwnerGate, "reject_reason", 8); cases++;
-        var speculationCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> speculationCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
         speculationCounterInputs["speculation_budget_enabled"] = 1; speculationCounterInputs["speculation_budget"] = 0;
         speculationCounterInputs["speculation_budget_exhaustion_events"] = 40;
         speculationCounterInputs["budget1"] = 2; speculationCounterInputs["previous1"] = uint.MaxValue;
@@ -460,12 +461,12 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
             speculationCounterInputs[$"vt{vt}_is_memory"] = 1; speculationCounterInputs[$"vt{vt}_is_loadstore"] = 1; speculationCounterInputs[$"vt{vt}_is_load"] = 1; speculationCounterInputs[$"vt{vt}_bank_id"] = 1;
             speculationCounterInputs[$"vt{vt}_slot_class"] = 1; speculationCounterInputs[$"vt{vt}_pinned_lane"] = 4; speculationCounterInputs[$"vt{vt}_permitted_lanes"] = 48;
         }
-        var speculationCounter = EvaluateModule(top, speculationCounterInputs);
+        Dictionary<string, BigInteger> speculationCounter = EvaluateModule(top, speculationCounterInputs);
         Require(speculationCounter, "c0_reject_reason", 8); Require(speculationCounter, "c1_reject_reason", 8);
         Require(speculationCounter, "final_speculation_budget_exhaustion_events", 44);
         Require(speculationCounter, "final_smt_rejections_count", RejectedAttemptCount(speculationCounter)); cases++;
-        var directFourModule = fourCandidateAdmission.Design.Modules.Single(m => m.Id == fourCandidateAdmission.Design.TopModule);
-        var directFourInputs = directFourModule.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(p => p.Name, _ => BigInteger.Zero, StringComparer.Ordinal);
+        HwModule directFourModule = fourCandidateAdmission.Design.Modules.Single(m => m.Id == fourCandidateAdmission.Design.TopModule);
+        Dictionary<string, BigInteger> directFourInputs = directFourModule.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(p => p.Name, _ => BigInteger.Zero, StringComparer.Ordinal);
         directFourInputs["template_hit"] = 1; directFourInputs["owner_vt"] = 3; directFourInputs["owner_context_known"] = 1; directFourInputs["owner_context"] = 7;
         directFourInputs["speculation_budget_enabled"] = 1; directFourInputs["speculation_budget"] = 0; directFourInputs["speculation_budget_exhaustion_events"] = 40;
         directFourInputs["smt_rejections_count"] = 40;
@@ -480,98 +481,98 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
             directFourInputs[$"c{i}_owner_context_id"] = 7; directFourInputs[$"c{i}_domain_tag"] = 0; directFourInputs[$"c{i}_is_memory"] = 1; directFourInputs[$"c{i}_is_loadstore"] = 1; directFourInputs[$"c{i}_is_load"] = 1; directFourInputs[$"c{i}_bank_id"] = 1;
             directFourInputs[$"c{i}_pinning_kind"] = 1; directFourInputs[$"c{i}_pinned_lane"] = 4; directFourInputs[$"c{i}_permitted_lanes"] = 48;
         }
-        var directFourCounter = EvaluateModule(directFourModule, directFourInputs);
+        Dictionary<string, BigInteger> directFourCounter = EvaluateModule(directFourModule, directFourInputs);
         Require(directFourCounter, "c0_reject_reason", 8); Require(directFourCounter, "c1_reject_reason", 8);
         Require(directFourCounter, "final_speculation_budget_exhaustion_events", 42); Require(directFourCounter, "final_smt_rejections_count", 40 + RejectedAttemptCount(directFourCounter)); cases++;
-        var earlierGateCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> earlierGateCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
         earlierGateCounterInputs["speculation_budget_enabled"] = 1; earlierGateCounterInputs["speculation_budget"] = 0;
         earlierGateCounterInputs["speculation_budget_exhaustion_events"] = 100; earlierGateCounterInputs["smt_rejections_count"] = 100; earlierGateCounterInputs["suppress_lsu"] = 1; earlierGateCounterInputs["vt0_is_memory"] = 1;
-        var earlierGateCounter = EvaluateModule(top, earlierGateCounterInputs);
+        Dictionary<string, BigInteger> earlierGateCounter = EvaluateModule(top, earlierGateCounterInputs);
         Require(earlierGateCounter, "c0_reject_reason", 5); Require(earlierGateCounter, "final_speculation_budget_exhaustion_events", 100); Require(earlierGateCounter, "final_smt_rejections_count", 100 + RejectedAttemptCount(earlierGateCounter)); cases++;
-        var assistCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> assistCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
         assistCounterInputs["speculation_budget_enabled"] = 1; assistCounterInputs["speculation_budget"] = 0;
         assistCounterInputs["speculation_budget_exhaustion_events"] = 7; assistCounterInputs["smt_rejections_count"] = 7; assistCounterInputs["vt0_is_memory"] = 1; assistCounterInputs["vt0_is_assist"] = 1;
-        var assistCounter = EvaluateModule(top, assistCounterInputs);
+        Dictionary<string, BigInteger> assistCounter = EvaluateModule(top, assistCounterInputs);
         Require(assistCounter, "final_speculation_budget_exhaustion_events", 7); Require(assistCounter, "final_smt_rejections_count", 7 + RejectedAttemptCount(assistCounter)); cases++;
-        var certificateCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
+        Dictionary<string, BigInteger> certificateCounterInputs = Inputs(firstLegal: true, initialOccupancy: 0);
         certificateCounterInputs["smt_rejections_count"] = 50; certificateCounterInputs["vt0_candidate_shared_low"] = 1; certificateCounterInputs["bundle_shared_low"] = 1;
-        var certificateCounter = EvaluateModule(top, certificateCounterInputs);
+        Dictionary<string, BigInteger> certificateCounter = EvaluateModule(top, certificateCounterInputs);
         Require(certificateCounter, "c0_reject_reason", 3); Require(certificateCounter, "final_smt_rejections_count", 50 + RejectedAttemptCount(certificateCounter)); cases++;
-        var stageBCounterInputs = Inputs(firstLegal: true, initialOccupancy: 64);
+        Dictionary<string, BigInteger> stageBCounterInputs = Inputs(firstLegal: true, initialOccupancy: 64);
         stageBCounterInputs["smt_rejections_count"] = 60;
-        var stageBCounter = EvaluateModule(top, stageBCounterInputs);
+        Dictionary<string, BigInteger> stageBCounter = EvaluateModule(top, stageBCounterInputs);
         Require(stageBCounter, "c0_reject_reason", 11); Require(stageBCounter, "final_smt_rejections_count", 60 + RejectedAttemptCount(stageBCounter)); cases++;
-        var bankPendingInputs = Inputs(firstLegal: true, initialOccupancy: 0); bankPendingInputs["vt0_is_memory"] = 1; bankPendingInputs["vt0_is_loadstore"] = 1; bankPendingInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> bankPendingInputs = Inputs(firstLegal: true, initialOccupancy: 0); bankPendingInputs["vt0_is_memory"] = 1; bankPendingInputs["vt0_is_loadstore"] = 1; bankPendingInputs["vt0_bank_id"] = 6;
         bankPendingInputs["score_vt0_slot0_value"] = 0; bankPendingInputs["score_vt0_slot0_type"] = 2; bankPendingInputs["score_vt0_slot0_bank_id"] = 6;
-        var bankPending = EvaluateModule(top, bankPendingInputs); Require(bankPending, "c0_accepted", 0); Require(bankPending, "c0_reject_reason", 6); cases++;
-        var otherVtBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); otherVtBankInputs["vt0_is_memory"] = 1; otherVtBankInputs["vt0_is_loadstore"] = 1; otherVtBankInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> bankPending = EvaluateModule(top, bankPendingInputs); Require(bankPending, "c0_accepted", 0); Require(bankPending, "c0_reject_reason", 6); cases++;
+        Dictionary<string, BigInteger> otherVtBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); otherVtBankInputs["vt0_is_memory"] = 1; otherVtBankInputs["vt0_is_loadstore"] = 1; otherVtBankInputs["vt0_bank_id"] = 6;
         otherVtBankInputs["score_vt1_slot0_value"] = 0; otherVtBankInputs["score_vt1_slot0_type"] = 2; otherVtBankInputs["score_vt1_slot0_bank_id"] = 6;
-        var otherVtBank = EvaluateModule(top, otherVtBankInputs); Require(otherVtBank, "c0_accepted", 1); cases++;
-        var otherBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); otherBankInputs["vt0_is_memory"] = 1; otherBankInputs["vt0_is_loadstore"] = 1; otherBankInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> otherVtBank = EvaluateModule(top, otherVtBankInputs); Require(otherVtBank, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> otherBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); otherBankInputs["vt0_is_memory"] = 1; otherBankInputs["vt0_is_loadstore"] = 1; otherBankInputs["vt0_bank_id"] = 6;
         otherBankInputs["score_vt0_slot0_value"] = 0; otherBankInputs["score_vt0_slot0_type"] = 2; otherBankInputs["score_vt0_slot0_bank_id"] = 5;
-        var otherBank = EvaluateModule(top, otherBankInputs); Require(otherBank, "c0_accepted", 1); cases++;
-        var invalidBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); invalidBankInputs["vt0_is_memory"] = 1; invalidBankInputs["vt0_is_loadstore"] = 1; invalidBankInputs["vt0_bank_id"] = uint.MaxValue;
+        Dictionary<string, BigInteger> otherBank = EvaluateModule(top, otherBankInputs); Require(otherBank, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> invalidBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); invalidBankInputs["vt0_is_memory"] = 1; invalidBankInputs["vt0_is_loadstore"] = 1; invalidBankInputs["vt0_bank_id"] = uint.MaxValue;
         invalidBankInputs["score_vt0_slot0_value"] = 0; invalidBankInputs["score_vt0_slot0_type"] = 2; invalidBankInputs["score_vt0_slot0_bank_id"] = uint.MaxValue;
-        var invalidBank = EvaluateModule(top, invalidBankInputs); Require(invalidBank, "c0_accepted", 1); cases++;
-        var bundleStoreInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleStoreInputs["vt0_is_memory"] = 1; bundleStoreInputs["vt0_is_loadstore"] = 1; bundleStoreInputs["vt0_is_store"] = 1; bundleStoreInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> invalidBank = EvaluateModule(top, invalidBankInputs); Require(invalidBank, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> bundleStoreInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleStoreInputs["vt0_is_memory"] = 1; bundleStoreInputs["vt0_is_loadstore"] = 1; bundleStoreInputs["vt0_is_store"] = 1; bundleStoreInputs["vt0_bank_id"] = 6;
         bundleStoreInputs["bundle_slot0_present"] = 1; bundleStoreInputs["bundle_slot0_is_loadstore"] = 1; bundleStoreInputs["bundle_slot0_is_store"] = 1; bundleStoreInputs["bundle_slot0_bank_id"] = 6;
-        var bundleStore = EvaluateModule(top, bundleStoreInputs); Require(bundleStore, "c0_accepted", 0); Require(bundleStore, "c0_reject_reason", 6); cases++;
-        var bundleDifferentBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleDifferentBankInputs["vt0_is_memory"] = 1; bundleDifferentBankInputs["vt0_is_loadstore"] = 1; bundleDifferentBankInputs["vt0_is_store"] = 1; bundleDifferentBankInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> bundleStore = EvaluateModule(top, bundleStoreInputs); Require(bundleStore, "c0_accepted", 0); Require(bundleStore, "c0_reject_reason", 6); cases++;
+        Dictionary<string, BigInteger> bundleDifferentBankInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleDifferentBankInputs["vt0_is_memory"] = 1; bundleDifferentBankInputs["vt0_is_loadstore"] = 1; bundleDifferentBankInputs["vt0_is_store"] = 1; bundleDifferentBankInputs["vt0_bank_id"] = 6;
         bundleDifferentBankInputs["bundle_slot0_present"] = 1; bundleDifferentBankInputs["bundle_slot0_is_loadstore"] = 1; bundleDifferentBankInputs["bundle_slot0_is_store"] = 1; bundleDifferentBankInputs["bundle_slot0_bank_id"] = 5;
-        var bundleDifferentBank = EvaluateModule(top, bundleDifferentBankInputs); Require(bundleDifferentBank, "c0_accepted", 1); cases++;
-        var bundleLoadInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleLoadInputs["vt0_is_memory"] = 1; bundleLoadInputs["vt0_is_loadstore"] = 1; bundleLoadInputs["vt0_is_store"] = 1; bundleLoadInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> bundleDifferentBank = EvaluateModule(top, bundleDifferentBankInputs); Require(bundleDifferentBank, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> bundleLoadInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleLoadInputs["vt0_is_memory"] = 1; bundleLoadInputs["vt0_is_loadstore"] = 1; bundleLoadInputs["vt0_is_store"] = 1; bundleLoadInputs["vt0_bank_id"] = 6;
         bundleLoadInputs["bundle_slot0_present"] = 1; bundleLoadInputs["bundle_slot0_is_loadstore"] = 1; bundleLoadInputs["bundle_slot0_bank_id"] = 6;
-        var bundleLoad = EvaluateModule(top, bundleLoadInputs); Require(bundleLoad, "c0_accepted", 1); cases++;
-        var candidateLoadInputs = Inputs(firstLegal: true, initialOccupancy: 0); candidateLoadInputs["vt0_is_memory"] = 1; candidateLoadInputs["vt0_is_loadstore"] = 1; candidateLoadInputs["vt0_bank_id"] = 6;
+        Dictionary<string, BigInteger> bundleLoad = EvaluateModule(top, bundleLoadInputs); Require(bundleLoad, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> candidateLoadInputs = Inputs(firstLegal: true, initialOccupancy: 0); candidateLoadInputs["vt0_is_memory"] = 1; candidateLoadInputs["vt0_is_loadstore"] = 1; candidateLoadInputs["vt0_bank_id"] = 6;
         candidateLoadInputs["bundle_slot0_present"] = 1; candidateLoadInputs["bundle_slot0_is_loadstore"] = 1; candidateLoadInputs["bundle_slot0_is_store"] = 1; candidateLoadInputs["bundle_slot0_bank_id"] = 6;
-        var candidateLoad = EvaluateModule(top, candidateLoadInputs); Require(candidateLoad, "c0_accepted", 1); cases++;
-        var bundleOutOfRangeInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleOutOfRangeInputs["vt0_is_memory"] = 1; bundleOutOfRangeInputs["vt0_is_loadstore"] = 1; bundleOutOfRangeInputs["vt0_is_store"] = 1; bundleOutOfRangeInputs["vt0_bank_id"] = 16;
+        Dictionary<string, BigInteger> candidateLoad = EvaluateModule(top, candidateLoadInputs); Require(candidateLoad, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> bundleOutOfRangeInputs = Inputs(firstLegal: true, initialOccupancy: 0); bundleOutOfRangeInputs["vt0_is_memory"] = 1; bundleOutOfRangeInputs["vt0_is_loadstore"] = 1; bundleOutOfRangeInputs["vt0_is_store"] = 1; bundleOutOfRangeInputs["vt0_bank_id"] = 16;
         bundleOutOfRangeInputs["bundle_slot0_present"] = 1; bundleOutOfRangeInputs["bundle_slot0_is_loadstore"] = 1; bundleOutOfRangeInputs["bundle_slot0_is_store"] = 1; bundleOutOfRangeInputs["bundle_slot0_bank_id"] = 16;
-        var bundleOutOfRange = EvaluateModule(top, bundleOutOfRangeInputs); Require(bundleOutOfRange, "c0_accepted", 1); cases++;
-        var ignoredBundleFactInputs = Inputs(firstLegal: true, initialOccupancy: 0); ignoredBundleFactInputs["vt0_outer_gate_condition_facts"] = 1 << 3;
-        var ignoredBundleFact = EvaluateModule(top, ignoredBundleFactInputs); Require(ignoredBundleFact, "c0_accepted", 1); cases++;
-        var capacityFullInputs = Inputs(firstLegal: true, initialOccupancy: 0); capacityFullInputs["vt0_is_memory"] = 1;
+        Dictionary<string, BigInteger> bundleOutOfRange = EvaluateModule(top, bundleOutOfRangeInputs); Require(bundleOutOfRange, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> ignoredBundleFactInputs = Inputs(firstLegal: true, initialOccupancy: 0); ignoredBundleFactInputs["vt0_outer_gate_condition_facts"] = 1 << 3;
+        Dictionary<string, BigInteger> ignoredBundleFact = EvaluateModule(top, ignoredBundleFactInputs); Require(ignoredBundleFact, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> capacityFullInputs = Inputs(firstLegal: true, initialOccupancy: 0); capacityFullInputs["vt0_is_memory"] = 1;
         for (int slot = 0; slot < 8; slot++) { capacityFullInputs[$"score_vt0_slot{slot}_value"] = 0; capacityFullInputs[$"score_vt0_slot{slot}_type"] = 2; }
-        var capacityFull = EvaluateModule(top, capacityFullInputs); Require(capacityFull, "c0_accepted", 0); Require(capacityFull, "c0_reject_reason", 5); cases++;
-        var capacityRoomInputs = Inputs(firstLegal: true, initialOccupancy: 0); capacityRoomInputs["vt0_is_memory"] = 1; capacityRoomInputs["vt0_is_loadstore"] = 1;
+        Dictionary<string, BigInteger> capacityFull = EvaluateModule(top, capacityFullInputs); Require(capacityFull, "c0_accepted", 0); Require(capacityFull, "c0_reject_reason", 5); cases++;
+        Dictionary<string, BigInteger> capacityRoomInputs = Inputs(firstLegal: true, initialOccupancy: 0); capacityRoomInputs["vt0_is_memory"] = 1; capacityRoomInputs["vt0_is_loadstore"] = 1;
         for (int slot = 0; slot < 7; slot++) { capacityRoomInputs[$"score_vt0_slot{slot}_value"] = 0; capacityRoomInputs[$"score_vt0_slot{slot}_type"] = 2; }
         capacityRoomInputs["score_vt0_slot7_value"] = uint.MaxValue;
         capacityRoomInputs["vt0_outer_gate_condition_facts"] = 1 << 1;
-        var capacityRoom = EvaluateModule(top, capacityRoomInputs); Require(capacityRoom, "c0_accepted", 1); Require(capacityRoom, "final_projected_count_vt0", 8); cases++;
-        var seededBundleInputs = Inputs(firstLegal: true, initialOccupancy: 0); seededBundleInputs["vt0_is_memory"] = 1; seededBundleInputs["vt0_is_loadstore"] = 1;
+        Dictionary<string, BigInteger> capacityRoom = EvaluateModule(top, capacityRoomInputs); Require(capacityRoom, "c0_accepted", 1); Require(capacityRoom, "final_projected_count_vt0", 8); cases++;
+        Dictionary<string, BigInteger> seededBundleInputs = Inputs(firstLegal: true, initialOccupancy: 0); seededBundleInputs["vt0_is_memory"] = 1; seededBundleInputs["vt0_is_loadstore"] = 1;
         seededBundleInputs["bundle_slot0_present"] = 1; seededBundleInputs["bundle_slot0_is_loadstore"] = 1; seededBundleInputs["bundle_slot0_vt"] = 0;
-        var seededBundle = EvaluateModule(top, seededBundleInputs); Require(seededBundle, "c0_accepted", 1); Require(seededBundle, "final_projected_count_vt0", 2); cases++;
-        var nonMemoryCapacityInputs = Inputs(firstLegal: true, initialOccupancy: 0); for (int slot = 0; slot < 8; slot++) { nonMemoryCapacityInputs[$"score_vt0_slot{slot}_value"] = 0; nonMemoryCapacityInputs[$"score_vt0_slot{slot}_type"] = 2; }
-        var nonMemoryCapacity = EvaluateModule(top, nonMemoryCapacityInputs); Require(nonMemoryCapacity, "c0_accepted", 1); cases++;
-        var nonLoadStoreMemoryInputs = Inputs(firstLegal: true, initialOccupancy: 0); nonLoadStoreMemoryInputs["vt0_is_memory"] = 1;
+        Dictionary<string, BigInteger> seededBundle = EvaluateModule(top, seededBundleInputs); Require(seededBundle, "c0_accepted", 1); Require(seededBundle, "final_projected_count_vt0", 2); cases++;
+        Dictionary<string, BigInteger> nonMemoryCapacityInputs = Inputs(firstLegal: true, initialOccupancy: 0); for (int slot = 0; slot < 8; slot++) { nonMemoryCapacityInputs[$"score_vt0_slot{slot}_value"] = 0; nonMemoryCapacityInputs[$"score_vt0_slot{slot}_type"] = 2; }
+        Dictionary<string, BigInteger> nonMemoryCapacity = EvaluateModule(top, nonMemoryCapacityInputs); Require(nonMemoryCapacity, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> nonLoadStoreMemoryInputs = Inputs(firstLegal: true, initialOccupancy: 0); nonLoadStoreMemoryInputs["vt0_is_memory"] = 1;
         for (int slot = 0; slot < 7; slot++) { nonLoadStoreMemoryInputs[$"score_vt0_slot{slot}_value"] = 0; nonLoadStoreMemoryInputs[$"score_vt0_slot{slot}_type"] = 2; }
         nonLoadStoreMemoryInputs["score_vt0_slot7_value"] = uint.MaxValue;
-        var nonLoadStoreMemory = EvaluateModule(top, nonLoadStoreMemoryInputs); Require(nonLoadStoreMemory, "c0_accepted", 1); Require(nonLoadStoreMemory, "final_projected_count_vt0", 7); cases++;
-        var outerPriorityInputs = Inputs(firstLegal: true, initialOccupancy: 0); outerPriorityInputs["suppress_lsu"] = 1; outerPriorityInputs["vt0_is_memory"] = 1; outerPriorityInputs["vt0_is_loadstore"] = 1; outerPriorityInputs["snapshot_memory_issue_budget"] = 0; outerPriorityInputs["vt0_outer_gate_condition_facts"] = 0;
-        var outerPriority = EvaluateModule(top, outerPriorityInputs); Require(outerPriority, "c0_accepted", 0); Require(outerPriority, "c0_reject_reason", 5); cases++;
-        var assistBypassInputs = Inputs(firstLegal: true, initialOccupancy: 0); assistBypassInputs["vt0_is_assist"] = 1; assistBypassInputs["vt0_outer_gate_condition_facts"] = 1;
-        var assistBypass = EvaluateModule(top, assistBypassInputs); Require(assistBypass, "c0_accepted", 1); cases++;
-        var lsuSuppressInputs = Inputs(firstLegal: true, initialOccupancy: 0); lsuSuppressInputs["suppress_lsu"] = 1; lsuSuppressInputs["vt0_is_memory"] = 1;
-        var lsuSuppress = EvaluateModule(top, lsuSuppressInputs); Require(lsuSuppress, "c0_accepted", 0); Require(lsuSuppress, "c0_reject_reason", 5); cases++;
-        var lsuSuppressNonMemoryInputs = Inputs(firstLegal: true, initialOccupancy: 0); lsuSuppressNonMemoryInputs["suppress_lsu"] = 1;
-        var lsuSuppressNonMemory = EvaluateModule(top, lsuSuppressNonMemoryInputs); Require(lsuSuppressNonMemory, "c0_accepted", 1); cases++;
-        var lsuEnabledInputs = Inputs(firstLegal: true, initialOccupancy: 0); lsuEnabledInputs["vt0_is_memory"] = 1;
-        var lsuEnabled = EvaluateModule(top, lsuEnabledInputs); Require(lsuEnabled, "c0_accepted", 1); cases++;
-        var ignoredLsuFactInputs = Inputs(firstLegal: true, initialOccupancy: 0); ignoredLsuFactInputs["vt0_is_memory"] = 1; ignoredLsuFactInputs["vt0_outer_gate_condition_facts"] = 1;
-        var ignoredLsuFact = EvaluateModule(top, ignoredLsuFactInputs); Require(ignoredLsuFact, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> nonLoadStoreMemory = EvaluateModule(top, nonLoadStoreMemoryInputs); Require(nonLoadStoreMemory, "c0_accepted", 1); Require(nonLoadStoreMemory, "final_projected_count_vt0", 7); cases++;
+        Dictionary<string, BigInteger> outerPriorityInputs = Inputs(firstLegal: true, initialOccupancy: 0); outerPriorityInputs["suppress_lsu"] = 1; outerPriorityInputs["vt0_is_memory"] = 1; outerPriorityInputs["vt0_is_loadstore"] = 1; outerPriorityInputs["snapshot_memory_issue_budget"] = 0; outerPriorityInputs["vt0_outer_gate_condition_facts"] = 0;
+        Dictionary<string, BigInteger> outerPriority = EvaluateModule(top, outerPriorityInputs); Require(outerPriority, "c0_accepted", 0); Require(outerPriority, "c0_reject_reason", 5); cases++;
+        Dictionary<string, BigInteger> assistBypassInputs = Inputs(firstLegal: true, initialOccupancy: 0); assistBypassInputs["vt0_is_assist"] = 1; assistBypassInputs["vt0_outer_gate_condition_facts"] = 1;
+        Dictionary<string, BigInteger> assistBypass = EvaluateModule(top, assistBypassInputs); Require(assistBypass, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> lsuSuppressInputs = Inputs(firstLegal: true, initialOccupancy: 0); lsuSuppressInputs["suppress_lsu"] = 1; lsuSuppressInputs["vt0_is_memory"] = 1;
+        Dictionary<string, BigInteger> lsuSuppress = EvaluateModule(top, lsuSuppressInputs); Require(lsuSuppress, "c0_accepted", 0); Require(lsuSuppress, "c0_reject_reason", 5); cases++;
+        Dictionary<string, BigInteger> lsuSuppressNonMemoryInputs = Inputs(firstLegal: true, initialOccupancy: 0); lsuSuppressNonMemoryInputs["suppress_lsu"] = 1;
+        Dictionary<string, BigInteger> lsuSuppressNonMemory = EvaluateModule(top, lsuSuppressNonMemoryInputs); Require(lsuSuppressNonMemory, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> lsuEnabledInputs = Inputs(firstLegal: true, initialOccupancy: 0); lsuEnabledInputs["vt0_is_memory"] = 1;
+        Dictionary<string, BigInteger> lsuEnabled = EvaluateModule(top, lsuEnabledInputs); Require(lsuEnabled, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> ignoredLsuFactInputs = Inputs(firstLegal: true, initialOccupancy: 0); ignoredLsuFactInputs["vt0_is_memory"] = 1; ignoredLsuFactInputs["vt0_outer_gate_condition_facts"] = 1;
+        Dictionary<string, BigInteger> ignoredLsuFact = EvaluateModule(top, ignoredLsuFactInputs); Require(ignoredLsuFact, "c0_accepted", 1); cases++;
 
-        var sharedBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); sharedBudgetInputs["vt0_is_memory"] = 1; sharedBudgetInputs["vt0_is_loadstore"] = 1; sharedBudgetInputs["snapshot_memory_issue_budget"] = 0;
-        var sharedBudget = EvaluateModule(top, sharedBudgetInputs); Require(sharedBudget, "c0_accepted", 0); Require(sharedBudget, "c0_reject_reason", 7); cases++;
-        var readBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); readBudgetInputs["vt0_is_memory"] = 1; readBudgetInputs["vt0_is_loadstore"] = 1; readBudgetInputs["vt0_is_load"] = 1; readBudgetInputs["snapshot_read_issue_budget"] = 0;
-        var readBudget = EvaluateModule(top, readBudgetInputs); Require(readBudget, "c0_accepted", 0); Require(readBudget, "c0_reject_reason", 7); cases++;
-        var storeBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); storeBudgetInputs["vt0_is_memory"] = 1; storeBudgetInputs["vt0_is_loadstore"] = 1; storeBudgetInputs["vt0_is_store"] = 1; storeBudgetInputs["snapshot_read_issue_budget"] = 0;
-        var storeBudget = EvaluateModule(top, storeBudgetInputs); Require(storeBudget, "c0_accepted", 1); cases++;
-        var atomicBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); atomicBudgetInputs["vt0_is_memory"] = 1; atomicBudgetInputs["vt0_is_loadstore"] = 1; atomicBudgetInputs["snapshot_read_issue_budget"] = 0; atomicBudgetInputs["snapshot_write_issue_budget"] = 0;
-        var atomicBudget = EvaluateModule(top, atomicBudgetInputs); Require(atomicBudget, "c0_accepted", 1); cases++;
-        var bankBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); bankBudgetInputs["vt0_is_memory"] = 1; bankBudgetInputs["vt0_is_loadstore"] = 1; bankBudgetInputs["vt0_is_load"] = 1; bankBudgetInputs["vt0_bank_id"] = 6; bankBudgetInputs["memory_bank_budget_at_least_two_mask"] = ushort.MaxValue & ~(1 << 6); bankBudgetInputs["bundle_slot0_present"] = 1; bankBudgetInputs["bundle_slot0_is_loadstore"] = 1; bankBudgetInputs["bundle_slot0_is_load"] = 1; bankBudgetInputs["bundle_slot0_bank_id"] = 6;
-        var bankBudget = EvaluateModule(top, bankBudgetInputs); Require(bankBudget, "c0_accepted", 0); Require(bankBudget, "c0_reject_reason", 7); cases++;
-        var invalidBankBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); invalidBankBudgetInputs["vt0_is_memory"] = 1; invalidBankBudgetInputs["vt0_is_loadstore"] = 1; invalidBankBudgetInputs["vt0_is_load"] = 1; invalidBankBudgetInputs["vt0_bank_id"] = uint.MaxValue; invalidBankBudgetInputs["memory_bank_budget_at_least_one_mask"] = 0; invalidBankBudgetInputs["memory_bank_budget_at_least_two_mask"] = 0; invalidBankBudgetInputs["read_bank_budget_at_least_one_mask"] = 0; invalidBankBudgetInputs["read_bank_budget_at_least_two_mask"] = 0;
-        var invalidBankBudget = EvaluateModule(top, invalidBankBudgetInputs); Require(invalidBankBudget, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> sharedBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); sharedBudgetInputs["vt0_is_memory"] = 1; sharedBudgetInputs["vt0_is_loadstore"] = 1; sharedBudgetInputs["snapshot_memory_issue_budget"] = 0;
+        Dictionary<string, BigInteger> sharedBudget = EvaluateModule(top, sharedBudgetInputs); Require(sharedBudget, "c0_accepted", 0); Require(sharedBudget, "c0_reject_reason", 7); cases++;
+        Dictionary<string, BigInteger> readBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); readBudgetInputs["vt0_is_memory"] = 1; readBudgetInputs["vt0_is_loadstore"] = 1; readBudgetInputs["vt0_is_load"] = 1; readBudgetInputs["snapshot_read_issue_budget"] = 0;
+        Dictionary<string, BigInteger> readBudget = EvaluateModule(top, readBudgetInputs); Require(readBudget, "c0_accepted", 0); Require(readBudget, "c0_reject_reason", 7); cases++;
+        Dictionary<string, BigInteger> storeBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); storeBudgetInputs["vt0_is_memory"] = 1; storeBudgetInputs["vt0_is_loadstore"] = 1; storeBudgetInputs["vt0_is_store"] = 1; storeBudgetInputs["snapshot_read_issue_budget"] = 0;
+        Dictionary<string, BigInteger> storeBudget = EvaluateModule(top, storeBudgetInputs); Require(storeBudget, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> atomicBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); atomicBudgetInputs["vt0_is_memory"] = 1; atomicBudgetInputs["vt0_is_loadstore"] = 1; atomicBudgetInputs["snapshot_read_issue_budget"] = 0; atomicBudgetInputs["snapshot_write_issue_budget"] = 0;
+        Dictionary<string, BigInteger> atomicBudget = EvaluateModule(top, atomicBudgetInputs); Require(atomicBudget, "c0_accepted", 1); cases++;
+        Dictionary<string, BigInteger> bankBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); bankBudgetInputs["vt0_is_memory"] = 1; bankBudgetInputs["vt0_is_loadstore"] = 1; bankBudgetInputs["vt0_is_load"] = 1; bankBudgetInputs["vt0_bank_id"] = 6; bankBudgetInputs["memory_bank_budget_at_least_two_mask"] = ushort.MaxValue & ~(1 << 6); bankBudgetInputs["bundle_slot0_present"] = 1; bankBudgetInputs["bundle_slot0_is_loadstore"] = 1; bankBudgetInputs["bundle_slot0_is_load"] = 1; bankBudgetInputs["bundle_slot0_bank_id"] = 6;
+        Dictionary<string, BigInteger> bankBudget = EvaluateModule(top, bankBudgetInputs); Require(bankBudget, "c0_accepted", 0); Require(bankBudget, "c0_reject_reason", 7); cases++;
+        Dictionary<string, BigInteger> invalidBankBudgetInputs = Inputs(firstLegal: true, initialOccupancy: 0); invalidBankBudgetInputs["vt0_is_memory"] = 1; invalidBankBudgetInputs["vt0_is_loadstore"] = 1; invalidBankBudgetInputs["vt0_is_load"] = 1; invalidBankBudgetInputs["vt0_bank_id"] = uint.MaxValue; invalidBankBudgetInputs["memory_bank_budget_at_least_one_mask"] = 0; invalidBankBudgetInputs["memory_bank_budget_at_least_two_mask"] = 0; invalidBankBudgetInputs["read_bank_budget_at_least_one_mask"] = 0; invalidBankBudgetInputs["read_bank_budget_at_least_two_mask"] = 0;
+        Dictionary<string, BigInteger> invalidBankBudget = EvaluateModule(top, invalidBankBudgetInputs); Require(invalidBankBudget, "c0_accepted", 1); cases++;
 
         static void Require(IReadOnlyDictionary<string, BigInteger> actual, string port, BigInteger expected)
         {
@@ -581,28 +582,28 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
 
     Dictionary<string, BigInteger> EvaluateModule(HwModule module, IReadOnlyDictionary<string, BigInteger> portInputs)
     {
-        var values = new Dictionary<string, BigInteger>(portInputs, StringComparer.Ordinal);
-        var nodeMap = module.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
-        var outputDrivers = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
-        var wireDrivers = new Dictionary<string, (HwInstanceNode Instance, string Port)>(StringComparer.Ordinal);
-        foreach (var instance in module.Instances)
+        Dictionary<string, BigInteger> values = new Dictionary<string, BigInteger>(portInputs, StringComparer.Ordinal);
+        Dictionary<string, HwNode> nodeMap = module.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
+        Dictionary<string, string> outputDrivers = module.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+        Dictionary<string, (HwInstanceNode Instance, string Port)> wireDrivers = new Dictionary<string, (HwInstanceNode Instance, string Port)>(StringComparer.Ordinal);
+        foreach (HwInstanceNode instance in module.Instances)
         {
             HwModule child = modules[instance.ModuleReference];
-            foreach (var childPort in child.Ports.Where(p => p.Direction == HwPortDirection.Output))
+            foreach (HwPortContract? childPort in child.Ports.Where(p => p.Direction == HwPortDirection.Output))
                 if (instance.PortConnections.TryGetValue(childPort.Name, out string? parentSignal))
                     wireDrivers.Add(parentSignal, (instance, childPort.Name));
         }
-        var childOutputs = new Dictionary<string, Dictionary<string, BigInteger>>(StringComparer.Ordinal);
+        Dictionary<string, Dictionary<string, BigInteger>> childOutputs = new Dictionary<string, Dictionary<string, BigInteger>>(StringComparer.Ordinal);
         BigInteger Signal(string name)
         {
             if (values.TryGetValue(name, out BigInteger known)) return known;
             if (!nodeMap.TryGetValue(name, out HwNode? node))
             {
-                if (!wireDrivers.TryGetValue(name, out var driver)) throw new InvalidDataException($"No combinational driver for {module.Id}.{name}.");
-                if (!childOutputs.TryGetValue(driver.Instance.Id, out var outputs))
+                if (!wireDrivers.TryGetValue(name, out (HwInstanceNode Instance, string Port) driver)) throw new InvalidDataException($"No combinational driver for {module.Id}.{name}.");
+                if (!childOutputs.TryGetValue(driver.Instance.Id, out Dictionary<string, BigInteger>? outputs))
                 {
                     HwModule child = modules[driver.Instance.ModuleReference];
-                    var childInputs = child.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(
+                    Dictionary<string, BigInteger> childInputs = child.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(
                         p => p.Name, p => Signal(driver.Instance.PortConnections[p.Name]), StringComparer.Ordinal);
                     outputs = EvaluateModule(child, childInputs);
                     childOutputs.Add(driver.Instance.Id, outputs);
@@ -613,11 +614,11 @@ static (long Vectors, string Oracle, string Status, string Scope) RunComposition
             BigInteger[] Ops(HwOperationNode op) => op.Operands.Select(Signal).ToArray();
             BigInteger InstanceSignal(string wireName)
             {
-                if (!wireDrivers.TryGetValue(wireName, out var driver)) throw new InvalidDataException($"Undriven wire {module.Id}.{wireName}.");
-                if (!childOutputs.TryGetValue(driver.Instance.Id, out var outputs))
+                if (!wireDrivers.TryGetValue(wireName, out (HwInstanceNode Instance, string Port) driver)) throw new InvalidDataException($"Undriven wire {module.Id}.{wireName}.");
+                if (!childOutputs.TryGetValue(driver.Instance.Id, out Dictionary<string, BigInteger>? outputs))
                 {
                     HwModule child = modules[driver.Instance.ModuleReference];
-                    var childInputs = child.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(
+                    Dictionary<string, BigInteger> childInputs = child.Ports.Where(p => p.Direction == HwPortDirection.Input).ToDictionary(
                         p => p.Name, p => Signal(driver.Instance.PortConnections[p.Name]), StringComparer.Ordinal);
                     outputs = EvaluateModule(child, childInputs);
                     childOutputs.Add(driver.Instance.Id, outputs);
@@ -658,13 +659,13 @@ static string BuildDirectedRtlTestbench(HwValidatedDesign design)
 {
     HwModule top = design.Design.Modules.Single(m => m.Id == design.Design.TopModule);
     HwModule outerGate = design.Design.Modules.Single(m => m.Id == "smt_outer_gate_projection");
-    var inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
-    var outputs = top.Ports.Where(p => p.Direction == HwPortDirection.Output).ToArray();
-    var lines = new List<string> { "`timescale 1ns/1ps", "module smt_rank_tail_directed_tb;", "integer expected_rejections;" };
-    foreach (var p in inputs) lines.Add(p.Type.Width == 1 ? $"logic {p.Name};" : $"logic [{p.Type.Width - 1}:0] {p.Name};");
-    foreach (var p in outputs) lines.Add(p.Type.Width == 1 ? $"wire {p.Name};" : $"wire [{p.Type.Width - 1}:0] {p.Name};");
+    HwPortContract[] inputs = top.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
+    HwPortContract[] outputs = top.Ports.Where(p => p.Direction == HwPortDirection.Output).ToArray();
+    List<string> lines = new List<string> { "`timescale 1ns/1ps", "module smt_rank_tail_directed_tb;", "integer expected_rejections;" };
+    foreach (HwPortContract? p in inputs) lines.Add(p.Type.Width == 1 ? $"logic {p.Name};" : $"logic [{p.Type.Width - 1}:0] {p.Name};");
+    foreach (HwPortContract? p in outputs) lines.Add(p.Type.Width == 1 ? $"wire {p.Name};" : $"wire [{p.Type.Width - 1}:0] {p.Name};");
     lines.Add($"{top.Name} dut (.*);");
-    foreach (var p in outerGate.Ports)
+    foreach (HwPortContract p in outerGate.Ports)
     {
         string name = "og_" + p.Name;
         if (p.Direction == HwPortDirection.Input) lines.Add(p.Type.Width == 1 ? $"logic {name};" : $"logic [{p.Type.Width - 1}:0] {name};");
@@ -672,10 +673,10 @@ static string BuildDirectedRtlTestbench(HwValidatedDesign design)
     }
     lines.Add("smt_outer_gate_projection outer_gate_dut (" + string.Join(", ", outerGate.Ports.Select(p => $".{p.Name}(og_{p.Name})")) + ");");
     lines.Add("task automatic set_base; begin");
-    foreach (var p in inputs) lines.Add($"  {p.Name} = '0;");
+    foreach (HwPortContract? p in inputs) lines.Add($"  {p.Name} = '0;");
     void Set(string name, long value)
     {
-        var p = inputs.SingleOrDefault(x => x.Name == name) ?? throw new InvalidDataException("RTL testbench input missing: " + name);
+        HwPortContract p = inputs.SingleOrDefault(x => x.Name == name) ?? throw new InvalidDataException("RTL testbench input missing: " + name);
         lines.Add($"  {name} = {p.Type.Width}'d{value};");
     }
     Set("owner_vt", 3); Set("fairness_enabled", 1); Set("cycle", 1); Set("unwritten_tail", 0);
@@ -713,7 +714,7 @@ static string BuildDirectedRtlTestbench(HwValidatedDesign design)
     lines.Add("end endtask");
     void Expect(string name, int value)
     {
-        var p = outputs.SingleOrDefault(x => x.Name == name) ?? throw new InvalidDataException("RTL testbench output missing: " + name);
+        HwPortContract p = outputs.SingleOrDefault(x => x.Name == name) ?? throw new InvalidDataException("RTL testbench output missing: " + name);
         lines.Add($"  if ({name} !== {p.Type.Width}'d{value}) $fatal(1, \"{name} expected {value}, got %0d\", {name});");
     }
     void ExpectCounterTotal(int baseline)
@@ -724,7 +725,7 @@ static string BuildDirectedRtlTestbench(HwValidatedDesign design)
     }
     lines.Add("initial begin");
     lines.Add("  $dumpfile(\"smt-rank-tail.vcd\"); $dumpvars(0, smt_rank_tail_directed_tb);");
-    foreach (var p in outerGate.Ports.Where(p => p.Direction == HwPortDirection.Input)) lines.Add($"  og_{p.Name} = '0;");
+    foreach (HwPortContract? p in outerGate.Ports.Where(p => p.Direction == HwPortDirection.Input)) lines.Add($"  og_{p.Name} = '0;");
     lines.Add("  og_candidate_virtual_thread_id = 32'd2; og_owner_vt = 32'd2; og_is_memory = 1'd1; og_speculation_budget_enabled = 1'd1; og_speculation_budget = 32'd0; og_projected_capacity_vt2 = 8'd1; #1;");
     lines.Add("  if (og_allowed !== 1'd1 || og_reject_reason !== 8'd0) $fatal(1, \"same-owner direct outer gate must bypass exhausted speculation budget\");");
     lines.Add("  $display(\"PASS standalone same-owner A3 bit5 bypass\");");
@@ -732,22 +733,22 @@ static string BuildDirectedRtlTestbench(HwValidatedDesign design)
     lines.Add("  if (og_allowed !== 1'd0 || og_reject_reason !== 8'd8) $fatal(1, \"cross-owner direct outer gate must reject exhausted speculation budget\");");
     lines.Add("  $display(\"PASS standalone cross-owner A3 bit5 rejection\");");
     lines.Add("  set_base(); #1;");
-    foreach (var (name, value) in new[] { ("ranked_vt0",0), ("ranked_vt3",0), ("collected_count",4), ("c0_accepted",1), ("c0_selected_lane",6), ("c0_stage_b_evaluated",1), ("c3_accepted",0), ("c3_stage_b_evaluated",0), ("initial_occupancy",0), ("initial_empty_slot_mask",255), ("initial_reference_opportunity_mask",255), ("final_next_occupancy",64), ("final_empty_slot_mask",191), ("final_reference_opportunity_mask",191), ("final_next_occupied2",1), ("final_budget2",0), ("final_injections",1) }) Expect(name, value);
+    foreach ((string? name, int value) in new[] { ("ranked_vt0",0), ("ranked_vt3",0), ("collected_count",4), ("c0_accepted",1), ("c0_selected_lane",6), ("c0_stage_b_evaluated",1), ("c3_accepted",0), ("c3_stage_b_evaluated",0), ("initial_occupancy",0), ("initial_empty_slot_mask",255), ("initial_reference_opportunity_mask",255), ("final_next_occupancy",64), ("final_empty_slot_mask",191), ("final_reference_opportunity_mask",191), ("final_next_occupied2",1), ("final_budget2",0), ("final_injections",1) }) Expect(name, value);
     lines.Add("  $display(\"PASS duplicate success suppresses retry; HardPinned lane6 committed once\");");
     lines.Add("  set_base(); vt0_ready = 0; vt1_ready = 0; vt2_ready = 0; vt3_ready = 0; vt0_present = 0; vt1_present = 0; vt2_present = 0; vt3_present = 0; bundle_slot0_present = 1'd1; bundle_slot2_present = 1'd1; bundle_is_nop_mask = 8'd4; bundle_stealable_mask = 8'd4; #1;");
-    foreach (var (name, value) in new[] { ("initial_occupancy",5), ("initial_empty_slot_mask",250), ("initial_reference_opportunity_mask",254), ("initial_class_occupied0",0), ("initial_class_occupied5",0), ("final_next_occupancy",5), ("final_empty_slot_mask",250), ("final_reference_opportunity_mask",254) }) Expect(name, value);
+    foreach ((string? name, int value) in new[] { ("initial_occupancy",5), ("initial_empty_slot_mask",250), ("initial_reference_opportunity_mask",254), ("initial_class_occupied0",0), ("initial_class_occupied5",0), ("final_next_occupancy",5), ("final_empty_slot_mask",250), ("final_reference_opportunity_mask",254) }) Expect(name, value);
     lines.Add("  $display(\"PASS null, ordinary and stealable NOP opportunities map to source masks\");");
     lines.Add("  set_base(); vt0_ready = 0; vt1_ready = 0; vt2_ready = 0; vt3_ready = 0; vt0_present = 0; vt1_present = 0; vt2_present = 0; vt3_present = 0; bundle_slot0_present = 1'd1; bundle_slot2_present = 1'd1; bundle_is_nop_mask = 8'd4; #1;");
-    foreach (var (name, value) in new[] { ("initial_occupancy",5), ("initial_empty_slot_mask",250), ("initial_reference_opportunity_mask",250), ("final_next_occupancy",5), ("final_empty_slot_mask",250), ("final_reference_opportunity_mask",250) }) Expect(name, value);
+    foreach ((string? name, int value) in new[] { ("initial_occupancy",5), ("initial_empty_slot_mask",250), ("initial_reference_opportunity_mask",250), ("final_next_occupancy",5), ("final_empty_slot_mask",250), ("final_reference_opportunity_mask",250) }) Expect(name, value);
     lines.Add("  $display(\"PASS non-stealable NOP remains occupied without reference opportunity\");");
     lines.Add("  set_base(); vt0_ready = 0; vt1_ready = 0; vt2_ready = 0; vt3_ready = 0; vt0_present = 0; vt1_present = 0; vt2_present = 0; vt3_present = 0; bundle_slot0_present = 1'd1; bundle_slot0_class = 3'd0; bundle_slot2_present = 1'd1; bundle_slot2_class = 3'd5; #1;");
     Expect("initial_class_occupied0", 1); Expect("initial_class_occupied5", 1); Expect("final_next_occupied0", 1); Expect("final_next_occupied5", 1);
     lines.Add("  $display(\"PASS eight-slot typed class occupancy derives from sampled slot tags\");");
     lines.Add("  set_base(); bundle_slot6_present = 1'd1; bundle_slot6_class = 3'd2; bundle_shared_low = 64'd1; vt0_candidate_shared_low = 64'd1; #1;");
-    foreach (var (name, value) in new[] { ("c0_accepted",0), ("c0_reject_reason",3), ("c0_certificate_reject_detail",1), ("c3_accepted",0), ("c3_reject_reason",1), ("final_budget2",0), ("initial_occupancy",64), ("final_next_occupancy",64), ("final_empty_slot_mask",191), ("final_reference_opportunity_mask",191), ("initial_class_occupied2",1), ("final_next_occupied2",1), ("final_injections",0) }) Expect(name, value);
+    foreach ((string? name, int value) in new[] { ("c0_accepted",0), ("c0_reject_reason",3), ("c0_certificate_reject_detail",1), ("c3_accepted",0), ("c3_reject_reason",1), ("final_budget2",0), ("initial_occupancy",64), ("final_next_occupancy",64), ("final_empty_slot_mask",191), ("final_reference_opportunity_mask",191), ("initial_class_occupied2",1), ("final_next_occupied2",1), ("final_injections",0) }) Expect(name, value);
     lines.Add("  $display(\"PASS selected bundle shared certificate blocks candidate\");");
     lines.Add("  set_base(); bundle_slot6_present = 1'd1; #1;");
-    foreach (var (name, value) in new[] { ("c0_accepted",0), ("c0_reject_reason",11), ("c0_stage_b_evaluated",1), ("c3_accepted",0), ("c3_stage_b_evaluated",1), ("c3_reject_reason",11), ("final_budget2",0), ("initial_occupancy",64), ("initial_empty_slot_mask",191), ("initial_reference_opportunity_mask",191), ("final_next_occupancy",64), ("final_empty_slot_mask",191), ("final_reference_opportunity_mask",191), ("final_next_occupied2",0), ("final_injections",0) }) Expect(name, value);
+    foreach ((string? name, int value) in new[] { ("c0_accepted",0), ("c0_reject_reason",11), ("c0_stage_b_evaluated",1), ("c3_accepted",0), ("c3_stage_b_evaluated",1), ("c3_reject_reason",11), ("final_budget2",0), ("initial_occupancy",64), ("initial_empty_slot_mask",191), ("initial_reference_opportunity_mask",191), ("final_next_occupancy",64), ("final_empty_slot_mask",191), ("final_reference_opportunity_mask",191), ("final_next_occupied2",0), ("final_injections",0) }) Expect(name, value);
     lines.Add("  $display(\"PASS HardPinned lane6 conflict retries without committing occupancy\");");
     lines.Add("  set_base(); vt0_candidate_register_hazard_mask = 32'd1; bundle_vt0_mask = 32'd1; #1;");
     Expect("c0_accepted",1); Expect("c0_certificate_reject_detail",0);
@@ -912,14 +913,14 @@ static async Task PublishCandidate(string runDirectory, string workspace)
     if (!Directory.Exists(run) || !Directory.Exists(target))
         throw new DirectoryNotFoundException("Candidate run and existing publication workspace are required.");
     byte[] hwir = await File.ReadAllBytesAsync(Path.Combine(run, "smt-rank-tail.hwir.json"));
-    var serializer = new CanonicalHwirSerializer();
+    CanonicalHwirSerializer serializer = new CanonicalHwirSerializer();
     HwDesign design = serializer.Deserialize(hwir);
-    var validation = new FailClosedHardwareIrValidator().Validate(design);
+    HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
     HwValidatedDesign candidate = validation.Validated ?? throw new InvalidDataException("HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
     byte[] Read(string name) => File.ReadAllBytes(Path.Combine(run, name));
     string Sha(byte[] value) => Convert.ToHexString(SHA256.HashData(value)).ToLowerInvariant();
     byte[] pins = Read("smt-rank-tail-source-pins.json");
-    var supplements = new[]
+    StudioSupplementArtifact[] supplements = new[]
     {
         ("smt-rank-tail-rtl", StudioArtifactKind.SystemVerilog, "smt-rank-tail.sv"),
         ("smt-rank-tail-testbench", StudioArtifactKind.SystemVerilog, "smt-rank-tail.tb.sv"),
@@ -960,7 +961,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
             throw new InvalidDataException("RTL simulation receipt is stale, incomplete or does not match emitted inputs/outputs.");
     }
     string digest = candidate.CanonicalDigest;
-    var stages = new[]
+    CompilationStageRecord[] stages = new[]
     {
         new CompilationStageRecord(CompilationStage.BindingAuthorization, CompilationStageStatus.NotRun, "No binding lock or authorization stage was executed."),
         new CompilationStageRecord(CompilationStage.SymbolResolution, CompilationStageStatus.NotRun, "No producer symbol-resolution stage was executed."),
@@ -970,36 +971,36 @@ static async Task PublishCandidate(string runDirectory, string workspace)
         new CompilationStageRecord(CompilationStage.IndependentVerification, CompilationStageStatus.Completed, rtlSimulationPassed ? "Independent combinational HWIR oracle passed 4,704 rank/collection plus 57 directed retry, guard, certificate, replay, A3, projected-state, original-bundle budget initialization, memory-budget cascade and diagnostic-counter cases; pinned Icarus 12.0 compiled emitted RTL and passed directed A3 speculation scenarios and the remaining existing scenarios. Ordered original Load/Store facts seed snapshot credits and saturating bank counters; later candidates observe accepted prior LoadStore updates; Stage B rejection leaves state unchanged. Snapshot values and typed bundle facts remain explicit sampled inputs; runtime candidate identity is unbound. SmtRejectionsCount is modeled only for the typed non-Assist four-candidate projection; Assist quota/backpressure, legacy path, FSP, replay refresh and temporal lifecycle remain unmodeled; this is not Golden equivalence." : "Independent combinational HWIR evaluator matched 4,704 rank/collection vectors plus 57 directed retry, guard, certificate, replay, A3, projected-state, original-bundle budget initialization, budget-cascade and diagnostic-counter vectors. Snapshot values and typed bundle facts remain explicit sampled inputs; runtime object identity is unbound. SmtRejectionsCount is modeled only for the typed non-Assist four-candidate projection. Assist quota/backpressure, legacy path, FSP and temporal behavior remain unmodeled. No RTL or Golden equivalence."),
         new CompilationStageRecord(CompilationStage.EvidencePromotion, CompilationStageStatus.NotRun, "Candidate remains StructuralOnly.")
     };
-    var request = new StudioCompilerPublicationRequest("hybridcpu-smt-rank-collected", "HybridCPU SMT rank and candidate collection composition", "rankcollect" + digest[..16], candidate,
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-smt-rank-collected", "HybridCPU SMT rank and candidate collection composition", "rankcollect" + digest[..16], candidate,
         new HwTargetDescription("CIRCT generic", "combinational", "circt-cli"), stages, Supplements: supplements, SourceDigest: Sha(pins));
     StudioPublicationReceipt receipt = await new StudioSnapshotPublisher().PublishAsync(request, target);
     Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(receipt, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
-    var opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
+    CircuitWeave.Studio.Contracts.StudioLoadResult<StudioWorkspaceSession> opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
     if (!opened.Success || opened.Value is null) throw new InvalidDataException("Studio loader refused composed SMT snapshot: " + opened.Error);
-    var session = opened.Value;
+    StudioWorkspaceSession session = opened.Value;
     int moduleCount = session.Graph.Nodes.Count(n => n.Kind == CircuitWeave.Studio.Contracts.StudioGraphNodeKind.Module);
     int instanceCount = session.Graph.Nodes.Count(n => n.Kind == CircuitWeave.Studio.Contracts.StudioGraphNodeKind.Instance);
     if (moduleCount != 21 || instanceCount != 26 || session.Graph.Trust != CircuitWeave.Studio.Contracts.StudioDocumentTrust.StructuralOnly)
         throw new InvalidDataException($"Unexpected Studio graph/modules/instances/trust: {moduleCount}/{instanceCount}/{session.Graph.Trust}");
-    var navigation = GraphNavigationIndex.Create(session.Graph);
-    var roots = navigation.GetRoots(0, 16);
-    var page1 = navigation.GetChildren(navigation.TopModuleId, 0, 12);
-    var page2 = navigation.GetChildren(navigation.TopModuleId, 12, 12);
+    GraphNavigationIndex navigation = GraphNavigationIndex.Create(session.Graph);
+    GraphPage<GraphNavNode> roots = navigation.GetRoots(0, 16);
+    GraphPage<GraphNavNode> page1 = navigation.GetChildren(navigation.TopModuleId, 0, 12);
+    GraphPage<GraphNavNode> page2 = navigation.GetChildren(navigation.TopModuleId, 12, 12);
     if (roots.TotalCount == 0 || page1.TotalCount <= 12 || page2.Items.Length == 0)
         throw new InvalidDataException("Studio hierarchy root/children paging failed.");
-    var tree = GraphTreeProjection.Create(navigation).SetExpanded(navigation.TopModuleId, true);
-    var treeFirst = tree.GetWindow(0, 12);
-    var treeSecond = tree.GetWindow(12, 12);
+    GraphTreeProjection tree = GraphTreeProjection.Create(navigation).SetExpanded(navigation.TopModuleId, true);
+    GraphPage<GraphTreeRow> treeFirst = tree.GetWindow(0, 12);
+    GraphPage<GraphTreeRow> treeSecond = tree.GetWindow(12, 12);
     if (treeFirst.TotalCount <= 12 || treeSecond.Items.Length == 0)
         throw new InvalidDataException("Studio visible hierarchy row paging failed.");
-    var sourceMatches = SourceInventorySearch.Find(session.SourceInventory?.Symbols ?? Array.Empty<StudioSourceInventorySymbol>(), "MicroOpScheduler");
+    IReadOnlyList<SourceInventorySearch.Match> sourceMatches = SourceInventorySearch.Find(session.SourceInventory?.Symbols ?? Array.Empty<StudioSourceInventorySymbol>(), "MicroOpScheduler");
     if (sourceMatches.Count == 0 || !sourceMatches.Any(m => m.Symbol.Symbol.Contains("PackBundleIntraCoreSmt", StringComparison.Ordinal)))
         throw new InvalidDataException("Studio source-only inventory search did not find the captured scheduler member.");
-    var mappedSource = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.Contains("MicroOpScheduler.SMT.cs", StringComparison.Ordinal))
+    StudioImportedSourceMapping mappedSource = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == Commit && m.Source.RelativePath.Contains("MicroOpScheduler.SMT.cs", StringComparison.Ordinal))
         ?? throw new InvalidDataException("Studio source-map did not retain source-bound SMT locations.");
     if (!navigation.TryGetNode(mappedSource.GraphNodeId, out _) || navigation.GetPath(mappedSource.GraphNodeId).IsDefaultOrEmpty)
         throw new InvalidDataException("Studio source-mapped graph node could not be selected/navigated.");
-    var selected = GraphNavigationState.Initial(navigation).Select(navigation, mappedSource.GraphNodeId);
+    GraphNavigationState selected = GraphNavigationState.Initial(navigation).Select(navigation, mappedSource.GraphNodeId);
     if (selected.SelectedNodeId != mappedSource.GraphNodeId || tree.GetWindow(0, 12, selected).Items.Length == 0)
         throw new InvalidDataException("Studio source-mapped node selection did not bind to the paged hierarchy.");
     string? capturedExcerpt = CapturedNodeSource.Excerpt(session, mappedSource.Source);

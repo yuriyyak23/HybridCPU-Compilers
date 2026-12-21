@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -26,7 +27,7 @@ public static class BridgeHwirCoarseMemoryConflict
         if (Hash(sourceBytes) != SourceSha256 || toolchain.HardwareLanguageProfile != "hwp-hwir-comb-v1")
             throw new InvalidDataException("Coarse memory conflict source bytes or HWIR profile differ from the pinned active inputs.");
 
-        var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(sourceBytes).TrimStart('\uFEFF'));
+        SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(sourceBytes).TrimStart('\uFEFF'));
         if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
             throw new InvalidDataException("BundleLegalityAnalyzer source contains C# syntax errors.");
         SyntaxNode root = tree.GetRoot();
@@ -51,17 +52,17 @@ public static class BridgeHwirCoarseMemoryConflict
             return Convert.ToHexString(SHA1.HashData(body)).ToLowerInvariant();
         }
 
-        var line = method.GetLocation().GetLineSpan().StartLinePosition;
+        LinePosition line = method.GetLocation().GetLineSpan().StartLinePosition;
         string identity = Hash(Encoding.UTF8.GetBytes("HasCoarseMemoryConflict|" + SourceSha256 + "|" + tokens));
-        var origin = new HwSourceOrigin(
+        HwSourceOrigin origin = new HwSourceOrigin(
             "urn:circuitweave:dirty-source-capture:sha256:" + SourceSha256,
             GitBlobId(), SourceRelativePath, "CircuitWeave.CoarseMemoryConflict",
             "YAKSys_Hybrid_CPU.Core.Legality.BundleLegalityAnalyzer", "HasCoarseMemoryConflict",
             identity, HwSourceRole.Primary, line.Line + 1, line.Character + 1);
 
-        var bit = new HwBitVectorType(1);
-        var signed64 = new HwBitVectorType(64, HwSignedness.Signed);
-        var ports = new List<HwPortContract>
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType signed64 = new HwBitVectorType(64, HwSignedness.Signed);
+        List<HwPortContract> ports = new List<HwPortContract>
         {
             new("left_is_memory", HwPortDirection.Input, bit),
             new("right_is_memory", HwPortDirection.Input, bit),
@@ -69,9 +70,9 @@ public static class BridgeHwirCoarseMemoryConflict
             new("right_bank_intent_sext64", HwPortDirection.Input, signed64),
             new("memory_pair_conflict", HwPortDirection.Output, bit)
         };
-        var zero = new HwConstantNode("zero_s64", signed64, new string('0', 64), origin);
-        var one = new HwConstantNode("one_bit", bit, "1", origin);
-        var nodes = new List<HwNode>
+        HwConstantNode zero = new HwConstantNode("zero_s64", signed64, new string('0', 64), origin);
+        HwConstantNode one = new HwConstantNode("one_bit", bit, "1", origin);
+        List<HwNode> nodes = new List<HwNode>
         {
             zero,
             one,
@@ -88,11 +89,11 @@ public static class BridgeHwirCoarseMemoryConflict
             new HwOperationNode("conflict", "and", ["both_memory", "unknown_or_equal_bank"], bit, Origin: origin),
             new HwOutputDriveNode("drive_memory_pair_conflict", "memory_pair_conflict", "conflict", origin)
         };
-        var module = new HwModule("coarse_memory_conflict_pair", "coarse_memory_conflict_pair", ports, nodes, [],
+        HwModule module = new HwModule("coarse_memory_conflict_pair", "coarse_memory_conflict_pair", ports, nodes, [],
             new HwHardwareContract("bundle-legality.coarse-memory-pair-conflict.v1",
                 HwModuleKind.Combinational, ports, new HwTimingContract(0, 1)), origin);
-        var design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
-        var validation = new FailClosedHardwareIrValidator().Validate(design);
+        HwDesign design = new HwDesign("hwir/v0.1", module.Id, [module], toolchain, []);
+        HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException(
             "Coarse memory conflict HWIR refused: " + string.Join("; ", validation.Diagnostics.Select(d => d.Message)));
     }

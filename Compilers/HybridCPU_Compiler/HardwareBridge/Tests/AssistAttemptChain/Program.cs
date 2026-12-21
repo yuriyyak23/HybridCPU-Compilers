@@ -11,6 +11,8 @@ using CircuitWeave.Studio.Integration;
 using CircuitWeave.Visualization;
 using CircuitWeave.Visualization.Publishing;
 using HybridCPU.Compiler.HardwareBridge.Hwir;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 const string model = @"C:\Users\Yuriy\Desktop\HybridCPU ISE\HybridCPU_ISE\CloseToHSL\Core\Pipeline\Assist\Runtime\MicroOpScheduler.Assist.cs";
 const string commit = "1bfe41a49cf11c80fa6c6aee87accb54b78b331f";
@@ -21,7 +23,7 @@ string bridgeRoot = @"C:\Users\Yuriy\Desktop\HybridCPU Compilers\Compilers\Hybri
 if (!output.StartsWith(bridgeRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(output))
     throw new InvalidOperationException("Output must be an existing directory under HardwareBridge.");
 byte[] source = await File.ReadAllBytesAsync(model);
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
 HwValidatedDesign design = BridgeHwirAssistAttemptChain.Compile(source, commit, toolchain);
 HwModule module = design.Design.Modules.Single(m => m.Id == design.Design.TopModule);
 byte[] mlir = Encoding.UTF8.GetBytes(new HierarchicalCirctMlirLowerer().LowerToMlir(design,
@@ -29,11 +31,11 @@ byte[] mlir = Encoding.UTF8.GetBytes(new HierarchicalCirctMlirLowerer().LowerToM
 await File.WriteAllBytesAsync(Path.Combine(output, "assist-attempt-chain.mlir"), mlir);
 await File.WriteAllBytesAsync(Path.Combine(output, "assist-attempt-chain.hwir.json"), new CanonicalHwirSerializer().Serialize(design));
 
-var rng = new Random(0xA771);
+Random rng = new Random(0xA771);
 int vectors = 0;
 for (int n = 0; n < 4096; n++)
 {
-    var input = Base();
+    Dictionary<string, ulong> input = Base();
     input["assist_enabled"] = (ulong)rng.Next(2);
     input["slot_available"] = (ulong)rng.Next(2);
     input["boundary_blocked"] = (ulong)rng.Next(2);
@@ -51,7 +53,7 @@ for (int n = 0; n < 4096; n++)
     Check(input); vectors++;
 }
 
-var directed = new List<(string Name, Dictionary<string, ulong> Inputs)>
+List<(string Name, Dictionary<string, ulong> Inputs)> directed = new List<(string Name, Dictionary<string, ulong> Inputs)>
 {
     ("Stage A reject retries next rank", Candidate(0, stageA: false, success: false, nextSuccess: true)),
     ("Stage B reject retries next rank", Candidate(1, stageB: false, success: false, nextSuccess: true)),
@@ -66,7 +68,7 @@ var directed = new List<(string Name, Dictionary<string, ulong> Inputs)>
     ("Legacy DMA-sensitive Assist retries", LegacyDmaRetry()),
     ("Legacy non-Assist bypasses reservation inputs", LegacyNonAssist())
 };
-foreach (var item in directed) Check(item.Inputs);
+foreach ((string Name, Dictionary<string, ulong> Inputs) item in directed) Check(item.Inputs);
 string lines = BuildTestbench(directed);
 await File.WriteAllTextAsync(Path.Combine(output, "assist-attempt-chain.tb.sv"), lines);
 await File.WriteAllTextAsync(Path.Combine(output, "assist-attempt-chain-semantic.json"), JsonSerializer.Serialize(new
@@ -81,10 +83,10 @@ Console.WriteLine($"Assist attempt-chain HWIR PASS: {design.CanonicalDigest}; in
 
 async Task WriteSourceEvidence(string dir, byte[] captured, HwValidatedDesign validated)
 {
-    var method = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(captured)).GetRoot()
+    MethodDeclarationSyntax method = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(captured)).GetRoot()
         .DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>()
         .Single(m => m.Identifier.ValueText == "TryInjectAssistCandidates");
-    var pos = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
+    LinePosition pos = method.Identifier.GetLocation().GetLineSpan().StartLinePosition;
     string sourcePath = Path.GetFullPath(model);
     string producerRoot = @"C:\Users\Yuriy\Desktop\CircuitWeave-main";
     string projectGraphPath = Path.Combine(producerRoot, "artifacts/processor-20261114/publication-inputs/hybridcpu-debug-project-graph-v3.json");
@@ -114,7 +116,7 @@ async Task WriteSourceEvidence(string dir, byte[] captured, HwValidatedDesign va
 
 Dictionary<string, ulong> Base()
 {
-    var values = module.Ports.Where(p => p.Direction == HwPortDirection.Input)
+    Dictionary<string, ulong> values = module.Ports.Where(p => p.Direction == HwPortDirection.Input)
         .ToDictionary(p => p.Name, _ => 0UL, StringComparer.Ordinal);
     values["assist_enabled"] = 1; values["slot_available"] = 1; values["typed_slot_enabled"] = 1;
     for (int i = 0; i < 4; i++)
@@ -131,7 +133,7 @@ Dictionary<string, ulong> Base()
 Dictionary<string, ulong> Candidate(int owner, bool stageA = true, bool stageB = true, bool backpressure = true,
     bool quota = true, bool success = true, bool nextSuccess = false)
 {
-    var x = Base(); x["owner_vt"] = (ulong)owner;
+    Dictionary<string, ulong> x = Base(); x["owner_vt"] = (ulong)owner;
     x["rank0_stage_a_pass"] = stageA ? 1UL : 0UL; x["rank0_stage_b_pass"] = stageB ? 1UL : 0UL;
     x["rank0_backpressure_pass"] = backpressure ? 1UL : 0UL; x["rank0_quota_pass"] = quota ? 1UL : 0UL;
     x["rank0_vt"] = (ulong)((owner + 1) % 4); x["rank0_is_assist_op"] = 1;
@@ -142,35 +144,35 @@ Dictionary<string, ulong> Candidate(int owner, bool stageA = true, bool stageB =
 
 Dictionary<string, ulong> SkipThenCommit()
 {
-    var x = Base(); x["owner_vt"] = 0; x["rank0_vt"] = 0; x["rank1_port_valid"] = 0;
+    Dictionary<string, ulong> x = Base(); x["owner_vt"] = 0; x["rank0_vt"] = 0; x["rank1_port_valid"] = 0;
     x["rank2_vt"] = 2; return x;
 }
 
 Dictionary<string, ulong> EntryBlocked(bool slot, bool boundary)
 {
-    var x = Base(); x["slot_available"] = slot ? 0UL : 1UL; x["boundary_blocked"] = boundary ? 1UL : 0UL; return x;
+    Dictionary<string, ulong> x = Base(); x["slot_available"] = slot ? 0UL : 1UL; x["boundary_blocked"] = boundary ? 1UL : 0UL; return x;
 }
 
 Dictionary<string, ulong> UndefinedRank3()
 {
-    var x = Base(); x["owner_vt"] = 0; x["rank0_stage_a_pass"] = 0; x["rank1_stage_a_pass"] = 0;
+    Dictionary<string, ulong> x = Base(); x["owner_vt"] = 0; x["rank0_stage_a_pass"] = 0; x["rank1_stage_a_pass"] = 0;
     x["rank2_stage_a_pass"] = 0; x["rank3_defined"] = 0; return x;
 }
 
 Dictionary<string, ulong> OutOfRangeRank3()
 {
-    var x = UndefinedRank3(); x["rank3_defined"] = 1; x["rank3_vt"] = 7; return x;
+    Dictionary<string, ulong> x = UndefinedRank3(); x["rank3_defined"] = 1; x["rank3_vt"] = 7; return x;
 }
 
 Dictionary<string, ulong> LegacyDmaRetry()
 {
-    var x = Candidate(0, success: false, nextSuccess: true); x["typed_slot_enabled"] = 0;
+    Dictionary<string, ulong> x = Candidate(0, success: false, nextSuccess: true); x["typed_slot_enabled"] = 0;
     x["rank0_legacy_dma_sensitive"] = 1; x["rank1_legacy_dma_sensitive"] = 0; return x;
 }
 
 Dictionary<string, ulong> LegacyNonAssist()
 {
-    var x = Candidate(0); x["typed_slot_enabled"] = 0; x["rank0_is_assist_op"] = 0;
+    Dictionary<string, ulong> x = Candidate(0); x["typed_slot_enabled"] = 0; x["rank0_is_assist_op"] = 0;
     x["rank0_backpressure_pass"] = 0; x["rank0_quota_pass"] = 0; return x;
 }
 
@@ -178,13 +180,13 @@ void Check(Dictionary<string, ulong> input)
 {
     Dictionary<string, ulong> expected = Oracle(input);
     Dictionary<string, ulong> actual = Evaluate(module, input);
-    foreach (var pair in expected)
+    foreach (KeyValuePair<string, ulong> pair in expected)
         if (actual[pair.Key] != pair.Value) throw new InvalidOperationException($"Attempt-chain mismatch {pair.Key}: actual={actual[pair.Key]} expected={pair.Value}; input={JsonSerializer.Serialize(input)}; actualOutputs={JsonSerializer.Serialize(actual)}; expectedOutputs={JsonSerializer.Serialize(expected)}");
 }
 
 Dictionary<string, ulong> Oracle(Dictionary<string, ulong> x)
 {
-    var result = module.Ports.Where(p => p.Direction == HwPortDirection.Output).ToDictionary(p => p.Name, _ => 0UL, StringComparer.Ordinal);
+    Dictionary<string, ulong> result = module.Ports.Where(p => p.Direction == HwPortDirection.Output).ToDictionary(p => p.Name, _ => 0UL, StringComparer.Ordinal);
     bool active = x["assist_enabled"] != 0 && x["slot_available"] != 0 && x["boundary_blocked"] == 0;
     bool typed = x["typed_slot_enabled"] != 0; int count = 0;
     for (int i = 0; i < 4 && active && count < BridgeHwirAssistAttemptChain.AssistBundleQuota; i++)
@@ -223,9 +225,9 @@ Dictionary<string, ulong> Oracle(Dictionary<string, ulong> x)
 
 Dictionary<string, ulong> Evaluate(HwModule m, Dictionary<string, ulong> input)
 {
-    var map = m.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
-    var drives = m.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
-    var cache = new Dictionary<string, ulong>(input, StringComparer.Ordinal);
+    Dictionary<string, HwNode> map = m.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
+    Dictionary<string, string> drives = m.Nodes.OfType<HwOutputDriveNode>().ToDictionary(n => n.OutputPort, n => n.Value, StringComparer.Ordinal);
+    Dictionary<string, ulong> cache = new Dictionary<string, ulong>(input, StringComparer.Ordinal);
     ulong Signal(string name)
     {
         if (cache.TryGetValue(name, out ulong value)) return value;
@@ -254,19 +256,19 @@ Dictionary<string, ulong> Evaluate(HwModule m, Dictionary<string, ulong> input)
 
 string BuildTestbench(List<(string Name, Dictionary<string, ulong> Inputs)> cases)
 {
-    var inputPorts = module.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
-    var outputPorts = module.Ports.Where(p => p.Direction == HwPortDirection.Output).ToArray();
-    var b = new StringBuilder("`timescale 1ns/1ps\nmodule assist_attempt_chain_tb;\n");
-    foreach (var p in inputPorts) b.AppendLine(p.Type.Width == 1 ? $"logic {p.Name};" : $"logic [{p.Type.Width - 1}:0] {p.Name};");
-    foreach (var p in outputPorts) b.AppendLine(p.Type.Width == 1 ? $"wire {p.Name};" : $"wire [{p.Type.Width - 1}:0] {p.Name};");
+    HwPortContract[] inputPorts = module.Ports.Where(p => p.Direction == HwPortDirection.Input).ToArray();
+    HwPortContract[] outputPorts = module.Ports.Where(p => p.Direction == HwPortDirection.Output).ToArray();
+    StringBuilder b = new StringBuilder("`timescale 1ns/1ps\nmodule assist_attempt_chain_tb;\n");
+    foreach (HwPortContract? p in inputPorts) b.AppendLine(p.Type.Width == 1 ? $"logic {p.Name};" : $"logic [{p.Type.Width - 1}:0] {p.Name};");
+    foreach (HwPortContract? p in outputPorts) b.AppendLine(p.Type.Width == 1 ? $"wire {p.Name};" : $"wire [{p.Type.Width - 1}:0] {p.Name};");
     b.AppendLine("assist_ordered_attempt_chain dut (.*);\ninitial begin");
     int index = 0;
-    foreach (var item in cases)
+    foreach ((string Name, Dictionary<string, ulong> Inputs) item in cases)
     {
-        foreach (var p in inputPorts) b.AppendLine($"  {p.Name} = {p.Type.Width}'d{item.Inputs[p.Name]};");
+        foreach (HwPortContract? p in inputPorts) b.AppendLine($"  {p.Name} = {p.Type.Width}'d{item.Inputs[p.Name]};");
         b.AppendLine("  #1;");
-        var expected = Oracle(item.Inputs);
-        foreach (var p in outputPorts)
+        Dictionary<string, ulong> expected = Oracle(item.Inputs);
+        foreach (HwPortContract? p in outputPorts)
             b.AppendLine($"  if ({p.Name} !== {p.Type.Width}'d{expected[p.Name]}) $fatal(1, \"case {index} {p.Name} expected {expected[p.Name]} got %0d\", {p.Name});");
         b.AppendLine($"  $display(\"PASS {item.Name}\");"); index++;
     }
@@ -284,7 +286,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
     HwValidatedDesign design = new FailClosedHardwareIrValidator().Validate(sourceDesign).Validated
         ?? throw new InvalidDataException("Assist attempt-chain HWIR no longer validates.");
     byte[] Read(string name) => File.ReadAllBytes(Path.Combine(run, name));
-    var supplements = new[]
+    StudioSupplementArtifact[] supplements = new[]
     {
         ("assist-attempt-chain-mlir", StudioArtifactKind.Mlir, "assist-attempt-chain.mlir"),
         ("assist-attempt-chain-rtl", StudioArtifactKind.SystemVerilog, "assist-attempt-chain.sv"),
@@ -307,7 +309,7 @@ static async Task PublishCandidate(string runDirectory, string workspace)
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant());
     }).ToArray();
     byte[] pins = Read("assist-attempt-chain-source-pins.json");
-    var stages = new[]
+    CompilationStageRecord[] stages = new[]
     {
         new CompilationStageRecord(CompilationStage.SourceAdmission, CompilationStageStatus.NotRun, "One exact dirty-worktree Assist method is captured; project-wide source admission was not run."),
         new CompilationStageRecord(CompilationStage.HardwareIrValidation, CompilationStageStatus.Completed, "Source-pinned ordered four-rank retry/stop control passed fail-closed HWIR validation."),
@@ -316,22 +318,22 @@ static async Task PublishCandidate(string runDirectory, string workspace)
         new CompilationStageRecord(CompilationStage.EvidencePromotion, CompilationStageStatus.NotRun, "StructuralOnly: no legality derivation, reservation-state cascade, cycle lifecycle, or Golden equivalence.")
     };
     string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(pins)).ToLowerInvariant();
-    var request = new StudioCompilerPublicationRequest("hybridcpu-assist-attempt-chain-v1",
+    StudioCompilerPublicationRequest request = new StudioCompilerPublicationRequest("hybridcpu-assist-attempt-chain-v1",
         "HybridCPU Assist ordered candidate retry/commit control", "assistchain" + design.CanonicalDigest[..16], design,
         new HwTargetDescription("CIRCT generic", "combinational", "circt-cli"), stages,
         Supplements: supplements, SourceDigest: hash);
     StudioPublicationReceipt receipt = await new StudioSnapshotPublisher().PublishAsync(request, target);
     Console.WriteLine(JsonSerializer.Serialize(receipt, new JsonSerializerOptions { WriteIndented = true }));
-    var opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
+    CircuitWeave.Studio.Contracts.StudioLoadResult<StudioWorkspaceSession> opened = await new StudioWorkspaceLoader().OpenAsync(Path.Combine(target, "studio.project.json"));
     if (!opened.Success || opened.Value is null) throw new InvalidDataException("Studio API refused Assist attempt-chain publication: " + opened.Error);
-    var session = opened.Value;
-    var nav = GraphNavigationIndex.Create(session.Graph);
+    StudioWorkspaceSession session = opened.Value;
+    GraphNavigationIndex nav = GraphNavigationIndex.Create(session.Graph);
     if (session.Graph.Nodes.Count(n => n.Kind == CircuitWeave.Studio.Contracts.StudioGraphNodeKind.Module) != 1 ||
         session.Graph.Trust != CircuitWeave.Studio.Contracts.StudioDocumentTrust.StructuralOnly ||
         nav.GetRoots(0, 8).Items.Length == 0 || nav.GetChildren(nav.TopModuleId, 0, 16).Items.Length == 0)
         throw new InvalidDataException("Assist attempt-chain Studio hierarchy or trust check failed.");
-    var search = SourceInventorySearch.Find(session.SourceInventory?.Symbols ?? Array.Empty<StudioSourceInventorySymbol>(), "TryInjectAssistCandidates");
-    var mapping = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == "1bfe41a49cf11c80fa6c6aee87accb54b78b331f" &&
+    IReadOnlyList<SourceInventorySearch.Match> search = SourceInventorySearch.Find(session.SourceInventory?.Symbols ?? Array.Empty<StudioSourceInventorySymbol>(), "TryInjectAssistCandidates");
+    StudioImportedSourceMapping? mapping = session.SourceMap?.Mappings.FirstOrDefault(m => m.Source.Commit == "1bfe41a49cf11c80fa6c6aee87accb54b78b331f" &&
         m.Source.RelativePath.EndsWith("MicroOpScheduler.Assist.cs", StringComparison.Ordinal));
     if (search.Count == 0 || mapping is null || !nav.TryGetNode(mapping.GraphNodeId, out _) ||
         string.IsNullOrWhiteSpace(CapturedNodeSource.Excerpt(session, mapping.Source)))

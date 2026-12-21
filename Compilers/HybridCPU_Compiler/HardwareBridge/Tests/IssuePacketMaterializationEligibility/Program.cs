@@ -21,8 +21,8 @@ string[] pinned = [
 ];
 if (!hashes.SequenceEqual(pinned, StringComparer.Ordinal))
     throw new InvalidDataException("Issue-packet materialization source bytes differ from the pinned snapshot.");
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
-var design = BridgeHwirIssuePacketMaterializationEligibility.Compile(materialization, packet, issueLane, hashes,
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwValidatedDesign design = BridgeHwirIssuePacketMaterializationEligibility.Compile(materialization, packet, issueLane, hashes,
     "1bfe41a49cf11c80fa6c6aee87accb54b78b331f", toolchain);
 File.WriteAllBytes(Path.Combine(output, "materialization-eligibility.hwir.json"), new CanonicalHwirSerializer().Serialize(design));
 string mlir = new HierarchicalCirctMlirLowerer().LowerToMlir(design,

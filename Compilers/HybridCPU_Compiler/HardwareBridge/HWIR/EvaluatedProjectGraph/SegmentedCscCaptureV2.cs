@@ -138,7 +138,7 @@ internal static class SegmentedCscCaptureV2
                 ["workingDirectory"] = c.WorkingDirectory,
                 ["generatorOutputDirectory"] = c.GeneratorOutputDirectory
             }).ToList();
-            var payload = new JsonObject
+            JsonObject payload = new JsonObject
             {
                 ["schema"] = Schema,
                 ["disposition"] = "unqualified-software-observation",
@@ -182,7 +182,7 @@ internal static class SegmentedCscCaptureV2
         if (nodesElement.ValueKind != JsonValueKind.Array || nodesElement.GetArrayLength() is < 1 or > MaxCommands)
             throw new InvalidDataException("Evaluated graph is empty or oversized.");
         string rootProject = Text(graph, "root");
-        var nodes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+        Dictionary<string, JsonElement> nodes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         bool rootFound = false;
         foreach (JsonElement node in nodesElement.EnumerateArray())
         {
@@ -195,10 +195,10 @@ internal static class SegmentedCscCaptureV2
         if (projects.ValueKind != JsonValueKind.Array || projects.GetArrayLength() != nodes.Count)
             throw new InvalidDataException("Csc observations do not cover the evaluated graph.");
 
-        var entries = new List<Entry>();
-        var commands = new List<Command>();
-        var originals = new List<FileIdentity>();
-        var seenNodes = new HashSet<string>(StringComparer.Ordinal);
+        List<Entry> entries = new List<Entry>();
+        List<Command> commands = new List<Command>();
+        List<FileIdentity> originals = new List<FileIdentity>();
+        HashSet<string> seenNodes = new HashSet<string>(StringComparer.Ordinal);
         foreach (JsonElement project in projects.EnumerateArray())
         {
             string nodeId = Text(project, "nodeId");
@@ -220,7 +220,7 @@ internal static class SegmentedCscCaptureV2
             if (Sha(Canonical(argv)) != argvSha) throw new InvalidDataException("Changed Csc option/argument vector.");
             (List<string> sources, List<FileArgument> artifacts, string? generatorDir) = CommandFiles(argv, cwd);
             JsonElement graphCompile = node.GetProperty("compileFiles");
-            var expectedOriginals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> expectedOriginals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (JsonElement compile in graphCompile.EnumerateArray())
             {
                 string p = CompilerInputPath(compile.GetString()!, Path.GetDirectoryName(nodeProject)!, isDirectory: false);
@@ -229,7 +229,7 @@ internal static class SegmentedCscCaptureV2
             JsonElement sourceRows = project.GetProperty("sources");
             if (sourceRows.ValueKind != JsonValueKind.Array || sourceRows.GetArrayLength() != sources.Count)
                 throw new InvalidDataException("Missing or extra Csc source map.");
-            var sourceMap = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, JsonElement> sourceMap = new Dictionary<string, JsonElement>(StringComparer.OrdinalIgnoreCase);
             foreach (JsonElement source in sourceRows.EnumerateArray())
             {
                 string path = CompilerInputPath(Text(source, "path"), cwd, isDirectory: false);
@@ -238,7 +238,7 @@ internal static class SegmentedCscCaptureV2
             if (sourceMap.Count != sources.Count || !sourceMap.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(sources))
                 throw new InvalidDataException("Csc source map differs from argv.");
 
-            var seenOriginals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seenOriginals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string sourcePath in sources)
             {
                 JsonElement source = sourceMap[sourcePath];
@@ -312,7 +312,7 @@ internal static class SegmentedCscCaptureV2
             throw new InvalidDataException("Invalid generated-source inventory.");
         if (generatorDir is null && generated.GetArrayLength() != 0)
             throw new InvalidDataException("Generator outputs exist without /generatedfilesout.");
-        var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (JsonElement source in generated.EnumerateArray())
         {
             string path = CompilerInputPath(Text(source, "path"), generatorDir!, isDirectory: false);
@@ -320,7 +320,7 @@ internal static class SegmentedCscCaptureV2
         }
         if (generatorDir is not null)
         {
-            var actual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> actual = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string file in EnumerateFilesWithoutReparse(generatorDir, clock, timeout))
             {
                 ValidatePath(file, isDirectory: false);
@@ -341,7 +341,7 @@ internal static class SegmentedCscCaptureV2
 
     private static IEnumerable<string> EnumerateFilesWithoutReparse(string root, Stopwatch clock, double timeout)
     {
-        var pending = new Stack<string>();
+        Stack<string> pending = new Stack<string>();
         pending.Push(root);
         int visited = 0;
         while (pending.Count != 0)
@@ -368,7 +368,7 @@ internal static class SegmentedCscCaptureV2
         JsonElement pins = project.GetProperty("filePins");
         if (pins.ValueKind != JsonValueKind.Array || pins.GetArrayLength() != artifacts.Count)
             throw new InvalidDataException("Missing Csc reference/analyzer byte pins.");
-        var pinMap = new Dictionary<(string Kind, string Path), string>();
+        Dictionary<(string Kind, string Path), string> pinMap = new Dictionary<(string Kind, string Path), string>();
         foreach (JsonElement pin in pins.EnumerateArray())
         {
             string kind = Text(pin, "kind");
@@ -406,8 +406,8 @@ internal static class SegmentedCscCaptureV2
         if (!tokens.Any(x => x.Equals("/target:library", StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Unsupported Csc output kind.");
 
-        var sourceList = new List<string>();
-        var artifactList = new List<FileArgument>();
+        List<string> sourceList = new List<string>();
+        List<FileArgument> artifactList = new List<FileArgument>();
         string? generatorDir = null;
         (string Prefix, string Kind)[] filePrefixes =
         [
@@ -544,7 +544,7 @@ internal static class SegmentedCscCaptureV2
         string? root = Path.GetPathRoot(value);
         if (root is null) throw new InvalidDataException("Compiler path has no root.");
         string[] rawParts = value[root.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
-        var parts = new List<string>();
+        List<string> parts = new List<string>();
         for (int i = 0; i < rawParts.Length; i++)
         {
             string part = rawParts[i];
@@ -658,7 +658,7 @@ internal static class SegmentedCscCaptureV2
     {
         if (value.ValueKind == JsonValueKind.Object)
         {
-            var names = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
             foreach (JsonProperty property in value.EnumerateObject())
             {
                 if (!names.Add(property.Name)) throw new InvalidDataException("Duplicate JSON property: " + property.Name);

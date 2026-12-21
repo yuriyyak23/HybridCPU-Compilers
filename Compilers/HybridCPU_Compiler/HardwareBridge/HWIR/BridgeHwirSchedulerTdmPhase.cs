@@ -38,14 +38,14 @@ public static class BridgeHwirSchedulerTdmPhase
         string eligibilityHash = Convert.ToHexString(SHA256.HashData(eligibilityBytes)).ToLowerInvariant();
         if (eligibilityHash != EligibilitySha256)
             throw new InvalidDataException("Scheduler eligibility sources are stale.");
-        var eligibilityTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(eligibilityBytes));
+        SyntaxTree eligibilityTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(eligibilityBytes));
         if (eligibilityTree.GetDiagnostics().Any(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error))
             throw new InvalidDataException("Scheduler eligibility source does not parse.");
         MethodDeclarationSyntax normalizeMethod = eligibilityTree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "NormalizeEligibleVirtualThreadMask");
         MethodDeclarationSyntax stateMethod = eligibilityTree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "CreateEligibleSmtNominationState");
-        var stateProperty = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerBytes)).GetRoot()
+        PropertyDeclarationSyntax stateProperty = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerBytes)).GetRoot()
             .DescendantNodes().OfType<PropertyDeclarationSyntax>().Single(p => p.Identifier.ValueText == "HasReadyBackgroundCandidates");
         PropertyDeclarationSyntax allEligibleProperty = eligibilityTree.GetRoot().DescendantNodes().OfType<PropertyDeclarationSyntax>()
             .Single(p => p.Identifier.ValueText == "AllEligibleVirtualThreadMask");
@@ -62,10 +62,10 @@ public static class BridgeHwirSchedulerTdmPhase
             !stateMethod.DescendantNodes().OfType<ReturnStatementSyntax>().Any(r => r.Expression?.ToString() == "new SmtNominationState(visibleReadyMask)") ||
             stateProperty.ExpressionBody?.Expression.NormalizeWhitespace().ToFullString() != "(ReadyMask & 0b1110) != 0")
             throw new InvalidDataException("SMT eligible ready-mask construction or background predicate changed.");
-        var admissionTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(admissionBytes));
+        SyntaxTree admissionTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(admissionBytes));
         if (admissionTree.GetDiagnostics().Any(d => d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error))
             throw new InvalidDataException("Scheduler admission source does not parse.");
-        var admissionOwner = admissionTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
+        ClassDeclarationSyntax admissionOwner = admissionTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(c => c.Identifier.ValueText == "MicroOpScheduler" &&
                 c.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Single().Name.ToString() == "YAKSys_Hybrid_CPU.Core");
         MethodDeclarationSyntax rankMethod = admissionOwner.Members.OfType<MethodDeclarationSyntax>()
@@ -79,11 +79,11 @@ public static class BridgeHwirSchedulerTdmPhase
             rankMethod.Body?.Statements is not [ReturnStatementSyntax rankReturn] ||
             rankReturn.NormalizeWhitespace().ToFullString() != "return forceTdm ? ((scanIndex + 1) % SMT_WAYS) : scanIndex;")
             throw new InvalidDataException("Legacy four-way rank formula or signature changed.");
-        var smtTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(methodBytes));
-        var schedulerMethod = smtTree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
+        SyntaxTree smtTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(methodBytes));
+        MethodDeclarationSyntax schedulerMethod = smtTree.GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>()
             .Single(m => m.Identifier.ValueText == "PackBundleIntraCoreSmt" && m.ParameterList.Parameters.Count == 5);
-        var schedulerTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerBytes));
-        var schedulerOwner = schedulerTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
+        SyntaxTree schedulerTree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(schedulerBytes));
+        ClassDeclarationSyntax schedulerOwner = schedulerTree.GetRoot().DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(c => c.Identifier.ValueText == "MicroOpScheduler" &&
                 c.Ancestors().OfType<BaseNamespaceDeclarationSyntax>().Single().Name.ToString() == "YAKSys_Hybrid_CPU.Core");
         EnumDeclarationSyntax fspStages = schedulerOwner.Members.OfType<EnumDeclarationSyntax>()
@@ -95,11 +95,11 @@ public static class BridgeHwirSchedulerTdmPhase
             throw new InvalidDataException("FSP stage enum no longer covers the two expected early-return stages.");
         bool ReturnsBundle(IfStatementSyntax statement) => statement.DescendantNodes().OfType<ReturnStatementSyntax>()
             .Any(r => r.Expression?.ToString() == "result");
-        var sched2 = schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>()
+        IfStatementSyntax sched2 = schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>()
             .Single(i => i.Condition.NormalizeWhitespace().ToFullString() == "PipelinedFspEnabled && _fspCurrentStage == FspPipelineStage.SCHED2");
-        var sched1 = schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>()
+        IfStatementSyntax sched1 = schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>()
             .Single(i => i.Condition.NormalizeWhitespace().ToFullString() == "PipelinedFspEnabled && _fspCurrentStage == FspPipelineStage.SCHED1");
-        var boundary = schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>()
+        IfStatementSyntax boundary = schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>()
             .Single(i => i.Condition.ToString() == "IsSmtBundleBlockedByBoundaryGuard(bundleCert, bundleMetadata, boundaryGuard)");
         if (!ReturnsBundle(sched2) || !ReturnsBundle(sched1) || !ReturnsBundle(boundary) ||
             schedulerMethod.DescendantNodes().OfType<IfStatementSyntax>().ToList().IndexOf(sched2) >=
@@ -130,10 +130,10 @@ public static class BridgeHwirSchedulerTdmPhase
             Type = "YAKSys_Hybrid_CPU.Core.MicroOpScheduler",
             Member = "PackBundleIntraCoreSmt"
         };
-        var bit = new HwBitVectorType(1);
-        var u64 = new HwBitVectorType(64);
-        var u2 = new HwBitVectorType(2);
-        var ports = sourceModule.Ports.Where(p => p.Name != "cycle_count").ToList();
+        HwBitVectorType bit = new HwBitVectorType(1);
+        HwBitVectorType u64 = new HwBitVectorType(64);
+        HwBitVectorType u2 = new HwBitVectorType(2);
+        List<HwPortContract> ports = sourceModule.Ports.Where(p => p.Name != "cycle_count").ToList();
         ports.Add(new("pipelined_fsp_enabled", HwPortDirection.Input, bit));
         ports.Add(new("boundary_guard_blocked", HwPortDirection.Input, bit));
         ports.Add(new("smt_port_valid_mask", HwPortDirection.Input, new HwBitVectorType(8)));
@@ -187,9 +187,9 @@ public static class BridgeHwirSchedulerTdmPhase
             .. Enumerable.Range(0, 4).Select(i => new HwOutputDriveNode($"drive_legacy_rank_{i}",
                 $"legacy_rank_{i}", $"legacy_rank_value{i}", origin))
         ];
-        var contract = new HwHardwareContract("hybridcpu.scheduler.tdm-legacy-rank.initial-enable.v1",
+        HwHardwareContract contract = new HwHardwareContract("hybridcpu.scheduler.tdm-legacy-rank.initial-enable.v1",
             HwModuleKind.Clocked, ports, new HwTimingContract(1, 1, "call_clock"));
-        var module = sourceModule with
+        HwModule module = sourceModule with
         {
             Id = "scheduler_tdm_legacy_rank",
             Name = "scheduler_tdm_legacy_rank",
@@ -198,7 +198,7 @@ public static class BridgeHwirSchedulerTdmPhase
             Contract = contract,
             Origin = origin
         };
-        var design = sourceDesign with
+        HwDesign design = sourceDesign with
         {
             TopModule = module.Id,
             Modules = [module],

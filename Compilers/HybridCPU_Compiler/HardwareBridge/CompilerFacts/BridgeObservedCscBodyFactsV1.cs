@@ -36,8 +36,8 @@ public static class BridgeObservedCscBodyImporterV1
         if (roots.Count is < 1 or > 32)
             throw new ArgumentException("One to 32 exact MethodDef roots are required.", nameof(roots));
 
-        var selectors = new List<RestrictedCilMethodSelectorV1>(roots.Count);
-        var tokens = new HashSet<int>();
+        List<RestrictedCilMethodSelectorV1> selectors = new List<RestrictedCilMethodSelectorV1>(roots.Count);
+        HashSet<int> tokens = new HashSet<int>();
         foreach (BridgeObservedCscRootV1 root in roots)
         {
             if (root is null || string.IsNullOrWhiteSpace(root.TypeName) ||
@@ -52,7 +52,7 @@ public static class BridgeObservedCscBodyImporterV1
         if (Hash(ownedPe) != expectedPeSha256 || Hash(ownedPdb) != expectedPdbSha256)
             throw new InvalidDataException("Observed Csc PE or portable PDB differs from its expected pin.");
 
-        var importer = new RestrictedCilImporterV1(mode: RestrictedCilImportModeV1.ScalarControlFlowV2);
+        RestrictedCilImporterV1 importer = new RestrictedCilImporterV1(mode: RestrictedCilImportModeV1.ScalarControlFlowV2);
         ManagedCallGraphCompilationV1 compiled = importer.ImportBodyWorld(new(
             ManagedBodyWorldModeV1.StandaloneRestrictedModule,
             ownedPe, Schema + ":" + captureSha256, selectors, []), cancellationToken);
@@ -60,7 +60,7 @@ public static class BridgeObservedCscBodyImporterV1
             throw new InvalidDataException("Observed Csc body import refused: " +
                 string.Join(" | ", compiled.Diagnostics.Select(d => d.Code + " " + d.Message)));
 
-        var methods = new List<BridgeObservedCscMethodV1>(compiled.Methods.Count);
+        List<BridgeObservedCscMethodV1> methods = new List<BridgeObservedCscMethodV1>(compiled.Methods.Count);
         foreach (ManagedCompiledMethodV1 method in compiled.Methods)
         {
             cancellationToken.ThrowIfCancellationRequested();

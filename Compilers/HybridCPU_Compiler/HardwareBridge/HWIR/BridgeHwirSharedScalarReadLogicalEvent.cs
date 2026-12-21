@@ -6,6 +6,7 @@ using CircuitWeave.HWIR;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 
 namespace HybridCPU.Compiler.HardwareBridge.Hwir;
 
@@ -33,8 +34,8 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
             throw new InvalidDataException("Shared scalar logical-event source bytes changed.");
         if (baseCommit.Length != 40 || baseCommit.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')) ||
             toolchain.HardwareLanguageProfile != "hwp-hwir-comb-v1") throw new InvalidDataException("Pinned base context and combinational profile required.");
-        var root = Parse(controllerSource); var bindingRoot = Parse(bindingSource);
-        var owner = root.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(c => c.Identifier.ValueText == "MemoryCycleController");
+        SyntaxNode root = Parse(controllerSource); SyntaxNode bindingRoot = Parse(bindingSource);
+        ClassDeclarationSyntax owner = root.DescendantNodes().OfType<ClassDeclarationSyntax>().Single(c => c.Identifier.ValueText == "MemoryCycleController");
         MethodDeclarationSyntax Method(string name) => owner.Members.OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == name);
         void Contains(string method, params string[] fragments)
         {
@@ -57,14 +58,14 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
         Contains("AdvanceCompatibilityCycles", "TickOneCycle()"); Contains("AdvancePlatformEdge", "TickOneCycle()");
         if (!bindingRoot.DescendantNodes().OfType<RecordDeclarationSyntax>().Any(s => s.ClassOrStructKeyword.IsKind(SyntaxKind.StructKeyword) && s.Identifier.ValueText == "PhysicalMemoryBankBinding")) throw new InvalidDataException("Captured physical binding type missing.");
         string digest = Hash(Encoding.UTF8.GetBytes("shared-scalar-logical-event/v1|" + ControllerSha256 + "|" + BindingSha256 + "|" + Scope));
-        var position = Method("TryAcceptRead").Identifier.GetLocation().GetLineSpan().StartLinePosition;
-        var origin = new HwSourceOrigin("urn:circuitweave:dirty-source-capture:sha256:" + ControllerSha256, GitBlobId(controllerSource),
+        LinePosition position = Method("TryAcceptRead").Identifier.GetLocation().GetLineSpan().StartLinePosition;
+        HwSourceOrigin origin = new HwSourceOrigin("urn:circuitweave:dirty-source-capture:sha256:" + ControllerSha256, GitBlobId(controllerSource),
             "HybridCPU_ISE/CloseToHSL/Memory/Timing/MemoryCycleController.cs", "CircuitWeave.SharedScalarRead.LogicalEvent",
             "HybridCPU_ISE.CloseToHSL.Memory.Timing.MemoryCycleController", "TryAcceptRead", digest, HwSourceRole.Primary, position.Line + 1, position.Character + 1);
         _ = bindingRoot.DescendantNodes().OfType<RecordDeclarationSyntax>().Single(s => s.ClassOrStructKeyword.IsKind(SyntaxKind.StructKeyword) && s.Identifier.ValueText == "PhysicalMemoryBankBinding");
-        var ports = new List<HwPortContract>(); var nodes = new List<HwNode>(); int serial = 0;
-        var constants = new Dictionary<(ulong,int),string>();
-        var expressions = new Dictionary<string,string>(StringComparer.Ordinal);
+        List<HwPortContract> ports = new List<HwPortContract>(); List<HwNode> nodes = new List<HwNode>(); int serial = 0;
+        Dictionary<(ulong, int), string> constants = new Dictionary<(ulong,int),string>();
+        Dictionary<string, string> expressions = new Dictionary<string,string>(StringComparer.Ordinal);
         HwBitVectorType T(int width) => new(width);
         string Input(string name, int width) { ports.Add(new(name, HwPortDirection.Input, T(width))); return name; }
         string C(ulong value, int width) { if(constants.TryGetValue((value,width),out string? prior)) return prior; string id = "k" + serial++; nodes.Add(new HwConstantNode(id, T(width), Convert.ToString(unchecked((long)value), 2).PadLeft(width, '0')[^width..], origin)); constants.Add((value,width),id); return id; }
@@ -84,9 +85,9 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
         string backendValid = Input("backend_valid", 1); string backendSucceeded = Input("backend_succeeded", 1); string backendData = Input("backend_data", 64);
         string[] matchFields = ["id", "device", "address", "size", "bank_index", "bank_generation"];
         string requestClass = Input("request_class", 1);
-        var backend = matchFields.ToDictionary(f => f, f => Input("backend_" + f, f is "size" or "bank_index" ? 32 : 64));
+        Dictionary<string, string> backend = matchFields.ToDictionary(f => f, f => Input("backend_" + f, f is "size" or "bank_index" ? 32 : 64));
         (string name, int width)[] fields = [("phase",2),("class",1),("id",64),("device",64),("address",64),("size",32),("bank_index",32),("bank_generation",64),("data",64),("succeeded",1),("published_cycle",64)];
-        var slots = Enumerable.Range(0, 16).Select(i => fields.ToDictionary(f => f.name, f => Input("s" + i + "_" + f.name, f.width))).ToArray();
+        Dictionary<string, string>[] slots = Enumerable.Range(0, 16).Select(i => fields.ToDictionary(f => f.name, f => Input("s" + i + "_" + f.name, f.width))).ToArray();
         string SizeOk(string s) => Or(Or(Eq(s,C(1,32)), Eq(s,C(2,32))),Or(Eq(s,C(4,32)), Eq(s,C(8,32))));
         string BankOk(string b) => Op("ult64", 1, Op("zext",64,b), C(1UL << 31,64));
         string[] empty = slots.Select(s => Eq(s["phase"],phase[0])).ToArray(); string[] queued = slots.Select(s => Eq(s["phase"],phase[1])).ToArray();
@@ -106,7 +107,7 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
             explicitOutstanding = Op("add", 5, explicitOutstanding, Op("zext", 5, And(occupied, Eq(slots[i]["class"], zero))));
             singleLaneOutstanding = Op("add", 5, singleLaneOutstanding, Op("zext", 5, And(occupied, Eq(slots[i]["class"], one))));
         }
-        string hasQueued=zero; var selected = matchFields.ToDictionary(f=>f,f=>f is "size" or "bank_index" ? z32 : z64);
+        string hasQueued=zero; Dictionary<string, string> selected = matchFields.ToDictionary(f=>f,f=>f is "size" or "bank_index" ? z32 : z64);
         for(int i=0;i<16;i++)
         {
             string choose = And(queued[i], Or(Not(hasQueued), Op("ult64",1,slots[i]["id"],selected["id"])));
@@ -136,7 +137,7 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
             take=Or(take,takeSlot);cancel=Or(cancel,cancelSlot);takenData=Mux(takeSlot,slots[i]["data"],takenData,64);takenSuccess=Mux(takeSlot,slots[i]["succeeded"],takenSuccess,1);takenCycle=Mux(takeSlot,slots[i]["published_cycle"],takenCycle,64);
             string publish=And(advance,next[i]); string serve=And(service,oldest[i]); string insert=And(accept,allocate[i]);
             publishedCount=Op("add",4,publishedCount,Op("zext",4,publish));
-            foreach(var f in fields)
+            foreach((string name, int width) f in fields)
             {
                 string old=slots[i][f.name]; string value=old;
                 if(f.name=="phase") value=Mux(remove,phase[0],Mux(insert,phase[1],Mux(serve,phase[2],Mux(publish,phase[3],old,2),2),2),2);
@@ -156,8 +157,8 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
         // Both pinned source byte hashes participate in the identity digest. The HWIR
         // contract permits node origins only when they equal their module's primary origin.
         const string name="shared_scalar_read_logical_event";
-        var module=new HwModule(name,name,ports,nodes,[],new HwHardwareContract("memory.shared-scalar-read.logical-event.unqualified.v1",HwModuleKind.Combinational,ports,new HwTimingContract(0,1)),origin);
-        var result=new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1",name,[module],toolchain,[]));
+        HwModule module =new HwModule(name,name,ports,nodes,[],new HwHardwareContract("memory.shared-scalar-read.logical-event.unqualified.v1",HwModuleKind.Combinational,ports,new HwTimingContract(0,1)),origin);
+        HwValidationResult result =new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1",name,[module],toolchain,[]));
         return result.Validated ?? throw new InvalidDataException($"Shared scalar logical-event HWIR refused ({nodes.Count} nodes/{ports.Count} ports): "+string.Join("; ",result.Diagnostics.Select(d=>d.Code+" "+d.Message)));
     }
 
@@ -172,7 +173,7 @@ public static class BridgeHwirSharedScalarReadLogicalEvent
     }
     private static SyntaxNode Parse(byte[] bytes)
     {
-        var tree=CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
+        SyntaxTree tree =CSharpSyntaxTree.ParseText(Encoding.UTF8.GetString(bytes).TrimStart('\uFEFF'));
         if(tree.GetDiagnostics().Any(d=>d.Severity==DiagnosticSeverity.Error)) throw new InvalidDataException("Invalid source syntax.");
         return tree.GetRoot();
     }

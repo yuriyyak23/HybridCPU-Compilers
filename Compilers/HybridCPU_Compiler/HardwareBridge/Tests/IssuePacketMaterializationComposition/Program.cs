@@ -47,8 +47,8 @@ string[] pinnedResolver = [
 if (!createHashes.SequenceEqual(pinnedCreate) || !materializationHashes.SequenceEqual(pinnedMaterialization) || !resolverHashes.SequenceEqual(pinnedResolver))
     throw new InvalidDataException("Pinned source snapshot differs.");
 const string commit = "1bfe41a49cf11c80fa6c6aee87accb54b78b331f";
-var toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
-var design = BridgeHwirIssuePacketMaterializationComposition.Compile(packet, intent, preparation, classes,
+HwToolchainIdentity toolchain = new HwToolchainIdentity("11.0.100", "15.0", "hwp-hwir-comb-v1", "circt-cli");
+HwValidatedDesign design = BridgeHwirIssuePacketMaterializationComposition.Compile(packet, intent, preparation, classes,
     placement, bundle, decode, materialization, packet, issueLane, stageFlow, dependencySummary,
     createHashes, materializationHashes, resolverHashes, commit, toolchain);
 byte[] canonical = new CanonicalHwirSerializer().Serialize(design);

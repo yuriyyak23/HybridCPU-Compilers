@@ -54,7 +54,7 @@ public static class BridgeHwirVectorPodCsr
 
         static SyntaxNode Parse(byte[] bytes)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes).TrimStart('\uFEFF'));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException("Vector-pod CSR source has C# syntax errors.");
             return tree.GetRoot();
@@ -137,7 +137,7 @@ public static class BridgeHwirVectorPodCsr
         HwModule writeModule = BuildWriteProjection(writeOrigin);
         HwModule readModule = BuildReadProjection(readOrigin);
         const string topModule = "vector_pod_csr_read_projection";
-        var design = new HwDesign("hwir/v0.1", topModule, [readModule, writeModule], toolchain, []);
+        HwDesign design = new HwDesign("hwir/v0.1", topModule, [readModule, writeModule], toolchain, []);
         HwValidationResult validation = new FailClosedHardwareIrValidator().Validate(design);
         return validation.Validated ?? throw new InvalidDataException("Vector Pod CSR HWIR refused: " +
             string.Join("; ", validation.Diagnostics.Select(d => d.Code + " " + d.Message)));
@@ -159,10 +159,10 @@ public static class BridgeHwirVectorPodCsr
     private static HwModule BuildWriteProjection(HwSourceOrigin origin)
     {
         const string name = "vector_pod_csr_write_projection";
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
-        var constants = new Dictionary<(ulong Value, int Width), string>();
-        var operations = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
+        Dictionary<(ulong Value, int Width), string> constants = new Dictionary<(ulong Value, int Width), string>();
+        Dictionary<string, string> operations = new Dictionary<string, string>(StringComparer.Ordinal);
         int serial = 0;
         HwBitVectorType Type(int width) => new(width);
         string Input(string id, int width) { ports.Add(new(id, HwPortDirection.Input, Type(width))); return id; }
@@ -216,7 +216,7 @@ public static class BridgeHwirVectorPodCsr
         Output("write_address_valid", writeValid, 1);
         Output("next_mask", nextMask, 8);
         Output("next_priority", nextPriority, 16);
-        var modulePorts = ports.ToArray();
+        HwPortContract[] modulePorts = ports.ToArray();
         return new HwModule(name, name, modulePorts, nodes, [],
             new HwHardwareContract("vector.pod-csr.write-next-state.source-projection.v1",
                 HwModuleKind.Combinational, modulePorts, new HwTimingContract(0, 1)), origin);
@@ -225,10 +225,10 @@ public static class BridgeHwirVectorPodCsr
     private static HwModule BuildReadProjection(HwSourceOrigin origin)
     {
         const string name = "vector_pod_csr_read_projection";
-        var ports = new List<HwPortContract>();
-        var nodes = new List<HwNode>();
-        var constants = new Dictionary<(ulong Value, int Width), string>();
-        var operations = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<HwPortContract> ports = new List<HwPortContract>();
+        List<HwNode> nodes = new List<HwNode>();
+        Dictionary<(ulong Value, int Width), string> constants = new Dictionary<(ulong Value, int Width), string>();
+        Dictionary<string, string> operations = new Dictionary<string, string>(StringComparer.Ordinal);
         int serial = 0;
         HwBitVectorType Type(int width) => new(width);
         string Input(string id, int width) { ports.Add(new(id, HwPortDirection.Input, Type(width))); return id; }
@@ -273,7 +273,7 @@ public static class BridgeHwirVectorPodCsr
         string readData = Mux(readValid, readWhenException, Constant(0, 64), 64);
         Output("read_address_valid", readValid, 1);
         Output("read_data", readData, 64);
-        var modulePorts = ports.ToArray();
+        HwPortContract[] modulePorts = ports.ToArray();
         return new HwModule(name, name, modulePorts, nodes, [],
             new HwHardwareContract("vector.pod-csr.read-value.source-projection.v1",
                 HwModuleKind.Combinational, modulePorts, new HwTimingContract(0, 1)), origin);

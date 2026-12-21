@@ -43,7 +43,7 @@ public static class BridgeHwirCsrStorageEvent
 
         static SyntaxNode Parse(byte[] bytes, string label)
         {
-            var tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
+            SyntaxTree tree = CSharpSyntaxTree.ParseText(new UTF8Encoding(false, true).GetString(bytes));
             if (tree.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 throw new InvalidDataException(label + " source has C# syntax errors.");
             return tree.GetRoot();
@@ -52,11 +52,11 @@ public static class BridgeHwirCsrStorageEvent
         SyntaxNode policyRoot = Parse(policySource, "CsrAccessPolicy");
         SyntaxNode addressesRoot = Parse(addressesSource, "CsrAddresses");
         SyntaxNode fsmRoot = Parse(fsmSource, "CPU_Core.FSM");
-        var csrType = csrRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+        ClassDeclarationSyntax csrType = csrRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CsrFile");
-        var registerDefaults = csrType.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax registerDefaults = csrType.Members.OfType<MethodDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "RegisterDefaults");
-        var registerMethod = csrType.Members.OfType<MethodDeclarationSyntax>()
+        MethodDeclarationSyntax registerMethod = csrType.Members.OfType<MethodDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "Register" && x.ParameterList.Parameters.Count == 3);
         const string registerBody = "{ _policies[address] = policy; _values[address] = defaultValue; }";
         static bool Same(SyntaxNode a, SyntaxNode b) => a.DescendantTokens().Select(t => t.Text)
@@ -64,9 +64,9 @@ public static class BridgeHwirCsrStorageEvent
         if (registerMethod.Body is null || !Same(registerMethod.Body, SyntaxFactory.ParseStatement(registerBody)))
             throw new InvalidDataException("CsrFile registration update semantics changed.");
 
-        var addressType = addressesRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
+        ClassDeclarationSyntax addressType = addressesRoot.DescendantNodes().OfType<ClassDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CsrAddresses");
-        var addressMap = new Dictionary<string, ushort>(StringComparer.Ordinal);
+        Dictionary<string, ushort> addressMap = new Dictionary<string, ushort>(StringComparer.Ordinal);
         foreach (FieldDeclarationSyntax field in addressType.Members.OfType<FieldDeclarationSyntax>())
         {
             if (field.Declaration.Type.ToString() != "ushort" ||
@@ -78,12 +78,12 @@ public static class BridgeHwirCsrStorageEvent
                 addressMap.Add(variable.Identifier.ValueText, Convert.ToUInt16(literal.Token.Value, System.Globalization.CultureInfo.InvariantCulture));
             }
         }
-        var policyEnum = policyRoot.DescendantNodes().OfType<EnumDeclarationSyntax>()
+        EnumDeclarationSyntax policyEnum = policyRoot.DescendantNodes().OfType<EnumDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CsrAccessPolicy");
-        var policyMap = EnumValues(policyEnum);
-        var powerEnum = fsmRoot.DescendantNodes().OfType<EnumDeclarationSyntax>()
+        Dictionary<string, ulong> policyMap = EnumValues(policyEnum);
+        EnumDeclarationSyntax powerEnum = fsmRoot.DescendantNodes().OfType<EnumDeclarationSyntax>()
             .Single(x => x.Identifier.ValueText == "CorePowerState");
-        var powerMap = EnumValues(powerEnum);
+        Dictionary<string, ulong> powerMap = EnumValues(powerEnum);
 
         ulong DefaultValue(ArgumentSyntax argument, out string expression)
         {
@@ -97,14 +97,14 @@ public static class BridgeHwirCsrStorageEvent
             throw new InvalidDataException("CsrFile RegisterDefaults has an unresolved default expression: " + expression);
         }
 
-        var calls = registerDefaults.DescendantNodes().OfType<InvocationExpressionSyntax>()
+        InvocationExpressionSyntax[] calls = registerDefaults.DescendantNodes().OfType<InvocationExpressionSyntax>()
             .Where(x => x.Expression is IdentifierNameSyntax id && id.Identifier.ValueText == "Register")
             .ToArray();
         if (calls.Length != 40) throw new InvalidDataException("Expected 40 active CsrFile registration calls; found " + calls.Length + ".");
-        var registrations = new List<Registration>(calls.Length);
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        var numericAddresses = new HashSet<ushort>();
-        var inventoryRows = new List<SourceInventoryRow>(calls.Length);
+        List<Registration> registrations = new List<Registration>(calls.Length);
+        HashSet<string> names = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<ushort> numericAddresses = new HashSet<ushort>();
+        List<SourceInventoryRow> inventoryRows = new List<SourceInventoryRow>(calls.Length);
         foreach (InvocationExpressionSyntax call in calls)
         {
             if (call.ArgumentList.Arguments.Count is < 2 or > 3 ||
@@ -132,11 +132,11 @@ public static class BridgeHwirCsrStorageEvent
             powerMap.GetValueOrDefault("P0_MaxPerformance", ulong.MaxValue) != 100)
             throw new InvalidDataException("Source registration/default crosswalk changed.");
 
-        var read = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "Read");
-        var write = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "Write");
-        var hardwareWrite = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "HardwareWrite");
-        var directRead = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "DirectRead");
-        var isRegistered = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "IsRegistered");
+        MethodDeclarationSyntax read = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "Read");
+        MethodDeclarationSyntax write = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "Write");
+        MethodDeclarationSyntax hardwareWrite = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "HardwareWrite");
+        MethodDeclarationSyntax directRead = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "DirectRead");
+        MethodDeclarationSyntax isRegistered = csrType.Members.OfType<MethodDeclarationSyntax>().Single(x => x.Identifier.ValueText == "IsRegistered");
         // Exact byte pins above bind these method bodies. The shape guards keep the event boundary explicit.
         if (!read.ToString().Contains("_reserveAccess?.Invoke(", StringComparison.Ordinal) ||
             !write.ToString().Contains("_reserveAccess?.Invoke(", StringComparison.Ordinal) ||
@@ -154,9 +154,9 @@ public static class BridgeHwirCsrStorageEvent
             "RegisterDefaults", Hash(Encoding.UTF8.GetBytes(string.Join("|", new[] { CsrFileSha256, PolicySha256, AddressesSha256, FsmSha256 }))),
             HwSourceRole.Primary, registerDefaults.Identifier.GetLocation().GetLineSpan().StartLinePosition.Line + 1,
             registerDefaults.Identifier.GetLocation().GetLineSpan().StartLinePosition.Character + 1);
-        var u1 = new HwBitVectorType(1); var u2 = new HwBitVectorType(2); var u3 = new HwBitVectorType(3);
-        var u16 = new HwBitVectorType(16); var u32 = new HwBitVectorType(32); var u64 = new HwBitVectorType(64);
-        var ports = new List<HwPortContract>(); var nodes = new List<HwNode>(); var instances = new List<HwInstanceNode>();
+        HwBitVectorType u1 = new HwBitVectorType(1); HwBitVectorType u2 = new HwBitVectorType(2); HwBitVectorType u3 = new HwBitVectorType(3);
+        HwBitVectorType u16 = new HwBitVectorType(16); HwBitVectorType u32 = new HwBitVectorType(32); HwBitVectorType u64 = new HwBitVectorType(64);
+        List<HwPortContract> ports = new List<HwPortContract>(); List<HwNode> nodes = new List<HwNode>(); List<HwInstanceNode> instances = new List<HwInstanceNode>();
         void Input(string name, HwBitVectorType type) => ports.Add(new(name, HwPortDirection.Input, type));
         void Output(string name, HwBitVectorType type) => ports.Add(new(name, HwPortDirection.Output, type));
         string Const(string id, ulong value, HwBitVectorType type)
@@ -187,7 +187,7 @@ public static class BridgeHwirCsrStorageEvent
 
         Input("event_valid", u1); Input("operation", u3); Input("address", u16);
         Input("write_data", u64); Input("privilege", u32);
-        var current = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> current = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (Registration registration in registrations)
         {
             string port = "current_" + registration.Name;
@@ -197,7 +197,7 @@ public static class BridgeHwirCsrStorageEvent
         Output("is_registered", u1); Output("read_data", u64); Output("write_enable", u1);
         Output("unknown_address_fault", u1); Output("privilege_fault", u1); Output("fault_address", u16);
         Output("required_privilege", u32); Output("actual_privilege", u32); Output("is_write_fault", u1); Output("selected_policy", u32);
-        var nextPorts = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> nextPorts = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (Registration registration in registrations)
         {
             string port = "next_" + registration.Name;
@@ -213,7 +213,7 @@ public static class BridgeHwirCsrStorageEvent
         string reserveKind = Mux("reserve_kind_write", writeKind, Const("reserve_write_code", 2, u2),
             Mux("reserve_kind_read", readKind, Const("reserve_read_code", 1, u2), Const("reserve_none", 0, u2), u2), u2);
 
-        var matches = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> matches = new Dictionary<string, string>(StringComparer.Ordinal);
         string policySignal = Const("policy_default", 0, u32); string readValue = Const("read_default", 0, u64);
         foreach (Registration registration in registrations)
         {
@@ -260,20 +260,20 @@ public static class BridgeHwirCsrStorageEvent
             string next = Mux("next_value_" + registration.Name, writeThis, inputData, current[registration.Name], u64);
             Drive("drive_next_" + registration.Name, nextPorts[registration.Name], next);
         }
-        var topPorts = ports.ToArray();
+        HwPortContract[] topPorts = ports.ToArray();
         const string moduleName = "csr_storage_serialized_event_projection";
-        var top = new HwModule(moduleName, moduleName, topPorts, nodes, instances,
+        HwModule top = new HwModule(moduleName, moduleName, topPorts, nodes, instances,
             new HwHardwareContract("csr.storage.serialized-event.unqualified.v1", HwModuleKind.Combinational,
                 topPorts, new HwTimingContract(0, 1)), origin);
         HwModule[] modules = [top, .. access.Design.Modules];
-        var result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, modules, toolchain, []));
+        HwValidationResult result = new FailClosedHardwareIrValidator().Validate(new HwDesign("hwir/v0.1", moduleName, modules, toolchain, []));
         return result.Validated ?? throw new InvalidDataException("CSR storage-event HWIR refused: " +
             string.Join("; ", result.Diagnostics.Select(d => d.Code + " " + d.Message)));
     }
 
     private static Dictionary<string, ulong> EnumValues(EnumDeclarationSyntax declaration)
     {
-        ulong next = 0; var values = new Dictionary<string, ulong>(StringComparer.Ordinal);
+        ulong next = 0; Dictionary<string, ulong> values = new Dictionary<string, ulong>(StringComparer.Ordinal);
         foreach (EnumMemberDeclarationSyntax member in declaration.Members)
         {
             ulong value = next;
@@ -287,7 +287,7 @@ public static class BridgeHwirCsrStorageEvent
     }
     private static Dictionary<string, int> EnumValues(EnumDeclarationSyntax declaration, bool signed = true)
     {
-        ulong next = 0; var values = new Dictionary<string, int>(StringComparer.Ordinal);
+        ulong next = 0; Dictionary<string, int> values = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (EnumMemberDeclarationSyntax member in declaration.Members)
         {
             ulong value = next;
