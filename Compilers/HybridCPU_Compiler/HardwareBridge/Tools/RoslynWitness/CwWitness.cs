@@ -3,6 +3,7 @@ using System.IO;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Diagnostics;
+using System.Diagnostics.Tracing;
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
@@ -11,6 +12,15 @@ using System.Text.Json.Serialization;
 using HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
 namespace Microsoft.CodeAnalysis;
+
+[EventSource(Name = "CircuitWeave-HC-Callbacks", Guid = "3b82631e-6633-4881-a32a-f9db6bc594e1")]
+internal sealed class CompilerCallbackEvents : EventSource
+{
+    internal static readonly CompilerCallbackEvents Log = new();
+    private CompilerCallbackEvents() : base(EventSourceSettings.ThrowOnEventWriteErrors) { }
+    [Event(1, Level = EventLevel.Informational)]
+    public void Observation(string value) => WriteEvent(1, value);
+}
 
 // Local single-node transport. The host supplies correlation, never authority.
 internal static class CwWitness
@@ -26,6 +36,51 @@ internal static class CwWitness
     private static CompilerWitnessCaptureV1? capture;
     private static string node = "", destination = "";
     private static bool failed;
+    private static readonly List<string> Actions = new();
+    [ThreadStatic] private static string? slotPrefix;
+
+    private static void Emit(int sequence, string text)
+    {
+        var log = CompilerCallbackEvents.Log;
+        if (!log.IsEnabled(EventLevel.Informational, EventKeywords.None))
+            throw new InvalidDataException("HC callback observer unavailable.");
+        log.Observation(FormattableString.Invariant($"{sequence}|{text}"));
+    }
+
+    internal static void Record(int generator, int slot, string kind, string state)
+    {
+        if (!Enabled) return;
+        lock (Gate)
+        {
+            if (generator < 0 || generator >= Generators.Count || slot < 0 || slot > 4096 ||
+                Actions.Count >= 65536 || failed) throw new InvalidDataException("Invalid HC action scope.");
+            string text = FormattableString.Invariant($"{generator}:{slot}:{kind}:{state}");
+            Actions.Add(text);
+            Emit(Actions.Count, text);
+        }
+    }
+
+    internal static void OpenSlot(int generator, int slot, IncrementalGeneratorOutputKind kind)
+    {
+        if (!Enabled) return;
+        if (slotPrefix != null) throw new InvalidDataException("Nested generator execution.");
+        slotPrefix = FormattableString.Invariant($"{generator}:{slot}:{kind}:");
+        Record(generator, slot, kind.ToString(), "Open");
+    }
+
+    internal static void Step(string state)
+    {
+        if (!Enabled) return;
+        lock (Gate)
+        {
+            if (slotPrefix == null || Actions.Count >= 65536 || failed)
+                throw new InvalidDataException("Unscoped generator execution.");
+            string text = slotPrefix + state;
+            Actions.Add(text);
+            Emit(Actions.Count, text);
+            if (state == "Close") slotPrefix = null;
+        }
+    }
 
     internal static bool Enabled => capture != null;
 
@@ -54,6 +109,7 @@ internal static class CwWitness
         using var image = File.OpenRead(Environment.ProcessPath!);
         capture = new(request.AttemptId, request.NonceSha256, request.BuildRunId, Convert.ToHexStringLower(SHA256.HashData(image)));
         capture.BeginNode(node, request.ChildProcessKey, process.Id, process.StartTime.ToUniversalTime().ToFileTimeUtc(), request.ResponseSha256);
+        Emit(0, "start");
     }
 
     // Takes ownership of stream. Caller owns the returned stream.
@@ -139,7 +195,12 @@ internal static class CwWitness
         {
             if (failed || Inputs.Count != Observed.Count) throw new InvalidDataException("Incomplete witness.");
             capture!.CompleteNode(node);
-            var bytes = capture.Finish();
+            var payload = System.Text.Json.Nodes.JsonNode.Parse(capture.Finish())!.AsObject();
+            payload["schema"] = "hardwarebridge/compiler-witness/v2";
+            payload["nodes"]![0]!["actions"] = JsonSerializer.SerializeToNode(Actions);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+            if (bytes.Length > 12 * 1024 * 1024 - 2048) throw new InvalidDataException("HC actions exceed node budget.");
+            Emit(Actions.Count + 1, "end:" + Convert.ToHexStringLower(SHA256.HashData(bytes)));
             string temp = destination + "." + Guid.NewGuid().ToString("N");
             using var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             try

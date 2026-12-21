@@ -15,6 +15,7 @@
     <Compile Include="ScopedExecutionSources.cs" />
     <Compile Include="ScopedExecutionRawRoot.cs" />
     <Compile Include="ScopedExecutionEtw.cs" />
+    <Compile Include="ScopedExecutionCompilerKey.cs" />
     <PackageReference Include="Microsoft.Diagnostics.Tracing.TraceEvent" Version="[3.0.2]" />
     <Compile Include="ScopedExecutionStore.cs" />
     <None Update="CscTargetInputCapture.targets" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

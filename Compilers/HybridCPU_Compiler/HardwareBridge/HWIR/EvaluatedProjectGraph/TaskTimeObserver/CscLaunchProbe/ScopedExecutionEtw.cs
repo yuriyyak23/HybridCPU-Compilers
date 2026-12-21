@@ -4,6 +4,10 @@ using System.Text.Json;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Session;
+using System.Globalization;
+using System.Text;
+using System.Globalization;
+using System.Text;
 
 namespace HardwareBridge.CscLaunchProbe;
 
@@ -26,19 +30,38 @@ internal sealed partial class ScopedExecutionHost
                 Request.Operation == "Open" && Status is 0xc0000034 or 0xc000003a ? "Missing" : "Other";
         }
         private readonly Dictionary<int, Lifetime> tree = new();
+        // Only immutable starts cross from the ETW pump to the live sampler.
+        // The drained tree remains authoritative for full interval validation.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<int, (int Parent, ulong Key)> liveStarts = new();
+        public bool TryLiveKey(int pid, int parent, out ulong key)
+        {
+            key = 0;
+            if (!liveStarts.TryGetValue(pid, out var start)) return false;
+            if (start.Parent != parent) throw Denied("ETW parent differs from the live compiler.");
+            key = start.Key;
+            return true;
+        }
         private readonly HashSet<ulong> keys = new();
         private readonly List<Image> images = new();
         private readonly List<Completion> files = new();
         private readonly Dictionary<ulong, Io> pending = new();
         private readonly Dictionary<(ulong, ulong), string> names = new();
-        private readonly TraceEventSession session;
+        private readonly TraceEventSession session;        private sealed record GeneratorEvent(int Pid, DateTimeOffset Time, int Sequence, string Text);
+        private readonly List<GeneratorEvent> generatorEvents = new();
+        private readonly HashSet<int> witnessPids = new();
+        private readonly object witnessSync = new();
+        private TraceEventSession? witnessSession;
+        private Task<bool>? witnessPump;
+        private bool witnessRequired;
+        private bool witnessStopped;
+        private const int MaximumGeneratorEvents = 131072;
         private readonly Task<bool> pump;
         private readonly int launcher;
         private long bytes;
         private bool stopped;
         private static DateTimeOffset Utc(TraceEvent e) => new(e.TimeStamp.ToUniversalTime());
 
-        public KernelEvents(int launcher, string sourceRoot)
+        public KernelEvents(int launcher, string sourceRoot, bool witnessRequired = false)
         {
             this.launcher = launcher;
             session = new TraceEventSession("HB-" + Guid.NewGuid().ToString("N"),
@@ -69,6 +92,8 @@ internal sealed partial class ScopedExecutionHost
                         CommandLineSha256 = command is { Length: > 0 and <= 32766 }
                             ? Hash(MemoryMarshal.AsBytes(command.AsSpan())) : null
                     });
+                    if (!liveStarts.TryAdd(e.ProcessID, (e.ParentID, e.UniqueProcessKey)))
+                        throw Denied("Ambiguous live process key.");
                 };
                 k.ProcessStop += e =>
                 {
@@ -76,6 +101,7 @@ internal sealed partial class ScopedExecutionHost
                     if (p.End != null || p.Key != e.UniqueProcessKey || Utc(e) < p.Start)
                         throw Denied("Inconsistent ETW process stop.");
                     p.End = Utc(e);
+                    liveStarts.TryRemove(e.ProcessID, out _);
                 };
                 k.ImageLoad += e =>
                 {
@@ -122,9 +148,42 @@ internal sealed partial class ScopedExecutionHost
                 pump = Task.Factory.StartNew(() => source.Process(), CancellationToken.None,
                     TaskCreationOptions.LongRunning, TaskScheduler.Default);
             }
-            catch { session.Dispose(); throw; }
+            catch { witnessSession?.Dispose(); session.Dispose(); throw; }
         }
 
+        private void OnGeneratorEvent(TraceEvent e)
+        {
+            lock (witnessSync)
+            {
+                if (witnessStopped) throw Denied("Generator event arrived after ETW stop.");
+                if (e.ID != 1 || e.PayloadNames.Length != 1 || e.PayloadValue(0) is not string value ||
+                    value.Length is < 4 or > 102 || value[^1] != '\0') throw Denied("Invalid compiler witness ETW payload.");
+                string content = value[..^1];
+                int separator = content.IndexOf('|');
+                if (separator <= 0 || !int.TryParse(content.AsSpan(0, separator), NumberStyles.None,
+                    CultureInfo.InvariantCulture, out int sequence) || sequence < 0)
+                    throw Denied("Invalid compiler witness event sequence.");
+                string text = content[(separator + 1)..];
+                if (text.Length is < 1 or > 96 || text.Any(ch => ch > 0x7f || char.IsControl(ch)))
+                    throw Denied("Invalid compiler witness event text.");
+                if (!witnessPids.Contains(e.ProcessID)) return;
+                if (generatorEvents.Count >= MaximumGeneratorEvents || generatorEvents.Count(g => g.Pid == e.ProcessID) >= 65538)
+                    throw Denied("Compiler witness event budget exceeded.");
+                generatorEvents.Add(new(e.ProcessID, Utc(e), sequence, text));
+            }
+        }
+
+        public void RequireWitnessPids(IEnumerable<int> pids)
+        {
+            if (!witnessRequired) return;
+            lock (witnessSync)
+            {
+                if (witnessStopped || witnessPids.Count != 0) throw Denied("Invalid compiler witness process binding.");
+                foreach (int pid in pids)
+                    if (pid <= 0 || !tree.ContainsKey(pid) || !witnessPids.Add(pid)) throw Denied("Compiler witness PID is outside sampled process tree.");
+                if (witnessPids.Count == 0) throw Denied("No compiler witness processes were sampled.");
+            }
+        }
         private void Charge(string path)
         {
             if (string.IsNullOrEmpty(path) || path.Length > 32767 || path.Any(char.IsControl) ||
@@ -239,6 +298,40 @@ internal sealed partial class ScopedExecutionHost
                 !files.Any(f => f.Request.Key == key && f.Request.Operation == "Read" &&
                     f.Status == 0 && f.Information > 0))
                 throw Denied("Compiler process keys, command, image or reads absent from ETW.");
+        }
+
+        public void RequireWitnessAccess(int pid, ulong parentKey, string compiler, JsonElement launch,
+            CancellationToken token)
+        {
+            string? run = launch.GetProperty("runId").GetString();
+            string temp = launch.GetProperty("childTempDirectory").GetString() ?? throw Denied("Missing HC TEMP.");
+            RequireLocal(temp);
+            if (run is not { Length: 32 } || !run.All(char.IsAsciiHexDigitLower) ||
+                !tree.TryGetValue(pid, out var child) || child.End is not { } exit)
+                throw Denied("Invalid HC scope.");
+            string request = Path.Combine(temp, "hc-" + run + ".json");
+            string output = request + ".unsigned.json";
+            var remaining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string name in new[] { "csc.dll", "csc.runtimeconfig.json", "HardwareBridge.CSharpCapture.dll",
+                         "Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll" })
+                remaining.Add(Path.Combine(Path.GetDirectoryName(compiler)!, name));
+            foreach (var image in images)
+                if (image.Key == child.Key) remaining.Remove(image.Path);
+            bool requestRead = false, outputRead = false;
+            foreach (var file in files)
+            {
+                token.ThrowIfCancellationRequested();
+                if (file.Status != 0) continue;
+                var io = file.Request;
+                if (io.Key == child.Key && io.Operation == "Open") remaining.Remove(io.Path);
+                if (io.Operation != "Read" || file.Information == 0) continue;
+                if (io.Key == child.Key && string.Equals(io.Path, request, StringComparison.OrdinalIgnoreCase))
+                    requestRead = true;
+                if (io.Key == parentKey && io.Time >= exit && string.Equals(io.Path, output, StringComparison.OrdinalIgnoreCase))
+                    outputRead = true;
+            }
+            if (!requestRead || !outputRead || remaining.Count != 0)
+                throw Denied("Missing HC companion, request or unsigned result access.");
         }
 
         // Only completed reads on this child count. Do not equate opening an

@@ -115,9 +115,10 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         using var identity = WindowsIdentity.GetCurrent();
         using var policy = machine.OpenSubKey(Policy) ?? throw Denied("Missing execution policy.");
         var excluded = new HashSet<string>(StringComparer.Ordinal) { roles.HostSid, roles.IssuerSid, roles.BrokerSid };
+        Signers? sourceRoles = null;
         if (policy.GetValueNames().Contains("Signers", StringComparer.OrdinalIgnoreCase))
         {
-            var signers = ReadSigners(machine, roles);
+            var signers = sourceRoles = ReadSigners(machine, roles);
             excluded.UnionWith([signers.ControllerSid, signers.ObserverSid, signers.ControlSourceSid, signers.WitnessSourceSid]);
         }
         if (identity.User is not { } user || user.Value != roles.WorkerSid || Admin(user.Value) || excluded.Contains(user.Value) ||
@@ -165,8 +166,20 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         if (remaining <= TimeSpan.Zero) throw Denied("Expired compiler challenge.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(remaining < TimeSpan.FromMinutes(10) ? remaining : TimeSpan.FromMinutes(10));
-        int result = CoreHlsCaptureEngineV1.RunAppContainerCscCapture(arguments, issued.AppContainerSid,
-            TimeSpan.FromMinutes(10), deadline.Token);
+        ulong ObserveChild(int pid, long created, CancellationToken ct)
+        {
+            if (sourceRoles is null) throw Denied("Missing HC observation principal.");
+            RecheckSigners(machine, roles, sourceRoles);
+            ulong key = host.ReceiveCompilerKey(sourceRoles, before, pid, created, ct);
+            RecheckSigners(machine, roles, sourceRoles);
+            if (!before.AsSpan().SequenceEqual(ReservationPin())) throw Denied("Revoked HC reservation.");
+            return key;
+        }
+        int result = host.compilerWitnessKey is null
+            ? CoreHlsCaptureEngineV1.RunAppContainerCscCapture(arguments, issued.AppContainerSid,
+                TimeSpan.FromMinutes(10), deadline.Token)
+            : CscCaptureHost.RunWitnessed(arguments, TimeSpan.FromMinutes(10), deadline.Token,
+                issued.AppContainerSid, new(id, challenge.NonceSha256, challenge.BuildRunId, ObserveChild));
         if (!before.AsSpan().SequenceEqual(ReservationPin())) throw Denied("Compiler reservation changed.");
         return result;
     }

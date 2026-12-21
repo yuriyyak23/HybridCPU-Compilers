@@ -1,0 +1,124 @@
+--- a/src/Compilers/Core/Portable/SourceGeneration/GeneratorDriver.cs
++++ b/src/Compilers/Core/Portable/SourceGeneration/GeneratorDriver.cs
+@@ -290,4 +290,6 @@
++                            CwWitness.Record(i, 0, "Initialize", "Enter");
+                             generator.Initialize(pipelineContext);
++                            CwWitness.Record(i, 0, "Initialize", "Return");
+                         }
+                         catch (Exception e) when (handleGeneratorException(compilation, MessageProvider, sourceGenerator, e, isInit: true))
+                         {
+@@ -298,3 +300,4 @@
++                        CwWitness.Record(i, outputNodes.Length, "Initialize", "Registered");
+                         var inputNodes = inputBuilder.ToImmutableAndFree();
+ 
+                         // run post init
+@@ -305,4 +308,4 @@
+-                                IncrementalExecutionContext context = UpdateOutputs(outputNodes, IncrementalGeneratorOutputKind.PostInit, new GeneratorRunStateTable.Builder(false), ImmutableHashSet<string>.Empty, cancellationToken);
++                                IncrementalExecutionContext context = UpdateOutputs(i, outputNodes, IncrementalGeneratorOutputKind.PostInit, new GeneratorRunStateTable.Builder(false), ImmutableHashSet<string>.Empty, cancellationToken);
+                                 postInitSources = ParseAdditionalSources(sourceGenerator, context.ToImmutableAndFree().sources, cancellationToken);
+                             }
+                             catch (UserFunctionException e) when (handleGeneratorException(compilation, MessageProvider, sourceGenerator, e, isInit: true))
+@@ -380,4 +383,4 @@
+-                        var preCompilationContext = UpdateOutputs(generatorState.OutputNodes, IncrementalGeneratorOutputKind.PreCompilation, generatorRunStateBuilders[i], preCompReserved, cancellationToken, driverStateBuilder);
++                        var preCompilationContext = UpdateOutputs(i, generatorState.OutputNodes, IncrementalGeneratorOutputKind.PreCompilation, generatorRunStateBuilders[i], preCompReserved, cancellationToken, driverStateBuilder);
+                         var (sources, _, _, _) = preCompilationContext.ToImmutableAndFree();
+ 
+                         var parsedSources = ReuseOrParsePreCompilationSources(state.Generators[i], sources, generatorState.PreCompilationTrees, cancellationToken);
+@@ -439,4 +442,4 @@
+-                        var context = UpdateOutputs(generatorState.OutputNodes, IncrementalGeneratorOutputKind.Source | IncrementalGeneratorOutputKind.Implementation | IncrementalGeneratorOutputKind.Host, generatorRunStateBuilders[i], standardReserved, cancellationToken, driverStateBuilder);
++                        var context = UpdateOutputs(i, generatorState.OutputNodes, IncrementalGeneratorOutputKind.Source | IncrementalGeneratorOutputKind.Implementation | IncrementalGeneratorOutputKind.Host, generatorRunStateBuilders[i], standardReserved, cancellationToken, driverStateBuilder);
+                         (var sources, var generatorDiagnostics, var generatorRunStateTable, var hostOutputs) = context.ToImmutableAndFree();
+                         generatorDiagnostics = FilterDiagnostics(compilation, generatorDiagnostics, driverDiagnostics: diagnosticsBag, cancellationToken);
+ 
+@@ -539,4 +542,4 @@
+-        private IncrementalExecutionContext UpdateOutputs(ImmutableArray<IIncrementalGeneratorOutputNode> outputNodes, IncrementalGeneratorOutputKind outputKind, GeneratorRunStateTable.Builder generatorRunStateBuilder, ImmutableHashSet<string> reservedHintNames, CancellationToken cancellationToken, DriverStateTable.Builder? driverStateBuilder = null)
++        private IncrementalExecutionContext UpdateOutputs(int generatorIndex, ImmutableArray<IIncrementalGeneratorOutputNode> outputNodes, IncrementalGeneratorOutputKind outputKind, GeneratorRunStateTable.Builder generatorRunStateBuilder, ImmutableHashSet<string> reservedHintNames, CancellationToken cancellationToken, DriverStateTable.Builder? driverStateBuilder = null)
+         {
+             Debug.Assert(outputKind != IncrementalGeneratorOutputKind.None);
+             var sources = new AdditionalSourcesCollection(SourceExtension, reservedHintNames);
+@@ -546,9 +549,16 @@
++                int slot = 0;
+                 foreach (var outputNode in outputNodes)
+                 {
+-                    // if we're looking for this output kind, and it has not been explicitly disabled
++                    slot++;
++                    if ((outputKind & outputNode.Kind) == outputNode.Kind && (_state.DisabledOutputs & outputNode.Kind) == outputNode.Kind && CwWitness.Enabled)
++                    {
++                        CwWitness.Record(generatorIndex, slot, outputNode.Kind.ToString(), "Disabled");
++                    }
+                     if ((outputKind & outputNode.Kind) == outputNode.Kind && (_state.DisabledOutputs & outputNode.Kind) != outputNode.Kind)
+                     {
++                        CwWitness.OpenSlot(generatorIndex, slot, outputNode.Kind);
+                         outputNode.AppendOutputs(context, cancellationToken);
++                        CwWitness.Step("Close");
+                     }
+                 }
+ 
+--- a/src/Compilers/Core/Portable/SourceGeneration/Nodes/AbstractSourceOutputNode.cs
++++ b/src/Compilers/Core/Portable/SourceGeneration/Nodes/AbstractSourceOutputNode.cs
+@@ -41,3 +41,4 @@
++                CwWitness.Step("CachedTable");
+                 this.LogTables(stepName, s_tableType, previousTable, previousTable, sourceTable);
+                 if (graphState.DriverState.TrackIncrementalSteps)
+                 {
+@@ -57,3 +58,4 @@
++                        CwWitness.Step("Removed");
+                         tableBuilder.TryRemoveEntries(TimeSpan.Zero, inputs);
+                     }
+                     else if (entry.State != EntryState.Cached || !tableBuilder.TryUseCachedEntries(TimeSpan.Zero, inputs))
+@@ -67,4 +69,6 @@
++                            CwWitness.Step("Enter");
+                             InvokeUserAction(sourcesBuilder, diagnostics, graphState, entry.Item, cancellationToken);
++                            CwWitness.Step("Return");
+                             var sourcesAndDiagnostics = (sourcesBuilder.ToImmutable(), diagnostics.ToReadOnly());
+ 
+                             if (entry.State != EntryState.Modified || !tableBuilder.TryModifyEntry(sourcesAndDiagnostics, stopwatch.Elapsed, inputs, entry.State))
+@@ -81,3 +85,7 @@
++                    else
++                    {
++                        CwWitness.Step("CachedEntry");
++                    }
+                 }
+ 
+                 var newTable = tableBuilder.ToImmutableAndFree();
+--- a/src/Compilers/Core/Portable/SourceGeneration/Nodes/PostInitOutputNode.cs
++++ b/src/Compilers/Core/Portable/SourceGeneration/Nodes/PostInitOutputNode.cs
+@@ -25,4 +25,6 @@
++            CwWitness.Step("Enter");
+             _callback(new IncrementalGeneratorPostInitializationContext(context.Sources, _embeddedAttributeDefinition, cancellationToken), cancellationToken);
++            CwWitness.Step("Return");
+         }
+     }
+ }
+--- a/src/Compilers/Core/Portable/SourceGeneration/Nodes/HostOutputNode.cs
++++ b/src/Compilers/Core/Portable/SourceGeneration/Nodes/HostOutputNode.cs
+@@ -39,3 +39,4 @@
++                CwWitness.Step("CachedTable");
+                 if (graphState.DriverState.TrackIncrementalSteps)
+                 {
+                     return previousTable.CreateCachedTableWithUpdatedSteps(sourceTable, stepName, EqualityComparer<OutputType>.Default);
+@@ -52,3 +53,4 @@
++                    CwWitness.Step("Removed");
+                     nodeTable.TryRemoveEntries(TimeSpan.Zero, inputs);
+                 }
+                 else if (entry.State != EntryState.Cached || !nodeTable.TryUseCachedEntries(TimeSpan.Zero, inputs))
+@@ -59,6 +61,12 @@
++                    CwWitness.Step("Enter");
+                     _action(context, entry.Item, cancellationToken);
++                    CwWitness.Step("Return");
+                     nodeTable.AddEntry(output.ToImmutableAndFree(), EntryState.Added, stopwatch.Elapsed, inputs, EntryState.Added);
+                 }
++                else
++                {
++                    CwWitness.Step("CachedEntry");
++                }
+             }
+ 
+             return nodeTable.ToImmutableAndFree();
+--- a/src/Compilers/Core/Portable/SourceGeneration/Nodes/DriverStateTable.cs
++++ b/src/Compilers/Core/Portable/SourceGeneration/Nodes/DriverStateTable.cs
+@@ -94,3 +94,4 @@
++                    if (source is IIncrementalGeneratorOutputNode) CwWitness.Step("CachedNode");
+                     return (NodeStateTable<T>)table;
+                 }
+ 

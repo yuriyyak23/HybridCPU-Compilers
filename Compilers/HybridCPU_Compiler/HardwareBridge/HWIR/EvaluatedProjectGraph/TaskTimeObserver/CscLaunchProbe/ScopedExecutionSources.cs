@@ -85,6 +85,9 @@ internal sealed partial class ScopedExecutionHost
     [DllImport("kernel32.dll")]
     private static extern uint WaitForSingleObject(SafeProcessHandle process, uint milliseconds);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool IsProcessInJob(SafeProcessHandle process, nint job, out bool member);
+
     private Sample? Inspect(Process child)
     {
         const uint queryLimitedInformation = 0x1000 | 0x100000; // QUERY_LIMITED_INFORMATION | SYNCHRONIZE
@@ -95,6 +98,16 @@ internal sealed partial class ScopedExecutionHost
         if (!QueryFullProcessImageName(handle, 0, path, ref length) ||
             !string.Equals(path.ToString(), issued.CompilerPath, StringComparison.OrdinalIgnoreCase)) return null;
         CoreHlsCaptureEngineV1.VerifyLiveCompilerToken(handle, issued.AppContainerSid);
+        if (compilerWitnessKey is not null)
+        {
+            // The probe verifies its exact job limits. Independently require
+            // membership and the issued worker on the sampled compiler handle.
+            if (!IsProcessInJob(handle, 0, out bool member) || !member ||
+                !OpenProcessToken(handle, 8, out var childToken)) return null;
+            using (childToken)
+            using (var principal = new WindowsIdentity(childToken.DangerousGetHandle()))
+                if (principal.User?.Value != issued.WorkerSid) return null;
+        }
         var info = new nint[6];
         int size = info.Length * IntPtr.Size;
         if (NtQueryInformationProcess(handle, 0, info, size, out int used) != 0 ||
@@ -167,7 +180,15 @@ internal sealed partial class ScopedExecutionHost
                     catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or
                         System.ComponentModel.Win32Exception or InvalidDataException) { continue; }
                     if (sample is null || sample.ChildCreated < start.ToFileTime()) continue;
-                    samples.TryAdd((sample.ChildPid, sample.ChildCreated), sample);
+                    var identity = (sample.ChildPid, sample.ChildCreated);
+                    if (samples.ContainsKey(identity)) continue;
+                    if (compilerWitnessKey is not null)
+                    {
+                        if (!events.TryLiveKey(sample.ChildPid, sample.ParentPid, out ulong key)) continue;
+                        if (samples.Count >= 65) throw Denied("Too many HC launches.");
+                        OfferCompilerKey(machine, s, events, child, sample, key, token);
+                    }
+                    samples.Add(identity, sample);
                     if (samples.Count > 65) throw Denied("Too many observed compiler processes.");
                 }
             }
@@ -410,8 +431,15 @@ internal sealed partial class ScopedExecutionHost
             token.ThrowIfCancellationRequested();
             int newline = Array.IndexOf(log, (byte)'\n');
             if (newline <= 0) throw Denied("Missing compiler launch record.");
-            using var launch = JsonDocument.Parse(log.AsMemory(0, newline),
-                new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 16 });
+            int second = Array.IndexOf(log, (byte)'\n', newline + 1);
+            if (second <= newline + 1 || second == log.Length - 1) throw Denied("Incomplete compiler launch log.");
+            var strict = new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 16 };
+            using var launch = JsonDocument.Parse(log.AsMemory(0, newline), strict);
+            using var response = JsonDocument.Parse(log.AsMemory(newline + 1, second - newline - 1), strict);
+            using var result = JsonDocument.Parse(log.AsMemory(second + 1), strict);
+            if (compilerWitnessKey is not null &&
+                (!result.RootElement.TryGetProperty("compilerWitnessNodeSha256", out var localNode) ||
+                 !Pin(localNode.GetString()))) throw Denied("Missing HC output digest for live v4.");
             string cwd = launch.RootElement.GetProperty("workingDirectory").GetString()!;
             if (!Path.IsPathFullyQualified(cwd) || pin.RunId != issued.Challenge.BuildRunId ||
                 pin.Inputs.Count is < 1 or > HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount)
@@ -419,6 +447,12 @@ internal sealed partial class ScopedExecutionHost
             if (!compilerKeys.Add(pin.ChildProcessKey) ||
                 !remaining.Remove((pin.ChildProcessId, pin.ChildCreationFileTimeUtc), out var sample) ||
                 sample.ParentPid != pin.ParentProcessId || sample.ParentCreated != pin.ParentCreationFileTimeUtc ||
+                sample.ParentPid != launch.RootElement.GetProperty("probePid").GetInt32() ||
+                sample.ParentCreated != launch.RootElement.GetProperty("probeCreationFileTimeUtc").GetInt64() ||
+                sample.ChildPid != result.RootElement.GetProperty("childPid").GetInt32() ||
+                sample.ChildCreated != result.RootElement.GetProperty("childCreationFileTimeUtc").GetInt64() ||
+                sample.ChildCreated < response.RootElement.GetProperty("timestampUtc").GetDateTimeOffset().ToFileTime() ||
+                sample.SeenUtc > result.RootElement.GetProperty("timestampUtc").GetDateTimeOffset() ||
                 sample.ChildCreated < interval.ObservationStartedUtc.ToFileTime() ||
                 sample.SeenUtc > interval.ObservationFinishedUtc ||
                 !string.Equals(sample.Image, pin.ChildImagePath, StringComparison.OrdinalIgnoreCase) ||
@@ -432,6 +466,9 @@ internal sealed partial class ScopedExecutionHost
             trace.Events.Match(pin.ChildProcessId, pin.ChildProcessKey, pin.ParentProcessId,
                 pin.ParentProcessKey, pin.ChildImagePath, issued.ProbePath, commandPin, sample.SeenUtc,
                 interval.ObservationStartedUtc, interval.ObservationFinishedUtc);
+            if (compilerWitnessKey is not null)
+                trace.Events.RequireWitnessAccess(pin.ChildProcessId, pin.ParentProcessKey, issued.CompilerPath,
+                    launch.RootElement, token);
             string original = launch.RootElement.GetProperty("responseFilePath").GetString()!;
             string logical = CscCaptureHost.ResponseObservationPath(cwd, original,
                 launch.RootElement.GetProperty("responseCopyPath").GetString()!, true);

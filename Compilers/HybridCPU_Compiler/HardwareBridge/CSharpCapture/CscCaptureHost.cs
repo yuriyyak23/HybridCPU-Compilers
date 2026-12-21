@@ -17,8 +17,20 @@ public static class CscCaptureHost
     public static int Run(IReadOnlyList<string> arguments, CancellationToken cancellationToken = default) =>
         Run(arguments, ChildExecutionTimeout, cancellationToken);
 
+    // Correlation only. The scoped host owns the authenticated ETW exchange.
+    public sealed record WitnessLaunch(Guid AttemptId, string NonceSha256, string BuildRunId,
+        Func<int, long, CancellationToken, ulong> ObserveChild);
+
+    public static int RunWitnessed(IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken token,
+        string appContainerSid, WitnessLaunch witness)
+    {
+        ArgumentNullException.ThrowIfNull(witness);
+        ArgumentException.ThrowIfNullOrWhiteSpace(appContainerSid);
+        return Run(arguments, timeout, token, appContainerSid, witness);
+    }
+
     internal static int Run(IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken,
-        string? appContainerSid = null)
+        string? appContainerSid = null, WitnessLaunch? witness = null)
     {
         if (timeout < TimeSpan.FromMilliseconds(1) || timeout > ChildExecutionTimeout)
             throw new ArgumentOutOfRangeException(nameof(timeout), "Csc deadline must be between 1 ms and 10 minutes.");
@@ -399,6 +411,27 @@ public static class CscCaptureHost
 
             if (capturedArguments is not null)
                 _ = CompilerOutputPaths(cwd, capturedArguments, outputRoot, reserve: true);
+            string? requestPath = null;
+            CompilerInput[] witnessInputs = [];
+            if (witness is not null)
+            {
+                if (witness.AttemptId == Guid.Empty || configuredRun != witness.BuildRunId ||
+                    targetInputCapture is null || tempLease is null || responseBytes is null)
+                    throw new InvalidDataException("Missing HC scope.");
+                // Dependencies are leased at the final target, not argv switches.
+                // They must not be added to the direct response inventory.
+                witnessInputs = compilerInputs.Concat(targetInputCapture.AnalyzerDependencies.Select(d =>
+                    new CompilerInput("analyzerDependency", Path.GetRelativePath(cwd, d.Path).Replace('\\', '/'),
+                        d.Bytes, d.Sha256))).ToArray();
+                if (witnessInputs.Length is < 1 or > 255 || witnessInputs.Any(input => input.Bytes <= 0 ||
+                        Path.IsPathRooted(input.RelativePath) || input.RelativePath is "." or ".." ||
+                        input.RelativePath.StartsWith("../", StringComparison.Ordinal)) ||
+                    witnessInputs.Select(input => input.RelativePath).Distinct(StringComparer.OrdinalIgnoreCase).Count() != witnessInputs.Length ||
+                    witnessInputs.Sum(input => input.Bytes) + responseBytes.Length > 128L * 1024 * 1024)
+                    throw new InvalidDataException("Incomplete or oversized HC launch.");
+                requestPath = Path.Combine(childTemp!, "hc-" + runId + ".json");
+                startInfo.Environment["CW_CSC_WITNESS_V1"] = requestPath;
+            }
             // Suspend before assignment so the compiler cannot race containment.
             if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("Compiler capture requires Windows Job containment and independently established filesystem/network isolation. No qualified Linux executor is configured.");
@@ -412,7 +445,39 @@ public static class CscCaptureHost
                 throw new InvalidOperationException("Process.Start returned false.");
 
             childStarted = true;
-            CompilerJob.AttachAndResume(job, child, cancellationToken, sandbox is null ? null : sandbox.Resume);
+            void ResumeContained()
+            {
+                if (witness is not null)
+                {
+                    long created = TryGetCreationFileTimeUtc(child) ?? throw new IOException("Missing HC creation time.");
+                    ulong key = witness.ObserveChild(child.Id, created, cancellationToken);
+                    if (key == 0) throw new InvalidDataException("Missing ETW child key.");
+                    var entries = witnessInputs.Select(input => new
+                    {
+                        FullPath = Path.GetFullPath(input.RelativePath, cwd), input.Kind, input.RelativePath
+                    }).Prepend(new
+                    {
+                        FullPath = responsePath!, Kind = "responseFile",
+                        RelativePath = ResponseObservationPath(cwd, responsePath!, responseCopyPath!, true)
+                    }).ToArray();
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+                    {
+                        witness.AttemptId, witness.NonceSha256, witness.BuildRunId,
+                        NodeKey = RequiredEnvironment("CW_CSC_PROBE_NODE_KEY"),
+                        ChildProcessKey = key, ResponseSha256 = responseSha256, Inputs = entries
+                    });
+                    if (bytes.Length > 2 * 1024 * 1024) throw new InvalidDataException("HC request exceeds limit.");
+                    using (var file = new FileStream(requestPath!, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        file.Write(bytes);
+                    var held = GeneratedOutputCapture.OpenPinnedRead(requestPath!);
+                    compilerLeases.Add(held);
+                    if (held.Length != bytes.Length || !SHA256.HashData(held).AsSpan().SequenceEqual(SHA256.HashData(bytes)))
+                        throw new IOException("HC request changed before resume.");
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                sandbox!.Resume();
+            }
+            CompilerJob.AttachAndResume(job, child, cancellationToken, sandbox is null ? null : ResumeContained);
             int childPid;
             long? childCreationFileTimeUtc;
             DateTimeOffset childStartedUtc;
@@ -592,6 +657,17 @@ public static class CscCaptureHost
             {
                 completed.Add("verifiedAppContainerSid", appContainerSid);
                 completed.Add("verifiedProbePath", Environment.ProcessPath);
+            }
+            if (requestPath is not null && childExitCode == 0)
+            {
+                string path = requestPath + ".unsigned.json";
+                TargetInputCapture.RejectReparsePath(path);
+                var unsigned = GeneratedOutputCapture.OpenPinnedRead(path);
+                compilerLeases.Add(unsigned);
+                if (unsigned.Length is < 2 or > 12 * 1024 * 1024 - 2048)
+                    throw new InvalidDataException("Invalid HC unsigned node size.");
+                completed.Add("compilerWitnessNodeSha256", Convert.ToHexStringLower(
+                    SHA256.HashDataAsync(unsigned, cancellationToken).GetAwaiter().GetResult()));
             }
             AppendRecord(log, completed);
             log.Flush(flushToDisk: true);

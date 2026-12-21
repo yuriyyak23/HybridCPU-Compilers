@@ -64,11 +64,19 @@ internal sealed partial class ScopedExecutionHost
         return approval;
     }
 
-    private CoreHlsCaptureEngineV1.InputLease LeaseInputs(CancellationToken token) =>
-        CoreHlsCaptureEngineV1.AcquireApprovedInputLease(issued.Challenge, governance.Statement,
+    private CoreHlsCaptureEngineV1.InputLease LeaseInputs(CancellationToken token)
+    {
+        var lease = CoreHlsCaptureEngineV1.AcquireApprovedInputLease(issued.Challenge, governance.Statement,
             governance.StatementSha256, governance.KeySha256, governance.PublicKey, governance.Signature,
             governance.BridgeCommit, governance.CoreCommit, Read(issued.ManifestSha256, 2 * MiB, token),
             issued.ManifestSha256, issued.ExecutorPath, issued.ProbePath, issued.CompilerPath, token);
+        try
+        {
+            if (compilerWitnessKey is not null) lease.RequireWitnessCompilerBundle(token);
+            return lease;
+        }
+        catch { lease.Dispose(); throw; }
+    }
     private const string Attempts = Policy + @"\Attempts";
     private const string Spent = Policy + @"\Spent";
 

@@ -103,8 +103,10 @@ internal static class WindowsAppContainerV1
                 }
                 finally { Marshal.FreeHGlobal(buffer); }
             }
-            if (BitConverter.ToInt32(Query(29), 0) != 1 || BitConverter.ToInt32(Query(30), 0) != 0)
-                throw new InvalidDataException("Expected AppContainer without capabilities.");
+            const int tokenIsLessPrivilegedAppContainer = 46;
+            if (BitConverter.ToInt32(Query(29), 0) != 1 || BitConverter.ToInt32(Query(30), 0) != 0 ||
+                BitConverter.ToInt32(Query(tokenIsLessPrivilegedAppContainer), 0) != 1)
+                throw new InvalidDataException("Expected a less privileged AppContainer without capabilities.");
             GetTokenInformation(token, 31, 0, 0, out int size);
             if (size < IntPtr.Size || size > 65536) throw new InvalidDataException("Invalid AppContainer SID information.");
             nint buffer = Marshal.AllocHGlobal(size);

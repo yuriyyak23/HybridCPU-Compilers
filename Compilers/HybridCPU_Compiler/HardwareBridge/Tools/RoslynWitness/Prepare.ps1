@@ -23,6 +23,8 @@ tar.exe -xf $Archive -C $destinationPath --strip-components 1 @members
 if ($LASTEXITCODE) { throw 'Source extraction failed.' }
 git -C $destinationPath apply --whitespace=nowarn "$PSScriptRoot/Roslyn.patch"
 if ($LASTEXITCODE) { throw 'Roslyn patches did not apply.' }
+git -C $destinationPath apply --whitespace=nowarn "$PSScriptRoot/CallbackActions.patch"
+if ($LASTEXITCODE) { throw 'Roslyn callback patch did not apply.' }
 foreach ($name in 'Build.ps1','Witness.proj','CwWitness.cs') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $destinationPath
 }

@@ -518,6 +518,26 @@ public sealed partial class CoreHlsCaptureEngineV1
             }
         }
 
+        // The apphost pin alone does not identify the compiler that runs the
+        // hook. All HC companions must be held by the approved input lease.
+        public void RequireWitnessCompilerBundle(CancellationToken token)
+        {
+            CheckLive();
+            if (Approval is null || !string.Equals(Path.GetFileName(Compiler), "csc.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("CWHLS3011: missing approved HC compiler.");
+            string root = Path.GetDirectoryName(Compiler)!;
+            foreach (string name in new[] { "csc.dll", "csc.runtimeconfig.json", "HardwareBridge.CSharpCapture.dll",
+                         "Microsoft.CodeAnalysis.dll", "Microsoft.CodeAnalysis.CSharp.dll" })
+            {
+                token.ThrowIfCancellationRequested();
+                string path = Path.Combine(root, name);
+                if (!Files.TryGetValue(path, out var pin) || pin.Length <= 0 ||
+                    !inputs.TryGetValue(path, out var held) || held.Length != pin.Length)
+                    throw new InvalidDataException("CWHLS3011: missing leased HC companion: " + name);
+            }
+            CheckLive();
+        }
+
         // Only a digest already verified during acquisition may be materialized.
         // Positional reads leave all live lease cursors untouched.
         public byte[] CopyLeasedRawInput(string digest, CancellationToken token)
@@ -1434,7 +1454,8 @@ public sealed partial class CoreHlsCaptureEngineV1
         // Core ReviewExecution bounds each raw row independently of the request transport.
         Read("capture", binding.CaptureSha256, Math.Min(CoreCSharpHlsRequestV2.MaxRequestBytes, 256 * MiB));
         Read("fileSystemTrace", interval.FileSystemTraceSha256, 256 * MiB);
-        Read("runtimeTrace", interval.RuntimeTraceSha256, 64 * MiB);
+        byte[] witnessRuntime = Read("runtimeTrace", interval.RuntimeTraceSha256, 64 * MiB,
+            keep: interval.CompilerWitnessSha256 is not null);
         var isolation = Read("isolationReceipt", interval.IsolationReceiptSha256, 4 * MiB, keep: true);
         ValidateIsolationReceipt(isolation, interval.IsolationReceiptSha256, challenge, interval, binding, token);
         SourceWriteReceiptV1? source = JsonSerializer.Deserialize<SourceWriteReceiptV1>(
@@ -1482,11 +1503,13 @@ public sealed partial class CoreHlsCaptureEngineV1
             witness = new CompilerWitnessReader(Read("compilerWitness", digest, 16 * MiB, keep: true),
                 keyPin, challenge.ObserverKeySha256, scope.AttemptId, challenge.NonceSha256,
                 challenge.BuildRunId, challenge.CompilerSha256);
+            witness.ReviewEvents(witnessRuntime, token);
         }
 
         Dictionary<string, (CoreHlsCaptureRunEvidenceV1 Evidence, HardwareBridgeCscFileIoObservationResultV2 Observation)> launches = request.Run.ReferencedNodeObservations.ToDictionary(row => row.Evidence.NodeKey,
             row => (row.Evidence, row.Observation), StringComparer.Ordinal);
         launches.Add(request.Run.Evidence!.NodeKey, (request.Run.Evidence, request.Run.FileObservation!));
+        bool? hasLocalCapture = null;
         foreach (CoreHlsEvaluatedNodeV1 node in binding.Nodes)
         {
             (CoreHlsCaptureRunEvidenceV1? evidence, HardwareBridgeCscFileIoObservationResultV2? observation) = launches[node.NodeKey];
@@ -1622,6 +1645,15 @@ public sealed partial class CoreHlsCaptureEngineV1
                         Text(project, "projectSha256") != node.ProjectSha256)
                         throw new InvalidDataException("CWHLS3011: witness project differs from the frozen request.");
                     witness.Match(node.NodeKey, node.ResponseSha256, observed.RootElement, document, project, token);
+                }
+                bool hasNodeDigest = rows[2].TryGetProperty("compilerWitnessNodeSha256", out var localNode);
+                hasLocalCapture ??= hasNodeDigest;
+                if (hasNodeDigest != hasLocalCapture) throw new InvalidDataException("CWHLS3011: mixed HC launch evidence.");
+                if (hasNodeDigest)
+                {
+                    if (witness is null) throw new InvalidDataException("CWHLS3011: HC node requires signed v4 evidence.");
+                    lease!.RequireWitnessCompilerBundle(token);
+                    witness.CheckLaunchDigest(localNode.GetString());
                 }
                 if (Text(document, "schema") != "hybridcpu.csc-generated-output-capture/v1" ||
                     Text(document, "qualification") != "DiagnosticOnly" || Text(document, "admission") != "NotAdmitted" ||

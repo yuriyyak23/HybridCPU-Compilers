@@ -348,18 +348,21 @@ internal sealed class TargetInputCapture : IDisposable
         DiscardStage(_stagingDirectory);
     }
 
+    internal IEnumerable<(string Path, long Bytes, string Sha256)> AnalyzerDependencies =>
+        _targets.Where(target => target.Name == "BeforeCoreCompile")
+            .SelectMany(target => target.Items).Where(item => item.ItemKind == "AnalyzerDependency")
+            .Select(item => (item.FullPath, item.ByteLength, item.Sha256));
+
     internal void HoldProjectInputs(List<FileStream> leases, CancellationToken token)
     {
-        IEnumerable<Artifact> dependencies = _targets.Where(target => target.Name == "BeforeCoreCompile")
-            .SelectMany(target => target.Items).Where(item => item.ItemKind == "AnalyzerDependency")
-            .Select(item => new Artifact(item.FullPath, item.CapturedPath, item.ByteLength, item.Sha256));
-        foreach (Artifact? pin in new[] { _project, _assets, _producer }.Concat(dependencies))
+        var direct = new[] { _project, _assets, _producer }.Select(a => (Path: a.FullPath, Bytes: a.ByteLength, a.Sha256));
+        foreach (var pin in direct.Concat(AnalyzerDependencies))
         {
             token.ThrowIfCancellationRequested();
-            RejectReparsePath(pin.FullPath);
-            FileStream input = GeneratedOutputCapture.OpenPinnedRead(pin.FullPath);
+            RejectReparsePath(pin.Path);
+            FileStream input = GeneratedOutputCapture.OpenPinnedRead(pin.Path);
             leases.Add(input);
-            if (input.Length != pin.ByteLength ||
+            if (input.Length != pin.Bytes ||
                 Convert.ToHexStringLower(SHA256.HashDataAsync(input, token).GetAwaiter().GetResult()) != pin.Sha256)
                 throw new InvalidDataException("Project, assets, producer or analyzer dependency changed before compiler launch.");
         }
