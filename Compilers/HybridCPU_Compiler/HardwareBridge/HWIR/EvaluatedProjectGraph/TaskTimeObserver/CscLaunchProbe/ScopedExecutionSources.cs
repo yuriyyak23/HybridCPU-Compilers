@@ -154,7 +154,7 @@ internal sealed partial class ScopedExecutionHost
             !GetProcessTimes(launcher, out long executorCreated, out _, out _, out _) ||
             WaitForSingleObject(launcher, 0) != 258)
             throw Denied("Executor process does not match the pinned path.");
-        using var events = new KernelEvents(pid, issued.Challenge.SourceRoot);
+        using var events = new KernelEvents(pid, issued.Challenge.SourceRoot, compilerWitnessKey is not null);
         // Keep the process handle open throughout collection so this PID cannot
         // identify a replacement process while its descendants are observed.
         if (WaitForSingleObject(launcher, 0) != 258)

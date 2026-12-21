@@ -8,7 +8,7 @@ $hb=Join-Path $hbRoot 'artifacts/HardwareBridge/BuildCache/bin/HardwareBridge.CS
 foreach ($part in 'csc','Microsoft.CodeAnalysis','Microsoft.CodeAnalysis.CSharp') {
   if ((Get-Item "$compiler/$part.dll").VersionInfo.ProductVersion -ne '5.12.0-1.26569.104+d203efbcc95e6e682202de9bfe890a1bfd20a3f9') { throw "SDK mismatch: $part" }
 }
-if ((Get-FileHash $hb).Hash -ne '86a68b2105c4a8f70ae315da1954064885d6bc934dbfaa032c0d2c6dcf10af8e') { throw 'Review changed HB binary before updating the diagnostic pin.' }
+if ((Get-FileHash $hb).Hash -ne '9d6ccd5628695fb3a21d96159905f9e29cc6a013f113c26c71b56105192f7ca1') { throw 'Review changed HB binary before updating the diagnostic pin.' }
 New-Item bin,obj -ItemType Directory -Force | Out-Null
 Copy-Item $hb bin -Force
 $fx=Get-ChildItem "$root/packs/Microsoft.NETCore.App.Ref/11.0.1/ref/net11.0/*.dll"

@@ -282,6 +282,22 @@ internal sealed partial class ScopedExecutionHost
             return (runtime, io);
         }
 
+        private static void ValidateGeneratorEvents(GeneratorEvent[] events, Sample[] samples)
+        {
+            var children = samples.ToDictionary(s => s.ChildPid);
+            if (events.Length is < 2 or > MaximumGeneratorEvents || events.Any(e => !children.ContainsKey(e.Pid)))
+                throw Denied("Missing or out-of-scope compiler witness events.");
+            foreach (var group in events.GroupBy(e => e.Pid))
+            {
+                var rows = group.OrderBy(e => e.Sequence).ToArray();
+                if (rows.Length > 65538 || rows[0].Sequence != 0 || rows[0].Text != "start" ||
+                    rows[^1].Text is not { Length: 68 } final || !final.StartsWith("end:", StringComparison.Ordinal) ||
+                    !final.AsSpan(4).ToString().All(char.IsAsciiHexDigitLower) ||
+                    rows.Where((row, i) => i > 0 && row.Sequence <= rows[i - 1].Sequence).Any())
+                    throw Denied("Invalid per-process compiler witness sequence.");
+            }
+            if (children.Keys.Except(events.Select(e => e.Pid)).Any()) throw Denied("Compiler witness event coverage incomplete.");
+        }
         public void Match(int pid, ulong key, int parent, ulong parentKey, string image, string probePath, string commandPin,
             DateTimeOffset seen, DateTimeOffset observationStart, DateTimeOffset observationEnd)
         {
