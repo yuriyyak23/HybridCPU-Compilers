@@ -458,8 +458,10 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
         var root = document.RootElement;
         var binding = root.GetProperty("binding");
+        string? schema = root.GetProperty("schema").GetString();
+        bool inventory = schema == "hardwarebridge/execution-evidence/v3";
         if (root.EnumerateObject().Count() != 10 ||
-            root.GetProperty("schema").GetString() != CoreHlsExecutionEvidenceV1.IsolatedSchema ||
+            !inventory && schema != CoreHlsExecutionEvidenceV1.IsolatedSchema ||
             root.GetProperty("isolationReceiptSchema").GetString() != CoreHlsCaptureEngineV1.IsolationReceiptSchema ||
             root.GetProperty("admission").GetString() != "NotAdmitted" ||
             root.GetProperty("sdkClosureComplete").ValueKind != JsonValueKind.False ||
@@ -477,6 +479,54 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             binding.GetProperty("snapshotSha256").GetString() != row.HbSnapshotSha256 ||
             binding.GetProperty("captureSha256").GetString() != row.CaptureSha256)
             throw new InvalidDataException("CWHLS3011: statement differs from independently approved scope or graph.");
+
+        if (!inventory) return;
+        var nodes = binding.GetProperty("nodes").EnumerateArray().ToArray();
+        var raw = root.GetProperty("raw").EnumerateArray().ToArray();
+        if (nodes.Length is < 1 or > 65 || bytes.Length > MiB)
+            throw new InvalidDataException("CWHLS3011: invalid scoped inventory size.");
+        int cursor = 0;
+        long remaining = 1024L * MiB;
+        Dictionary<string, long> seen = new(StringComparer.Ordinal);
+        foreach (var artifact in raw)
+        {
+            string? pin = artifact.GetProperty("sha256").GetString();
+            long length = artifact.GetProperty("byteLength").GetInt64();
+            if (artifact.EnumerateObject().Count() != 4 || pin is not { Length: 64 } ||
+                !pin.All(char.IsAsciiHexDigitLower) || length < 1 ||
+                (seen.TryGetValue(pin, out long previous) ? previous != length :
+                    (remaining -= length) < 0 || !seen.TryAdd(pin, length)))
+                throw new InvalidDataException("CWHLS3011: invalid scoped raw inventory.");
+        }
+        foreach (var node in nodes)
+        {
+            string key = node.GetProperty("nodeKey").GetString() ?? throw Denied("Missing node key.");
+            while (cursor < raw.Length && raw[cursor].GetProperty("role").GetString() != "launchLog")
+            {
+                if (raw[cursor].GetProperty("role").GetString() is "cscInputs" or "compilerInput")
+                    throw Denied("Unexpected compiler input role.");
+                cursor++;
+            }
+            if (cursor >= raw.Length || raw[cursor++].GetProperty("nodeKey").GetString() != key || cursor >= raw.Length)
+                throw Denied("Missing node launch log.");
+            var inputs = raw[cursor++];
+            if (inputs.GetProperty("role").GetString() != "cscInputs" || inputs.GetProperty("nodeKey").GetString() != key ||
+                inputs.GetProperty("sha256").GetString() != node.GetProperty("cscInputsSha256").GetString() ||
+                inputs.GetProperty("byteLength").GetInt64() > 16L * MiB)
+                throw Denied("Invalid Csc input capture.");
+            int count = 0;
+            long inputBytes = 0;
+            while (cursor < raw.Length && raw[cursor].GetProperty("role").GetString() == "compilerInput")
+            {
+                var input = raw[cursor++];
+                long length = input.GetProperty("byteLength").GetInt64();
+                if (input.GetProperty("nodeKey").GetString() != key || ++count > 255 || length > 64L * MiB ||
+                    (inputBytes += length) > 128L * MiB)
+                    throw Denied("Invalid compiler input inventory.");
+            }
+            if (count == 0) throw Denied("Missing compiler inputs.");
+        }
+        if (cursor != raw.Length) throw Denied("Unexpected trailing raw inventory.");
     }
 
     // Both principals check the same exact statement against machine state.

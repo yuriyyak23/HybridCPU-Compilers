@@ -191,11 +191,22 @@ internal sealed partial class ScopedExecutionHost
                 files.Any(f => f.Request.Time < start || f.Time > end))
                 throw Denied("Executor activity falls outside the declared observation window.");
             foreach (var image in images) RequireLifetime(byKey[image.Key], image.Time);
+            // A read or enumeration must be attributable to a completed open
+            // of the same kernel file object in this process. A filename on
+            // the I/O event alone does not establish that association.
+            var opens = files.Where(f => f.Request.Operation == "Open" && f.Status == 0)
+                .GroupBy(f => (f.Request.Key, f.Request.FileObject))
+                .ToDictionary(g => g.Key, g => g.OrderBy(f => f.Time).ToArray());
             foreach (var file in files)
             {
                 var process = byKey[file.Request.Key];
                 RequireLifetime(process, file.Request.Time);
                 RequireLifetime(process, file.Time);
+                if (file.Request.Operation != "Open" &&
+                    (!opens.TryGetValue((file.Request.Key, file.Request.FileObject), out var candidates) ||
+                     !candidates.Any(open => open.Time <= file.Request.Time &&
+                         string.Equals(open.Request.Path, file.Request.Path, StringComparison.OrdinalIgnoreCase))))
+                    throw Denied("File I/O lacks a preceding completed open for its process and file object.");
             }
             stopped = true;
             var runtime = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v2",
