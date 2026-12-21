@@ -4202,7 +4202,7 @@ internal sealed class CaptureWorkspace : IDisposable
             }
             catch (CoreHlsAdvanceUncertainException pending) when (id != Guid.Empty)
             {
-                pending.PhysicalVariant = new(source, variantId, [.. roots], id);
+                pending.RetainPhysicalVariant(new(scope, source, variantId, [.. roots], id));
                 throw;
             }
         }
@@ -4219,9 +4219,13 @@ internal sealed class CaptureWorkspace : IDisposable
     internal CoreHlsVariantRetentionV1 ReconcilePhysicalVariant(object scope,
         CoreHlsAdvanceUncertainException pending, CancellationToken token)
     {
-        if (!OwnsAdvance(pending) || pending.PhysicalVariant is not { } proposal)
+        token.ThrowIfCancellationRequested();
+        if (!OwnsAdvance(pending))
             throw new InvalidDataException("The original interrupted physical retention for this authority slot is required.");
         using AuthorityLock gate = Lock();
+        token.ThrowIfCancellationRequested();
+        CoreHlsPhysicalVariantProposalV1 proposal = pending.ClaimPhysicalVariant(scope)
+            ?? throw new InvalidDataException("The original physical retention has already been claimed or belongs to another session.");
         State state = Load(token: token, expectedAdvance: pending);
         AuthorityHead? head = remoteHead;
         CoreHlsVariantRetentionV1 receipt = new CoreHlsVariantRetentionV1(scope, proposal.Source,

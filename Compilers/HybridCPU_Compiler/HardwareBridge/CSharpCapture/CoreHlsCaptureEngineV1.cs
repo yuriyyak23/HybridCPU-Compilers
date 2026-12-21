@@ -47,7 +47,7 @@ public sealed class CoreHlsPinConflictException : IOException
         => Current = current;
 }
 
-internal sealed record CoreHlsPhysicalVariantProposalV1(CoreHlsProjectRetentionV1 Source,
+internal sealed record CoreHlsPhysicalVariantProposalV1(object Scope, CoreHlsProjectRetentionV1 Source,
     string VariantProjectId, ImmutableArray<CoreHlsCompilerStageRootV1> Roots, Guid RetentionId);
 
 /// <summary>Do not replay the write. Reconcile prepared bytes under the workspace
@@ -60,7 +60,19 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
     public string? PreviousLedgerSha256 { get; }
     internal string Workspace { get; }
     internal string Slot { get; }
-    internal CoreHlsPhysicalVariantProposalV1? PhysicalVariant { get; set; }
+    private CoreHlsPhysicalVariantProposalV1? _physicalVariant;
+
+    internal void RetainPhysicalVariant(CoreHlsPhysicalVariantProposalV1 proposal) =>
+        Volatile.Write(ref _physicalVariant, proposal);
+
+    internal CoreHlsPhysicalVariantProposalV1? ClaimPhysicalVariant(object scope)
+    {
+        CoreHlsPhysicalVariantProposalV1? proposal = Volatile.Read(ref _physicalVariant);
+        if (proposal is null || !ReferenceEquals(proposal.Scope, scope))
+            return null;
+        return ReferenceEquals(Interlocked.CompareExchange(ref _physicalVariant, null, proposal), proposal)
+            ? proposal : null;
+    }
     internal (CoreHlsProjectPinV1 Before, CoreHlsCaptureRunV1 Run)? ProjectReplacement { get; set; }
     internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot,
         AuthorityHead? previous, Exception cause)
@@ -508,8 +520,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return _snapshots.BindPhysicalVariant(_variantScope, expected, variantProjectId, selection, null, token);
     }
 
-    /// <summary>Confirm the original physical retention after a lost acknowledgement.
-    /// A later ledger revision cannot prove the original operation.</summary>
+    /// <summary>Claim the original physical retention once on the engine that
+    /// attempted it. A later ledger revision cannot prove the original operation.</summary>
     public CoreHlsVariantRetentionV1 ReconcilePhysicalVariant(CoreHlsAdvanceUncertainException pending,
         CancellationToken token = default)
     {
