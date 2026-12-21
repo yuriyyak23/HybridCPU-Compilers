@@ -40,6 +40,7 @@ public sealed class CoreHlsExecutionEvidenceV1
 {
     public const string Schema = "hardwarebridge/execution-evidence/v1";
     public const string IsolatedSchema = "hardwarebridge/execution-evidence/v2";
+    public const string InventorySchema = "hardwarebridge/execution-evidence/v3";
     public string StatementSchema { get; }
     private readonly byte[] statement;
     private readonly CoreHlsExecutionChallengeV1 challenge;
@@ -49,9 +50,10 @@ public sealed class CoreHlsExecutionEvidenceV1
     private readonly DateTimeOffset issued;
     private readonly long issuedTimestamp;
     internal CoreHlsExecutionEvidenceV1(byte[] bytes, CoreHlsExecutionChallengeV1 challenge,
-        DateTimeOffset observedUntil, CoreHlsExecutionScopeV2? scope, DateTimeOffset clockStart, long clockTimestamp)
+        DateTimeOffset observedUntil, CoreHlsExecutionScopeV2? scope, DateTimeOffset clockStart, long clockTimestamp,
+        string statementSchema)
     {
-        StatementSchema = scope is null ? Schema : IsolatedSchema;
+        StatementSchema = statementSchema;
         statement = bytes;
         this.challenge = challenge;
         this.scope = scope;
@@ -169,6 +171,7 @@ public sealed partial class CoreHlsCaptureEngineV1
     }
     public static string ExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.Schema;
     public static string ScopedExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.IsolatedSchema;
+    public static string ScopedInventoryEvidenceSchema => CoreHlsExecutionEvidenceV1.InventorySchema;
     /// <summary>Reader must consume these raw roles in launch result order.
     /// The second role is present exactly when Csc emitted the second pinned file.</summary>
     public static IReadOnlyList<string> ScopedCompilerOutputRoles { get; } =
@@ -1487,6 +1490,32 @@ public sealed partial class CoreHlsCaptureEngineV1
                 using JsonDocument observed = JsonDocument.Parse(observedBytes, strict);
                 JsonElement run = observed.RootElement.GetProperty("run");
                 JsonElement child = observed.RootElement.GetProperty("child");
+                if (targetPins is not null)
+                {
+                    // Sign and retain the same inventory that TryBindNode reconciled
+                    // with the frozen request. The response already has a raw role.
+                    using JsonDocument capture = JsonDocument.Parse(
+                        Read("cscInputs", node.CscInputsSha256, 16 * MiB, node.NodeKey, keep: true), strict);
+                    if (Text(capture.RootElement, "schema") != "circuitweave.8080-csc-input-capture/v1")
+                        throw new InvalidDataException("CWHLS3011: unsupported Csc input capture.");
+                    JsonElement inputs = observed.RootElement.GetProperty("inputs");
+                    if (inputs.GetArrayLength() != observation.Inputs.Count || observation.Inputs.Count is < 2 or > 256)
+                        throw new InvalidDataException("CWHLS3011: invalid observed compiler inventory.");
+                    int inputIndex = 0;
+                    foreach (var input in observation.Inputs)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        JsonElement row = inputs[inputIndex++];
+                        if (Text(row, "kind") != input.Kind || Text(row, "sha256") != input.Sha256 ||
+                            Integer(row, "byteLength") != input.ByteLength ||
+                            Text(row, "relativePath").Replace('\\', '/') != input.RelativePath.Replace('\\', '/'))
+                            throw new InvalidDataException("CWHLS3011: compiler inventory changed since binding.");
+                        if (input.Kind == "responseFile") continue;
+                        Read("compilerInput", input.Sha256, 64 * MiB, node.NodeKey);
+                        if (seen[input.Sha256] != input.ByteLength)
+                            throw new InvalidDataException("CWHLS3011: retained compiler input length mismatch.");
+                    }
+                }
                 if (Text(run, "runId") != challenge.BuildRunId ||
                     Text(run, "manifestSha256") != binding.RunManifestSha256 ||
                     Text(run, "projectNodeId") != node.NodeKey ||
@@ -1560,7 +1589,8 @@ public sealed partial class CoreHlsCaptureEngineV1
                 previous = time;
             }
         }
-        string schema = scope is null ? CoreHlsExecutionEvidenceV1.Schema : CoreHlsExecutionEvidenceV1.IsolatedSchema;
+        string schema = scope is null ? CoreHlsExecutionEvidenceV1.Schema :
+            targetPins is null ? CoreHlsExecutionEvidenceV1.IsolatedSchema : CoreHlsExecutionEvidenceV1.InventorySchema;
         string bindingSha256 = Convert.ToHexStringLower(SHA256.HashData(binding.ToCoreJson()));
         object payload = scope is null
             ? new { schema, challenge, interval, bindingSha256, binding, raw,
@@ -1575,6 +1605,6 @@ public sealed partial class CoreHlsCaptureEngineV1
         _snapshots.CheckObservedRequest(request, token, scope?.SnapshotSha256);
         lease?.CheckLive();
         token.ThrowIfCancellationRequested();
-        return new(statement, challenge, interval.ObservationFinishedUtc, scope, clockStart, clockTimestamp);
+        return new(statement, challenge, interval.ObservationFinishedUtc, scope, clockStart, clockTimestamp, schema);
     }
 }

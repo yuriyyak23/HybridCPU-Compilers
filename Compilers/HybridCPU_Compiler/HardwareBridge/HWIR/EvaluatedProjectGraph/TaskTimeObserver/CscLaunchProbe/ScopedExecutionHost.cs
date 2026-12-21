@@ -525,6 +525,15 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
                     throw Denied("Invalid compiler input inventory.");
             }
             if (count == 0) throw Denied("Missing compiler inputs.");
+            int outputs = 0;
+            while (cursor < raw.Length && raw[cursor].GetProperty("role").GetString() is "compilerOutput0" or "compilerOutput1")
+            {
+                var output = raw[cursor++];
+                if (outputs >= 2 || output.GetProperty("role").GetString() != $"compilerOutput{outputs++}" ||
+                    output.GetProperty("nodeKey").GetString() != key || output.GetProperty("byteLength").GetInt64() > 128L * MiB)
+                    throw Denied("Invalid compiler output inventory.");
+            }
+            if (outputs == 0) throw Denied("Missing compiler output.");
         }
         if (cursor != raw.Length) throw Denied("Unexpected trailing raw inventory.");
     }
