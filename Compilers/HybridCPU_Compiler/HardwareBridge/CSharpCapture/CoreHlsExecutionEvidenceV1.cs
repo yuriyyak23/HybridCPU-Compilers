@@ -1448,9 +1448,16 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("Missing or inconsistent source boundary observations.");
 
         bool needsDocuments = false;
+        var generatorProjects = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         void Inspect(JsonElement project)
         {
             token.ThrowIfCancellationRequested();
+            if (interval.CompilerWitnessSha256 is not null)
+            {
+                var id = project.TryGetProperty("projectId", out var projectId) ? projectId.GetString() : null;
+                if (!generatorProjects.TryAdd(id ?? string.Empty, project))
+                    throw new InvalidDataException("CWHLS3011: ambiguous compiler witness project.");
+            }
             if (project.TryGetProperty("generatorInputs", out JsonElement inputs) &&
                 inputs.GetProperty("analyzers").GetArrayLength() != 0)
                 needsDocuments = true;
@@ -1609,7 +1616,13 @@ public sealed partial class CoreHlsCaptureEngineV1
                     throw new InvalidDataException("CWHLS3011: raw observation differs from the leased launch: " + node.NodeKey);
                 using JsonDocument generated = JsonDocument.Parse(generatedBytes, strict);
                 JsonElement document = generated.RootElement;
-                witness?.Match(node.NodeKey, node.ResponseSha256, observed.RootElement, document, token);
+                if (witness is not null)
+                {
+                    if (!generatorProjects.Remove(node.ProjectId ?? string.Empty, out var project) ||
+                        Text(project, "projectSha256") != node.ProjectSha256)
+                        throw new InvalidDataException("CWHLS3011: witness project differs from the frozen request.");
+                    witness.Match(node.NodeKey, node.ResponseSha256, observed.RootElement, document, project, token);
+                }
                 if (Text(document, "schema") != "hybridcpu.csc-generated-output-capture/v1" ||
                     Text(document, "qualification") != "DiagnosticOnly" || Text(document, "admission") != "NotAdmitted" ||
                     Integer(document, "probePid") != Integer(rows[0], "probePid") ||
@@ -1670,6 +1683,8 @@ public sealed partial class CoreHlsCaptureEngineV1
             }
         }
         witness?.Finish();
+        if (generatorProjects.Count != 0)
+            throw new InvalidDataException("CWHLS3011: missing compiler witness for a frozen project.");
         string schema = witness is not null ? CoreHlsExecutionEvidenceV1.WitnessSchema :
             scope is null ? CoreHlsExecutionEvidenceV1.Schema :
             targetPins is null ? CoreHlsExecutionEvidenceV1.IsolatedSchema : CoreHlsExecutionEvidenceV1.InventorySchema;

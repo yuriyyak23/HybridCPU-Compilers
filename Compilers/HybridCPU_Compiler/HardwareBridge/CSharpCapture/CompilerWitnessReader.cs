@@ -51,7 +51,7 @@ internal sealed class CompilerWitnessReader
     }
 
     internal void Match(string key, string response, JsonElement observation, JsonElement generated,
-        CancellationToken token = default)
+        JsonElement project, CancellationToken token)
     {
         var child = observation.GetProperty("child");
         var inputs = observation.GetProperty("inputs");
@@ -77,14 +77,14 @@ internal sealed class CompilerWitnessReader
                 actual.ByteLength != row.GetProperty("byteLength").GetInt64()) throw Invalid("consumed bytes");
         }
         Dictionary<string, Output> outputs = new(StringComparer.Ordinal);
-        HashSet<string> identities = new(StringComparer.Ordinal);
+        Dictionary<string, string> identities = new(StringComparer.Ordinal);
         if (analyzers.Count != 0 && node.Callbacks.Length == 0) throw Invalid("missing generator callbacks");
         foreach (var callback in node.Callbacks)
         {
             token.ThrowIfCancellationRequested();
             if (callback is null || !analyzers.Contains(callback.AnalyzerSha256) ||
                 callback.GeneratorTypeIdentity.Length is < 1 or > 1024 ||
-                !identities.Add(callback.GeneratorTypeIdentity)) throw Invalid("generator identity");
+                !identities.TryAdd(callback.GeneratorTypeIdentity, callback.AnalyzerSha256)) throw Invalid("generator identity");
             string[] identity = callback.GeneratorTypeIdentity.Split("::", StringSplitOptions.None);
             if (identity.Length != 2 || identity.Any(s => string.IsNullOrWhiteSpace(s) ||
                 s is "." or ".." || s.IndexOfAny(['/', '\\', ':']) >= 0 || s.Any(char.IsControl)))
@@ -99,6 +99,25 @@ internal sealed class CompilerWitnessReader
                     throw Invalid("callback output");
             }
         }
+        // A matching hint and file digest alone do not identify the assembly
+        // that executed the generator. Bind each output to its frozen origin.
+        int expectedOutputs = 0;
+        if (project.TryGetProperty("generatedSources", out var sources))
+        {
+            foreach (var source in sources.EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                string identity = source.GetProperty("generatorTypeIdentity").GetString() ?? throw Invalid("type");
+                string path = identity.Replace("::", "/", StringComparison.Ordinal) + "/" +
+                    source.GetProperty("hintName").GetString();
+                if (!identities.TryGetValue(identity, out string? analyzer) ||
+                    analyzer != source.GetProperty("analyzerSha256").GetString() ||
+                    !outputs.TryGetValue(path, out var output) || output.Sha256 != source.GetProperty("sha256").GetString())
+                    throw Invalid("frozen generator origin");
+                expectedOutputs++;
+            }
+        }
+        if (outputs.Count != expectedOutputs) throw Invalid("frozen output count");
         foreach (var file in generated.GetProperty("files").EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
