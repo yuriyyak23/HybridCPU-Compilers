@@ -3,6 +3,8 @@ using System.Text.Json;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using Microsoft.Build.Evaluation;
+using Microsoft.Build.Definition;
+using Microsoft.Build.Evaluation.Context;
 using Microsoft.Build.Construction;
 using Microsoft.Build.Graph;
 using NuGet.Packaging;
@@ -36,6 +38,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
     private readonly HashSet<string> preflightProjects = new(Paths);
     private readonly HashSet<string> preflightImports = new(Paths);
     private readonly string environmentIdentity = EnvironmentDigest();
+    private readonly EvaluationFileSystem evaluationFiles = new();
     private string[]? verifiedAssemblySet;
 
     private static string EnvironmentDigest()
@@ -386,6 +389,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
         Action<ProjectGraphNode, Project, IReadOnlyList<object>, IReadOnlyList<object>>? captureExact = null)
     {
         int remainingObservationRows = 65_536;
+        List<object> sdkResolutions = [];
+        string msbuildPath = Path.Combine(sdk, "MSBuild.dll");
+        string sdksPath = Path.Combine(sdk, "Sdks");
+        Require(msbuildPath);
+        if (Environment.GetEnvironmentVariable("MSBUILD_EXE_PATH") != msbuildPath ||
+            Environment.GetEnvironmentVariable("MSBuildSDKsPath") != sdksPath)
+            throw new InvalidDataException("MSBuild resolver environment differs from the selected SDK.");
         if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
         foreach (ProjectGraphNode? node in graph.ProjectNodes)
             if (!preflightProjects.Contains(node.ProjectInstance.FullPath))
@@ -408,8 +418,13 @@ internal sealed class SdkImportClosureV1 : IDisposable
             using ProjectCollection collection = new ProjectCollection(new Dictionary<string, string>(instance.GlobalProperties,
                 StringComparer.OrdinalIgnoreCase));
             // Recording duplicates preserves actual import order and provenance.
-            Project evaluated = new Project(instance.FullPath, instance.GlobalProperties, null, collection,
-                ProjectLoadSettings.RecordDuplicateButNotCircularImports);
+            Project evaluated = Project.FromFile(instance.FullPath, new ProjectOptions
+            {
+                GlobalProperties = instance.GlobalProperties,
+                ProjectCollection = collection,
+                LoadSettings = ProjectLoadSettings.RecordDuplicateButNotCircularImports,
+                EvaluationContext = EvaluationContext.Create(EvaluationContext.SharingPolicy.Isolated, evaluationFiles)
+            });
             if (evaluated.GetPropertyValue("TargetFramework") != instance.GetPropertyValue("TargetFramework") ||
                 evaluated.GetPropertyValue("Configuration") != instance.GetPropertyValue("Configuration") ||
                 !evaluated.GetItems("Compile").Select(i => i.EvaluatedInclude)
@@ -425,9 +440,27 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 if (!preflightImports.Contains(imported) && (Path.IsPathRooted(relative) || relative == ".." ||
                     relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)))
                     throw new InvalidDataException("CWHLS3011: import outside the preflighted project and SDK closure: " + imported);
+                string sdkName = import.ImportingElement.Sdk ?? "";
+                if (sdkName.Length != 0)
+                {
+                    var resolution = import.SdkResult;
+                    if (resolution is not { Success: true } || sdkResolutions.Count >= 65_536)
+                        throw new InvalidDataException("Missing or excessive SDK resolution evidence.");
+                    string[] roots = new[] { resolution.Path }.Concat(resolution.AdditionalPaths ?? [])
+                        .Where(root => !string.IsNullOrEmpty(root) && Path.IsPathFullyQualified(root))
+                        .Select(root => Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)))
+                        .Where(root => imported.StartsWith(root + Path.DirectorySeparatorChar,
+                            OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+                        .Distinct(Paths).Take(2).ToArray();
+                    string version = resolution.Version ?? "";
+                    if (roots.Length != 1 || roots[0].Length > 4096 || instance.FullPath.Length > 4096 ||
+                        sdkName.Length > 4096 || version.Length > 4096 || sdkName.Any(char.IsControl) || version.Any(char.IsControl))
+                        throw new InvalidDataException("Ambiguous SDK import resolution: " + imported);
+                    sdkResolutions.Add(new { project = instance.FullPath, order, name = sdkName, version, path = roots[0] });
+                }
                 return new { order, path = import.ImportedProject.FullPath,
                     owner = import.ImportingElement.ContainingProject.FullPath,
-                    condition = import.ImportingElement.Condition, sdk = import.ImportingElement.Sdk };
+                    condition = import.ImportingElement.Condition, sdk = sdkName };
             }).ToArray();
             foreach (string kind in new[] { "Compile", "EditorConfigFiles", "GlobalAnalyzerConfigFiles",
                 "EmbeddedResource", "EmbeddedFiles", "AdditionalFiles", "AnalyzerConfigFiles", "Analyzer" })
@@ -746,7 +779,12 @@ internal sealed class SdkImportClosureV1 : IDisposable
         foreach (KeyValuePair<string, bool> probe in ancestorProbes)
             if (ProbeFile(probe.Key) != probe.Value)
                 throw new InvalidDataException("Filesystem probe changed during evaluation: " + probe.Key);
+        string[] negativeProbes = evaluationFiles.Snapshot(ancestorProbes.Concat(packageSearch)
+            .Where(probe => !probe.Value).Select(probe => probe.Key), sdkResolutions.Count);
         return new { manifestSha256 = manifestSha, rootProject = project, sdkDirectory = sdk,
+            evaluationEvidence = new { schema = "hardwarebridge.evaluation-evidence/v1", msbuildPath, sdksPath,
+                processSha256 = pins[Environment.ProcessPath!].Sha, environmentSha256 = environmentIdentity,
+                negativeProbes, sdkResolutions },
             globalProperties = globals, nodes, verifiedFileCount = pins.Count,
             environmentSha256 = environmentIdentity,
             runtime = new { framework = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
@@ -765,6 +803,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
 
     internal void VerifySerializationBoundary()
     {
+        evaluationFiles.Verify();
         if (verifiedAssemblySet is null || EnvironmentDigest() != environmentIdentity ||
             !LoadedAssemblyIdentity().SequenceEqual(verifiedAssemblySet, StringComparer.Ordinal))
             throw new InvalidDataException("Evaluation environment or loaded assembly set changed before serialization completed.");

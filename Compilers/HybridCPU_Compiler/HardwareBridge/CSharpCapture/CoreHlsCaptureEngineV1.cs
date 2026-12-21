@@ -813,9 +813,12 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     {
         ClosureFields(graph, "schema", "disposition", "root", "rootProjectSha256", "sdkDirectory",
             "globalProperties", "nodes", "inventoryAudit", "scope", "buildRunId", "sdkImportClosure");
-        ClosureFields(closure, "manifestSha256", "rootProject", "sdkDirectory", "globalProperties", "nodes",
+        string[] closureFields = ["manifestSha256", "rootProject", "sdkDirectory", "globalProperties", "nodes",
             "verifiedFileCount", "environmentSha256", "runtime", "ancestorProbes", "directoryMembership",
-            "files", "sdkImportsVerified", "sdkClosureComplete", "remainingEvidence");
+            "files", "sdkImportsVerified", "sdkClosureComplete", "remainingEvidence"];
+        bool hasEvaluationEvidence = closure.TryGetProperty("evaluationEvidence", out JsonElement evaluationEvidence);
+        if (hasEvaluationEvidence) closureFields = [.. closureFields, "evaluationEvidence"];
+        ClosureFields(closure, closureFields);
         if (Text(graph, "schema") != "hardwarebridge.evaluated-project-graph/v2" ||
             !IsSha(Text(closure, "environmentSha256")))
             throw new InvalidDataException("CWHLS3011: unsupported evaluation schema or missing environment pin.");
@@ -870,6 +873,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
                 throw new InvalidDataException("CWHLS3011: ambiguous or inconsistent ancestor probe: " + path);
         }
         ValidateSdkDirectories(closure, files, token);
+        if (hasEvaluationEvidence)
+            ValidateEvaluationEvidence(evaluationEvidence, closure, files, token);
         JsonElement nodes = graph.GetProperty("nodes");
         JsonElement proofNodes = closure.GetProperty("nodes");
         string root = Text(closure, "rootProject");
@@ -896,6 +901,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         {
             token.ThrowIfCancellationRequested();
             bool hasEvidence = proof.TryGetProperty("observations", out JsonElement observations);
+            if (hasEvaluationEvidence && !hasEvidence)
+                throw new InvalidDataException("CWHLS3011: evaluation evidence requires observations for every node.");
             if (hasItemObservations is not null && hasItemObservations != hasEvidence)
                 throw new InvalidDataException("CWHLS3011: mixed item observation schemas.");
             hasItemObservations = hasEvidence;
@@ -1123,6 +1130,90 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         foreach (string name in names)
             if (!record.TryGetProperty(name, out _))
                 throw new InvalidDataException("CWHLS3011: missing evaluation field " + name);
+    }
+
+    private static void ValidateEvaluationEvidence(JsonElement evidence, JsonElement closure,
+        Dictionary<string, EvaluationFile> files, CancellationToken token)
+    {
+        static InvalidDataException Invalid() => new("CWHLS3011: invalid evaluation evidence.");
+        static bool Bounded(string value) => value.Length <= 4096 && !value.Any(char.IsControl);
+        static bool Canonical(string path) => Bounded(path) && Path.IsPathFullyQualified(path) && Path.GetFullPath(path) == path;
+
+        ClosureFields(evidence, "schema", "msbuildPath", "sdksPath", "processSha256", "environmentSha256",
+            "negativeProbes", "sdkResolutions");
+        string sdk = Text(closure, "sdkDirectory");
+        string msbuild = Text(evidence, "msbuildPath");
+        string sdks = Text(evidence, "sdksPath");
+        string process = Text(closure.GetProperty("runtime"), "processPath");
+        string processSha = Text(evidence, "processSha256");
+        string environmentSha = Text(evidence, "environmentSha256");
+        if (Text(evidence, "schema") != "hardwarebridge.evaluation-evidence/v1" ||
+            !Canonical(msbuild) || msbuild != Path.Combine(sdk, "MSBuild.dll") ||
+            !files.TryGetValue(msbuild, out EvaluationFile? build) || build.Path != msbuild ||
+            !Canonical(sdks) || sdks != Path.Combine(sdk, "Sdks") ||
+            !files.TryGetValue(Path.Combine(sdk, "Microsoft.Build.dll"), out EvaluationFile? buildImage) ||
+            !closure.GetProperty("runtime").GetProperty("assemblies").EnumerateArray().Any(image =>
+                Text(image, "identity").StartsWith("Microsoft.Build,", StringComparison.Ordinal) &&
+                Text(image, "sha256") == buildImage.Sha) ||
+            !files.TryGetValue(process, out EvaluationFile? executable) || executable.Path != process || executable.Sha != processSha ||
+            !IsSha(processSha) || !processSha.All(char.IsAsciiHexDigitLower) ||
+            !IsSha(environmentSha) || !environmentSha.All(char.IsAsciiHexDigitLower) ||
+            environmentSha != Text(closure, "environmentSha256")) throw Invalid();
+
+        HashSet<string> existing = new(PathComparer);
+        foreach (string file in files.Keys)
+        {
+            token.ThrowIfCancellationRequested();
+            existing.Add(file);
+            for (string? parent = Path.GetDirectoryName(file); parent is not null && existing.Add(parent);
+                 parent = Path.GetDirectoryName(parent)) { }
+        }
+        foreach (JsonElement directory in closure.GetProperty("directoryMembership").EnumerateArray())
+            existing.Add(Text(directory, "path"));
+        JsonElement probes = evidence.GetProperty("negativeProbes");
+        JsonElement resolutions = evidence.GetProperty("sdkResolutions");
+        if (probes.ValueKind != JsonValueKind.Array || resolutions.ValueKind != JsonValueKind.Array ||
+            (long)probes.GetArrayLength() + resolutions.GetArrayLength() > 65_536) throw Invalid();
+        var requiredMissing = closure.GetProperty("ancestorProbes").EnumerateArray()
+            .Where(row => !Boolean(row, "exists")).Select(row => Text(row, "path")).ToHashSet(StringComparer.Ordinal);
+        string? previous = null;
+        foreach (JsonElement probe in probes.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string path = probe.GetString() ?? throw Invalid();
+            if (!Canonical(path) || existing.Contains(path) || previous is not null && StringComparer.Ordinal.Compare(previous, path) >= 0)
+                throw Invalid();
+            requiredMissing.Remove(path);
+            previous = path;
+        }
+        if (requiredMissing.Count != 0) throw Invalid();
+
+        var rows = resolutions.EnumerateArray();
+        foreach (JsonElement node in closure.GetProperty("nodes").EnumerateArray())
+        foreach (JsonElement import in node.GetProperty("imports").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string name = Text(import, "sdk");
+            if (name.Length == 0) continue;
+            if (!rows.MoveNext()) throw Invalid();
+            JsonElement resolution = rows.Current;
+            ClosureFields(resolution, "project", "order", "name", "version", "path");
+            string path = Text(resolution, "path");
+            string importPath = Text(import, "path");
+            string version = Text(resolution, "version");
+            string? parent = Path.GetDirectoryName(importPath);
+            bool ancestor = false;
+            while (parent is not null)
+            {
+                if (PathComparer.Equals(parent, path)) { ancestor = true; break; }
+                parent = Path.GetDirectoryName(parent);
+            }
+            if (!Bounded(Text(resolution, "project")) || Text(resolution, "project") != Text(node, "path") ||
+                Integer(resolution, "order") != Integer(import, "order") ||
+                Text(resolution, "name") != name || !Bounded(name) || !Bounded(version) || !Canonical(path) || !ancestor)
+                throw Invalid();
+        }
+        if (rows.MoveNext()) throw Invalid();
     }
 
     private static void ValidateItemObservations(JsonElement proof, JsonElement observations,

@@ -252,6 +252,9 @@ public sealed partial class CoreHlsCaptureEngineV1
             throw new InvalidDataException("CWHLS3011: missing evaluator runtime image.");
         Dictionary<string, bool> required = closure.GetProperty("ancestorProbes").EnumerateArray().ToDictionary(
             row => Text(row, "path"), row => Boolean(row, "exists"), paths);
+        if (closure.TryGetProperty("evaluationEvidence", out JsonElement evaluator))
+            foreach (JsonElement missing in evaluator.GetProperty("negativeProbes").EnumerateArray())
+                required.TryAdd(missing.GetString()!, false);
         foreach (JsonElement node in closure.GetProperty("nodes").EnumerateArray())
         {
             DirectoryInfo directory = new FileInfo(Text(node, "path")).Directory
@@ -311,6 +314,9 @@ public sealed partial class CoreHlsCaptureEngineV1
         {
             token.ThrowIfCancellationRequested();
             RequireOpen(Text(node, "path"), Text(node, "projectSha256"));
+            if (evaluator.ValueKind == JsonValueKind.Object)
+                foreach (JsonElement package in node.GetProperty("observations").GetProperty("packages").EnumerateArray())
+                    RequireOpen(Text(package, "archivePath"), Text(package, "contentSha256"));
             JsonElement assets = node.GetProperty("projectAssets");
             RequireOpen(Text(assets, "path"), Text(assets, "sha256"));
             foreach (JsonElement import in node.GetProperty("imports").EnumerateArray())
@@ -1192,6 +1198,10 @@ public sealed partial class CoreHlsCaptureEngineV1
                 (assets.ValueKind == JsonValueKind.Null ? null : Text(assets, "path")))
                 throw new InvalidDataException("CWHLS3011: exact project assets differ: " + path);
             static (string, string, string) Key(JsonElement p) => (Text(p, "id"), Text(p, "version"), Text(p, "target"));
+            if (sdk.TryGetProperty("observations", out JsonElement observations) &&
+                (!JsonElement.DeepEquals(node.GetProperty("packageIdentities"), sdk.GetProperty("packages")) ||
+                 !JsonElement.DeepEquals(node.GetProperty("updateProvenance"), observations.GetProperty("updateEffects"))))
+                throw new InvalidDataException("CWHLS3011: exact item observations differ from SDK: " + path);
             HashSet<(string, string, string)> packages = sdk.GetProperty("packages").EnumerateArray().Select(Key).ToHashSet();
             if (node.GetProperty("packageIdentities").EnumerateArray().Any(p => !packages.Remove(Key(p))) || packages.Count != 0)
                 throw new InvalidDataException("CWHLS3011: exact package identities differ: " + path);
@@ -1323,11 +1333,14 @@ public sealed partial class CoreHlsCaptureEngineV1
         }
 
         const int MiB = 1024 * 1024;
+        Dictionary<string, EvaluationFile>? targetPins = null;
         CoreHlsEvaluationBindingV1 binding = BindEvaluationCore(request, evaluation, evaluationSha256, manifestSha256,
             requestSha256, challenge.BuildRunId, challenge.EnvironmentSha256, token,
             (envelope, report, inventory) =>
             {
                 JsonElement closure = envelope.GetProperty("sdkImportClosure");
+                if (closure.TryGetProperty("evaluationEvidence", out _))
+                    targetPins = new Dictionary<string, EvaluationFile>(inventory, StringComparer.Ordinal);
                 if (exactNodes is { } exact) MatchExactNodes(exact, envelope, token);
                 CheckIntervalIndex(
                     Read("observerInterval", interval.ObserverIntervalSha256, 16 * MiB, keep: true),
@@ -1423,7 +1436,7 @@ public sealed partial class CoreHlsCaptureEngineV1
             Read("response", node.ResponseSha256, 2 * MiB, node.NodeKey);
             var target = Read("targetReceipt", node.TargetInputReceiptSha256, 2 * MiB, node.NodeKey, keep: true);
             using JsonDocument receipt = JsonDocument.Parse(target, new JsonDocumentOptions { AllowDuplicateProperties = false });
-            void CheckArtifact(JsonElement artifact, string? expected = null)
+            void CheckArtifact(JsonElement artifact, string? expected = null, bool compilerInput = false)
             {
                 string pin = Text(artifact, "sha256");
                 if (expected is not null && expected != pin)
@@ -1432,15 +1445,25 @@ public sealed partial class CoreHlsCaptureEngineV1
                     Read("targetArtifact", pin, 128 * MiB, node.NodeKey);
                 if (seen[pin] != Integer(artifact, "byteLength"))
                     throw new InvalidDataException("Target artifact length mismatch: " + node.NodeKey);
+                if (compilerInput && targetPins is not null &&
+                    (!targetPins.TryGetValue(Text(artifact, "fullPath"), out EvaluationFile? input) ||
+                     input.Sha != pin || input.Length != seen[pin]))
+                    throw new InvalidDataException("CWHLS3011: target input outside SDK inventory: " + node.NodeKey);
             }
             JsonElement boundary = receipt.RootElement;
+            JsonElement invocation = boundary.GetProperty("cscInvocation");
+            if (Text(boundary, "schema") != "circuitweave.csharp-hls-csc-target-input-capture/v2" ||
+                Text(boundary, "runId") != challenge.BuildRunId || Text(boundary, "nodeKey") != node.NodeKey ||
+                Text(invocation, "nodeKey") != node.NodeKey || Text(invocation, "responseSha256") != node.ResponseSha256)
+                throw new InvalidDataException("CWHLS3011: raw target receipt differs from the evaluated invocation: " + node.NodeKey);
             CheckArtifact(boundary.GetProperty("producerIdentity"));
             CheckArtifact(boundary.GetProperty("project"), node.ProjectSha256);
             CheckArtifact(boundary.GetProperty("projectAssets"), node.AssetsSha256);
             foreach (JsonElement phase in boundary.GetProperty("targets").EnumerateArray())
-                foreach (JsonElement artifact in phase.GetProperty("items").EnumerateArray()) CheckArtifact(artifact);
-            foreach (JsonElement analyzer in boundary.GetProperty("cscInvocation").GetProperty("analyzerRoots").EnumerateArray())
-                CheckArtifact(analyzer);
+                foreach (JsonElement artifact in phase.GetProperty("items").EnumerateArray())
+                    CheckArtifact(artifact, compilerInput: true);
+            foreach (JsonElement analyzer in invocation.GetProperty("analyzerRoots").EnumerateArray())
+                CheckArtifact(analyzer, compilerInput: true);
             var observedBytes = Read("observation", node.ObservationSha256, 2 * MiB, node.NodeKey, keep: scope is not null);
             var generatedBytes = Read("generatedReceipt", generatedPin, 32 * MiB, node.NodeKey, keep: scope is not null);
             var log = Read("launchLog", node.CscLogSha256, 4 * MiB, node.NodeKey, keep: true);
