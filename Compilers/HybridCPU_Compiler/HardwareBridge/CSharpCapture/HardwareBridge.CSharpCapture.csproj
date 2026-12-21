@@ -15,6 +15,8 @@
     <Compile Include="CscCaptureHost.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
     <Compile Include="CoreHlsExecutionEvidenceV1.cs" />
+    <Compile Include="CompilerWitnessReader.cs" />
+    <Compile Include="CompilerWitnessCaptureV1.cs" />
     <Compile Include="CoreHlsDeploymentApprovalV1.cs" />
     <Compile Include="LinuxIsolatedExecutorV1.cs" />
     <Compile Include="WindowsAppContainerV1.cs" />

@@ -19,6 +19,20 @@ internal sealed partial class ScopedExecutionHost
         string KeySha256, byte[] PublicKey, string StatementSha256, byte[] Statement, byte[] Signature);
     private readonly Governance governance;
     private readonly string governancePin;
+    private readonly string? compilerWitnessKey;
+
+    // Independent per-attempt provisioning, outside proposal and worker data.
+    private static string? ReadCompilerWitnessKey(RegistryKey machine, Guid id)
+    {
+        using var root = machine.OpenSubKey(Policy) ?? throw Denied("Missing execution policy.");
+        CheckRegistry(root);
+        string name = "CompilerWitnessKeySha256." + id.ToString("D");
+        var value = root.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        if (value is null && !root.GetValueNames().Contains(name, StringComparer.OrdinalIgnoreCase)) return null;
+        if (value is not byte[] { Length: 32 } bytes || root.GetValueKind(name) != RegistryValueKind.Binary)
+            throw Denied("Invalid compiler witness key pin.");
+        return Convert.ToHexStringLower(bytes);
+    }
 
     private static byte[] ReadGovernance(RegistryKey machine, Guid id)
     {
@@ -184,6 +198,8 @@ internal sealed partial class ScopedExecutionHost
     {
         using var machine = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
         var current = ReadPolicy(machine);
+        if (ReadCompilerWitnessKey(machine, issued.AttemptId) != compilerWitnessKey)
+            throw Denied("Compiler witness key changed or revoked.");
         if (Hash(ReadGovernance(machine, issued.AttemptId)) != governancePin)
             throw Denied("Deployment approval changed or revoked.");
         if (!JsonElement.DeepEquals(JsonSerializer.SerializeToElement(current, Wire), JsonSerializer.SerializeToElement(roles, Wire)))

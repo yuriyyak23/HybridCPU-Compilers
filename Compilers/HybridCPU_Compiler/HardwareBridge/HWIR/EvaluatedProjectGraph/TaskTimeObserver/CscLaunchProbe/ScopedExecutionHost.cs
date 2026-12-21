@@ -91,6 +91,10 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         var approvalBytes = ReadGovernance(policyMachine, id);
         governance = VerifyGovernance(approvalBytes, roles, issued, token);
         governancePin = Hash(approvalBytes);
+        compilerWitnessKey = ReadCompilerWitnessKey(policyMachine, id);
+        if (compilerWitnessKey == governance.KeySha256 || compilerWitnessKey == Hash(roles.ControllerPublicKey) ||
+            compilerWitnessKey == Hash(roles.ObserverPublicKey))
+            throw Denied("Compiler witness must have an independent signing key.");
         using var observer = ECDsa.Create();
         observer.ImportSubjectPublicKeyInfo(issued.ObserverPublicKey, out int consumed);
         if (consumed != issued.ObserverPublicKey.Length || observer.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7")
@@ -296,6 +300,8 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
     {
         var row = Parse<Observed>(bytes);
         if (row.Schema != "hardwarebridge/execution-observations/v1" || row.IssuedSha256 != issuedPin ||
+            row.Interval.CompilerWitnessKeySha256 != compilerWitnessKey ||
+            (row.Interval.CompilerWitnessSha256 is null) != (compilerWitnessKey is null) ||
             !Pin(row.LeaseTicket) || row.Scope.AttemptId != issued.AttemptId ||
             row.Scope.SessionSha256 != issued.SessionSha256 || row.Scope.SelectionSha256 != issued.SelectionSha256 ||
             row.Scope.AppContainerSid != issued.AppContainerSid || !Pin(row.Scope.RequestSha256) ||
@@ -459,7 +465,11 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         var root = document.RootElement;
         var binding = root.GetProperty("binding");
         string? schema = root.GetProperty("schema").GetString();
-        bool inventory = schema == CoreHlsExecutionEvidenceV1.InventorySchema;
+        bool witnessed = schema == CoreHlsExecutionEvidenceV1.WitnessSchema;
+        bool inventory = witnessed || schema == CoreHlsExecutionEvidenceV1.InventorySchema;
+        if (witnessed != (row.Interval.CompilerWitnessSha256 is not null) ||
+            witnessed != (row.Interval.CompilerWitnessKeySha256 is not null))
+            throw Denied("Compiler witness downgrade or incomplete interval.");
         if (root.EnumerateObject().Count() != 10 ||
             !inventory && schema != CoreHlsExecutionEvidenceV1.IsolatedSchema ||
             root.GetProperty("isolationReceiptSchema").GetString() != CoreHlsCaptureEngineV1.IsolationReceiptSchema ||
@@ -483,6 +493,12 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         if (!inventory) return;
         var nodes = binding.GetProperty("nodes").EnumerateArray().ToArray();
         var raw = root.GetProperty("raw").EnumerateArray().ToArray();
+        var witnesses = raw.Where(r => r.GetProperty("role").GetString() == "compilerWitness").ToArray();
+        if (witnesses.Length != (witnessed ? 1 : 0) || witnessed &&
+            (witnesses[0].GetProperty("sha256").GetString() != row.Interval.CompilerWitnessSha256 ||
+             witnesses[0].GetProperty("nodeKey").ValueKind != JsonValueKind.Null ||
+             witnesses[0].GetProperty("byteLength").GetInt64() > 16L * MiB))
+            throw Denied("Invalid compiler witness raw role.");
         if (nodes.Length is < 1 or > 65 || bytes.Length > MiB)
             throw new InvalidDataException("CWHLS3011: invalid scoped inventory size.");
         int cursor = 0;

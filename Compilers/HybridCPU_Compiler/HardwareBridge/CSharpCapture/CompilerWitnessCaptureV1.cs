@@ -77,8 +77,10 @@ public sealed class CompilerWitnessCaptureV1
             relativePath = Text(relativePath, 4096);
             if (relativePath.Contains('\\') || relativePath.Contains(':') ||
                 relativePath.Split('/').Any(part => part is "" or "." or "..") ||
-                bytes.Length > 64 * 1024 * 1024 || node.InputBytes + bytes.Length > 128 * 1024 * 1024 ||
-                node.Inputs.Count >= 256 || node.Inputs.Any(input => input.Kind == kind && input.RelativePath == relativePath))
+                kind is not ("source" or "responseFile" or "metadataReference" or "analyzer" or "analyzerDependency" or
+                    "additionalFile" or "embeddedFile" or "analyzerConfig") ||
+                bytes.Length is < 1 or > 64 * 1024 * 1024 || node.InputBytes + bytes.Length > 128 * 1024 * 1024 ||
+                node.Inputs.Count >= 256 || node.Inputs.Any(input => string.Equals(input.RelativePath, relativePath, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("Invalid or duplicate compiler input.");
             Input input = new(kind, relativePath, Hash(bytes), bytes.Length);
             Reserve(new { kind, relativePath, sha256 = input.Sha256, byteLength = bytes.Length });
@@ -98,8 +100,8 @@ public sealed class CompilerWitnessCaptureV1
             string[] identity = generatorTypeIdentity.Split("::", StringSplitOptions.None);
             if (identity.Length != 2 || identity.Any(string.IsNullOrWhiteSpace) ||
                 generatorTypeIdentity.IndexOfAny(['/', '\\']) >= 0 || node.Callbacks.Count >= 4096 ||
-                node.Callbacks.Any(callback => callback.AnalyzerSha256 == analyzerSha256 &&
-                    callback.GeneratorTypeIdentity == generatorTypeIdentity))
+                identity.Any(part => part is "." or ".." || part.Contains(':')) ||
+                node.Callbacks.Any(callback => callback.GeneratorTypeIdentity == generatorTypeIdentity))
                 throw new InvalidDataException("Invalid or duplicate generator callback.");
             Reserve(new { analyzerSha256, generatorTypeIdentity, outputs = Array.Empty<int>() });
             node.Callbacks.Add(new Callback(analyzerSha256, generatorTypeIdentity));
@@ -114,7 +116,8 @@ public sealed class CompilerWitnessCaptureV1
             Node node = ActiveNode(nodeKey, token);
             Callback callback = ActiveCallback(node, analyzerSha256, generatorTypeIdentity);
             hintName = Text(hintName, 1024);
-            if (bytes.Length > 2 * 1024 * 1024 || node.OutputCount >= 4096 ||
+            if (hintName.Contains('\\') || hintName.Contains(':') || hintName.Split('/').Any(s => s is "" or "." or "..") ||
+                bytes.Length > 2 * 1024 * 1024 || node.OutputCount >= 4096 ||
                 callback.Outputs.Any(output => output.HintName == hintName))
                 throw new InvalidDataException("Invalid or duplicate generated output.");
             Output output = new(hintName, Hash(bytes), bytes.Length);
@@ -137,6 +140,10 @@ public sealed class CompilerWitnessCaptureV1
         lock (gate)
         {
             Node node = ActiveNode(nodeKey, token);
+            var analyzers = node.Inputs.Where(input => input.Kind == "analyzer").Select(input => input.Sha256).ToHashSet();
+            if (analyzers.Count != 0 && node.Callbacks.Count == 0 ||
+                node.Callbacks.Any(callback => !analyzers.Contains(callback.AnalyzerSha256)))
+                throw new InvalidDataException("Missing or unbound generator callback.");
             if (node.Inputs.Count < 2 || node.Inputs.Count(input => input.Kind == "responseFile" &&
                     input.Sha256 == node.ResponseSha256) != 1 ||
                 node.Inputs.Count(input => input.Kind == "responseFile") != 1 || node.Callbacks.Any(callback => !callback.Complete))
@@ -169,11 +176,41 @@ public sealed class CompilerWitnessCaptureV1
                 })
             };
             byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
-            if (bytes.Length > 12 * 1024 * 1024) throw new InvalidDataException("Compiler witness exceeds its byte budget.");
+            if (bytes.Length > 12 * 1024 * 1024 - 2048) throw new InvalidDataException("Compiler witness exceeds its byte budget.");
             token.ThrowIfCancellationRequested();
             finished = true;
             return bytes;
         }
+    }
+
+    /// <summary>Seal the finished measurements through the independently provisioned
+    /// collector. The signer returns a 64-byte P1363 P-256 signature over the SHA-256
+    /// digest passed to it. The signing key never enters the compiler payload.</summary>
+    public byte[] FinishSigned(ReadOnlySpan<byte> publicKey, string expectedKeySha256,
+        Func<ReadOnlyMemory<byte>, CancellationToken, byte[]> signDigest, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(signDigest);
+        token.ThrowIfCancellationRequested();
+        if (publicKey.Length is < 1 or > 1024) throw new InvalidDataException("Invalid collector key length.");
+        byte[] key = publicKey.ToArray();
+        using var verifier = ECDsa.Create();
+        verifier.ImportSubjectPublicKeyInfo(key, out int used);
+        if (Hash(key) != Pin(expectedKeySha256) || used != key.Length ||
+            verifier.ExportParameters(false).Curve.Oid.Value != "1.2.840.10045.3.1.7" ||
+            !verifier.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(key))
+            throw new InvalidDataException("Unexpected compiler collector public key.");
+        byte[] payload = Finish(token);
+        byte[] signature = signDigest(SHA256.HashData(payload), token);
+        token.ThrowIfCancellationRequested();
+        if (signature is not { Length: 64 }) throw new InvalidDataException("Missing compiler witness signature.");
+        signature = signature.ToArray();
+        if (!verifier.VerifyData(payload, signature, HashAlgorithmName.SHA256,
+                DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+            throw new InvalidDataException("Invalid compiler witness signature.");
+        byte[] envelope = JsonSerializer.SerializeToUtf8Bytes(new { publicKey = key, payload, signature });
+        if (envelope.Length > 16 * 1024 * 1024) throw new InvalidDataException("Compiler witness envelope exceeds budget.");
+        token.ThrowIfCancellationRequested();
+        return envelope;
     }
 
     private Node ActiveNode(string key, CancellationToken token)

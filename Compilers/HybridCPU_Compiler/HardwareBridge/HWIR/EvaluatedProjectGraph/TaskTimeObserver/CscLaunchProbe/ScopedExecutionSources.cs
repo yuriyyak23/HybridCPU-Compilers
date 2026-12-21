@@ -201,7 +201,12 @@ internal sealed partial class ScopedExecutionHost
         string ExactEvaluationSha256, DateTimeOffset ObservationStartedUtc, DateTimeOffset EvaluationStartedUtc,
         DateTimeOffset EvaluationFinishedUtc, DateTimeOffset ObservationFinishedUtc, ulong EvaluatorProcessKey,
         string EnvironmentBeforeSha256, string EnvironmentAfterSha256, string IsolationReceiptSha256,
-        string SourceObservationSha256, string? GeneratorRequestPinsSha256);
+        string SourceObservationSha256, string? GeneratorRequestPinsSha256)
+    {
+        public string? RawImportSha256 { get; init; }
+        public string? CompilerWitnessSha256 { get; init; }
+        public string? CompilerWitnessKeySha256 { get; init; }
+    }
 
     private sealed record Projection(IndexInput Input, CoreHlsIntervalPinsV1 Interval, string Statement)
     {
@@ -217,7 +222,12 @@ internal sealed partial class ScopedExecutionHost
     {
         var input = Parse<IndexInput>(Proposal(token));
         validate();
-        if (input.Schema != "hardwarebridge/telemetry-index-input/v1" || input.AttemptId != issued.AttemptId ||
+        bool collect = input.Schema == "hardwarebridge/telemetry-index-input/v2";
+        if (input.CompilerWitnessKeySha256 != compilerWitnessKey)
+            throw Denied("Telemetry proposal differs from the independent compiler witness pin.");
+        if ((!collect && input.Schema != "hardwarebridge/telemetry-index-input/v1") ||
+            collect != (input.RawImportSha256 is not null) || collect != (input.CompilerWitnessSha256 is not null) ||
+            collect != (input.CompilerWitnessKeySha256 is not null) || input.AttemptId != issued.AttemptId ||
             input.IssuedSha256 != issuedPin || input.Capture is null || input.EvaluatorProcessKey == 0 ||
             input.EnvironmentBeforeSha256 != issued.Challenge.EnvironmentSha256 ||
             input.EnvironmentAfterSha256 != issued.Challenge.EnvironmentSha256 ||
@@ -226,6 +236,20 @@ internal sealed partial class ScopedExecutionHost
             input.EvaluationStartedUtc >= input.EvaluationFinishedUtc ||
             input.EvaluationFinishedUtc > input.ObservationFinishedUtc)
             throw Denied("Telemetry proposal differs from issuance, environment or observed interval.");
+        void CheckImport()
+        {
+            token.ThrowIfCancellationRequested();
+            validate();
+            lease.CheckLive();
+        }
+        HashSet<string>? imported = null;
+        if (collect)
+        {
+            if (!Pin(input.RawImportSha256!) || !Pin(input.CompilerWitnessSha256!) ||
+                !Pin(input.CompilerWitnessKeySha256!) || input.CompilerWitnessKeySha256 == issued.Challenge.ObserverKeySha256)
+                throw Denied("Invalid import or compiler witness pins.");
+            imported = CollectRawRoot(input.RawImportSha256!, s, CheckImport, token);
+        }
         using var engine = new CoreHlsCaptureEngineV1();
         var request = Bind(engine, input.Capture, token);
         try
@@ -236,6 +260,12 @@ internal sealed partial class ScopedExecutionHost
             if (report.CompilerGraphSha256 != input.CompilerGraphSha256 ||
                 request.ExportCaptureBindingReceipt().Sha256 != input.CaptureReceiptSha256)
                 throw Denied("Telemetry graph or capture receipt differs from proposal.");
+            if (collect)
+            {
+                CollectBoundInputs(request, s, CheckImport, token);
+                if (input.Capture.ReferencedNodesSha256 is { } refs)
+                    CollectReferencedInputs(refs, s, CheckImport, token);
+            }
             CoreHlsCaptureEngineV1.ReviewScopedEvaluation(issued.EvidenceRoot, input.ExactEvaluationSha256, lease, token);
             using var doc = JsonDocument.Parse(evaluation, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 32 });
             var observations = request.Run.ReferencedNodeObservations.ToDictionary(n => n.Evidence.NodeKey,
@@ -252,16 +282,41 @@ internal sealed partial class ScopedExecutionHost
             var digest = Hash(bytes);
             var interval = new CoreHlsIntervalPinsV1(input.ObservationStartedUtc, input.EvaluationStartedUtc,
                 input.EvaluationFinishedUtc, input.ObservationFinishedUtc, trace.Files, trace.Digest, digest,
-                input.IsolationReceiptSha256, input.SourceObservationSha256, input.GeneratorRequestPinsSha256);
+                input.IsolationReceiptSha256, input.SourceObservationSha256, input.GeneratorRequestPinsSha256)
+            {
+                CompilerWitnessSha256 = input.CompilerWitnessSha256,
+                CompilerWitnessKeySha256 = input.CompilerWitnessKeySha256
+            };
             MatchSamples(trace, input.Capture, interval, token);
             var scope = new CoreHlsExecutionScopeV2(issued.AttemptId, issued.SessionSha256, issued.SelectionSha256,
                 input.Capture.RequestSha256, input.CoreSnapshotSha256, issued.AppContainerSid);
+            Stream OpenRaw(string pin, CancellationToken ct)
+            {
+                if (pin == digest) return new MemoryStream(bytes, writable: false);
+                if (collect && !File.Exists(Path.Combine(issued.RawRoot, pin)))
+                {
+                    CheckImport();
+                    var data = lease.CopyLeasedRawInput(pin, ct);
+                    WriteDocument(Path.Combine(issued.RawRoot, pin), data, CheckImport, s.WitnessSourceSid,
+                        [roles.IssuerSid, roles.HostSid, s.ControllerSid, s.ObserverSid, s.ControlSourceSid], ct, pin);
+                }
+                return CoreHlsCaptureEngineV1.OpenExecutionInput(issued.RawRoot, pin, ct);
+            }
             var evidence = engine.PrepareScopedExecutionEvidence(request, evaluation, input.EvaluationSha256,
                 issued.ManifestSha256, input.Capture.RequestSha256, issued.Challenge, interval, scope, lease,
-                (pin, ct) => pin == digest ? new MemoryStream(bytes, writable: false) :
-                    CoreHlsCaptureEngineV1.OpenExecutionInput(issued.RawRoot, pin, ct), token);
-            WriteDocument(Path.Combine(issued.RawRoot, digest), bytes, validate, s.WitnessSourceSid,
+                OpenRaw, token);
+            if (collect && evidence.StatementSchema != CoreHlsExecutionEvidenceV1.WitnessSchema)
+                throw Denied("Missing independently witnessed compiler evidence.");
+            var assembled = collect ? VerifyRawRoot(input, evidence, imported!, digest, bytes, CheckImport, token) : default;
+            WriteDocument(Path.Combine(issued.RawRoot, digest), bytes, CheckImport, s.WitnessSourceSid,
                 [roles.IssuerSid, roles.HostSid, s.ControllerSid, s.ObserverSid, s.ControlSourceSid], token, digest);
+            if (collect)
+            {
+                CheckImport();
+                Report(new { status = "RawRootReady", issued.AttemptId, input.RawImportSha256,
+                    input.CompilerWitnessSha256, files = assembled.Count, bytes = assembled.Bytes,
+                    statementSha256 = evidence.Sha256, admission = "NotAdmitted" });
+            }
             Report(new { status = "ObserverIndexReady", issued.AttemptId, interval,
                 statementSha256 = evidence.Sha256, admission = "NotAdmitted" });
             return new(input, interval, evidence.Sha256);

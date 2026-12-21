@@ -13,7 +13,7 @@ internal sealed partial class ScopedExecutionHost
 
     // The independently approved manifest names files only inside the dedicated
     // incoming directory. The caller must keep its live reservation throughout.
-    private void CollectRawRoot(string manifestSha256, Signers s, Action validate, CancellationToken token)
+    private HashSet<string> CollectRawRoot(string manifestSha256, Signers s, Action validate, CancellationToken token)
     {
         if (!Pin(manifestSha256)) throw Denied("Invalid raw-root import pin.");
         string incoming = Path.Combine(issued.RawRoot, "incoming");
@@ -90,6 +90,76 @@ internal sealed partial class ScopedExecutionHost
         {
             foreach (var (_, stream) in held) stream.Dispose();
         }
+        return digests.Keys.ToHashSet(StringComparer.Ordinal);
+    }
+
+    // Include the separate binding transports as well as the ordered raw roles.
+    // Re-open by digest after staging so an incomplete import cannot signal readiness.
+    private (int Count, long Bytes) VerifyRawRoot(IndexInput input, CoreHlsExecutionEvidenceV1 evidence,
+        HashSet<string> imported, string indexPin, byte[] index, Action validate, CancellationToken token)
+    {
+        validate();
+        using Stream statement = evidence.OpenStatement();
+        using JsonDocument document = JsonDocument.Parse(statement, new JsonDocumentOptions { AllowDuplicateProperties = false });
+        Dictionary<string, long> seen = new(StringComparer.Ordinal);
+        long total = 0;
+        void Check(string pin, long? expected = null)
+        {
+            token.ThrowIfCancellationRequested();
+            if (seen.TryGetValue(pin, out long previous))
+            {
+                if (expected.HasValue && expected != previous) throw Denied("Inconsistent raw length.");
+                return;
+            }
+            using Stream source = pin == indexPin ? new MemoryStream(index, writable: false) :
+                CoreHlsCaptureEngineV1.OpenExecutionInput(issued.RawRoot, pin, token);
+            long length = source.Length;
+            if (seen.Count == 4096 || length is < 1 or > 256L * MiB ||
+                expected.HasValue && length != expected || (total += length) > 1024L * MiB ||
+                Convert.ToHexStringLower(SHA256.HashDataAsync(source, token).GetAwaiter().GetResult()) != pin ||
+                source.Length != length)
+                throw Denied("Invalid or oversized assembled RawRoot.");
+            seen.Add(pin, length);
+        }
+        foreach (var item in document.RootElement.GetProperty("raw").EnumerateArray())
+            Check(item.GetProperty("sha256").GetString()!, item.GetProperty("byteLength").GetInt64());
+        Check(input.Capture.SemanticContextSha256);
+        Check(input.Capture.ObservationPinsSha256);
+        Check(input.EvaluationSha256);
+        if (input.Capture.ReferencedNodesSha256 is { } refs) Check(refs);
+        if (imported.Contains(indexPin) || !imported.IsSubsetOf(seen.Keys) ||
+            !seen.ContainsKey(input.CompilerWitnessSha256!) || !seen.ContainsKey(indexPin))
+            throw Denied("Unassigned raw import or missing compiler witness/index.");
+        validate();
+        return (seen.Count, total);
+    }
+
+    private void CollectReferencedInputs(string referencesPin, Signers s, Action validate, CancellationToken token)
+    {
+        var nodes = Parse<CoreHlsNodeObservationInputV1[]>(Read(referencesPin, 64 * MiB, token));
+        if (nodes.Length > 64) throw Denied("Too many referenced compiler nodes.");
+        void Publish(byte[] data, string digest)
+        {
+            token.ThrowIfCancellationRequested();
+            validate();
+            if (data.Length == 0 || Hash(data) != digest) throw Denied("Referenced artifact differs from binding.");
+            string path = Path.Combine(issued.RawRoot, digest);
+            if (File.Exists(path))
+            {
+                if (!Read(digest, data.Length, token).AsSpan().SequenceEqual(data))
+                    throw Denied("Conflicting referenced artifact.");
+                return;
+            }
+            WriteDocument(path, data, validate, s.WitnessSourceSid,
+                [roles.IssuerSid, roles.HostSid, s.ControllerSid, s.ObserverSid, s.ControlSourceSid], token, digest);
+        }
+        foreach (var node in nodes)
+        {
+            Publish(node.HostLog, node.HostLogSha256);
+            Publish(node.ResponseSnapshot, node.Pins.ResponseSha256);
+            Publish(node.Observation, node.Pins.ReceiptSha256);
+            Publish(node.TargetInputReceipt, Hash(node.TargetInputReceipt));
+        }
     }
 
     private void CollectBoundInputs(CoreHlsCompilationRequestV1 request, Signers s, Action validate, CancellationToken token)
@@ -126,12 +196,13 @@ internal sealed partial class ScopedExecutionHost
                     long length = encoded.Length / 4L * 3 - padding;
                     if (!Pin(sha) || encoded.Length % 4 != 0 || length < 0)
                         throw Denied("Invalid frozen compiler input.");
-                    if (kind == "source" && generated.Contains(path)) continue;
+                    if (kind == "source" && generated.Remove(path)) continue;
                     if (!expected.TryAdd((kind, path), (sha, length, encoded)))
                         throw Denied("Duplicate frozen compiler input.");
                 }
             }
             Add("source", snapshot.GetProperty("sources"));
+            if (generated.Count != 0) throw Denied("Generated source is absent from the frozen snapshot.");
             Add("metadataReference", snapshot.GetProperty("metadataReferences"));
             if (snapshot.TryGetProperty("generatorInputs", out JsonElement generator))
             {

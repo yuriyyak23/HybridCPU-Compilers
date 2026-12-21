@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 using System.Reflection;
 using Microsoft.Win32.SafeHandles;
@@ -19,7 +20,13 @@ public sealed record CoreHlsExecutionChallengeV1(string BuildRunId, string Nonce
 public sealed record CoreHlsIntervalPinsV1(DateTimeOffset ObservationStartedUtc, DateTimeOffset EvaluationStartedUtc,
     DateTimeOffset EvaluationFinishedUtc, DateTimeOffset ObservationFinishedUtc,
     string FileSystemTraceSha256, string RuntimeTraceSha256, string ObserverIntervalSha256,
-    string IsolationReceiptSha256, string SourceObservationSha256, string? GeneratorRequestPinsSha256);
+    string IsolationReceiptSha256, string SourceObservationSha256, string? GeneratorRequestPinsSha256)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CompilerWitnessSha256 { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CompilerWitnessKeySha256 { get; init; }
+}
 
 /// <summary>Independent Host pins for one invocation. SnapshotSha256 is Core's
 /// CSharpHlsRequestReaderV2 SnapshotDigest for RequestSha256. The separate HB
@@ -41,6 +48,7 @@ public sealed class CoreHlsExecutionEvidenceV1
     public const string Schema = "hardwarebridge/execution-evidence/v1";
     public const string IsolatedSchema = "hardwarebridge/execution-evidence/v2";
     public const string InventorySchema = "hardwarebridge/execution-evidence/v3";
+    public const string WitnessSchema = "hardwarebridge/execution-evidence/v4";
     public string StatementSchema { get; }
     private readonly byte[] statement;
     private readonly CoreHlsExecutionChallengeV1 challenge;
@@ -172,6 +180,16 @@ public sealed partial class CoreHlsCaptureEngineV1
     public static string ExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.Schema;
     public static string ScopedExecutionEvidenceSchema => CoreHlsExecutionEvidenceV1.IsolatedSchema;
     public static string ScopedInventoryEvidenceSchema => CoreHlsExecutionEvidenceV1.InventorySchema;
+    public static string ScopedWitnessEvidenceSchema => CoreHlsExecutionEvidenceV1.WitnessSchema;
+
+    public static FileStream OpenRawImportFile(string path, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!OperatingSystem.IsWindows() || !Path.IsPathFullyQualified(path) || path.StartsWith(@"\\", StringComparison.Ordinal) ||
+            Path.GetFullPath(path) != path || new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed)
+            throw new InvalidDataException("CWHLS3011: raw import requires a local canonical path.");
+        return GeneratedOutputCapture.OpenPinnedRead(path);
+    }
     /// <summary>Reader must consume these raw roles in launch result order.
     /// The second role is present exactly when Csc emitted the second pinned file.</summary>
     public static IReadOnlyList<string> ScopedCompilerOutputRoles { get; } =
@@ -383,6 +401,7 @@ public sealed partial class CoreHlsCaptureEngineV1
     {
         private readonly Stack<IDisposable> handles = new();
         private readonly Dictionary<string, FileStream> inputs = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, FileStream> leasedByDigest = new(StringComparer.Ordinal);
         private int closed;
         internal readonly Dictionary<string, (long Length, string Sha)> Files = new(StringComparer.Ordinal);
         internal readonly CoreHlsExecutionChallengeV1 Challenge;
@@ -494,8 +513,34 @@ public sealed partial class CoreHlsCaptureEngineV1
                 if (openedLength > 256L * 1024 * 1024 || length.HasValue && openedLength != length ||
                     !MatchesPinnedContent(stream, openedLength, digest, token))
                     throw new InvalidDataException("Input differs from approved content.");
+                leasedByDigest.TryAdd(digest, stream);
                 RequireLiveWindow(StartedUtc);
             }
+        }
+
+        // Only a digest already verified during acquisition may be materialized.
+        // Positional reads leave all live lease cursors untouched.
+        public byte[] CopyLeasedRawInput(string digest, CancellationToken token)
+        {
+            CheckLive();
+            token.ThrowIfCancellationRequested();
+            if (!leasedByDigest.TryGetValue(digest, out var stream) ||
+                stream.Length is < 1 or > 256L * 1024 * 1024)
+                throw new InvalidDataException("CWHLS3011: raw role missing from import and input lease: " + digest);
+            byte[] data = GC.AllocateUninitializedArray<byte>((int)stream.Length);
+            for (int position = 0; position < data.Length;)
+            {
+                token.ThrowIfCancellationRequested();
+                int count = RandomAccess.Read(stream.SafeFileHandle,
+                    data.AsSpan(position, Math.Min(65536, data.Length - position)), position);
+                if (count == 0) throw new EndOfStreamException("Short leased raw input.");
+                position += count;
+            }
+            if (stream.Length != data.Length || Convert.ToHexStringLower(SHA256.HashData(data)) != digest)
+                throw new InvalidDataException("CWHLS3011: leased raw bytes changed.");
+            CheckLive();
+            token.ThrowIfCancellationRequested();
+            return data;
         }
 
         // A project hash alone does not distinguish identical project files in
@@ -1421,6 +1466,17 @@ public sealed partial class CoreHlsCaptureEngineV1
             using Stream validated = request.OpenGeneratorRequestPins(documents, generatorPin, requestSha256, token);
         }
 
+        CompilerWitnessReader? witness = null;
+        if (interval.CompilerWitnessSha256 is not null || interval.CompilerWitnessKeySha256 is not null)
+        {
+            if (scope is null || targetPins is null || interval.CompilerWitnessSha256 is not { } digest ||
+                interval.CompilerWitnessKeySha256 is not { } keyPin)
+                throw new InvalidDataException("CWHLS3011: incomplete compiler witness scope.");
+            witness = new CompilerWitnessReader(Read("compilerWitness", digest, 16 * MiB, keep: true),
+                keyPin, challenge.ObserverKeySha256, scope.AttemptId, challenge.NonceSha256,
+                challenge.BuildRunId, challenge.CompilerSha256);
+        }
+
         Dictionary<string, (CoreHlsCaptureRunEvidenceV1 Evidence, HardwareBridgeCscFileIoObservationResultV2 Observation)> launches = request.Run.ReferencedNodeObservations.ToDictionary(row => row.Evidence.NodeKey,
             row => (row.Evidence, row.Observation), StringComparer.Ordinal);
         launches.Add(request.Run.Evidence!.NodeKey, (request.Run.Evidence, request.Run.FileObservation!));
@@ -1553,6 +1609,7 @@ public sealed partial class CoreHlsCaptureEngineV1
                     throw new InvalidDataException("CWHLS3011: raw observation differs from the leased launch: " + node.NodeKey);
                 using JsonDocument generated = JsonDocument.Parse(generatedBytes, strict);
                 JsonElement document = generated.RootElement;
+                witness?.Match(node.NodeKey, node.ResponseSha256, observed.RootElement, document, token);
                 if (Text(document, "schema") != "hybridcpu.csc-generated-output-capture/v1" ||
                     Text(document, "qualification") != "DiagnosticOnly" || Text(document, "admission") != "NotAdmitted" ||
                     Integer(document, "probePid") != Integer(rows[0], "probePid") ||
@@ -1612,7 +1669,9 @@ public sealed partial class CoreHlsCaptureEngineV1
                 previous = time;
             }
         }
-        string schema = scope is null ? CoreHlsExecutionEvidenceV1.Schema :
+        witness?.Finish();
+        string schema = witness is not null ? CoreHlsExecutionEvidenceV1.WitnessSchema :
+            scope is null ? CoreHlsExecutionEvidenceV1.Schema :
             targetPins is null ? CoreHlsExecutionEvidenceV1.IsolatedSchema : CoreHlsExecutionEvidenceV1.InventorySchema;
         string bindingSha256 = Convert.ToHexStringLower(SHA256.HashData(binding.ToCoreJson()));
         object payload = scope is null
