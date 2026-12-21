@@ -459,7 +459,7 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
         var root = document.RootElement;
         var binding = root.GetProperty("binding");
         string? schema = root.GetProperty("schema").GetString();
-        bool inventory = schema == "hardwarebridge/execution-evidence/v3";
+        bool inventory = schema == CoreHlsExecutionEvidenceV1.InventorySchema;
         if (root.EnumerateObject().Count() != 10 ||
             !inventory && schema != CoreHlsExecutionEvidenceV1.IsolatedSchema ||
             root.GetProperty("isolationReceiptSchema").GetString() != CoreHlsCaptureEngineV1.IsolationReceiptSchema ||

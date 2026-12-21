@@ -142,7 +142,13 @@ internal sealed partial class ScopedExecutionHost
         {
             if (!tree.TryGetValue(e.ProcessID, out var p)) return;
             RequireLifetime(p, Utc(e));
-            if (op != "Open" && string.IsNullOrEmpty(path)) path = names.GetValueOrDefault((p.Key, obj), "");
+            if (op != "Open")
+            {
+                if (!names.TryGetValue((p.Key, obj), out string? opened) ||
+                    !string.IsNullOrEmpty(path) && !string.Equals(path, opened, StringComparison.OrdinalIgnoreCase))
+                    throw Denied("ETW operation has no matching live file object.");
+                path = opened;
+            }
             Charge(path);
             if (irp == 0 || obj == 0 || size < 0 || pending.Count >= 65536 ||
                 !pending.TryAdd(irp, new(p.Key, Utc(e), op, path, offset, size, obj)))
@@ -317,6 +323,8 @@ internal sealed partial class ScopedExecutionHost
                 string? pin = (f.Request.Operation, f.Result) switch
                 {
                     ("Open", "Present") when filesByPath.TryGetValue(path, out var file) => file,
+                    ("Open", "Present") when closure.TryGetProperty("evaluationEvidence", out _) &&
+                        directories.TryGetValue(path, out var membership) => membership,
                     ("Enumerate", "Present") when directories.TryGetValue(path, out var directory) => directory,
                     ("Open", "Missing") when !filesByPath.ContainsKey(path) && !directories.ContainsKey(path) => null,
                     _ => throw Denied("Evaluator event cannot be bound to the approved inventory: " + path)

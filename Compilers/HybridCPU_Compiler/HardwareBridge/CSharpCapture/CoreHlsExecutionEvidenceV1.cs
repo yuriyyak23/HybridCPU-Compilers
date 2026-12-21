@@ -294,7 +294,10 @@ public sealed partial class CoreHlsCaptureEngineV1
             {
                 ("Open", "Missing") => probe.Sha256 is null && !files.ContainsKey(probe.Path) &&
                     !directories.ContainsKey(probe.Path),
-                ("Open", "Present") => files.TryGetValue(probe.Path, out EvaluationFile? pin) && probe.Sha256 == pin.Sha,
+                ("Open", "Present") => files.TryGetValue(probe.Path, out EvaluationFile? pin)
+                    ? probe.Sha256 == pin.Sha
+                    : evaluator.ValueKind == JsonValueKind.Object &&
+                        directories.TryGetValue(probe.Path, out var membership) && probe.Sha256 == membership,
                 ("Enumerate", "Present") => directories.TryGetValue(probe.Path, out var digest) && probe.Sha256 == digest,
                 _ => false
             };
@@ -1498,6 +1501,26 @@ public sealed partial class CoreHlsCaptureEngineV1
                         Read("cscInputs", node.CscInputsSha256, 16 * MiB, node.NodeKey, keep: true), strict);
                     if (Text(capture.RootElement, "schema") != "circuitweave.8080-csc-input-capture/v1")
                         throw new InvalidDataException("CWHLS3011: unsupported Csc input capture.");
+                    foreach (var (kind, property) in new[] { ("source", "sourceInputs"),
+                        ("metadataReference", "metadataReferences"), ("analyzer", "analyzers") })
+                    {
+                        JsonElement captured = capture.RootElement.GetProperty(property);
+                        int inputOrdinal = 0;
+                        foreach (JsonElement operand in rows[2].GetProperty("leasedResponseInputs").EnumerateArray())
+                        {
+                            token.ThrowIfCancellationRequested();
+                            if (Text(operand, "Kind") != kind) continue;
+                            string full = Path.GetFullPath(Text(operand, "RelativePath"), Text(rows[0], "workingDirectory"));
+                            if (inputOrdinal >= captured.GetArrayLength() ||
+                                !PathComparer.Equals(Text(captured[inputOrdinal], "Path"), full) ||
+                                Text(captured[inputOrdinal], "Sha256") != Text(operand, "Sha256") ||
+                                Integer(captured[inputOrdinal], "bytes") != Integer(operand, "Bytes"))
+                                throw new InvalidDataException("CWHLS3011: Csc capture differs from the leased " + property);
+                            inputOrdinal++;
+                        }
+                        if (inputOrdinal != captured.GetArrayLength())
+                            throw new InvalidDataException("CWHLS3011: unassigned Csc inputs: " + property);
+                    }
                     JsonElement inputs = observed.RootElement.GetProperty("inputs");
                     if (inputs.GetArrayLength() != observation.Inputs.Count || observation.Inputs.Count is < 2 or > 256)
                         throw new InvalidDataException("CWHLS3011: invalid observed compiler inventory.");
