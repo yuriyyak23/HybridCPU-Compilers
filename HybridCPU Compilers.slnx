@@ -33,6 +33,7 @@
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/CSharpCapture/">
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/CSharpCapture/HardwareBridge.CSharpCapture.csproj" />
   </Folder>
+  <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/CircuitWeave/" />
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/CompilerFacts/">
     <File Path="Compilers/HybridCPU_Compiler/HardwareBridge/CompilerFacts/BridgeCompilerFactsV1.cs" />
     <File Path="Compilers/HybridCPU_Compiler/HardwareBridge/CompilerFacts/CompanionBridgeProjectionV1.cs" />
@@ -92,67 +93,46 @@
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/HardwareBridge.V2.ContractTests.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistAttemptChain/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistAttemptChain/AssistAttemptChain.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistCandidateAttempt/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistCandidateAttempt/AssistCandidateAttempt.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistQuota/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/AssistQuota/AssistQuota.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/CsrStorageEvent/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/CsrStorageEvent/CsrStorageEvent.Runner.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/CsrStorageEvent/RuntimeOracle/">
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/CsrStorageEvent/RuntimeOracle/CsrStorageEvent.RuntimeOracle.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketLaneResolution/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketLaneResolution/IssuePacketLaneResolution.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketMaterializationComposition/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketMaterializationComposition/IssuePacketMaterializationComposition.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketMaterializationEligibility/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketMaterializationEligibility/IssuePacketMaterializationEligibility.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketNonScalarResolver/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/IssuePacketNonScalarResolver/IssuePacketNonScalarResolver.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/LaneMaterialization/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/LaneMaterialization/LaneMaterialization.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtAssistReachability/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtAssistReachability/SmtAssistReachability.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtDuplicateRetry/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtDuplicateRetry/SmtDuplicateRetry.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtLegalityGuardPlane/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtLegalityGuardPlane/SmtLegalityGuardPlane.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtRankTailHwir/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtRankTailHwir/SmtRankTailHwir.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtRankTailReference/">
     <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/SmtRankTailReference/SmtRankTailReference.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/TrapCarrier/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/TrapCarrier/PageFaultDeliveryProjection.Runner.csproj" />
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/TrapCarrier/StageAwareFaultWinner.Runner.csproj" />
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/TrapCarrier/TrapCarrier.Runner.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VectorPodCsr/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VectorPodCsr/VectorPodCsr.Runner.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VectorSegmentRead/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VectorSegmentRead/VectorSegmentRead.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VmxValidationCurrent/">
-    <Project Path="Compilers/HybridCPU_Compiler/HardwareBridge/Tests/VmxValidationCurrent/VmxValidationCurrent.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/LLVM/">
-
-
     <Project Path="Compilers/HybridCPU_Compiler/LLVM/HybridCPU.Compiler.Llvm.csproj" />
   </Folder>
   <Folder Name="/Compilers/HybridCPU_Compiler/Native/">
@@ -161,6 +141,7 @@
   <Folder Name="/Compilers/HybridCPU_Compiler/NativeAot/">
     <Project Path="Compilers/HybridCPU_Compiler/NativeAot/HybridCPU.Compiler.NativeAot.Adapter.csproj" />
   </Folder>
+  <Folder Name="/samples/" />
   <Folder Name="/samples/NativeAot/" />
   <Folder Name="/samples/NativeAot/Phase05ScalarControlFlowV2Publish/">
     <Project Path="samples/NativeAot/Phase05ScalarControlFlowV2Publish/Phase05ScalarControlFlowV2Publish.csproj" />
@@ -239,13 +220,9 @@
   <Folder Name="/Tests/">
     <Project Path="Tests/HybridCPU.Compiler.Tests.csproj" />
   </Folder>
-  <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Backend.Circt/CircuitWeave.Backend.Circt.csproj" />
-  <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Frontend.Roslyn/CircuitWeave.Frontend.Roslyn.csproj" />
-  <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Visualization/CircuitWeave.Visualization.csproj" />
-  <Project Path="../CircuitWeave-HB-Core-87d4a39/src/CircuitWeave.Visualization.Publishing/CircuitWeave.Visualization.Publishing.csproj" />
   <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Contracts/CircuitWeave.Studio.Contracts.csproj" />
-  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Model/CircuitWeave.Studio.Model.csproj" />
-  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Traces/CircuitWeave.Studio.Traces.csproj" />
   <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.GraphNavigation/CircuitWeave.Studio.GraphNavigation.csproj" />
   <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Integration/CircuitWeave.Studio.Integration.csproj" />
+  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Model/CircuitWeave.Studio.Model.csproj" />
+  <Project Path="../CircuitWeave-Studio-main/src/CircuitWeave.Studio.Traces/CircuitWeave.Studio.Traces.csproj" />
 </Solution>
