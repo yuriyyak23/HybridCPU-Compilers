@@ -1,0 +1,6 @@
+<Project DefaultTargets="Build">
+  <Target Name="Build">
+    <Error Condition="'$(Configuration)' != 'Release' Or '$(TargetFramework)' != 'net11.0'" Text="Requires Release net11.0" />
+    <Exec Command="pwsh -NoProfile -File Build.ps1" />
+  </Target>
+</Project>

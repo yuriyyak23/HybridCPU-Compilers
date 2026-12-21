@@ -1,0 +1,249 @@
+--- a/src/Compilers/Core/Portable/AdditionalTextFile.cs
++++ b/src/Compilers/Core/Portable/AdditionalTextFile.cs
+@@ -38,7 +38,7 @@
+         private SourceText? ReadText()
+         {
+             var diagnostics = new List<DiagnosticInfo>();
+-            var text = _compiler.TryReadFileContent(_sourceFile, diagnostics);
++            var text = _compiler.TryReadFileContent(_sourceFile, diagnostics, out _, "additionalFile");
+             _diagnostics = diagnostics;
+             return text;
+         }
+@@ -61,6 +61,7 @@
+         internal IList<DiagnosticInfo> Diagnostics => _diagnostics;
+ 
+         internal Stream OpenRead()
+-            => _compiler.FileSystem.OpenFile(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
++            => global::Microsoft.CodeAnalysis.CwWitness.Consume(Path,
++                _compiler.FileSystem.OpenFile(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite), "additionalFile");
+     }
+ }
+--- a/src/Compilers/Core/Portable/CommandLine/CommandLineParser.cs
++++ b/src/Compilers/Core/Portable/CommandLine/CommandLineParser.cs
+@@ -43,9 +43,9 @@
+         // internal for testing
+         internal virtual TextReader CreateTextFileReader(string fullPath)
+         {
+-            return new StreamReader(
+-                new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read),
+-                               detectEncodingFromByteOrderMarks: true);
++            Stream stream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read);
++            stream = global::Microsoft.CodeAnalysis.CwWitness.Consume(fullPath, stream, "responseFile");
++            return new StreamReader(stream, detectEncodingFromByteOrderMarks: true);
+         }
+ 
+         /// <summary>
+--- a/src/Compilers/Core/Portable/CommandLine/CommonCompiler.cs
++++ b/src/Compilers/Core/Portable/CommandLine/CommonCompiler.cs
+@@ -261,13 +261,14 @@
+         /// <param name="diagnostics">Storage for diagnostics.</param>
+         /// <param name="normalizedFilePath">If given <paramref name="file"/> opens successfully, set to normalized absolute path of the file, null otherwise.</param>
+         /// <returns>File content or null on failure.</returns>
+-        internal SourceText? TryReadFileContent(CommandLineSourceFile file, IList<DiagnosticInfo> diagnostics, out string? normalizedFilePath)
++        internal SourceText? TryReadFileContent(CommandLineSourceFile file, IList<DiagnosticInfo> diagnostics, out string? normalizedFilePath, string witnessKind = "source")
+         {
+             var filePath = file.Path;
+             try
+             {
+                 if (file.IsInputRedirected)
+                 {
++                    if (CwWitness.Enabled) throw new InvalidDataException("Redirected source has no witness path.");
+                     using var data = Console.OpenStandardInput();
+                     normalizedFilePath = filePath;
+                     return EncodedStringText.Create(data, _fallbackEncoding, Arguments.Encoding, Arguments.ChecksumAlgorithm, canBeEmbedded: EmbeddedSourcePaths.Contains(file.Path));
+@@ -275,7 +276,8 @@
+                 else
+                 {
+                     using var data = OpenFileForReadWithSmallBufferOptimization(filePath, out normalizedFilePath);
+-                    return EncodedStringText.Create(data, _fallbackEncoding, Arguments.Encoding, Arguments.ChecksumAlgorithm, canBeEmbedded: EmbeddedSourcePaths.Contains(file.Path));
++                    using var consumed = CwWitness.Consume(filePath, data, witnessKind);
++                    return EncodedStringText.Create(consumed, _fallbackEncoding, Arguments.Encoding, Arguments.ChecksumAlgorithm, canBeEmbedded: EmbeddedSourcePaths.Contains(file.Path));
+                 }
+             }
+             catch (Exception e)
+@@ -366,6 +368,7 @@
+             try
+             {
+                 var data = OpenFileForReadWithSmallBufferOptimization(filePath, out normalizedPath);
++                data = CwWitness.Consume(filePath, data, "analyzerConfig");
+                 using (var reader = new StreamReader(data, Encoding.UTF8))
+                 {
+                     return reader.ReadToEnd();
+@@ -396,7 +399,7 @@
+         {
+             try
+             {
+-                using (var stream = OpenFileForReadWithSmallBufferOptimization(filePath, out _))
++                using (var stream = CwWitness.Consume(filePath, OpenFileForReadWithSmallBufferOptimization(filePath, out _), "embeddedFile"))
+                 {
+                     const int LargeObjectHeapLimit = 80 * 1024;
+                     if (stream.Length < LargeObjectHeapLimit)
+--- a/src/Compilers/Core/Portable/DiagnosticAnalyzer/AnalyzerAssemblyLoader.Core.cs
++++ b/src/Compilers/Core/Portable/DiagnosticAnalyzer/AnalyzerAssemblyLoader.Core.cs
+@@ -250,7 +250,18 @@
+             public Assembly? Resolve(AnalyzerAssemblyLoader loader, AssemblyName assemblyName, AssemblyLoadContext directoryContext, string directory)
+             {
+                 var assemblyPath = loader.GetAssemblyLoadPath(assemblyName, directory);
+-                return assemblyPath is not null ? directoryContext.LoadFromAssemblyPath(assemblyPath) : null;
++                if (assemblyPath is null)
++                {
++                    return null;
++                }
++
++                if (!global::Microsoft.CodeAnalysis.CwWitness.Enabled)
++                {
++                    return directoryContext.LoadFromAssemblyPath(assemblyPath);
++                }
++
++                using var stream = File.Open(assemblyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
++                return CwWitness.LoadAnalyzer(directoryContext, assemblyPath, stream);
+             }
+         }
+ 
+@@ -276,7 +287,7 @@
+                 }
+ 
+                 using var stream = File.Open(assemblyPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+-                return directoryContext.LoadFromStream(stream);
++                return CwWitness.Enabled ? CwWitness.LoadAnalyzer(directoryContext, assemblyPath, stream) : directoryContext.LoadFromStream(stream);
+             }
+         }
+     }
+--- a/src/Compilers/Core/Portable/MetadataReference/MetadataReference.cs
++++ b/src/Compilers/Core/Portable/MetadataReference/MetadataReference.cs
+@@ -269,7 +269,7 @@
+             DocumentationProvider? documentation = null)
+         {
+             // prefetch image, close stream to avoid locking it:
+-            var module = ModuleMetadata.CreateFromStream(peStream, options);
++            var module = ModuleMetadata.CreateFromStream(CwWitness.Consume(path, peStream, "metadataReference"), options);
+ 
+             if (properties.Kind == MetadataImageKind.Module)
+             {
+--- a/src/Compilers/Core/Portable/MetadataReference/ModuleMetadata.cs
++++ b/src/Compilers/Core/Portable/MetadataReference/ModuleMetadata.cs
+@@ -259,7 +259,8 @@
+         /// <exception cref="NotSupportedException">Reading from a file path is not supported by the platform.</exception>
+         public static ModuleMetadata CreateFromFile(string path)
+         {
+-            return CreateFromStream(StandardFileSystem.Instance.OpenFileWithNormalizedException(path, FileMode.Open, FileAccess.Read, FileShare.Read));
++            var stream = StandardFileSystem.Instance.OpenFileWithNormalizedException(path, FileMode.Open, FileAccess.Read, FileShare.Read);
++            return CreateFromStream(global::Microsoft.CodeAnalysis.CwWitness.Enabled ? global::Microsoft.CodeAnalysis.CwWitness.Consume(path, stream, "metadataReference") : stream);
+         }
+ 
+         /// <summary>
+--- a/src/Compilers/Core/Portable/SourceGeneration/GeneratorDriver.cs
++++ b/src/Compilers/Core/Portable/SourceGeneration/GeneratorDriver.cs
+@@ -230,6 +230,12 @@
+ 
+         internal GeneratorDriverState RunGeneratorsCore(Compilation compilation, DiagnosticBag? diagnosticsBag, Func<GeneratorFilterContext, bool>? generatorFilter = null, CancellationToken cancellationToken = default)
+         {
++            if (global::Microsoft.CodeAnalysis.CwWitness.Enabled &&
++                _state.GeneratorStates.Any(generatorState => generatorState.Initialized))
++            {
++                throw new InvalidOperationException("Compiler witness requires a fresh, uncached generator driver.");
++            }
++
+             // with no generators, there is no work to do
+             if (_state.Generators.IsEmpty)
+             {
+@@ -244,6 +250,9 @@
+             using var timer = CodeAnalysisEventSource.Log.CreateGeneratorDriverRunTimer();
+             var state = _state;
+             var stateBuilder = ArrayBuilder<GeneratorState>.GetInstance(state.Generators.Length);
++            var witnessTokens = global::Microsoft.CodeAnalysis.CwWitness.Enabled
++                ? new string?[state.Generators.Length]
++                : null;
+             var constantSourcesBuilder = ArrayBuilder<SyntaxTree>.GetInstance();
+             var syntaxInputNodes = ArrayBuilder<SyntaxInputNode>.GetInstance();
+ 
+@@ -264,6 +273,11 @@
+                     // initialize the generator if needed
+                     if (!generatorState.Initialized)
+                     {
++                        if (witnessTokens is not null)
++                        {
++                            witnessTokens[i] = global::Microsoft.CodeAnalysis.CwWitness.BeginGenerator(sourceGenerator);
++                        }
++
+                         var outputBuilder = ArrayBuilder<IIncrementalGeneratorOutputNode>.GetInstance();
+                         var inputBuilder = ArrayBuilder<SyntaxInputNode>.GetInstance();
+                         var postInitSources = ImmutableArray<GeneratedSyntaxTree>.Empty;
+@@ -434,6 +448,27 @@
+                     }
+                 }
+ 
++                if (witnessTokens is not null)
++                {
++                    for (int i = 0; i < witnessTokens.Length; i++)
++                    {
++                        if (witnessTokens[i] is not { } witnessToken)
++                        {
++                            throw new InvalidOperationException("Compiler witness did not observe every generator.");
++                        }
++
++                        var generatorState = stateBuilder[i];
++                        if (!generatorState.Initialized || generatorState.Exception is not null ||
++                            generatorState.PreCompilationFailed)
++                        {
++                            throw new InvalidOperationException("Compiler witness cannot close a failed generator pass.");
++                        }
++
++                        stateBuilder[i] = generatorState;
++                        global::Microsoft.CodeAnalysis.CwWitness.EndGenerator(witnessToken, GetWitnessSources(generatorState));
++                    }
++                }
++
+                 state = state.With(stateTable: driverStateBuilder.ToImmutable(), syntaxStore: driverStateBuilder.SyntaxStore.ToImmutable(), generatorStates: stateBuilder.ToImmutableAndFree(), runTime: timer.Elapsed);
+                 stateBuilder = null;
+                 return state;
+@@ -455,6 +490,25 @@
+                 }
+ 
+                 return true;
++            }
++
++            static ImmutableArray<GeneratedSourceResult> GetWitnessSources(GeneratorState generatorState)
++            {
++                ArrayBuilder<GeneratedSourceResult> sources = ArrayBuilder<GeneratedSourceResult>.GetInstance(
++                    generatorState.PostInitTrees.Length + generatorState.PreCompilationTrees.Length + generatorState.GeneratedTrees.Length);
++                foreach (var tree in generatorState.PostInitTrees)
++                {
++                    sources.Add(new GeneratedSourceResult(tree.Tree, tree.Text, tree.HintName));
++                }
++                foreach (var tree in generatorState.PreCompilationTrees)
++                {
++                    sources.Add(new GeneratedSourceResult(tree.Tree, tree.Text, tree.HintName));
++                }
++                foreach (var tree in generatorState.GeneratedTrees)
++                {
++                    sources.Add(new GeneratedSourceResult(tree.Tree, tree.Text, tree.HintName));
++                }
++                return sources.ToImmutableAndFree();
+             }
+ 
+             bool shouldSkipGenerator(ISourceGenerator generator) => generatorFilter?.Invoke(new GeneratorFilterContext(generator, cancellationToken)) == false;
+--- a/src/Compilers/Shared/BuildClient.cs
++++ b/src/Compilers/Shared/BuildClient.cs
+@@ -145,6 +145,7 @@
+                 return RunCompilationResult.Failed;
+             }
+ 
++            if (hasShared && global::Microsoft.CodeAnalysis.CwWitness.Enabled) throw new System.IO.InvalidDataException("Witness requires a local compiler.");
+             if (hasShared)
+             {
+                 pipeName = pipeName ?? BuildServerConnection.GetPipeName(buildPaths.ClientDirectory);
+--- a/src/Compilers/CSharp/csc/Program.cs
++++ b/src/Compilers/CSharp/csc/Program.cs
+@@ -15,7 +15,10 @@
+         {
+             try
+             {
+-                return MainCore(args);
++                CwWitness.Start();
++                int result = MainCore(args);
++                if (result == 0) CwWitness.Finish();
++                return result;
+             }
+             catch (FileNotFoundException e)
+             {
