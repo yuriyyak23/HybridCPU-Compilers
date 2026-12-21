@@ -19,7 +19,11 @@ public static class CscCaptureHost
 
     // Correlation only. The scoped host owns the authenticated ETW exchange.
     public sealed record WitnessLaunch(Guid AttemptId, string NonceSha256, string BuildRunId,
-        Func<int, long, CancellationToken, ulong> ObserveChild);
+        Func<int, long, CancellationToken, ulong> ObserveChild)
+    {
+        public string? JobBindingSha256 { get; init; }
+        public string? JobObserverSid { get; init; }
+    }
 
     public static int RunWitnessed(IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken token,
         string appContainerSid, WitnessLaunch witness)
@@ -435,7 +439,7 @@ public static class CscCaptureHost
             // Suspend before assignment so the compiler cannot race containment.
             if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("Compiler capture requires Windows Job containment and independently established filesystem/network isolation. No qualified Linux executor is configured.");
-            using SafeFileHandle job = CompilerJob.Create();
+            using SafeFileHandle job = CompilerJob.Create(witness);
             startInfo.StartSuspended = true;
             cancellationToken.ThrowIfCancellationRequested();
             using WindowsAppContainerV1.SuspendedChild? sandbox = appContainerSid is null ? null :
@@ -797,9 +801,49 @@ public static class CscCaptureHost
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool TerminateJobObject(SafeFileHandle job, uint code);
 
-        internal static SafeFileHandle Create()
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobSecurity
         {
-            SafeFileHandle job = CreateJobObjectW(0, 0);
+            public int Length;
+            public nint Descriptor;
+            public int Inherit;
+        }
+
+        [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", CharSet = CharSet.Unicode,
+            ExactSpelling = true, SetLastError = true)]
+        private static extern SafeFileHandle CreateNamedJob(ref JobSecurity attributes, string name);
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        private static SafeFileHandle CreateObserved(WitnessLaunch witness)
+        {
+            if (witness.JobBindingSha256 is not { Length: 64 } binding ||
+                !binding.All(char.IsAsciiHexDigitLower) || witness.JobObserverSid is null)
+                throw new InvalidDataException("Missing compiler job binding.");
+            using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+            var observer = new System.Security.Principal.SecurityIdentifier(witness.JobObserverSid);
+            if (identity.User is not { } worker || worker == observer || observer.Value != witness.JobObserverSid)
+                throw new InvalidDataException("Invalid compiler job principals.");
+            var acl = new System.Security.AccessControl.RawSecurityDescriptor(
+                $"O:{worker.Value}D:P(A;;GA;;;{worker.Value})(A;;0x0004;;;{observer.Value})");
+            byte[] data = new byte[acl.BinaryLength];
+            acl.GetBinaryForm(data, 0);
+            var held = GCHandle.Alloc(data, GCHandleType.Pinned);
+            try
+            {
+                var security = new JobSecurity { Length = Marshal.SizeOf<JobSecurity>(), Descriptor = held.AddrOfPinnedObject() };
+                var job = CreateNamedJob(ref security, @"Global\CircuitWeave.HC." + binding);
+                int error = Marshal.GetLastWin32Error();
+                if (!job.IsInvalid && error != 183 /* ERROR_ALREADY_EXISTS */) return job;
+                job.Dispose();
+                throw new Win32Exception(error, "A fresh compiler job is required.");
+            }
+            finally { held.Free(); }
+        }
+
+        [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+        internal static SafeFileHandle Create(WitnessLaunch? witness)
+        {
+            SafeFileHandle job = witness is null ? CreateJobObjectW(0, 0) : CreateObserved(witness);
             // Bound aggregate committed memory, including analyzer descendants.
             // KILL_ON_JOB_CLOSE | JOB_MEMORY | ACTIVE_PROCESS, no breakaway.
             Limits limits = new Limits

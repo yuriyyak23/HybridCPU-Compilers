@@ -175,11 +175,22 @@ internal sealed partial class ScopedExecutionHost : ICoreHlsExecutionAuthorityV2
             if (!before.AsSpan().SequenceEqual(ReservationPin())) throw Denied("Revoked HC reservation.");
             return key;
         }
+        CscCaptureHost.WitnessLaunch BoundLaunch()
+        {
+            using var parent = System.Diagnostics.Process.GetCurrentProcess();
+            if (sourceRoles is null || !GetProcessTimes(parent.SafeHandle, out long started, out _, out _, out _))
+                throw Denied("Unbound compiler job owner.");
+            return new(id, challenge.NonceSha256, challenge.BuildRunId, ObserveChild)
+            {
+                JobBindingSha256 = host.JobBinding(before, parent.Id, started),
+                JobObserverSid = sourceRoles.WitnessSourceSid
+            };
+        }
         int result = host.compilerWitnessKey is null
             ? CoreHlsCaptureEngineV1.RunAppContainerCscCapture(arguments, issued.AppContainerSid,
                 TimeSpan.FromMinutes(10), deadline.Token)
             : CscCaptureHost.RunWitnessed(arguments, TimeSpan.FromMinutes(10), deadline.Token,
-                issued.AppContainerSid, new(id, challenge.NonceSha256, challenge.BuildRunId, ObserveChild));
+                issued.AppContainerSid, BoundLaunch());
         if (!before.AsSpan().SequenceEqual(ReservationPin())) throw Denied("Compiler reservation changed.");
         return result;
     }
