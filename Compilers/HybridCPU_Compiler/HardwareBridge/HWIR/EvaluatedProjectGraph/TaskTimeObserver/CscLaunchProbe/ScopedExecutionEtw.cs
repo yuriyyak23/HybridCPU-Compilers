@@ -1,13 +1,11 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Session;
-using System.Globalization;
-using System.Text;
-using System.Globalization;
-using System.Text;
 
 namespace HardwareBridge.CscLaunchProbe;
 
@@ -46,14 +44,26 @@ internal sealed partial class ScopedExecutionHost
         private readonly List<Completion> files = new();
         private readonly Dictionary<ulong, Io> pending = new();
         private readonly Dictionary<(ulong, ulong), string> names = new();
-        private readonly TraceEventSession session;        private sealed record GeneratorEvent(int Pid, DateTimeOffset Time, int Sequence, string Text);
+        private readonly TraceEventSession session;
+        private static readonly Guid CallbackProvider = new("3b82631e-6633-4881-a32a-f9db6bc594e1");
+        private sealed record GeneratorEvent(int Pid, DateTimeOffset Time, int Sequence, string Text,
+            [property: System.Text.Json.Serialization.JsonIgnore] int Tid);
+        // Thread IDs are reusable. Retain the kernel intervals until both sessions drain.
+        private sealed record ThreadWindow(DateTimeOffset Start)
+        {
+            public DateTimeOffset? End { get; set; }
+        }
+        private readonly Dictionary<(int Pid, int Tid), List<ThreadWindow>> threads = new();
+        private int threadCount;
+        private readonly Dictionary<int, (int Tid, DateTimeOffset Seen)> isolation = new();
+        private readonly Dictionary<int, DateTimeOffset> witnessStarts = new();
         private readonly List<GeneratorEvent> generatorEvents = new();
-        private readonly HashSet<int> witnessPids = new();
+        private readonly Dictionary<int, int> witnessPids = new();
+        private readonly HashSet<int> earlyProviders = new();
+        private readonly Dictionary<int, string> completed = new();
         private readonly object witnessSync = new();
-        private TraceEventSession? witnessSession;
-        private Task<bool>? witnessPump;
-        private bool witnessRequired;
-        private bool witnessStopped;
+        private readonly TraceEventSession? witnessSession;
+        private readonly Task<bool>? witnessPump;
         private const int MaximumGeneratorEvents = 131072;
         private readonly Task<bool> pump;
         private readonly int launcher;
@@ -103,6 +113,31 @@ internal sealed partial class ScopedExecutionHost
                     p.End = Utc(e);
                     liveStarts.TryRemove(e.ProcessID, out _);
                 };
+                if (witnessRequired)
+                {
+                    k.ThreadStart += e =>
+                    {
+                        if (!tree.TryGetValue(e.ProcessID, out var process)) return;
+                        var time = Utc(e);
+                        RequireLifetime(process, time);
+                        if (e.ThreadID <= 0 || ++threadCount > 131072) throw Denied("Invalid ETW thread inventory.");
+                        var id = (e.ProcessID, e.ThreadID);
+                        if (!threads.TryGetValue(id, out var windows)) threads.Add(id, windows = new());
+                        if (windows.Count > 0 && (windows[^1].End is not { } last || last >= time))
+                            throw Denied("Overlapping ETW thread identities.");
+                        windows.Add(new(time));
+                    };
+                    k.ThreadStop += e =>
+                    {
+                        if (!tree.TryGetValue(e.ProcessID, out var process)) return;
+                        var time = Utc(e);
+                        RequireLifetime(process, time);
+                        if (!threads.TryGetValue((e.ProcessID, e.ThreadID), out var windows) ||
+                            windows[^1].End != null || windows[^1].Start > time)
+                            throw Denied("Unpaired ETW thread stop.");
+                        windows[^1].End = time;
+                    };
+                }
                 k.ImageLoad += e =>
                 {
                     if (!tree.TryGetValue(e.ProcessID, out var p)) return;
@@ -144,7 +179,19 @@ internal sealed partial class ScopedExecutionHost
                     if (status == 0 && op.Operation == "Open") names[(op.Key, op.FileObject)] = op.Path;
                     files.Add(new(op, Utc(e), status, e.ExtraInfo));
                 };
-                Counters(0);
+                Counters(session, 0);
+                if (witnessRequired)
+                {
+                    witnessSession = new TraceEventSession("HB-HC-" + Guid.NewGuid().ToString("N"),
+                        TraceEventSessionOptions.NoRestartOnCreate | TraceEventSessionOptions.Create);
+                    if (witnessSession.EnableProvider(CallbackProvider, TraceEventLevel.Informational))
+                        throw Denied("Existing HC observer session.");
+                    var callbacks = witnessSession.Source;
+                    callbacks.AllEvents += OnGeneratorEvent;
+                    Counters(witnessSession, 0);
+                    witnessPump = Task.Factory.StartNew(() => callbacks.Process(), CancellationToken.None,
+                        TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                }
                 pump = Task.Factory.StartNew(() => source.Process(), CancellationToken.None,
                     TaskCreationOptions.LongRunning, TaskScheduler.Default);
             }
@@ -153,37 +200,46 @@ internal sealed partial class ScopedExecutionHost
 
         private void OnGeneratorEvent(TraceEvent e)
         {
+            if (e.ProviderGuid != CallbackProvider || (int)e.ID == 65534) return; // EventSource manifest
             lock (witnessSync)
             {
-                if (witnessStopped) throw Denied("Generator event arrived after ETW stop.");
-                if (e.ID != 1 || e.PayloadNames.Length != 1 || e.PayloadValue(0) is not string value ||
-                    value.Length is < 4 or > 102 || value[^1] != '\0') throw Denied("Invalid compiler witness ETW payload.");
+                if (!witnessPids.TryGetValue(e.ProcessID, out int expected))
+                {
+                    // Other attempts can use this provider concurrently. Never discard an
+                    // early event and later accept the same PID as a new, clean stream.
+                    if (earlyProviders.Add(e.ProcessID) && earlyProviders.Count > 4096)
+                        throw Denied("Unregistered HC provider budget exceeded.");
+                    return;
+                }
+                if ((int)e.ID != 1 || e.EventDataLength is < 8 or > 206 || e.EventDataLength % 2 != 0 ||
+                    generatorEvents.Count >= MaximumGeneratorEvents || expected >= 65538)
+                    throw Denied("Invalid HC provider event or event budget exceeded.");
+                string value = Encoding.Unicode.GetString(e.EventData());
+                if (value[^1] != '\0') throw Denied("Unterminated HC event.");
                 string content = value[..^1];
                 int separator = content.IndexOf('|');
                 if (separator <= 0 || !int.TryParse(content.AsSpan(0, separator), NumberStyles.None,
-                    CultureInfo.InvariantCulture, out int sequence) || sequence < 0)
+                    CultureInfo.InvariantCulture, out int sequence) || sequence != expected ||
+                    content[..separator] != sequence.ToString(CultureInfo.InvariantCulture))
                     throw Denied("Invalid compiler witness event sequence.");
                 string text = content[(separator + 1)..];
                 if (text.Length is < 1 or > 96 || text.Any(ch => ch > 0x7f || char.IsControl(ch)))
                     throw Denied("Invalid compiler witness event text.");
-                if (!witnessPids.Contains(e.ProcessID)) return;
-                if (generatorEvents.Count >= MaximumGeneratorEvents || generatorEvents.Count(g => g.Pid == e.ProcessID) >= 65538)
-                    throw Denied("Compiler witness event budget exceeded.");
-                generatorEvents.Add(new(e.ProcessID, Utc(e), sequence, text));
+                witnessPids[e.ProcessID] = expected + 1;
+                generatorEvents.Add(new(e.ProcessID, Utc(e), sequence, text, e.ThreadID));
             }
         }
 
-        public void RequireWitnessPids(IEnumerable<int> pids)
+        public void RegisterWitness(int pid, int tid, DateTimeOffset seen)
         {
-            if (!witnessRequired) return;
             lock (witnessSync)
-            {
-                if (witnessStopped || witnessPids.Count != 0) throw Denied("Invalid compiler witness process binding.");
-                foreach (int pid in pids)
-                    if (pid <= 0 || !tree.ContainsKey(pid) || !witnessPids.Add(pid)) throw Denied("Compiler witness PID is outside sampled process tree.");
-                if (witnessPids.Count == 0) throw Denied("No compiler witness processes were sampled.");
-            }
+                if (witnessSession is null || pid <= 0 || tid <= 0 || earlyProviders.Contains(pid) || witnessPids.Count >= 65 ||
+                    !witnessPids.TryAdd(pid, 0) || !isolation.TryAdd(pid, (tid, seen)))
+                    throw Denied("Invalid HC registration.");
         }
+        public bool CompletedWitness(int pid, string? digest) =>
+            stopped && completed.TryGetValue(pid, out string? observed) && observed == digest;
+
         private void Charge(string path)
         {
             if (string.IsNullOrEmpty(path) || path.Length > 32767 || path.Any(char.IsControl) ||
@@ -217,7 +273,7 @@ internal sealed partial class ScopedExecutionHost
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
         private static extern uint ControlTraceW(ulong handle, string name, [In, Out] byte[] properties, uint command);
 
-        private void Counters(uint command)
+        private static void Counters(TraceEventSession session, uint command)
         {
             // EVENT_TRACE_PROPERTIES through RealTimeBuffersLost has the same
             // offsets on x86/x64. STOP returns the final session counters.
@@ -233,17 +289,23 @@ internal sealed partial class ScopedExecutionHost
 
         public void Check()
         {
+            if (witnessPump is { IsCompleted: true })
+            {
+                witnessPump.GetAwaiter().GetResult();
+                throw Denied("HC event consumer exited early.");
+            }
             if (!pump.IsCompleted) return;
             pump.GetAwaiter().GetResult();
             throw Denied("ETW consumer exited early.");
         }
 
         public (byte[] Runtime, byte[] Files) Finish(object header, Sample[] samples,
-            DateTimeOffset start, DateTimeOffset end)
+            DateTimeOffset start, DateTimeOffset end, CancellationToken token)
         {
             Check();
-            Counters(1);
-            if (!pump.WaitAsync(TimeSpan.FromSeconds(15)).GetAwaiter().GetResult() ||
+            if (witnessSession is not null) Counters(witnessSession, 1);
+            Counters(session, 1);
+            if (!Drain(pump, token) ||
                 session.Source.EventsLost != 0 || pending.Count != 0 || tree.Count == 0 ||
                 tree.Values.Any(p => p.End == null) || images.Count == 0 ||
                 !files.Any(f => f.Request.Operation == "Read" && f.Status == 0 && f.Information > 0))
@@ -273,28 +335,93 @@ internal sealed partial class ScopedExecutionHost
                          string.Equals(open.Request.Path, file.Request.Path, StringComparison.OrdinalIgnoreCase))))
                     throw Denied("File I/O lacks a preceding completed open for its process and file object.");
             }
+            if (witnessSession is not null)
+            {
+                if (!Drain(witnessPump!, token) ||
+                    witnessSession.Source.EventsLost != 0) throw Denied("Incomplete HC callback trace.");
+                ValidateGeneratorEvents(generatorEvents, samples, token);
+            }
             stopped = true;
-            var runtime = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v2",
-                header, droppedEvents = 0, processes = tree.Values, images, samples }, Wire);
+            var runtime = witnessSession is null
+                ? JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v2",
+                    header, droppedEvents = 0, processes = tree.Values, images, samples }, Wire)
+                : JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-runtime/v3",
+                    header, droppedEvents = 0, processes = tree.Values, images, samples, generatorEvents }, Wire);
             var io = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/windows-etw-files/v1",
                 header, droppedEvents = 0, files }, Wire);
             if (runtime.Length > 64 * MiB || io.Length > 256 * MiB) throw Denied("ETW role budget exceeded.");
             return (runtime, io);
         }
 
-        private static void ValidateGeneratorEvents(GeneratorEvent[] events, Sample[] samples)
+        private static bool Drain(Task<bool> consumer, CancellationToken token)
+        {
+            try { return consumer.WaitAsync(TimeSpan.FromSeconds(15), token).GetAwaiter().GetResult(); }
+            catch (TimeoutException) { throw Denied("ETW consumer drain deadline expired."); }
+        }
+
+        private void ValidateGeneratorEvents(List<GeneratorEvent> events, Sample[] samples, CancellationToken token)
         {
             var children = samples.ToDictionary(s => s.ChildPid);
-            if (events.Length is < 2 or > MaximumGeneratorEvents || events.Any(e => !children.ContainsKey(e.Pid)))
+            if (events.Count is < 2 or > MaximumGeneratorEvents || events.Any(e => !children.ContainsKey(e.Pid)))
                 throw Denied("Missing or out-of-scope compiler witness events.");
+            foreach (var (id, windows) in threads)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!children.ContainsKey(id.Pid)) continue;
+                if (windows[^1].End is not { } end || end > tree[id.Pid].End)
+                    throw Denied("Incomplete HC kernel thread lifetime.");
+                if (!isolation.TryGetValue(id.Pid, out var checkedThread) ||
+                    id.Tid != checkedThread.Tid && windows[0].Start < checkedThread.Seen)
+                    throw Denied("Unexpected HC thread before isolation check.");
+            }
             foreach (var group in events.GroupBy(e => e.Pid))
             {
-                var rows = group.OrderBy(e => e.Sequence).ToArray();
-                if (rows.Length > 65538 || rows[0].Sequence != 0 || rows[0].Text != "start" ||
+                var rows = group.ToArray();
+                if (!tree.TryGetValue(group.Key, out var process)) throw Denied("Unknown HC event process.");
+                if (!isolation.TryGetValue(group.Key, out var gate) || gate.Seen < children[group.Key].SeenUtc ||
+                    !threads.TryGetValue((group.Key, gate.Tid), out var primary) ||
+                    primary[0].Start > gate.Seen || primary[0].End < gate.Seen)
+                    throw Denied("HC primary thread missing at isolation check.");
+                witnessStarts.Add(group.Key, rows[0].Time);
+                var previous = gate.Seen;
+                var cursors = new Dictionary<int, int>();
+                ThreadWindow? executing = null;
+                string? expectedReturn = null;
+                foreach (var row in rows)
+                {
+                    token.ThrowIfCancellationRequested();
+                    RequireLifetime(process, row.Time);
+                    if (!threads.TryGetValue((row.Pid, row.Tid), out var windows))
+                        throw Denied("HC event lacks kernel thread start.");
+                    int cursor = cursors.GetValueOrDefault(row.Tid);
+                    while (cursor < windows.Count && windows[cursor].End < row.Time) cursor++;
+                    if (cursor >= windows.Count || windows[cursor].Start > row.Time)
+                        throw Denied("HC event outside kernel thread lifetime.");
+                    cursors[row.Tid] = cursor;
+                    // Hooks surround synchronous delegates. A reused TID is a different
+                    // kernel interval, even if PID, slot and sequence still agree.
+                    if (executing is not null)
+                    {
+                        if (!ReferenceEquals(executing, windows[cursor]) || row.Text != expectedReturn)
+                            throw Denied("HC invocation changed thread or did not return.");
+                        executing = null;
+                    }
+                    else if (row.Text.EndsWith(":Enter", StringComparison.Ordinal))
+                    {
+                        executing = windows[cursor];
+                        expectedReturn = row.Text[..^5] + "Return";
+                    }
+                    else if (row.Text.EndsWith(":Return", StringComparison.Ordinal))
+                        throw Denied("HC return without invocation.");
+                    if (row.Time < previous) throw Denied("Reordered HC event time.");
+                    previous = row.Time;
+                }
+                if (executing is not null || rows.Length > 65538 || rows[0].Sequence != 0 || rows[0].Text != "start" ||
                     rows[^1].Text is not { Length: 68 } final || !final.StartsWith("end:", StringComparison.Ordinal) ||
                     !final.AsSpan(4).ToString().All(char.IsAsciiHexDigitLower) ||
-                    rows.Where((row, i) => i > 0 && row.Sequence <= rows[i - 1].Sequence).Any())
+                    rows.Where((row, i) => row.Sequence != i).Any())
                     throw Denied("Invalid per-process compiler witness sequence.");
+                completed.Add(group.Key, final[4..]);
             }
             if (children.Keys.Except(events.Select(e => e.Pid)).Any()) throw Denied("Compiler witness event coverage incomplete.");
         }
@@ -342,7 +469,11 @@ internal sealed partial class ScopedExecutionHost
                 if (io.Key == child.Key && io.Operation == "Open") remaining.Remove(io.Path);
                 if (io.Operation != "Read" || file.Information == 0) continue;
                 if (io.Key == child.Key && string.Equals(io.Path, request, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (io.Time < isolation[pid].Seen || file.Time > witnessStarts[pid])
+                        throw Denied("HC request read outside isolation and callback boundaries.");
                     requestRead = true;
+                }
                 if (io.Key == parentKey && io.Time >= exit && string.Equals(io.Path, output, StringComparison.OrdinalIgnoreCase))
                     outputRead = true;
             }
@@ -521,7 +652,11 @@ internal sealed partial class ScopedExecutionHost
         public void Dispose()
         {
             try { if (!stopped && !pump.IsCompleted) session.Source.StopProcessing(); }
-            finally { session.Dispose(); }
+            finally
+            {
+                try { witnessSession?.Dispose(); }
+                finally { session.Dispose(); }
+            }
         }
     }
 }

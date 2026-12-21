@@ -88,6 +88,36 @@ internal sealed partial class ScopedExecutionHost
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool IsProcessInJob(SafeProcessHandle process, nint job, out bool member);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle OpenThread(uint access, bool inherit, int tid);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern int GetProcessIdOfThread(SafeFileHandle thread);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenThreadToken(SafeFileHandle thread, uint access, bool asSelf,
+        out SafeAccessTokenHandle token);
+
+    private static int RequirePrimaryThread(Process child)
+    {
+        child.Refresh();
+        var threads = child.Threads;
+        try
+        {
+            if (threads.Count != 1) throw Denied("Expected one pre-resume compiler thread.");
+            int tid = threads[0].Id;
+            using var handle = OpenThread(0x0800, false, tid); // THREAD_QUERY_LIMITED_INFORMATION
+            if (handle.IsInvalid || GetProcessIdOfThread(handle) != child.Id)
+                throw Denied("Cannot bind the primary thread to the compiler.");
+            // A thread token would override the previously verified process identity.
+            bool impersonating = OpenThreadToken(handle, 8, true, out var token);
+            int error = Marshal.GetLastWin32Error();
+            using (token)
+                if (impersonating || error != 1008 /* ERROR_NO_TOKEN */)
+                    throw Denied("Cannot establish absence of compiler thread impersonation.");
+            return tid;
+        }
+        finally { foreach (ProcessThread thread in threads) thread.Dispose(); }
+    }
+
     private Sample? Inspect(Process child)
     {
         const uint queryLimitedInformation = 0x1000 | 0x100000; // QUERY_LIMITED_INFORMATION | SYNCHRONIZE
@@ -202,7 +232,7 @@ internal sealed partial class ScopedExecutionHost
         CheckReservation(ticket);
         var (trace, fileTrace) = events.Finish(new { issued.AttemptId, issuedSha256 = issuedPin,
             reservationSha256 = Hash(Reservation(ticket)), issued.AppContainerSid, executorPid = pid,
-            start, end }, rows, start, end);
+            start, end }, rows, start, end, token);
         string digest = Hash(trace);
         string files = Hash(fileTrace);
         foreach (var (pin, data) in new[] { (digest, trace), (files, fileTrace) })
@@ -439,7 +469,8 @@ internal sealed partial class ScopedExecutionHost
             using var result = JsonDocument.Parse(log.AsMemory(second + 1), strict);
             if (compilerWitnessKey is not null &&
                 (!result.RootElement.TryGetProperty("compilerWitnessNodeSha256", out var localNode) ||
-                 !Pin(localNode.GetString()))) throw Denied("Missing HC output digest for live v4.");
+                 !Pin(localNode.GetString()) || !trace.Events.CompletedWitness(pin.ChildProcessId, localNode.GetString())))
+                throw Denied("Missing or conflicting HC output digest for live v4.");
             string cwd = launch.RootElement.GetProperty("workingDirectory").GetString()!;
             if (!Path.IsPathFullyQualified(cwd) || pin.RunId != issued.Challenge.BuildRunId ||
                 pin.Inputs.Count is < 1 or > HardwareBridgeCscFileIoObservationV2Reader.MaximumInputCount)

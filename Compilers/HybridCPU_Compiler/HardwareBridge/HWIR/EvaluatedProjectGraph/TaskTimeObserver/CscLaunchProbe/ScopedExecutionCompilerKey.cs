@@ -14,7 +14,7 @@ internal sealed partial class ScopedExecutionHost
     // One observer-owned outbound instance per suspended child. Nothing from
     // the project selects the peer, supplies a key, or authorizes admission.
     private string KeyChannel(int pid, long created) =>
-        FormattableString.Invariant($"{pipeName}.HC.v1.{pid}.{created}");
+        FormattableString.Invariant($"{pipeName}.HC.v2.{pid}.{created}");
 
     private PipeSecurity KeyAcl(Signers signers)
     {
@@ -38,7 +38,8 @@ internal sealed partial class ScopedExecutionHost
         BinaryPrimitives.WriteUInt64LittleEndian(frame, key);
         SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            domain = "hardwarebridge/hc-process-key/v1", issuedPin, governancePin, compilerWitnessKey,
+            domain = "hardwarebridge/hc-process-key/v2", issuedPin, governancePin, compilerWitnessKey,
+            job = JobBinding(reservation, parent, parentCreated),
             workerBinding = WorkerBinding(reservation), parent, parentCreated, child, childCreated, key
         }, Wire), frame.AsSpan(8));
         return frame;
@@ -100,6 +101,9 @@ internal sealed partial class ScopedExecutionHost
             !events.TryLiveKey(sample.ChildPid, parent, out ulong liveKey) || liveKey != key)
             throw Denied("HC process changed before key delivery.");
         RequireLivePeer(probe);
+        RequireCompilerJob(JobBinding(reservation, parent, created), sample);
+        int tid = RequirePrimaryThread(child);
+        events.RegisterWitness(sample.ChildPid, tid, DateTimeOffset.UtcNow);
         byte[] frame = KeyFrame(reservation, parent, created, sample.ChildPid, sample.ChildCreated, key);
         pipe.WriteAsync(frame, limit.Token).AsTask().GetAwaiter().GetResult();
         // Keep the server endpoint queryable until the read-only client closes.
