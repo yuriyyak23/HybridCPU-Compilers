@@ -82,6 +82,11 @@ internal static class BridgeIndexV2Tests
             decoded.PeSha256 is null && decoded.PdbSha256 is null, "unqualified status/pins");
         Check(encoded.SequenceEqual(BridgeProvenanceCodecV2.Write(snapshot, rejected, inputs, evidence)),
             "deterministic provenance byte preimage");
+        Refuse(BridgeV2Refusal.UnsupportedSchema, () =>
+            BridgeProvenanceCodecV2.ReadAndValidate(oldBytes, snapshot, rejected, inputs, evidence, sdk));
+        Refuse(BridgeV2Refusal.InvalidPin, () =>
+            BridgeProvenanceCodecV2.ReadAndValidate(encoded, snapshot, rejected, inputs,
+                evidence with { CscOptionsUtf8 = Encoding.UTF8.GetBytes("/langversion:preview /deterministic test-only") }, sdk));
 
         string json = Encoding.UTF8.GetString(encoded);
         string dupe = json.Replace("\"Schema\":\"" + BridgeProvenanceCodecV2.SchemaId + "\",",

@@ -6,6 +6,11 @@ internal static class BridgeIndexV2TestHost
     {
         try
         {
+            if (args is ["--codec-contracts"])
+            {
+                BridgeIndexV2Tests.Run();
+                return 0;
+            }
             if (args.Length == 1 && args[0] == "--capture-contracts")
             {
                 CoreCSharpHlsRequestV2Tests.Run();
