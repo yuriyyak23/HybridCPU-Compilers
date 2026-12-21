@@ -2384,6 +2384,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         }
     }
 
+    internal void ClaimProjectReplacement(CoreHlsProjectPinV1 before, CoreHlsAdvanceUncertainException pending,
+        CoreHlsCaptureRunV1 run, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            CaptureWorkspace workspace = _workspace ?? throw new InvalidOperationException("No persistent workspace.");
+            if (!workspace.OwnsAdvance(pending) || !pending.ClaimProjectReplacement(workspace, before, run))
+                throw new InvalidDataException("The original project replacement has already been claimed or belongs to another session.");
+        }
+    }
+
     internal void VerifyRecoveredPublication(CoreHlsProjectPinV1 revision,
         CoreHlsPublicationInterruptedException interrupted, CancellationToken token)
     {
@@ -4004,6 +4017,9 @@ internal sealed class CaptureWorkspace : IDisposable
             }
             throw;
         }
+        // Authority may acknowledge after the lease deadline. Keep the durable
+        // outcome but do not deliver an expired lease to the importer or renewer.
+        RequireLiveLease(state, expected);
     }
 
     private void CommitLeaseRemoval(State state, List<string> removed, bool expiry)
@@ -4087,7 +4103,34 @@ internal sealed class CaptureWorkspace : IDisposable
         Dictionary<string, CoreHlsCompilerStageRootV1[]> projects = state.StageRoots ?? new(StringComparer.Ordinal);
         projects[expected.ProjectId] = updated;
         token.ThrowIfCancellationRequested();
-        Commit(state with { Version = Math.Max(add.WorkspaceOwned ? 6 : 5, state.Version), StageRoots = projects });
+        try
+        {
+            Commit(state with { Version = Math.Max(add.WorkspaceOwned ? 6 : 5, state.Version), StageRoots = projects });
+        }
+        catch (CoreHlsAdvanceUncertainException pending) when (artifacts is not null && OwnsAdvance(pending))
+        {
+            try
+            {
+                // Keep the original root, graph and authority lock through a single readback.
+                using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                CancellationToken readToken = recovery.Token;
+                State confirmed = Load(token: readToken, expectedAdvance: pending);
+                AuthorityHead? head = remoteHead;
+                CoreHlsCompilerStageRootV1[] confirmedRoots = confirmed.StageRoots?.GetValueOrDefault(expected.ProjectId) ?? [];
+                if (Project(confirmed, expected.ProjectId) != expected || !confirmedRoots.SequenceEqual(updated))
+                    throw new InvalidDataException("Recovered compiler roots differ from the original publication.");
+                VerifyRetainedStages([add], readToken);
+                if (remote!.Read(readToken) != head)
+                    throw new InvalidDataException("Authority changed during compiler root reconciliation.");
+                readToken.ThrowIfCancellationRequested();
+            }
+            catch (Exception failure) when (failure is IOException or InvalidDataException or UnauthorizedAccessException or
+                InvalidOperationException or OperationCanceledException or CryptographicException or JsonException)
+            {
+                pending.Data["CircuitWeave.HardwareBridge.StageGraphRecoveryFailure"] = failure;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending).Throw();
+            }
+        }
         return Array.AsReadOnly(updated);
 
     }
@@ -4351,7 +4394,7 @@ internal sealed class CaptureWorkspace : IDisposable
         catch (CoreHlsAdvanceUncertainException pending) when (replacement is not null)
         {
             // An uncertain maintenance commit in Load must never attest a replacement.
-            pending.ProjectReplacement = (expected, replacement);
+            pending.RetainProjectReplacement(this, expected, replacement);
             throw;
         }
         return CurrentProjectPin(state, projectId);

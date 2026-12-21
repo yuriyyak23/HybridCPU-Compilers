@@ -12,6 +12,8 @@
     <!-- Legacy Core fixtures require an explicit opt-in and reviewed pin. -->
     <CircuitWeaveLegacyFixturesRepoRoot Condition="'$(CircuitWeaveLegacyFixturesRepoRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\..\CircuitWeave-main'))</CircuitWeaveLegacyFixturesRepoRoot>
     <EnableBridgeHwirLegacyFixtures Condition="'$(EnableBridgeHwirLegacyFixtures)' == ''">false</EnableBridgeHwirLegacyFixtures>
+    <_CircuitWeavePinnedHwirWorktree>$([System.IO.Path]::Combine('$(CircuitWeaveLegacyFixturesRepoRoot)', 'TempEnv', 'HB-Core-87d4a39'))</_CircuitWeavePinnedHwirWorktree>
+    <CircuitWeaveHwirRepoRoot Condition="'$(CircuitWeaveHwirRepoRoot)' == '' and Exists('$(_CircuitWeavePinnedHwirWorktree)/.git')">$(_CircuitWeavePinnedHwirWorktree)</CircuitWeaveHwirRepoRoot>
     <CircuitWeaveHwirRepoRoot Condition="'$(CircuitWeaveHwirRepoRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\..\CircuitWeave-HB-Core-87d4a39'))</CircuitWeaveHwirRepoRoot>
     <CircuitWeaveStudioRepoRoot Condition="'$(CircuitWeaveStudioRepoRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\..\CircuitWeave-Studio-main'))</CircuitWeaveStudioRepoRoot>
     <CircuitWeaveRepoRoot Condition="'$(CircuitWeaveRepoRoot)' == '' and '$(EnableBridgeHwirLegacyFixtures)' == 'true' and '$(MSBuildProjectName)' == 'HardwareBridge.Hwir'">$(CircuitWeaveHwirRepoRoot)</CircuitWeaveRepoRoot>

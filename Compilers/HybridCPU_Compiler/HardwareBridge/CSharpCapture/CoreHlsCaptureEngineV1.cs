@@ -73,7 +73,19 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
         return ReferenceEquals(Interlocked.CompareExchange(ref _physicalVariant, null, proposal), proposal)
             ? proposal : null;
     }
-    internal (CoreHlsProjectPinV1 Before, CoreHlsCaptureRunV1 Run)? ProjectReplacement { get; set; }
+    private sealed record ProjectReplacement(object Scope, CoreHlsProjectPinV1 Before, CoreHlsCaptureRunV1 Run);
+    private ProjectReplacement? _projectReplacement;
+
+    internal void RetainProjectReplacement(object scope, CoreHlsProjectPinV1 before, CoreHlsCaptureRunV1 run) =>
+        Volatile.Write(ref _projectReplacement, new(scope, before, run));
+
+    internal bool ClaimProjectReplacement(object scope, CoreHlsProjectPinV1 before, CoreHlsCaptureRunV1 run)
+    {
+        ProjectReplacement? proposal = Volatile.Read(ref _projectReplacement);
+        return proposal is not null && ReferenceEquals(proposal.Scope, scope) &&
+            proposal.Before == before && ReferenceEquals(proposal.Run, run) &&
+            ReferenceEquals(Interlocked.CompareExchange(ref _projectReplacement, null, proposal), proposal);
+    }
     internal CoreHlsAdvanceUncertainException(long generation, string ledger, string workspace, string slot,
         AuthorityHead? previous, Exception cause)
         : base("Workspace commit unconfirmed. Reconcile the authoritative revision before continuing.", cause)
@@ -288,11 +300,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(input);
         token.ThrowIfCancellationRequested();
-        if (pending.ProjectReplacement is not { } proposal || proposal.Before != before ||
-            !ReferenceEquals(proposal.Run, request.Run) || pending.PreviousGeneration != before.Generation ||
-            pending.PreviousLedgerSha256 != before.LedgerSha256)
+        if (pending.PreviousGeneration != before.Generation || pending.PreviousLedgerSha256 != before.LedgerSha256)
             throw new InvalidDataException("Pending advance is not this project replacement.");
         request.RequireIssued(token);
+        _snapshots.ClaimProjectReplacement(before, pending, request.Run, token);
         var current = ReconcileProjectPin(before.ProjectId, pending, token);
         var pin = current.Retention ?? throw new InvalidDataException("Missing replacement retention.");
         var verified = _snapshots.CreateRequestCore(request.Run, input.Root, input.Intent, input.Target,
