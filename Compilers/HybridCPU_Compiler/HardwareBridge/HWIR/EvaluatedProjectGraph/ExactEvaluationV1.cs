@@ -288,7 +288,7 @@ internal static class ExactEvaluationV1
             Dictionary<string, (string Kind, int Order, string LogicalPath)> discovered = new Dictionary<string, (string Kind, int Order, string LogicalPath)>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, object[]> importRows = new Dictionary<string, object[]>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, List<GeneratorInputIdentity>> generatorInputsByNode = new Dictionary<string, List<GeneratorInputIdentity>>(StringComparer.OrdinalIgnoreCase);
-            Dictionary<string, List<object>> updatesByNode = new Dictionary<string, List<object>>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, IReadOnlyList<object>> updatesByNode = new(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, IReadOnlyList<object>> packagesByNode = new Dictionary<string, IReadOnlyList<object>>(StringComparer.OrdinalIgnoreCase);
             HashSet<string> unrepresentedCompilerItems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool conditionalReferences = false;
@@ -318,11 +318,11 @@ internal static class ExactEvaluationV1
             foreach (string sdkFile in sdkFiles) AddInput(sdkFile, "evaluator-sdk", Path.GetFileName(sdkFile), discovered.Count);
             if (!SamePath(loadedMsbuildPath, pinnedMsbuildPath))
                 AddInput(loadedMsbuildPath, "evaluator-loaded-msbuild", Path.GetFileName(loadedMsbuildPath), discovered.Count);
-            void CaptureNode(ProjectGraphNode node, Project project, IReadOnlyList<object> packages)
+            void CaptureNode(ProjectGraphNode node, Project project, IReadOnlyList<object> packages,
+                IReadOnlyList<object> updateRows)
             {
                 string identity = ProjectIdentity(node.ProjectInstance.FullPath, node.ProjectInstance.GlobalProperties);
                 packagesByNode.Add(identity, packages);
-                List<object> updateRows = new List<object>();
                 updatesByNode.Add(identity, updateRows);
                 if (IsUnder(outputRoot, Path.GetDirectoryName(project.FullPath)!))
                     throw Refuse("OUTPUT_IN_PROJECT", "Evidence destination lies inside a referenced project: " + project.FullPath);
@@ -380,25 +380,9 @@ internal static class ExactEvaluationV1
                          !string.IsNullOrEmpty(item.Condition) || !string.IsNullOrEmpty(item.Parent?.Condition) ||
                          item.Parent?.Parent is not ProjectRootElement))
                         conditionalReferences = true;
-                    if (string.IsNullOrEmpty(item.Update) || !UpdateKinds.Contains(item.ItemType))
-                        continue;
-                    if (updateRows.Count >= MaximumInputs)
-                        throw Refuse("INPUT_LIMIT", "Too many Update declarations.");
-                    updateRows.Add(new
-                    {
-                        status = "EvidenceUnavailable",
-                        reason = "MSBuild evaluation API does not expose a reviewed ordered Update match/checkpoint trace in this route.",
-                        project = project.FullPath,
-                        itemType = item.ItemType,
-                        update = item.Update,
-                        condition = item.Condition,
-                        source = item.ContainingProject.FullPath,
-                        line = item.Location.Line,
-                        column = item.Location.Column,
-                        groupCondition = item.Parent?.Condition
-                    });
+                    if (!sdkMode && !string.IsNullOrEmpty(item.Update) && UpdateKinds.Contains(item.ItemType))
+                        throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "Compiler item Update lacks an exact probe trace.");
                 }
-                if (updateRows.Count != 0) ObserveUpdateEffects(project, updateRows);
 
                 HashSet<string> compilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (ProjectItemInstance? item in node.ProjectInstance.GetItems("Compile"))
@@ -481,12 +465,8 @@ internal static class ExactEvaluationV1
             {
                 using ProjectCollection nodeCollection = new ProjectCollection(
                     new Dictionary<string, string>(node.ProjectInstance.GlobalProperties, StringComparer.OrdinalIgnoreCase));
-                CaptureNode(node, nodeCollection.LoadProject(node.ProjectInstance.FullPath), []);
+                CaptureNode(node, nodeCollection.LoadProject(node.ProjectInstance.FullPath), [], []);
             }
-
-            bool missingUpdateTrace = updatesByNode.Values.Any(rows => rows.Count != 0);
-            if (!sdkMode && missingUpdateTrace)
-                throw Refuse("UPDATE_PROVENANCE_UNAVAILABLE", "Compiler item Update lacks an exact probe trace.");
 
             HashSet<string> emptyAllowed = generatorInputsByNode.Values.SelectMany(items => items)
                 .GroupBy(item => Path.GetFullPath(item.Path), StringComparer.OrdinalIgnoreCase)
@@ -541,7 +521,7 @@ internal static class ExactEvaluationV1
                     throw Refuse("INPUT_CHANGED_AFTER_COPY", "Input changed after its evidence-pack copy: " + pin.Path);
             }
 
-            bool generatorLineageObserved = generatorInputsByNode.Values.Any(inputs => inputs.Count != 0);
+            bool generatorLineageObserved = sdkMode || generatorInputsByNode.Values.Any(inputs => inputs.Count != 0);
             var nodeRows = graphNodes.Select(node =>
             {
                 ProjectInstance instance = node.ProjectInstance;
@@ -670,7 +650,8 @@ internal static class ExactEvaluationV1
             // reader cannot admit the evaluated semantics. Never label SDK globs
             // as explicit includes, or an Update declaration as an observed match.
             List<string> missing = new List<string>();
-            if (missingUpdateTrace) missing.Add("ordered-update-match-trace");
+            if (updatesByNode.Values.Any(rows => rows.Count != 0))
+                missing.Add("instrumented-evaluation-requires-independent-verification");
             if (conditionalReferences) missing.Add("Core-conditional-project-reference-verifier");
             if (sdkMode && generatorInputsByNode.Values.SelectMany(rows => rows).Any(row => row.EvaluatedMetadata.Count != 0))
                 missing.Add("Core-generator-item-metadata");
@@ -967,44 +948,6 @@ internal static class ExactEvaluationV1
         "GlobalAnalyzerConfigFiles", "EmbeddedResource", "EmbeddedFiles", "CompilerVisibleProperty",
         "CompilerVisibleItemMetadata"
     };
-
-    // MSBuild exposes predecessors per surviving metadata slot. Their order
-    // is meaningful only within that slot. Never infer no-op matches, removed
-    // items or a global evaluation order from XML declaration order.
-    private static void ObserveUpdateEffects(Project project, List<object> rows)
-    {
-        foreach (string kind in UpdateKinds.Order(StringComparer.Ordinal))
-        {
-            int index = -1;
-            foreach (ProjectItem? item in project.GetItems(kind))
-            {
-                index++;
-                foreach (ProjectMetadata? metadata in item.Metadata.OrderBy(m => m.Name, StringComparer.Ordinal))
-                {
-                    if (metadata.Xml?.Parent is not ProjectItemElement && metadata.Predecessor is null) continue;
-                    Stack<ProjectMetadata> chain = new Stack<ProjectMetadata>();
-                    for (ProjectMetadata? step = metadata; step is not null; step = step.Predecessor)
-                    {
-                        if (chain.Count >= 128) throw Refuse("INPUT_LIMIT", "Update history exceeds bounds.");
-                        chain.Push(step);
-                    }
-                    int sequence = 0;
-                    foreach (ProjectMetadata step in chain)
-                    {
-                        sequence++;
-                        if (step.Xml?.Parent is not ProjectItemElement owner || string.IsNullOrEmpty(owner.Update)) continue;
-                        if (rows.Count >= MaximumInputs) throw Refuse("INPUT_LIMIT", "Too many Update effects.");
-                        rows.Add(new { status = "ObservedMetadataPredecessor", itemType = kind,
-                            itemIndex = index, include = item.EvaluatedInclude, metadata = metadata.Name,
-                            sequence, before = step.Predecessor?.EvaluatedValue, after = step.EvaluatedValue,
-                            source = owner.ContainingProject.FullPath, line = owner.Location.Line,
-                            column = owner.Location.Column, update = owner.Update, condition = owner.Condition,
-                            metadataCondition = step.Xml.Condition, metadataLine = step.Xml.Location.Line });
-                    }
-                }
-            }
-        }
-    }
 
     private static bool SameEvaluatedItems(IEnumerable<ProjectItem> evaluated, IEnumerable<ProjectItemInstance> instance)
     {

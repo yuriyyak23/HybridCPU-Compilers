@@ -382,8 +382,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
         }
     }
 
-    internal object Verify(ProjectGraph graph, Action<ProjectGraphNode, Project, IReadOnlyList<object>>? captureExact = null)
+    internal object Verify(ProjectGraph graph,
+        Action<ProjectGraphNode, Project, IReadOnlyList<object>, IReadOnlyList<object>>? captureExact = null)
     {
+        int remainingObservationRows = 65_536;
         if (graph.ProjectNodes.Count is < 1 or > 100) throw new InvalidDataException("Project graph exceeds bounds.");
         foreach (ProjectGraphNode? node in graph.ProjectNodes)
             if (!preflightProjects.Contains(node.ProjectInstance.FullPath))
@@ -700,6 +702,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
             else if (instance.GetPropertyValue("RestoreLockedMode").Equals("true", StringComparison.OrdinalIgnoreCase) ||
                 instance.GetPropertyValue("RestorePackagesWithLockFile").Equals("true", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Locked restore requires a pinned package lock.");
+            object[] updateEffects = ItemOperationTrace.Observe(evaluated, instance);
+            if ((long)packageObservations.Count + updateEffects.Length > remainingObservationRows)
+                throw new InvalidDataException("Too many graph observations.");
+            remainingObservationRows -= packageObservations.Count + updateEffects.Length;
             nodes.Add(new { path = instance.FullPath, projectSha256 = pins[instance.FullPath].Sha, globalProperties = instance.GlobalProperties,
                 targetFramework = instance.GetPropertyValue("TargetFramework"),
                 configuration = instance.GetPropertyValue("Configuration"),
@@ -709,11 +715,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
                     .Select(n => new { path = n.ProjectInstance.FullPath, globalProperties = n.ProjectInstance.GlobalProperties }).ToArray(),
                 items = ObserveItems(evaluated, instance),
                 imports, projectAssets = assetIdentity, packageLock = lockIdentity, packages, projectTargets,
-                observations = new { schema = "hardwarebridge.item-observations/v1", packages = packageObservations,
-                    updateEffects = ItemOperationTrace.Observe(evaluated, instance) } });
+                observations = new { schema = "hardwarebridge.item-observations/v1", packages = packageObservations, updateEffects } });
             // Use the very instance whose imports and item provenance were checked.
             // The callback must finish before the node collection is disposed.
-            captureExact?.Invoke(node, evaluated, packages);
+            captureExact?.Invoke(node, evaluated, packages, updateEffects);
         }
         var assemblies = AppDomain.CurrentDomain.GetAssemblies()
             .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))

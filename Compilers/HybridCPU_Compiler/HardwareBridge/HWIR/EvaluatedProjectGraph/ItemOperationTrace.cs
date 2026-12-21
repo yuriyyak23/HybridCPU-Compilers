@@ -17,7 +17,8 @@ internal static class ItemOperationTrace
 
     internal static object[] Observe(Project original, ProjectInstance instance)
     {
-        using ProjectCollection collection = new();
+        using ProjectCollection collection = new(new Dictionary<string, string>(instance.GlobalProperties,
+            StringComparer.OrdinalIgnoreCase));
         Project instrumented = new(instance.FullPath, instance.GlobalProperties, null, collection,
             ProjectLoadSettings.RecordDuplicateButNotCircularImports);
         string prefix = "_HBObservation" + Guid.NewGuid().ToString("N");
@@ -44,12 +45,21 @@ internal static class ItemOperationTrace
                 // A separate marker survives even when both vectors are empty.
                 // Its evaluated order, not document enumeration order, drives the trace.
                 string vector = "@(" + item.ItemType + ")";
-                group.InsertBeforeChild(document.CreateItemElement(orderKind, key), item);
+                ProjectItemElement marker = document.CreateItemElement(orderKind, key);
+                // Evaluate the marker at the same item boundary. A false condition
+                // skips the operation, whereas a true condition with no matches
+                // still contributes an ordered row with identical snapshots.
+                if (!string.IsNullOrEmpty(item.Condition)) marker.Condition = item.Condition;
+                group.InsertBeforeChild(marker, item);
                 group.InsertBeforeChild(document.CreateItemElement(probe.Before, vector), item);
                 group.InsertAfterChild(document.CreateItemElement(probe.After, vector), item);
             }
         }
-        if (probes.Count == 0) return [];
+        if (probes.Count == 0)
+        {
+            VerifyReplay(original, instrumented, prefix);
+            return [];
+        }
         instrumented.MarkDirty();
         instrumented.ReevaluateIfNecessary();
         VerifyReplay(original, instrumented, prefix);
@@ -73,6 +83,16 @@ internal static class ItemOperationTrace
             effects.Add(new { sequence = effects.Count, operation = probe.Operation, kind = probe.Kind,
                 source = probe.Source, line = probe.Line, column = probe.Column, expression = probe.Expression,
                 beforeCount = before.Count, afterCount = after.Count, beforeSha256, afterSha256 });
+        }
+        foreach (Probe skipped in probes.Values)
+        {
+            var before = instrumented.GetItems(skipped.Before);
+            var after = instrumented.GetItems(skipped.After);
+            if (before.Count > remaining || after.Count > remaining - before.Count)
+                throw new InvalidDataException("Skipped item observation exceeds the snapshot budget.");
+            remaining -= before.Count + after.Count;
+            if (before.Count != after.Count || Digest(before) != Digest(after))
+                throw new InvalidDataException("A skipped operation changed the observed item vector.");
         }
         return effects.ToArray();
     }
