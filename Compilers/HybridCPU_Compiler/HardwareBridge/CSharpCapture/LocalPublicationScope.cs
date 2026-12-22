@@ -8,11 +8,26 @@ public sealed class LocalPublicationScope : IDisposable
     private int _disposed;
     private LocalRetainedRun? _run;
     private Guid? _storeLease;
+    private readonly object _leaseGate = new();
+    private Guid? _cleanupLease;
+    private int _admissionStarted;
+    internal Guid? StoreLease => _storeLease;
     private CoreHlsProjectPinV1? _admittedRevision;
     internal CoreHlsProjectPinV1 ExpectedLedgerRevision => _admittedRevision ?? Predecessor;
 
+    internal void RegisterLeaseCleanup(Guid lease)
+    {
+        lock (_leaseGate)
+        {
+            CheckLive();
+            if (lease == Guid.Empty || _cleanupLease.HasValue)
+                throw new InvalidOperationException("Local cleanup identity is single-use.");
+            _cleanupLease = lease;
+        }
+    }
+
     internal LocalPublicationScope(CoreHlsCaptureEngineV1 engine, string projectId, Guid claimId,
-        LocalCompilerHost.Scope origin, Action checkLive, CancellationToken token)
+        LocalCompilerHost.Scope origin, DateTimeOffset deadlineUtc, Action checkLive, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(engine);
         if (claimId == Guid.Empty || origin.InvocationId == Guid.Empty || origin.AttemptId == Guid.Empty)
@@ -20,6 +35,7 @@ public sealed class LocalPublicationScope : IDisposable
         _engine = engine;
         _checkLive = checkLive;
         Origin = origin;
+        DeadlineUtc = deadlineUtc;
         ClaimId = claimId;
         checkLive();
         Predecessor = engine.ReadProjectPin(projectId, token);
@@ -27,14 +43,40 @@ public sealed class LocalPublicationScope : IDisposable
     }
 
     public LocalCompilerHost.Scope Origin { get; }
+    public DateTimeOffset DeadlineUtc { get; }
     public Guid ClaimId { get; }
     public CoreHlsProjectPinV1 Predecessor { get; }
+
+    /// <summary>Host-owned admission facts. This is not an applied-run or project commit confirmation.</summary>
+    public LocalAdmissionContext ReadAdmissionContext(CancellationToken token = default)
+    {
+        CheckLive();
+        if (_storeLease is not { } lease || _admittedRevision is not { } revision)
+            throw new InvalidOperationException("Admission has not been confirmed.");
+        VerifyPredecessor(token);
+        byte[] retained = ReadAdmittedCapture(token);
+        string capture = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(retained));
+        if (capture != RetainedRun.StoreCaptureSha256)
+            throw new InvalidDataException("Local admission capture changed.");
+        CheckLive();
+        return new(Origin.InvocationId, Origin.AttemptId, ClaimId, lease, Origin.RequestSha256, DeadlineUtc,
+            Predecessor, revision, capture, RetainedRun.Compilation);
+    }
+
+    /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
+    public byte[] ReadAdmittedCapture(CancellationToken token = default)
+    {
+        CheckLive();
+        if (_storeLease is null) throw new InvalidOperationException("Local capture has not been admitted.");
+        return _engine.ReadLocal(this, token);
+    }
 
     /// <summary>Register Local snapshot bytes with the persistent store. This does not publish a project pin.</summary>
     public Guid AdmitToStore(CancellationToken token = default)
     {
         CheckLive();
-        if (_storeLease.HasValue) throw new InvalidOperationException("Local admission is single-use.");
+        if (Interlocked.CompareExchange(ref _admissionStarted, 1, 0) != 0)
+            throw new InvalidOperationException("Local admission is single-use, including an unconfirmed outcome.");
         var admission = _engine.AdmitLocal(this, token);
         _storeLease = admission.LeaseId;
         _admittedRevision = admission.Revision;
@@ -82,10 +124,15 @@ public sealed class LocalPublicationScope : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        Guid? cleanup;
+        lock (_leaseGate)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            cleanup = _cleanupLease;
+        }
         // Revoke the in-process capability before attempting durable cleanup.
         // Cleanup is permitted after expiry and does not inherit the canceled execution token.
-        if (_storeLease is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+        if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
     }
 
     /// <summary>Persist immutable Local evidence under an exclusive retention lock.
@@ -157,9 +204,15 @@ public sealed class LocalRetainedRun
     private readonly LocalCompilerHost.ImagePin _result;
     private readonly string _envelopeSha256;
     private readonly LocalCompilationPins _compilation;
+    internal System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> Documents { get; }
+    internal string? StoreCaptureSha256 { get; set; }
     internal LocalRetainedRun(LocalPublicationScope owner, LocalCompilerHost.ImagePin request,
-        LocalCompilerHost.ImagePin result, string envelopeSha256, LocalCompilationPins compilation)
-        => (_owner, _request, _result, _envelopeSha256, _compilation) = (owner, request, result, envelopeSha256, compilation);
+        LocalCompilerHost.ImagePin result, string envelopeSha256, LocalCompilationPins compilation,
+        System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> documents)
+    {
+        (_owner, _request, _result, _envelopeSha256, _compilation) = (owner, request, result, envelopeSha256, compilation);
+        Documents = documents;
+    }
 
     public LocalCompilerHost.ImagePin Request { get { _owner.CheckLive(); return _request; } }
     public LocalCompilerHost.ImagePin Result { get { _owner.CheckLive(); return _result; } }
@@ -170,3 +223,11 @@ public sealed class LocalRetainedRun
 /// <summary>Source-symbol and repository-bound semantic-symbol digests have separate domains.</summary>
 public sealed record LocalCompilationPins(string LocalSnapshotSha256, string SemanticSnapshotSha256,
     string SourceSymbolSha256, string SemanticSymbolDigest, string HwirSha256);
+
+/// <summary>Immutable Local store admission observation. Publication remains NotRun.</summary>
+public sealed record LocalAdmissionContext(Guid InvocationId, Guid AttemptId, Guid ClaimId, Guid LeaseId,
+    string IntentSha256, DateTimeOffset DeadlineUtc, CoreHlsProjectPinV1 Predecessor, CoreHlsProjectPinV1 AdmittedRevision,
+    string CaptureSha256, LocalCompilationPins Compilation)
+{
+    public string Publication => "NotRun";
+}

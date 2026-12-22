@@ -9,6 +9,34 @@ internal static class Program
 {
     public static int Main(string[] args)
     {
+        if (OperatingSystem.IsWindows() && args is ["--local-provision-workspace-v1", var storePath, var keyReference])
+        {
+            byte[] key = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                string directory = Path.GetFullPath(storePath);
+                string reference = Path.GetFullPath(keyReference);
+                if (!Path.IsPathFullyQualified(storePath) || !Path.IsPathFullyQualified(keyReference) ||
+                    !Directory.Exists(directory) || Directory.EnumerateFileSystemEntries(directory).Any())
+                    throw new InvalidDataException("Expected a new empty absolute workspace and key reference.");
+                // CreateNew preserves an existing Host key. Engine provisioning enforces
+                // the existing authority policy and machine-anchor checks.
+                using (var file = new FileStream(reference, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    file.Write(key);
+                    file.Flush(true);
+                }
+                using var workspace = new CoreHlsCaptureEngineV1(directory, key, true);
+                Console.WriteLine("Local workspace provisioned; publication NotRun.");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"Local provisioning refused: {ex.GetType().Name}");
+                return 2;
+            }
+            finally { CryptographicOperations.ZeroMemory(key); }
+        }
         if (args is ["--project-local-csc-trace-v1", var trace, var traceSha, var tracePid, var traceResult] &&
             int.TryParse(tracePid, out int pid) && pid > 0)
             return LocalCompilerTraceReader.Project(trace, traceSha, pid, traceResult);
@@ -51,6 +79,41 @@ internal static class Program
                     Console.Error.WriteLine("CWHLS2010: local compiler IPC refused.");
                     return 2;
                 }
+            }
+            if (OperatingSystem.IsWindows() && args is ["--local-retain-project-v1", var localProject,
+                var localSdk, var localGraph, var localCore, var localOutput,
+                var localContext, var localContextSha, var workspacePath, var authorityKeyPath,
+                var localProjectId, var claimText, .. var policyOptions] && Guid.TryParse(claimText, out var localClaim) &&
+                localClaim != Guid.Empty && policyOptions is ([] or ["--policy", _, "--policy-sha256", _]))
+            {
+                byte[] authorityKey = [];
+                try
+                {
+                    using var keyFile = new FileStream(Path.GetFullPath(authorityKeyPath), FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (keyFile.Length != 32) throw new InvalidDataException("Expected the Host workspace key reference.");
+                    authorityKey = new byte[32];
+                    keyFile.ReadExactly(authorityKey);
+                    using var workspace = new CoreHlsCaptureEngineV1(Path.GetFullPath(workspacePath), authorityKey, false);
+                    return LocalProjectHost.RunForPublicationAsync(localProject, localSdk, localGraph, localCore,
+                        localOutput, cancellation.Token, localContext, localContextSha, workspace, localProjectId,
+                        localClaim, (scope, token) =>
+                        {
+                            var admission = scope.ReadAdmissionContext(token);
+                            Console.WriteLine(JsonSerializer.Serialize(new { status = "LocalRetained",
+                                scope.Origin.InvocationId, scope.Origin.AttemptId, scope.ClaimId,
+                                captureSha256 = admission.CaptureSha256,
+                                publication = "NotRun" }));
+                            return Task.CompletedTask;
+                        }, policyOptions.Length == 0 ? null : new LocalCompilerHost.ImagePin(
+                            policyOptions[1], policyOptions[3])).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException) { return 130; }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Local retention refused: {ex.GetType().Name} {ex.Message}");
+                    return 2;
+                }
+                finally { CryptographicOperations.ZeroMemory(authorityKey); }
             }
             if (OperatingSystem.IsWindows() && args is ["--local-project-v1", var projectFile, var sdkDirectory,
                 var graphTool, var coreTool, var outputParent, .. var context] &&

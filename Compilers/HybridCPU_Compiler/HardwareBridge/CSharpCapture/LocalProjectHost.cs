@@ -18,7 +18,7 @@ public static class LocalProjectHost
     public static Task<int> RunForPublicationAsync(string project, string sdk, string graph, string core,
         string outputParent, CancellationToken token, string contextPath, string contextSha,
         CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
-        Func<LocalPublicationScope, CancellationToken, Task> retain)
+        Func<LocalPublicationScope, CancellationToken, Task> retain, Pin? policyPin = null)
     {
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(retain);
@@ -26,14 +26,23 @@ public static class LocalProjectHost
         ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
         if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
         return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
-            workspace, projectId, claimId, retain);
+            workspace, projectId, claimId, retain, policyPin);
     }
 
     private static async Task<int> RunCoreAsync(string project, string sdk, string graph, string core,
         string outputParent, CancellationToken token, string? contextPath, string? contextSha,
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
-        Func<LocalPublicationScope, CancellationToken, Task>? retain = null)
+        Func<LocalPublicationScope, CancellationToken, Task>? retain = null, Pin? policyPin = null)
     {
+        if (policyPin is not null) policyPin = policyPin with { Path = Path.GetFullPath(policyPin.Path) };
+        using var policyFile = policyPin is null ? null : GeneratedOutputCapture.OpenPinnedRead(Path.GetFullPath(policyPin.Path));
+        if (policyFile is not null)
+        {
+            token.ThrowIfCancellationRequested();
+            if (policyFile.Length is < 2 or > 65_536 ||
+                Convert.ToHexStringLower(SHA256.HashData(policyFile)) != policyPin!.Sha256)
+                throw new InvalidDataException("Local policy pin differs from the Host request.");
+        }
         project = Path.GetFullPath(project);
         sdk = Path.GetFullPath(sdk);
         var source = Path.GetDirectoryName(project)!;
@@ -122,7 +131,7 @@ public static class LocalProjectHost
         }
         string intent = At("intent.json");
         File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, projectPin, restorePin, assetsPin,
-            selection, build, tools, semanticContext, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
+            selection, build, tools, semanticContext, policyPin, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
         var scope = new LocalCompilerHost.Scope(Guid.NewGuid(), id, PinFile(intent).Sha256, root, 1, TimeSpan.FromMinutes(3));
         var host = new LocalCompilerHost(sandbox.AppContainerSid);
         if (workspace is null)

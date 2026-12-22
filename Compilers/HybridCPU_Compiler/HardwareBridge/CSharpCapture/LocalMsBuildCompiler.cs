@@ -1,3 +1,4 @@
+using HybridCPU.Compiler.HardwareBridge.SourceSnapshot;
 using System.Buffers.Binary;
 using System.Collections.Immutable;
 using System.ComponentModel;
@@ -88,10 +89,11 @@ public static class LocalMsBuildCompiler
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
             throw new ArgumentOutOfRangeException(nameof(scope));
         long startTime = Stopwatch.GetTimestamp();
+        DateTimeOffset deadlineUtc = DateTimeOffset.UtcNow.Add(scope.Timeout);
         lifetime.CancelAfter(scope.Timeout);
         var live = lifetime.Token;
         using var publication = workspace is null ? null : new LocalPublicationScope(workspace,
-            projectId!, claimId, scope, CheckLive, live);
+            projectId!, claimId, scope, deadlineUtc, CheckLive, live);
         var paths = logicalPaths.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
         requestPath = CanonicalPath(requestPath);
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
@@ -106,6 +108,21 @@ public static class LocalMsBuildCompiler
         if (tools.Dependencies.IsDefaultOrEmpty || tools.Dependencies.Length > 256)
             throw new InvalidDataException("Expected pinned diagnostic tool dependencies.");
         var held = new List<FileStream>();
+        var retainedDocuments = new List<LocalCompilerHost.ImagePin>();
+        LocalCompilerHost.ImagePin? hostPolicy = null;
+        if (fresh)
+        {
+            using var intentDocument = JsonDocument.Parse(File.ReadAllBytes(requestPath),
+                new JsonDocumentOptions { MaxDepth = 16 });
+            if (intentDocument.RootElement.TryGetProperty("policyPin", out var policy) && policy.ValueKind != JsonValueKind.Null)
+            {
+                var pin = new LocalCompilerHost.ImagePin(policy.GetProperty("path").GetString()!,
+                    policy.GetProperty("sha256").GetString()!);
+                held.Add(Open(pin, live, 65_536));
+                retainedDocuments.Add(pin);
+                hostPolicy = pin;
+            }
+        }
         try
         {
             // MSBuild may load SDK images before the compiler lease is consumed.
@@ -122,6 +139,9 @@ public static class LocalMsBuildCompiler
             }
             foreach (var dependency in tools.Dependencies) held.Add(Open(dependency, live));
             CheckLive();
+            if (hostPolicy is { } policyPin)
+                await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-policy",
+                    policyPin.Path, policyPin.Sha256).ConfigureAwait(false);
             // The one-shot launch lease inherits the remaining Host attempt budget.
             var remaining = scope.Timeout - Stopwatch.GetElapsedTime(startTime);
             if (remaining < TimeSpan.FromMilliseconds(1))
@@ -131,6 +151,9 @@ public static class LocalMsBuildCompiler
             if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)
                 throw new InvalidDataException("MSBuild did not supply a successful Local capture.");
             using var binlog = Open(new LocalCompilerHost.ImagePin(log.Path, log.Sha256), live);
+            retainedDocuments.Add(new(log.Path, log.Sha256));
+            if (build.AssetsFile is { } retainedAssets) retainedDocuments.Add(retainedAssets);
+            if (build.LockFile is { } retainedLock) retainedDocuments.Add(retainedLock);
             LocalCompilerHost.ImagePin? generatedReceipt = null;
             if (fresh)
             {
@@ -138,6 +161,7 @@ public static class LocalMsBuildCompiler
                     GeneratedOutputReceiptSha256: { } receiptSha })
                     throw new InvalidDataException("Generated-output receipt is unavailable.");
                 generatedReceipt = new(UnderRoot(generated + ".receipt.json", root), receiptSha);
+                retainedDocuments.Add(generatedReceipt);
                 held.Add(Open(generatedReceipt, live, 8 * 1024 * 1024));
             }
             string projection = Path.Combine(root, scope.AttemptId.ToString("N") + ".imports.json");
@@ -169,12 +193,14 @@ public static class LocalMsBuildCompiler
                         await using (var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                             await file.WriteAsync(reportBytes, live).ConfigureAwait(false);
                         generatorReport = new(destination, Convert.ToHexStringLower(SHA256.HashData(reportBytes)));
+                        retainedDocuments.Add(generatorReport);
                         held.Add(Open(generatorReport, live, 4 * 1024 * 1024));
                     }
                 }
                 LocalCompilerHost.ImagePin? traceProjection = null;
                 if (run.Capture?.Trace is { } trace)
                 {
+                    retainedDocuments.Add(trace);
                     held.Add(Open(trace, live, 16 * 1024 * 1024));
                     string traceOutput = Path.Combine(root, scope.AttemptId.ToString("N") + ".csc-trace.json");
                     string probeDll = Path.Combine(Path.GetDirectoryName(build.ProbeFiles[0].Path)!, "CscLaunchProbe.dll");
@@ -187,6 +213,7 @@ public static class LocalMsBuildCompiler
                     if (stream.Length is < 1 or > 8 * 1024 * 1024)
                         throw new InvalidDataException("Local compiler trace projection exceeds its byte budget.");
                     traceProjection = new(traceOutput, Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, live)));
+                    retainedDocuments.Add(traceProjection);
                 }
                 byte[] evidence = JsonSerializer.SerializeToUtf8Bytes(new
                 {
@@ -249,8 +276,15 @@ public static class LocalMsBuildCompiler
                             throw new InvalidDataException("Local retention differs from this Host execution.");
                         compilationPins = new(Digest(input, "snapshotSha256"), Digest(result, "semanticSnapshotSha256"),
                             Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"));
+                        retainedDocuments.Add(new(Path.Combine(root, "snapshot-request.json.analyzers.json"),
+                            Digest(result, "analyzerProvenanceSha256")));
                     }
-                    publication.Retain(new LocalRetainedRun(publication, requestPin, resultPin, envelopeSha, compilationPins));
+                    retainedDocuments.AddRange([requestPin, resultPin, new(envelope, envelopeSha),
+                        new(projection, projectionSha),
+                        new(Path.Combine(root, scope.AttemptId.ToString("N") + ".execution.json"), executionSha),
+                        new(requestPath, scope.RequestSha256), context!]);
+                    publication.Retain(new LocalRetainedRun(publication, requestPin, resultPin, envelopeSha, compilationPins,
+                        retainedDocuments.ToImmutableArray()));
                     publication.VerifyPredecessor(live);
                     publication.AdmitToStore(live);
                     await retain!(publication, live).ConfigureAwait(false);
@@ -278,7 +312,7 @@ public static class LocalMsBuildCompiler
             CheckLive();
             var file = GeneratedOutputCapture.OpenPinnedRead(path);
             held.Add(file);
-            long maximum = schema == "circuitweave.local-scalar-stage/v2" ? 65_536 : 12 * 1024 * 1024;
+            long maximum = schema == "circuitweave.local-scalar-stage/v2" ? 65_536 : CoreCSharpHlsRequestV2.MaxRequestBytes;
             if (file.Length < 2 || file.Length > maximum)
                 throw new InvalidDataException("Local retained document exceeds bounds.");
             byte[] raw = new byte[(int)file.Length];
