@@ -37,7 +37,7 @@ public static class CscCaptureHost
     internal sealed record StandardRoslynCapture(string ResponseSha256, ImmutableArray<byte> ResponseBytes,
         string? GeneratedOutputReceiptSha256, string? CaptureDirectory,
         ImmutableArray<(string Path, long Bytes, string Sha256)> Files,
-        ImmutableArray<LocalCompilerHost.DeclaredInput> DeclaredInputs);
+        ImmutableArray<LocalCompilerHost.DeclaredInput> DeclaredInputs, LocalCompilerHost.ImagePin? Trace = null);
 
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, StandardRoslynCapture Capture)
         RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
@@ -134,9 +134,10 @@ public static class CscCaptureHost
                     ImmutableCollectionsMarshal.AsImmutableArray(bytes)));
             }
             var declared = inputs.ToImmutable();
+            string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
             (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
-                privateResponsePath);
+                privateResponsePath, tracePath);
             ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
             if (exitCode != 0)
                 return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
@@ -145,10 +146,25 @@ public static class CscCaptureHost
             GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(selectedGeneratedRoot,
                 selectedCaptureDirectory, Environment.ProcessId, processId, exitCode, compilerPath,
                 HashFileSha256(compilerPath, token), expanded, responseSha, null, generatedLease, token);
+            LocalCompilerHost.ImagePin? trace = null;
+            if (File.Exists(tracePath))
+            {
+                using var observed = GeneratedOutputCapture.OpenPinnedRead(tracePath);
+                if (observed.Length is > 0 and <= 16 * 1024 * 1024)
+                {
+                    byte[] raw = new byte[(int)observed.Length];
+                    observed.ReadExactlyAsync(raw, token).AsTask().GetAwaiter().GetResult();
+                    if (observed.ReadByte() != -1) throw new IOException("Compiler trace changed length.");
+                    string pinnedTrace = Path.Combine(selectedCaptureDirectory, captureLeaf + ".nettrace");
+                    using var target = new FileStream(pinnedTrace, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    target.Write(raw);
+                    trace = new(pinnedTrace, Convert.ToHexStringLower(SHA256.HashData(raw)));
+                }
+            }
             checkLive();
             return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
                 published.ReceiptSha256, published.CaptureDirectory,
-                published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray(), declared));
+                published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray(), declared, trace));
         }
         finally
         {
@@ -174,7 +190,7 @@ public static class CscCaptureHost
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc) RunStandardRoslyn(
         string dotnetPath, string compilerPath, string workingDirectory,
         string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
-        Action checkLive, CancellationToken token, string? pinnedResponsePath = null)
+        Action checkLive, CancellationToken token, string? pinnedResponsePath = null, string? tracePath = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dotnetPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(compilerPath);
@@ -236,6 +252,16 @@ public static class CscCaptureHost
         startInfo.Environment["USERPROFILE"] = selectedTempDirectory;
         startInfo.Environment["LOCALAPPDATA"] = selectedTempDirectory;
         startInfo.Environment["APPDATA"] = selectedTempDirectory;
+
+        if (tracePath is not null)
+        {
+            startInfo.Environment["DOTNET_EnableEventPipe"] = "1";
+            startInfo.Environment["DOTNET_EventPipeOutputPath"] = tracePath;
+            startInfo.Environment["DOTNET_EventPipeOutputStreaming"] = "1";
+            startInfo.Environment["DOTNET_EventPipeCircularMB"] = "32";
+            startInfo.Environment["DOTNET_EventPipeConfig"] =
+                "Microsoft-Windows-DotNETRuntime:4:5,Microsoft-CodeAnalysis-General:0:5";
+        }
 
         using SafeFileHandle job = CompilerJob.Create(null);
         startInfo.StartSuspended = true;

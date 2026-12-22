@@ -52,18 +52,18 @@ public static class LocalMsBuildCompiler
         DiagnosticTools tools, string requestPath, string snapshotSha256, string symbolSha256,
         IReadOnlyDictionary<string, string> logicalPaths, CancellationToken token = default) =>
         await RunVerifiedAsync(host, scope, compiler, build, tools, requestPath, snapshotSha256, symbolSha256,
-            logicalPaths, false, token).ConfigureAwait(false);
+            logicalPaths, false, null, token).ConfigureAwait(false);
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal static Task<VerifiedObservation> RunFreshAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
-        LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent, CancellationToken token) =>
-        RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(), true, token);
+        LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin? context, CancellationToken token) =>
+        RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(), true, context, token);
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static async Task<VerifiedObservation> RunVerifiedAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
         LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string requestPath,
         string snapshotSha256, string symbolSha256, IReadOnlyDictionary<string, string> logicalPaths, bool fresh,
-        CancellationToken token)
+        LocalCompilerHost.ImagePin? context, CancellationToken token)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -75,6 +75,7 @@ public static class LocalMsBuildCompiler
         requestPath = CanonicalPath(requestPath);
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
         using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
+        using var contextFile = context is null ? null : Open(context, live, 12 * 1024 * 1024);
         using var request = Open(new LocalCompilerHost.ImagePin(requestPath, scope.RequestSha256), live);
         using var dotnet = Open(compiler.Dotnet, live);
         using var graph = Open(tools.GraphTool, live);
@@ -99,11 +100,25 @@ public static class LocalMsBuildCompiler
                     throw new InvalidDataException("Local runtime inventory exceeds its byte budget.");
             }
             foreach (var dependency in tools.Dependencies) held.Add(Open(dependency, live));
-            Completion attempt = await RunAsync(host, scope, compiler,
+            CheckLive();
+            // The one-shot launch lease inherits the remaining Host attempt budget.
+            var remaining = scope.Timeout - Stopwatch.GetElapsedTime(startTime);
+            if (remaining < TimeSpan.FromMilliseconds(1))
+                throw new OperationCanceledException("Local attempt expired before MSBuild.", live);
+            Completion attempt = await RunAsync(host, scope with { Timeout = remaining }, compiler,
                 build with { CapturePrivateImportLog = true }, live).ConfigureAwait(false);
             if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)
                 throw new InvalidDataException("MSBuild did not supply a successful Local capture.");
             using var binlog = Open(new LocalCompilerHost.ImagePin(log.Path, log.Sha256), live);
+            LocalCompilerHost.ImagePin? generatedReceipt = null;
+            if (fresh)
+            {
+                if (attempt.Compiler.Capture is not { GeneratedCaptureDirectory: { } generated,
+                    GeneratedOutputReceiptSha256: { } receiptSha })
+                    throw new InvalidDataException("Generated-output receipt is unavailable.");
+                generatedReceipt = new(UnderRoot(generated + ".receipt.json", root), receiptSha);
+                held.Add(Open(generatedReceipt, live, 8 * 1024 * 1024));
+            }
             string projection = Path.Combine(root, scope.AttemptId.ToString("N") + ".imports.json");
             string envelope = Path.Combine(root, scope.AttemptId.ToString("N") + ".local-attempt.json");
             await RunReaderAsync(tools.GraphTool.Path, "project-local-imports-v1", log.Path, log.Sha256, projection)
@@ -120,10 +135,27 @@ public static class LocalMsBuildCompiler
             if (fresh)
             {
                 var run = attempt.Compiler;
+                LocalCompilerHost.ImagePin? traceProjection = null;
+                if (run.Capture?.Trace is { } trace)
+                {
+                    held.Add(Open(trace, live, 16 * 1024 * 1024));
+                    string traceOutput = Path.Combine(root, scope.AttemptId.ToString("N") + ".csc-trace.json");
+                    string probeDll = Path.Combine(Path.GetDirectoryName(build.ProbeFiles[0].Path)!, "CscLaunchProbe.dll");
+                    var probePin = build.ProbeFiles.Single(pin => StringComparer.OrdinalIgnoreCase.Equals(pin.Path, probeDll));
+                    held.Add(Open(probePin, live));
+                    await RunReaderAsync(probeDll, "--project-local-csc-trace-v1", trace.Path, trace.Sha256,
+                        run.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture), traceOutput).ConfigureAwait(false);
+                    var stream = GeneratedOutputCapture.OpenPinnedRead(traceOutput);
+                    held.Add(stream);
+                    if (stream.Length is < 1 or > 8 * 1024 * 1024)
+                        throw new InvalidDataException("Local compiler trace projection exceeds its byte budget.");
+                    traceProjection = new(traceOutput, Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, live)));
+                }
                 byte[] evidence = JsonSerializer.SerializeToUtf8Bytes(new
                 {
-                    scope.AttemptId, scope.InvocationId, intentSha256 = scope.RequestSha256,
+                    scope.AttemptId, scope.InvocationId, hostProcessId = Environment.ProcessId, intentSha256 = scope.RequestSha256,
                     run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
+                    trace = run.Capture?.Trace, traceProjection,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
                     projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
@@ -136,14 +168,21 @@ public static class LocalMsBuildCompiler
                 executionSha = Convert.ToHexStringLower(SHA256.HashData(evidence));
                 held.Add(Open(new LocalCompilerHost.ImagePin(execution, executionSha), live));
             }
-            byte[] bytes = fresh ? FreshInputs(attempt, projectionSha, executionSha) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
+            byte[] bytes = fresh ? FreshInputs(attempt, projectionSha, executionSha, generatedReceipt!) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
             string envelopeSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
             await using (var file = new FileStream(envelope, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 await file.WriteAsync(bytes, live).ConfigureAwait(false);
             using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
             if (fresh)
+            {
+                string snapshotPath = Path.Combine(root, "snapshot-request.json");
                 await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "snapshot-local-capture", envelope,
-                    envelopeSha, Path.Combine(root, "snapshot-request.json")).ConfigureAwait(false);
+                    envelopeSha, snapshotPath).ConfigureAwait(false);
+                if (context is not null)
+                    await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "compile-local-scalar", envelope,
+                        envelopeSha, snapshotPath, context.Path, context.Sha256,
+                        Path.Combine(root, "scalar-stage.json")).ConfigureAwait(false);
+            }
             else await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-capture", "--request", requestPath,
                 "--request-sha256", scope.RequestSha256, "--observation", envelope,
                 "--observation-sha256", envelopeSha, "--import-projection", projection).ConfigureAwait(false);
@@ -198,7 +237,9 @@ public static class LocalMsBuildCompiler
         }
     }
 
-    private static byte[] FreshInputs(Completion attempt, string projectionSha256, string executionSha256)
+    private enum GeneratorOutputStatus { NoAnalyzerInputs, ObservedEmpty, ObservedOutputs }
+
+    private static byte[] FreshInputs(Completion attempt, string projectionSha256, string executionSha256, LocalCompilerHost.ImagePin receipt)
     {
         var scope = attempt.Compiler.RequestScope;
         var build = attempt.Build;
@@ -206,10 +247,18 @@ public static class LocalMsBuildCompiler
         if (capture.GeneratedFiles.IsDefault || capture.GeneratedOutputReceiptSha256 is null ||
             capture.DeclaredInputs.IsDefaultOrEmpty || capture.DeclaredInputs.Length > 512)
             throw new InvalidDataException("Incomplete Local compiler inventory.");
+        int analyzerCount = capture.DeclaredInputs.Count(row => row.Kind == "analyzer");
+        if (analyzerCount == 0 && !capture.GeneratedFiles.IsEmpty)
+            throw new InvalidDataException("Generated outputs lack analyzer inputs.");
+        var status = analyzerCount == 0 ? GeneratorOutputStatus.NoAnalyzerInputs :
+            capture.GeneratedFiles.IsEmpty ? GeneratorOutputStatus.ObservedEmpty : GeneratorOutputStatus.ObservedOutputs;
         string cwd = Path.GetDirectoryName(build.Project.Path)!;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            schema = "hardwarebridge/local-snapshot-input/v1", intentSha256 = scope.RequestSha256,
+            schema = "hardwarebridge/local-snapshot-input/v2",
+            generatorEvidence = new { status = status.ToString(), analyzerCount,
+                receiptPath = receipt.Path, receiptSha256 = receipt.Sha256 },
+            intentSha256 = scope.RequestSha256,
             projectPath = build.Project.Path, projectSha256 = build.Project.Sha256,
             sdkVersion = Path.GetFileName(Path.GetDirectoryName(build.MSBuild.Path)),
             build.TargetFramework, build.Configuration, scope.InvocationId, scope.AttemptId,

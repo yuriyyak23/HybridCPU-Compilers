@@ -10,7 +10,7 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 public static class LocalProjectHost
 {
     public static async Task<int> RunAsync(string project, string sdk, string graph, string core,
-        string outputParent, CancellationToken token)
+        string outputParent, CancellationToken token, string? contextPath = null, string? contextSha = null)
     {
         project = Path.GetFullPath(project);
         sdk = Path.GetFullPath(sdk);
@@ -89,12 +89,19 @@ public static class LocalProjectHost
             At("capture"), "net11.0", "Release") { AssetsFile = assetsPin };
         var tools = new LocalMsBuildCompiler.DiagnosticTools(PinFile(graph), PinFile(core),
             Support(graph).Concat(Support(core)).Select(PinFile).ToImmutableArray());
+        Pin? semanticContext = null;
+        if (contextPath is not null)
+        {
+            semanticContext = PinFile(contextPath);
+            if (semanticContext.Sha256 != contextSha)
+                throw new InvalidDataException("Local semantic context SHA differs from the caller pin.");
+        }
         string intent = At("intent.json");
         File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, projectPin, restorePin, assetsPin,
-            selection, build, tools, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
+            selection, build, tools, semanticContext, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
         var scope = new LocalCompilerHost.Scope(Guid.NewGuid(), id, PinFile(intent).Sha256, root, 1, TimeSpan.FromMinutes(3));
         await LocalMsBuildCompiler.RunFreshAsync(new LocalCompilerHost(sandbox.AppContainerSid), scope, selection,
-            build, tools, intent, token).ConfigureAwait(false);
+            build, tools, intent, semanticContext, token).ConfigureAwait(false);
         return 0;
 
         Pin PinFile(string file)

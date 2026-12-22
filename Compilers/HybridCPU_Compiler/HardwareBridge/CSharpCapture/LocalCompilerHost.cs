@@ -27,6 +27,7 @@ public sealed class LocalCompilerHost
         string? GeneratedCaptureDirectory = null,
         ImmutableArray<(string Path, long Bytes, string Sha256)> GeneratedFiles = default)
     {
+        internal ImagePin? Trace { get; init; }
         public ImmutableArray<DeclaredInput> DeclaredInputs { get; internal init; }
     }
 
@@ -153,7 +154,7 @@ public sealed class LocalCompilerHost
                 capture = new CaptureObservation(facts.ResponseBytes, facts.ResponseSha256,
                     facts.GeneratedOutputReceiptSha256, facts.CaptureDirectory, facts.Files)
                 {
-                    DeclaredInputs = facts.DeclaredInputs
+                    Trace = facts.Trace, DeclaredInputs = facts.DeclaredInputs
                 };
             }
             else

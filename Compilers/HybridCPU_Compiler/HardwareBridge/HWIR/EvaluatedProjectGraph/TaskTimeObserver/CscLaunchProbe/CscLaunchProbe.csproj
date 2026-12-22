@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" />
+    <Compile Include="LocalCompilerTraceReader.cs" />
     <Compile Include="ScopedExecutionHost.cs" />
     <Compile Include="ScopedExecutionIssuer.cs" />
     <Compile Include="ScopedExecutionSigners.cs" />

@@ -9,6 +9,9 @@ internal static class Program
 {
     public static int Main(string[] args)
     {
+        if (args is ["--project-local-csc-trace-v1", var trace, var traceSha, var tracePid, var traceResult] &&
+            int.TryParse(tracePid, out int pid) && pid > 0)
+            return LocalCompilerTraceReader.Project(trace, traceSha, pid, traceResult);
         if (args is ["--telemetry-capabilities-v1", ..])
         {
             if (args.Length != 1) return 2;
@@ -50,12 +53,14 @@ internal static class Program
                 }
             }
             if (OperatingSystem.IsWindows() && args is ["--local-project-v1", var projectFile, var sdkDirectory,
-                var graphTool, var coreTool, var outputParent])
+                var graphTool, var coreTool, var outputParent, .. var context] &&
+                context is ([] or ["--semantic-context", _, "--semantic-context-sha256", _]))
             {
                 try
                 {
                     return LocalProjectHost.RunAsync(projectFile, sdkDirectory, graphTool, coreTool, outputParent,
-                        cancellation.Token).GetAwaiter().GetResult();
+                        cancellation.Token, context.Length == 0 ? null : context[1],
+                        context.Length == 0 ? null : context[3]).GetAwaiter().GetResult();
                 }
                 catch (OperationCanceledException) { return 130; }
                 catch (Exception ex)
