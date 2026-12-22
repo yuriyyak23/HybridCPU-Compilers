@@ -36,6 +36,19 @@ internal static class Program
         Console.CancelKeyPress += cancelHandler;
         try
         {
+            if (Environment.GetEnvironmentVariable(LocalMsBuildCompiler.PipeEnvironment) is string localPipe)
+            {
+                if (Environment.GetEnvironmentVariable("CW_CSC_PROBE_EXECUTION_V2") is not null)
+                    return 2;
+                try { return LocalMsBuildCompiler.RunChild(localPipe, args, cancellation.Token); }
+                catch (OperationCanceledException) { return 130; }
+                catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or ArgumentException or
+                    UnauthorizedAccessException or NotSupportedException or System.ComponentModel.Win32Exception)
+                {
+                    Console.Error.WriteLine("CWHLS2010: local compiler IPC refused.");
+                    return 2;
+                }
+            }
             if (args is ["--capture-scoped-hls" or "--serve-scoped-hls" or "--issue-scoped-hls" or
                 "--plan-scoped-hls" or "--control-scoped-hls" or "--observe-scoped-hls" or
                 "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls" or "--telemetry-index-v1", ..])

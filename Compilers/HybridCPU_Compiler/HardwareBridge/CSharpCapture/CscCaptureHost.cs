@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.Immutable;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -31,6 +32,213 @@ public static class CscCaptureHost
         ArgumentNullException.ThrowIfNull(witness);
         ArgumentException.ThrowIfNullOrWhiteSpace(appContainerSid);
         return Run(arguments, timeout, token, appContainerSid, witness);
+    }
+
+    internal sealed record StandardRoslynCapture(string ResponseSha256, long ResponseBytes,
+        string GeneratedOutputReceiptSha256, string CaptureDirectory, ImmutableArray<(string Path, long Bytes, string Sha256)> Files);
+
+    internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, StandardRoslynCapture Capture)
+        RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
+            string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
+            string responseRoot, string generatedRoot, string captureDirectory,
+            Action checkLive, CancellationToken token)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(responseRoot);
+        ArgumentException.ThrowIfNullOrWhiteSpace(generatedRoot);
+        ArgumentException.ThrowIfNullOrWhiteSpace(captureDirectory);
+        string selectedResponseRoot = Path.GetFullPath(responseRoot);
+        string selectedGeneratedRoot = Path.GetFullPath(generatedRoot);
+        string selectedCaptureDirectory = Path.GetFullPath(captureDirectory);
+        if (!Path.IsPathFullyQualified(responseRoot) || !Directory.Exists(selectedResponseRoot) ||
+            !Path.IsPathFullyQualified(generatedRoot) || !Path.IsPathFullyQualified(captureDirectory) ||
+            selectedGeneratedRoot == selectedCaptureDirectory ||
+            IsWithin(selectedGeneratedRoot, selectedCaptureDirectory) || IsWithin(selectedCaptureDirectory, selectedGeneratedRoot))
+            throw new InvalidDataException("Response and generated-output roots must be explicit, existing and disjoint.");
+        GeneratedOutputCapture.ValidateLaunchDirectories(selectedResponseRoot, workingDirectory, tempDirectory,
+            selectedGeneratedRoot, selectedCaptureDirectory);
+
+        string[] commandArguments = arguments.Take(8193).ToArray();
+        string[] responseTokens = commandArguments.Where(argument => argument.StartsWith('@')).ToArray();
+        if (commandArguments.Length != arguments.Count || responseTokens.Length != 1 ||
+            commandArguments.Any(argument => argument is null || argument.Length > 32767 || argument.Any(char.IsControl)) ||
+            commandArguments.Sum(argument => (long)argument.Length) > 32767)
+            throw new InvalidDataException("Expected exactly one bounded MSBuild response argument.");
+        string responsePath = Path.GetFullPath(responseTokens[0][1..], workingDirectory);
+        if (responseTokens[0].Length < 2 || !IsWithin(selectedResponseRoot, responsePath) ||
+            responsePath.Equals(selectedGeneratedRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Response file must be below its declared root.");
+
+        TargetInputCapture.RejectReparsePath(responsePath);
+        using FileStream response = GeneratedOutputCapture.OpenPinnedRead(responsePath);
+        long responseLength = response.Length;
+        if (responseLength is < 1 or > 2 * 1024 * 1024)
+            throw new InvalidDataException("Response file exceeds the 2 MiB bound.");
+        byte[] responseBytes = new byte[(int)responseLength];
+        response.ReadExactly(responseBytes);
+        if (response.ReadByte() != -1 || response.Length != responseLength)
+            throw new IOException("Response file changed while being pinned.");
+        string responseSha = Convert.ToHexStringLower(SHA256.HashData(responseBytes));
+        string[] expanded = TargetInputCapture.ResponseArguments(responseBytes);
+        if (expanded.Any(argument => argument.StartsWith('@')) ||
+            expanded.Any(argument => IsSharedCompilerSwitch(argument)) ||
+            commandArguments.Where(argument => !argument.StartsWith('@')).Any(IsSharedCompilerSwitch))
+            throw new InvalidDataException("Nested response files and shared compiler switches are refused.");
+        if (expanded.Any(argument => argument.Equals("/noconfig", StringComparison.OrdinalIgnoreCase) ||
+            argument.Equals("-noconfig", StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidDataException("/noconfig must be injected outside the pinned response file.");
+        string? actualGeneratedRoot = GeneratedOutputCapture.FindGeneratedRoot(expanded, null, workingDirectory);
+        if (actualGeneratedRoot is null || !actualGeneratedRoot.Equals(selectedGeneratedRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Pinned response must select exactly the declared generated-output root.");
+        if (expanded.Length + commandArguments.Length > 8192)
+            throw new InvalidDataException("Expanded compiler argument count exceeds the bound.");
+
+        string captureLeaf = "cw-" + Guid.NewGuid().ToString("N");
+        string privateResponsePath = Path.Combine(Path.GetFullPath(tempDirectory), captureLeaf + ".rsp");
+        using (FileStream copy = new FileStream(privateResponsePath, FileMode.CreateNew, FileAccess.Write, FileShare.Read,
+                   65536, FileOptions.WriteThrough))
+        {
+            copy.Write(responseBytes);
+            copy.Flush(flushToDisk: true);
+        }
+        using FileStream pinnedCopy = GeneratedOutputCapture.OpenPinnedRead(privateResponsePath);
+        if (pinnedCopy.Length != responseLength || Convert.ToHexStringLower(SHA256.HashData(pinnedCopy)) != responseSha)
+            throw new IOException("Private response copy differs from the pinned input.");
+        using SafeFileHandle? generatedLease = GeneratedOutputCapture.PinFreshRoot(selectedGeneratedRoot, selectedCaptureDirectory);
+
+        string[] directArguments = commandArguments.Where(argument => !argument.StartsWith('@')).ToArray();
+        directArguments = [.. directArguments, "@" + privateResponsePath];
+        (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
+            workingDirectory, tempDirectory, appContainerSid, directArguments, checkLive, token);
+        if (exitCode != 0)
+            return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, responseLength,
+                string.Empty, string.Empty, []));
+
+        GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(selectedGeneratedRoot,
+            selectedCaptureDirectory, Environment.ProcessId, processId, exitCode, compilerPath,
+            HashFileSha256(compilerPath, token), expanded, responseSha, null, generatedLease, token);
+        checkLive();
+        return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, responseLength,
+            published.ReceiptSha256, published.CaptureDirectory,
+            published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray()));
+
+        static bool IsSharedCompilerSwitch(string argument)
+        {
+            string option = argument.TrimStart('-', '/');
+            int separator = option.IndexOfAny([':', '=']);
+            string name = (separator < 0 ? option : option[..separator]).TrimEnd('-');
+            return name.Equals("shared", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool IsWithin(string root, string path)
+        {
+            string canonicalRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            string canonicalPath = Path.GetFullPath(path);
+            return canonicalPath.Equals(canonicalRoot, StringComparison.OrdinalIgnoreCase) ||
+                canonicalPath.StartsWith(canonicalRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+    internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc) RunStandardRoslyn(
+        string dotnetPath, string compilerPath, string workingDirectory,
+        string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
+        Action checkLive, CancellationToken token)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(dotnetPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(compilerPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(workingDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(tempDirectory);
+        ArgumentException.ThrowIfNullOrWhiteSpace(appContainerSid);
+        ArgumentNullException.ThrowIfNull(arguments);
+        checkLive();
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Standard Roslyn requires Windows Job and AppContainer containment.");
+        if (!Path.IsPathFullyQualified(dotnetPath) || !Path.IsPathFullyQualified(compilerPath) ||
+            !Path.IsPathFullyQualified(workingDirectory) || !Path.IsPathFullyQualified(tempDirectory) ||
+            !File.Exists(dotnetPath) || !File.Exists(compilerPath) || !Directory.Exists(workingDirectory) ||
+            !Directory.Exists(tempDirectory) || !WindowsAppContainerV1.IsProfileSid(appContainerSid))
+            throw new InvalidDataException("Standard Roslyn requires explicit local paths and a host-provisioned AppContainer.");
+
+        string[] commandArguments = arguments.Take(8193).ToArray();
+        if (commandArguments.Length != arguments.Count || commandArguments.Length is < 1 or > 8192 ||
+            commandArguments.Any(argument => argument is null || argument.Length > 32767 ||
+                argument != argument.Trim() || argument.StartsWith('@') || argument.Any(char.IsControl)) ||
+            commandArguments.Sum(argument => (long)argument.Length) > 32767)
+            throw new InvalidDataException("Standard Roslyn arguments exceed bounds or contain a response file.");
+        if (commandArguments.Any(argument =>
+        {
+            string option = argument.TrimStart('-', '/');
+            int separator = option.IndexOfAny([':', '=']);
+            string name = (separator < 0 ? option : option[..separator]).TrimEnd('-');
+            return name.Equals("shared", StringComparison.OrdinalIgnoreCase) ||
+                   name.Equals("shared+", StringComparison.OrdinalIgnoreCase);
+        }))
+            throw new InvalidDataException("Compiler server switches are not allowed in the scoped Standard Roslyn route.");
+
+        string selectedDotnet = Path.GetFullPath(dotnetPath);
+        string selectedCompiler = Path.GetFullPath(compilerPath);
+        string selectedWorkingDirectory = Path.GetFullPath(workingDirectory);
+        string selectedTempDirectory = Path.GetFullPath(tempDirectory);
+        ProcessStartInfo startInfo = new ProcessStartInfo
+        {
+            FileName = selectedDotnet,
+            WorkingDirectory = selectedWorkingDirectory,
+            UseShellExecute = false,
+            RedirectStandardInput = false,
+            RedirectStandardOutput = false,
+            RedirectStandardError = false
+        };
+        startInfo.ArgumentList.Add("exec");
+        startInfo.ArgumentList.Add(selectedCompiler);
+        startInfo.ArgumentList.Add("/noconfig");
+        foreach (string argument in commandArguments) startInfo.ArgumentList.Add(argument);
+        foreach (string key in startInfo.Environment.Keys.ToArray())
+            if (key.ToUpperInvariant() is not ("SYSTEMROOT" or "WINDIR" or "SYSTEMDRIVE" or
+                "PROCESSOR_ARCHITECTURE" or "NUMBER_OF_PROCESSORS"))
+                startInfo.Environment.Remove(key);
+        startInfo.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(selectedDotnet)!;
+        startInfo.Environment["DOTNET_MULTILEVEL_LOOKUP"] = "0";
+        startInfo.Environment["TEMP"] = selectedTempDirectory;
+        startInfo.Environment["TMP"] = selectedTempDirectory;
+
+        using SafeFileHandle job = CompilerJob.Create(null);
+        startInfo.StartSuspended = true;
+        checkLive();
+        using WindowsAppContainerV1.SuspendedChild sandbox = WindowsAppContainerV1.Start(startInfo, appContainerSid);
+        using Process child = sandbox.Process;
+        long creationTime = 0;
+        CompilerJob.AttachAndResume(job, child, token, () =>
+        {
+            creationTime = TryGetCreationFileTimeUtc(child) ??
+                throw new IOException("Standard Roslyn process creation time is unavailable.");
+            checkLive();
+            sandbox.Resume();
+        });
+        try
+        {
+            while (!child.WaitForExit(100)) checkLive();
+            if (!CompilerJob.Empty(job))
+            {
+                CompilerJob.Terminate(job);
+                throw new IOException(CompilerJob.WaitForEmpty(job)
+                    ? "Standard Roslyn left compiler descendants running. Job terminated and execution refused."
+                    : "Standard Roslyn process tree drain could not be confirmed.");
+            }
+            checkLive();
+            return (child.ExitCode, child.Id, creationTime);
+        }
+        catch
+        {
+            try
+            {
+                if (!CompilerJob.Empty(job)) CompilerJob.Terminate(job);
+                if (!CompilerJob.WaitForEmpty(job) || !child.WaitForExit(30_000))
+                    throw new IOException("Standard Roslyn containment cleanup could not be confirmed.");
+            }
+            catch (Exception cleanup)
+            {
+                throw new IOException("Standard Roslyn containment cleanup failed.", cleanup);
+            }
+            throw;
+        }
     }
 
     internal static int Run(IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken,
@@ -769,7 +977,7 @@ public static class CscCaptureHost
         throw new IOException("Compiler TEMP is already reserved by another launch.");
     }
 
-    private static class CompilerJob
+    internal static class CompilerJob
     {
         [StructLayout(LayoutKind.Sequential)]
         private struct Limits

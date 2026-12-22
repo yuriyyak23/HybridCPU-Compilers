@@ -13,6 +13,8 @@
     <Compile Include="CoreHlsCaptureEngineV1.cs" />
     <Compile Include="CoreHlsExactEvaluationV2.cs" />
     <Compile Include="CscCaptureHost.cs" />
+    <Compile Include="LocalCompilerHost.cs" />
+    <Compile Include="LocalMsBuildCompiler.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
     <Compile Include="CoreHlsExecutionEvidenceV1.cs" />
     <Compile Include="CompilerWitnessReader.cs" />

@@ -1,0 +1,292 @@
+using System.Buffers.Binary;
+using System.Collections.Immutable;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using HardwareBridge.CscLaunchProbe;
+using Microsoft.Win32.SafeHandles;
+
+namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
+
+/// <summary>One compiler invocation from a trusted, host-launched Windows MSBuild project.</summary>
+public static class LocalMsBuildCompiler
+{
+    public const string PipeEnvironment = "CW_LOCAL_CSC_PIPE_V1";
+    private const string HostEnvironment = "CW_LOCAL_CSC_HOST_PID_V1";
+    private const int FrameLimit = 128 * 1024;
+    private static readonly UTF8Encoding Wire = new(false, true);
+
+    public sealed record BuildSelection(LocalCompilerHost.ImagePin Project, LocalCompilerHost.ImagePin MSBuild,
+        ImmutableArray<LocalCompilerHost.ImagePin> ProbeFiles, string ResponseRoot, string GeneratedRoot, string CaptureDirectory,
+        string TargetFramework, string Configuration, string? RuntimeIdentifier = null);
+
+    public sealed record Completion(LocalCompilerHost.Completion Compiler, BuildSelection Build,
+        int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc);
+
+    /// <summary>The project and its MSBuild imports/tasks must be trusted by the host.
+    /// The compiler itself runs in the LocalCompilerHost sandbox.</summary>
+    public static async Task<Completion> RunAsync(LocalCompilerHost host,
+        LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
+        CancellationToken token = default)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var lease = host.Issue(scope, compiler, lifetime.Token);
+        lifetime.CancelAfter(scope.Timeout);
+        CancellationToken live = lifetime.Token;
+        if (!compiler.Arguments.IsEmpty || build.ProbeFiles.IsDefaultOrEmpty || build.ProbeFiles.Length > 256 ||
+            !PropertyValue(build.TargetFramework) || !PropertyValue(build.Configuration) ||
+            build.RuntimeIdentifier is { } rid && !PropertyValue(rid))
+            throw new InvalidDataException("Expected one MSBuild-selected compiler invocation and bounded probe pins.");
+        string project = UnderRoot(build.Project.Path, scope.Root);
+        string responseRoot = UnderRoot(build.ResponseRoot, scope.Root);
+        string generatedRoot = UnderRoot(build.GeneratedRoot, scope.Root);
+        string captureDirectory = UnderRoot(build.CaptureDirectory, scope.Root);
+        if (Overlaps(responseRoot, generatedRoot) || Overlaps(responseRoot, compiler.TempDirectory) ||
+            Overlaps(generatedRoot, compiler.TempDirectory) || Overlaps(captureDirectory, responseRoot) ||
+            Overlaps(captureDirectory, generatedRoot) || Overlaps(captureDirectory, compiler.TempDirectory))
+            throw new InvalidDataException("MSBuild response, generated output and compiler TEMP roots must be separate.");
+        string probe = CanonicalPath(build.ProbeFiles[0].Path);
+        string probeDirectory = Path.GetDirectoryName(probe)!;
+        if (!string.Equals(Path.GetDirectoryName(project), compiler.WorkingDirectory, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(probe), "CscLaunchProbe.exe", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(build.MSBuild.Path,
+                Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(Path.GetDirectoryName(compiler.Compiler.Path)))!, "MSBuild.dll"),
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("MSBuild, standard Roslyn and probe selection disagree.");
+        using var responseDirectory = GeneratedOutputCapture.PinDirectoryIdentity(responseRoot);
+        using var projectRoot = GeneratedOutputCapture.PinDirectoryIdentity(Path.GetDirectoryName(project)!);
+        GeneratedOutputCapture.ValidateFreshRoot(responseRoot);
+        using var generatedDirectory = GeneratedOutputCapture.PinDirectoryIdentity(generatedRoot);
+        GeneratedOutputCapture.ValidateFreshRoot(generatedRoot);
+        using var probeRoot = GeneratedOutputCapture.PinDirectoryIdentity(probeDirectory);
+        using var projectFile = Open(build.Project, live);
+        using var dotnet = Open(compiler.Dotnet, live);
+        using var msbuild = Open(build.MSBuild, live);
+        List<FileStream> probeFiles = [];
+        try
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pin in build.ProbeFiles)
+            {
+                if (!StringComparer.OrdinalIgnoreCase.Equals(Path.GetDirectoryName(CanonicalPath(pin.Path)), probeDirectory) ||
+                    !names.Add(Path.GetFileName(pin.Path)))
+                    throw new InvalidDataException("Expected distinct pinned probe files in one directory.");
+                probeFiles.Add(Open(pin, live));
+            }
+            if (!new[] { "CscLaunchProbe.dll", "CscLaunchProbe.runtimeconfig.json",
+                    "CscLaunchProbe.deps.json", "HardwareBridge.CSharpCapture.dll" }.All(names.Contains))
+                throw new InvalidDataException("Incomplete probe installation pins.");
+
+            string pipeName = "CircuitWeave.LocalCsc." + Guid.NewGuid().ToString("N");
+            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance);
+            var start = new ProcessStartInfo(compiler.Dotnet.Path)
+            {
+                UseShellExecute = false, StartSuspended = true, WorkingDirectory = compiler.WorkingDirectory
+            };
+            foreach (string key in start.Environment.Keys.ToArray())
+                if (key.ToUpperInvariant() is not ("SYSTEMROOT" or "WINDIR" or "SYSTEMDRIVE" or
+                    "PROCESSOR_ARCHITECTURE" or "NUMBER_OF_PROCESSORS" or "USERPROFILE" or "LOCALAPPDATA" or "APPDATA"))
+                    start.Environment.Remove(key);
+            start.Environment[PipeEnvironment] = pipeName;
+            start.Environment[HostEnvironment] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.Environment["TEMP"] = start.Environment["TMP"] = responseRoot;
+            start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            foreach (string arg in new[] { "exec", build.MSBuild.Path, project, "-t:Compile", "-m:1", "-nr:false",
+                         "-noAutoResponse", "-p:UseSharedCompilation=false", "-p:BuildProjectReferences=false",
+                         "-p:CscToolExe=CscLaunchProbe.exe", "-p:CscToolPath=" + probeDirectory,
+                         "-p:TargetFramework=" + build.TargetFramework, "-p:Configuration=" + build.Configuration,
+                         "-p:EmitCompilerGeneratedFiles=true", "-p:CompilerGeneratedFilesOutputPath=" + generatedRoot })
+                start.ArgumentList.Add(arg);
+            if (build.RuntimeIdentifier is { } runtime) start.ArgumentList.Add("-p:RuntimeIdentifier=" + runtime);
+            using var job = CscCaptureHost.CompilerJob.Create(null);
+            using var process = new Process { StartInfo = start };
+            lease.CheckLive(live);
+            if (!process.Start()) throw new IOException("MSBuild did not start.");
+            CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, null);
+            try
+            {
+                Task exited = process.WaitForExitAsync(live);
+                Task connection = pipe.WaitForConnectionAsync(live);
+                if (await Task.WhenAny(exited, connection).ConfigureAwait(false) != connection)
+                    throw new InvalidDataException("MSBuild exited before requesting its compiler.");
+                await connection.ConfigureAwait(false);
+                using Process peer = VerifyPeer(pipe, job, process, probe);
+                int probeProcessId = peer.Id;
+                long probeCreatedUtc = peer.StartTime.ToUniversalTime().ToFileTimeUtc();
+                long msbuildCreatedUtc = process.StartTime.ToUniversalTime().ToFileTimeUtc();
+                byte[] size = new byte[4];
+                await pipe.ReadExactlyAsync(size, live).ConfigureAwait(false);
+                int length = BinaryPrimitives.ReadInt32LittleEndian(size);
+                if (length is < 1 or > FrameLimit) throw new InvalidDataException("Invalid MSBuild compiler frame size.");
+                byte[] frame = new byte[length];
+                await pipe.ReadExactlyAsync(frame, live).ConfigureAwait(false);
+                string[] argv = Wire.GetString(frame).Split('\0');
+                if (argv.Length is < 2 or > 8193 ||
+                    !StringComparer.OrdinalIgnoreCase.Equals(argv[0], compiler.WorkingDirectory) ||
+                    argv.Skip(1).Any(string.IsNullOrEmpty))
+                    throw new InvalidDataException("MSBuild compiler working directory or arguments differ from the host scope.");
+
+                using var monitor = CancellationTokenSource.CreateLinkedTokenSource(live);
+                Task disconnect = RevokeWhenDisconnected(pipe, monitor.Token, lifetime);
+                LocalCompilerHost.Completion compilation;
+                try
+                {
+                    compilation = host.RunStandardRoslyn(lease, argv.Skip(1).ToImmutableArray(),
+                        responseRoot, generatedRoot, captureDirectory);
+                }
+                finally
+                {
+                    await monitor.CancelAsync().ConfigureAwait(false);
+                    await disconnect.ConfigureAwait(false);
+                }
+                lease.CheckLive(live);
+                BinaryPrimitives.WriteInt32LittleEndian(size, compilation.ExitCode);
+                await pipe.WriteAsync(size, live).ConfigureAwait(false);
+                byte[] acknowledgment = new byte[1];
+                await pipe.ReadExactlyAsync(acknowledgment, live).ConfigureAwait(false);
+                if (acknowledgment[0] != 1)
+                    throw new InvalidDataException("Local compiler completion was not acknowledged.");
+                pipe.Disconnect();
+                await exited.ConfigureAwait(false);
+                lease.CheckLive(live);
+                if (!CscCaptureHost.CompilerJob.Empty(job))
+                    throw new IOException("MSBuild left descendants running.");
+                if (process.ExitCode != 0 && compilation.ExitCode == 0)
+                    throw new InvalidDataException("MSBuild failed after the compiler completed.");
+                return new Completion(compilation, build, process.Id, msbuildCreatedUtc, probeProcessId, probeCreatedUtc);
+            }
+            catch
+            {
+                if (!CscCaptureHost.CompilerJob.Empty(job)) CscCaptureHost.CompilerJob.Terminate(job);
+                if (!CscCaptureHost.CompilerJob.WaitForEmpty(job))
+                    throw new IOException("MSBuild process tree drain could not be confirmed.");
+                throw;
+            }
+        }
+        finally
+        {
+            foreach (FileStream held in probeFiles) held.Dispose();
+        }
+    }
+
+    public static int RunChild(string pipeName, string[] arguments, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() ||
+            !pipeName.StartsWith("CircuitWeave.LocalCsc.", StringComparison.Ordinal) ||
+            !Guid.TryParseExact(pipeName["CircuitWeave.LocalCsc.".Length..], "N", out _) ||
+            !int.TryParse(Environment.GetEnvironmentVariable(HostEnvironment), out int expectedHost) || expectedHost <= 0 ||
+            arguments.Length is < 1 or > 8192 || arguments.Any(arg => arg.Length > 32767 || arg.Contains('\0')) ||
+            arguments.Sum(arg => (long)arg.Length + 1) > FrameLimit)
+            throw new InvalidDataException("Invalid local compiler client selection.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromMinutes(10));
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        client.ConnectAsync(deadline.Token).GetAwaiter().GetResult();
+        if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out int actualHost) || actualHost != expectedHost)
+            throw new InvalidDataException("Local compiler pipe has a different host process.");
+        string body = string.Join('\0', arguments.Prepend(Environment.CurrentDirectory));
+        int length = Wire.GetByteCount(body);
+        if (length > FrameLimit) throw new InvalidDataException("Compiler arguments exceed the wire budget.");
+        byte[] frame = new byte[4 + length];
+        BinaryPrimitives.WriteInt32LittleEndian(frame, length);
+        Wire.GetBytes(body, frame.AsSpan(4));
+        client.WriteAsync(frame, deadline.Token).AsTask().GetAwaiter().GetResult();
+        byte[] reply = new byte[4];
+        client.ReadExactlyAsync(reply, deadline.Token).AsTask().GetAwaiter().GetResult();
+        client.WriteAsync(new byte[] { 1 }, deadline.Token).AsTask().GetAwaiter().GetResult();
+        return BinaryPrimitives.ReadInt32LittleEndian(reply);
+    }
+
+    private static async Task RevokeWhenDisconnected(Stream pipe, CancellationToken token, CancellationTokenSource scope)
+    {
+        try { await pipe.ReadAsync(new byte[1], token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+        catch (IOException) { }
+        await scope.CancelAsync().ConfigureAwait(false);
+    }
+
+    private static Process VerifyPeer(NamedPipeServerStream pipe, SafeFileHandle job, Process msbuild, string expectedPath)
+    {
+        if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out int pid) || pid <= 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        var peer = Process.GetProcessById(pid);
+        try
+        {
+            var info = new nint[6];
+            int size = info.Length * IntPtr.Size;
+            if (!IsProcessInJob(peer.SafeHandle, job, out bool member) || !member ||
+                NtQueryInformationProcess(peer.SafeHandle, 0, info, size, out int used) != 0 ||
+                used != size || info[4] != pid || info[5] != msbuild.Id ||
+                !StringComparer.OrdinalIgnoreCase.Equals(peer.MainModule?.FileName, expectedPath) ||
+                peer.StartTime < msbuild.StartTime || msbuild.HasExited || peer.HasExited ||
+                !GetNamedPipeClientProcessId(pipe.SafePipeHandle, out int confirmed) || confirmed != pid)
+                throw new InvalidDataException("Compiler pipe peer is outside the launched MSBuild scope or has the wrong image.");
+            return peer;
+        }
+        catch { peer.Dispose(); throw; }
+    }
+
+    private static FileStream Open(LocalCompilerHost.ImagePin pin, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var stream = GeneratedOutputCapture.OpenPinnedRead(CanonicalPath(pin.Path));
+        try
+        {
+            if (stream.Length is < 1 or > 128 * 1024 * 1024 ||
+                Convert.ToHexStringLower(SHA256.HashData(stream)) != pin.Sha256)
+                throw new InvalidDataException("MSBuild, project or probe input differs from the host pin.");
+            token.ThrowIfCancellationRequested();
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
+    }
+
+    private static string CanonicalPath(string path)
+    {
+        if (!Path.IsPathFullyQualified(path) || path != Path.GetFullPath(path) ||
+            path.Length < 4 || path[1] != ':' || path.AsSpan(2).Contains(':') ||
+            new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed ||
+            path.Contains(';') || path.Contains(','))
+            throw new InvalidDataException("Expected an unambiguous canonical local MSBuild path.");
+        return path;
+    }
+
+    private static string UnderRoot(string path, string root)
+    {
+        path = CanonicalPath(path);
+        if (!path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("MSBuild path is outside the invocation root.");
+        return path;
+    }
+
+    private static bool Overlaps(string left, string right) =>
+        left.Equals(right, StringComparison.OrdinalIgnoreCase) ||
+        left.StartsWith(right + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+        right.StartsWith(left + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+
+    private static bool PropertyValue(string value) =>
+        value is { Length: > 0 and <= 128 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_');
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle pipe, out int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsProcessInJob(SafeProcessHandle process, SafeFileHandle job, [MarshalAs(UnmanagedType.Bool)] out bool result);
+
+    [DllImport("ntdll.dll")]
+    private static extern int NtQueryInformationProcess(SafeProcessHandle process, int kind,
+        [Out] nint[] information, int size, out int written);
+}

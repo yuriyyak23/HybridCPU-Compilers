@@ -158,12 +158,13 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             Environment.Version.ToString() != expected.RuntimeVersion ||
             System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString() != expected.ProcessArchitecture)
             throw new InvalidDataException("Capture assembly, runtime or architecture differs from deployment approval.");
-        Check(sdk.Location, expected.AssemblySha256, expected.AssemblyMvid);
-        Check(typeof(object).Assembly.Location, expected.CoreLibSha256, typeof(object).Module.ModuleVersionId);
+        Assembly coreLib = typeof(object).Assembly;
+        Check(sdk.Location, expected.AssemblySha256, sdk);
+        Check(coreLib.Location, expected.CoreLibSha256, coreLib);
         Check(Environment.ProcessPath, expected.ProcessImageSha256, null);
         return Capabilities;
 
-        void Check(string? path, string pin, Guid? mvid)
+        void Check(string? path, string pin, Assembly? managedImage)
         {
             if (string.IsNullOrEmpty(path) || !Path.IsPathFullyQualified(path) || !IsSha(pin))
                 throw new InvalidDataException("Deployment requires file-backed images and independent pins.");
@@ -173,28 +174,46 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("Redirected deployment image.");
             using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
-            if (stream.Length is < 1 or > 512 * 1024 * 1024)
-                throw new InvalidDataException("Deployment image exceeds bounds.");
-            using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            byte[] block = new byte[65536];
-            long remaining = stream.Length;
-            while (remaining > 0)
-            {
-                token.ThrowIfCancellationRequested();
-                int count = (int)Math.Min(remaining, block.Length);
-                stream.ReadExactly(block.AsSpan(0, count));
-                hash.AppendData(block, 0, count);
-                remaining -= count;
-            }
-            if (stream.ReadByte() != -1 || !CryptographicOperations.FixedTimeEquals(hash.GetHashAndReset(), Convert.FromHexString(pin)))
+            byte[] sha256 = ReadDeploymentImageSha256(stream, token);
+            if (!CryptographicOperations.FixedTimeEquals(sha256, Convert.FromHexString(pin)))
                 throw new InvalidDataException("Deployment SHA-256 mismatch for " + Path.GetFileName(path));
-            if (mvid is null) return;
-            stream.Position = 0;
-            using PEReader pe = new PEReader(stream);
-            MetadataReader metadata = pe.GetMetadataReader();
-            if (metadata.GetGuid(metadata.GetModuleDefinition().Mvid) != mvid)
+            if (managedImage is null) return;
+
+            var (mvid, version) = ReadManagedDeploymentImageIdentity(stream);
+            if (mvid != managedImage.ManifestModule.ModuleVersionId || version != managedImage.GetName().Version)
                 throw new InvalidDataException("Loaded and pinned module identities differ.");
         }
+    }
+
+    private static byte[] ReadDeploymentImageSha256(FileStream stream, CancellationToken token)
+    {
+        long length = stream.Length;
+        if (length is < 1 or > 512 * 1024 * 1024)
+            throw new InvalidDataException("Deployment image exceeds bounds.");
+
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] block = new byte[65536];
+        long remaining = length;
+        while (remaining > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            int count = (int)Math.Min(remaining, block.Length);
+            stream.ReadExactly(block.AsSpan(0, count));
+            hash.AppendData(block, 0, count);
+            remaining -= count;
+        }
+        if (stream.ReadByte() != -1)
+            throw new InvalidDataException("Deployment image length changed while reading.");
+
+        return hash.GetHashAndReset();
+    }
+
+    private static (Guid Mvid, Version Version) ReadManagedDeploymentImageIdentity(FileStream stream)
+    {
+        stream.Position = 0;
+        using PEReader pe = new PEReader(stream);
+        MetadataReader metadata = pe.GetMetadataReader();
+        return (metadata.GetGuid(metadata.GetModuleDefinition().Mvid), metadata.GetAssemblyDefinition().Version);
     }
 
     /// <summary>Windows host holds this through observation and process drain. Pre-load
