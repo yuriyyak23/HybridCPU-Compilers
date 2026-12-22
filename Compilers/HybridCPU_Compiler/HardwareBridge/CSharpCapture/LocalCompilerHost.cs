@@ -20,8 +20,21 @@ public sealed class LocalCompilerHost
 
     public sealed record RuntimeImage(string Path, long Bytes, string Sha256, Guid? Mvid, Version? AssemblyVersion);
 
+    public sealed record DeclaredInput(string Kind, string Path, string Sha256, ImmutableArray<byte> Bytes);
+
+    public sealed record CaptureObservation(ImmutableArray<byte> ResponseBytes, string ResponseSha256,
+        string? GeneratedOutputReceiptSha256,
+        string? GeneratedCaptureDirectory = null,
+        ImmutableArray<(string Path, long Bytes, string Sha256)> GeneratedFiles = default)
+    {
+        public ImmutableArray<DeclaredInput> DeclaredInputs { get; internal init; }
+    }
+
     public sealed record Completion(Scope RequestScope, int ExitCode, int ProcessId, long CreationFileTimeUtc,
-        ImmutableArray<RuntimeImage> Images);
+        ImmutableArray<RuntimeImage> Images)
+    {
+        public CaptureObservation? Capture { get; internal init; }
+    }
 
     private readonly string _appContainerSid;
 
@@ -51,7 +64,7 @@ public sealed class LocalCompilerHost
         return new LaunchLease(this, scope, selection, lifetime);
     }
 
-    public Completion RunStandardRoslyn(LaunchLease lease, ImmutableArray<string> msbuildArguments,
+    internal Completion RunStandardRoslyn(LaunchLease lease, ImmutableArray<string> msbuildArguments,
         string responseRoot, string generatedRoot, string captureDirectory)
     {
         ArgumentNullException.ThrowIfNull(lease);
@@ -124,8 +137,30 @@ public sealed class LocalCompilerHost
                 throw new InvalidDataException("Local SDK compiler support files require host pins.");
 
             lease.CheckLive(token);
-            var (exitCode, pid, created) = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
-                tempDirectory, _appContainerSid, arguments, () => lease.CheckLive(token), token);
+            int exitCode;
+            int pid;
+            long created;
+            CaptureObservation? capture = null;
+            if (msbuildArguments is { } forwardedArguments)
+            {
+                var standardResult = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
+                    tempDirectory, _appContainerSid, forwardedArguments, responseRoot!, generatedRoot!, captureDirectory!,
+                    () => lease.CheckLive(token), token);
+                exitCode = standardResult.ExitCode;
+                pid = standardResult.ProcessId;
+                created = standardResult.CreationFileTimeUtc;
+                var facts = standardResult.Capture;
+                capture = new CaptureObservation(facts.ResponseBytes, facts.ResponseSha256,
+                    facts.GeneratedOutputReceiptSha256, facts.CaptureDirectory, facts.Files)
+                {
+                    DeclaredInputs = facts.DeclaredInputs
+                };
+            }
+            else
+            {
+                (exitCode, pid, created) = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
+                    tempDirectory, _appContainerSid, arguments, () => lease.CheckLive(token), token);
+            }
             foreach (var (stream, image) in held)
             {
                 lease.CheckLive(token);
@@ -133,7 +168,7 @@ public sealed class LocalCompilerHost
                     throw new InvalidDataException("Selected runtime changed during compiler execution.");
             }
             return lease.Complete(new Completion(lease.RequestScope, exitCode, pid, created,
-                held.Select(entry => entry.Image).ToImmutableArray()), token);
+                held.Select(entry => entry.Image).ToImmutableArray()) { Capture = capture }, token);
         }
         finally
         {

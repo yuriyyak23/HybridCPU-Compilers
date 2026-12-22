@@ -21,13 +21,23 @@ public static class LocalMsBuildCompiler
 
     public sealed record BuildSelection(LocalCompilerHost.ImagePin Project, LocalCompilerHost.ImagePin MSBuild,
         ImmutableArray<LocalCompilerHost.ImagePin> ProbeFiles, string ResponseRoot, string GeneratedRoot, string CaptureDirectory,
-        string TargetFramework, string Configuration, string? RuntimeIdentifier = null);
+        string TargetFramework, string Configuration, string? RuntimeIdentifier = null)
+    {
+        /// <summary>Retain the MSBuild binary log with imports in the private capture directory.</summary>
+        public bool CapturePrivateImportLog { get; init; }
+    }
+
+    public sealed record ImportLog(string Path, long Bytes, string Sha256);
 
     public sealed record Completion(LocalCompilerHost.Completion Compiler, BuildSelection Build,
-        int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc);
+        int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc)
+    {
+        public ImportLog? PrivateImportLog { get; internal init; }
+    }
 
     /// <summary>The project and its MSBuild imports/tasks must be trusted by the host.
     /// The compiler itself runs in the LocalCompilerHost sandbox.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     public static async Task<Completion> RunAsync(LocalCompilerHost host,
         LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
         CancellationToken token = default)
@@ -62,6 +72,10 @@ public static class LocalMsBuildCompiler
         GeneratedOutputCapture.ValidateFreshRoot(responseRoot);
         using var generatedDirectory = GeneratedOutputCapture.PinDirectoryIdentity(generatedRoot);
         GeneratedOutputCapture.ValidateFreshRoot(generatedRoot);
+        using var captureRoot = GeneratedOutputCapture.PinDirectoryIdentity(captureDirectory);
+        string? importLog = build.CapturePrivateImportLog
+            ? Path.Combine(captureDirectory, "msbuild-" + Guid.NewGuid().ToString("N") + ".binlog")
+            : null;
         using var probeRoot = GeneratedOutputCapture.PinDirectoryIdentity(probeDirectory);
         using var projectFile = Open(build.Project, live);
         using var dotnet = Open(compiler.Dotnet, live);
@@ -96,6 +110,9 @@ public static class LocalMsBuildCompiler
             start.Environment[HostEnvironment] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
             start.Environment["TEMP"] = start.Environment["TMP"] = responseRoot;
             start.Environment["MSBUILDDISABLENODEREUSE"] = "1";
+            start.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(compiler.Dotnet.Path)!;
+            start.Environment["DOTNET_HOST_PATH"] = compiler.Dotnet.Path;
+            start.Environment["MSBuildSDKsPath"] = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
             foreach (string arg in new[] { "exec", build.MSBuild.Path, project, "-t:Compile", "-m:1", "-nr:false",
                          "-noAutoResponse", "-p:UseSharedCompilation=false", "-p:BuildProjectReferences=false",
                          "-p:CscToolExe=CscLaunchProbe.exe", "-p:CscToolPath=" + probeDirectory,
@@ -103,11 +120,16 @@ public static class LocalMsBuildCompiler
                          "-p:EmitCompilerGeneratedFiles=true", "-p:CompilerGeneratedFilesOutputPath=" + generatedRoot })
                 start.ArgumentList.Add(arg);
             if (build.RuntimeIdentifier is { } runtime) start.ArgumentList.Add("-p:RuntimeIdentifier=" + runtime);
+            if (importLog is not null) start.ArgumentList.Add("-bl:LogFile=" + importLog + ";ProjectImports=Embed");
             using var job = CscCaptureHost.CompilerJob.Create(null);
             using var process = new Process { StartInfo = start };
             lease.CheckLive(live);
             if (!process.Start()) throw new IOException("MSBuild did not start.");
-            CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, null);
+            CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, () =>
+            {
+                lease.CheckLive(live);
+                process.SafeHandle.Resume();
+            });
             try
             {
                 Task exited = process.WaitForExitAsync(live);
@@ -158,7 +180,23 @@ public static class LocalMsBuildCompiler
                     throw new IOException("MSBuild left descendants running.");
                 if (process.ExitCode != 0 && compilation.ExitCode == 0)
                     throw new InvalidDataException("MSBuild failed after the compiler completed.");
-                return new Completion(compilation, build, process.Id, msbuildCreatedUtc, probeProcessId, probeCreatedUtc);
+                ImportLog? capturedLog = null;
+                if (importLog is not null)
+                {
+                    using var log = GeneratedOutputCapture.OpenPinnedRead(importLog);
+                    long bytes = log.Length;
+                    if (bytes is < 1 or > 64L * 1024 * 1024)
+                        throw new InvalidDataException("Private MSBuild import log exceeds its read budget.");
+                    string sha = Convert.ToHexStringLower(await SHA256.HashDataAsync(log, live).ConfigureAwait(false));
+                    if (log.Position != bytes || log.Length != bytes)
+                        throw new InvalidDataException("Private MSBuild import log changed during capture.");
+                    capturedLog = new ImportLog(importLog, bytes, sha);
+                }
+                lease.CheckLive(live);
+                return new Completion(compilation, build, process.Id, msbuildCreatedUtc, probeProcessId, probeCreatedUtc)
+                {
+                    PrivateImportLog = capturedLog
+                };
             }
             catch
             {

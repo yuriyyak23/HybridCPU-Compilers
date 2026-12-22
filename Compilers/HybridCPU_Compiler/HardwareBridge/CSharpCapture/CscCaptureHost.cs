@@ -34,8 +34,10 @@ public static class CscCaptureHost
         return Run(arguments, timeout, token, appContainerSid, witness);
     }
 
-    internal sealed record StandardRoslynCapture(string ResponseSha256, long ResponseBytes,
-        string GeneratedOutputReceiptSha256, string CaptureDirectory, ImmutableArray<(string Path, long Bytes, string Sha256)> Files);
+    internal sealed record StandardRoslynCapture(string ResponseSha256, ImmutableArray<byte> ResponseBytes,
+        string? GeneratedOutputReceiptSha256, string? CaptureDirectory,
+        ImmutableArray<(string Path, long Bytes, string Sha256)> Files,
+        ImmutableArray<LocalCompilerHost.DeclaredInput> DeclaredInputs);
 
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, StandardRoslynCapture Capture)
         RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
@@ -54,18 +56,21 @@ public static class CscCaptureHost
             selectedGeneratedRoot == selectedCaptureDirectory ||
             IsWithin(selectedGeneratedRoot, selectedCaptureDirectory) || IsWithin(selectedCaptureDirectory, selectedGeneratedRoot))
             throw new InvalidDataException("Response and generated-output roots must be explicit, existing and disjoint.");
-        GeneratedOutputCapture.ValidateLaunchDirectories(selectedResponseRoot, workingDirectory, tempDirectory,
-            selectedGeneratedRoot, selectedCaptureDirectory);
+        GeneratedOutputCapture.ValidateLaunchDirectories(workingDirectory, workingDirectory, tempDirectory,
+            selectedResponseRoot, selectedGeneratedRoot, selectedCaptureDirectory);
 
         string[] commandArguments = arguments.Take(8193).ToArray();
-        string[] responseTokens = commandArguments.Where(argument => argument.StartsWith('@')).ToArray();
-        if (commandArguments.Length != arguments.Count || responseTokens.Length != 1 ||
-            commandArguments.Any(argument => argument is null || argument.Length > 32767 || argument.Any(char.IsControl)) ||
-            commandArguments.Sum(argument => (long)argument.Length) > 32767)
+        if (commandArguments.Length != arguments.Count || commandArguments.Length is < 1 or > 2 ||
+            commandArguments.Any(argument => argument is null || argument.Length > 32767 ||
+                argument != argument.Trim() || argument.Any(char.IsControl)) ||
+            commandArguments.Length == 2 &&
+            !commandArguments[0].Equals("/noconfig", StringComparison.OrdinalIgnoreCase) &&
+            !commandArguments[0].Equals("-noconfig", StringComparison.OrdinalIgnoreCase) ||
+            !commandArguments[^1].StartsWith('@') || commandArguments[^1].Length < 2)
             throw new InvalidDataException("Expected exactly one bounded MSBuild response argument.");
-        string responsePath = Path.GetFullPath(responseTokens[0][1..], workingDirectory);
-        if (responseTokens[0].Length < 2 || !IsWithin(selectedResponseRoot, responsePath) ||
-            responsePath.Equals(selectedGeneratedRoot, StringComparison.OrdinalIgnoreCase))
+        string responsePath = Path.GetFullPath(commandArguments[^1][1..], workingDirectory);
+        if (!IsWithin(selectedResponseRoot, responsePath) ||
+            responsePath.Equals(selectedResponseRoot, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Response file must be below its declared root.");
 
         TargetInputCapture.RejectReparsePath(responsePath);
@@ -78,10 +83,10 @@ public static class CscCaptureHost
         if (response.ReadByte() != -1 || response.Length != responseLength)
             throw new IOException("Response file changed while being pinned.");
         string responseSha = Convert.ToHexStringLower(SHA256.HashData(responseBytes));
+        if (responseBytes.AsSpan().Contains((byte)'@'))
+            throw new InvalidDataException("Response text containing nested-response syntax is outside the local profile.");
         string[] expanded = TargetInputCapture.ResponseArguments(responseBytes);
-        if (expanded.Any(argument => argument.StartsWith('@')) ||
-            expanded.Any(argument => IsSharedCompilerSwitch(argument)) ||
-            commandArguments.Where(argument => !argument.StartsWith('@')).Any(IsSharedCompilerSwitch))
+        if (expanded.Any(IsSharedCompilerSwitch))
             throw new InvalidDataException("Nested response files and shared compiler switches are refused.");
         if (expanded.Any(argument => argument.Equals("/noconfig", StringComparison.OrdinalIgnoreCase) ||
             argument.Equals("-noconfig", StringComparison.OrdinalIgnoreCase)))
@@ -105,21 +110,50 @@ public static class CscCaptureHost
             throw new IOException("Private response copy differs from the pinned input.");
         using SafeFileHandle? generatedLease = GeneratedOutputCapture.PinFreshRoot(selectedGeneratedRoot, selectedCaptureDirectory);
 
-        string[] directArguments = commandArguments.Where(argument => !argument.StartsWith('@')).ToArray();
-        directArguments = [.. directArguments, "@" + privateResponsePath];
-        (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
-            workingDirectory, tempDirectory, appContainerSid, directArguments, checkLive, token);
-        if (exitCode != 0)
-            return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, responseLength,
-                string.Empty, string.Empty, []));
+        List<FileStream> inputLeases = [];
+        try
+        {
+            var inputs = ImmutableArray.CreateBuilder<LocalCompilerHost.DeclaredInput>();
+            long inputBytes = 0;
+            foreach (var (kind, relative) in CompilerInputPaths(workingDirectory, expanded, token, allowAbsolute: true))
+            {
+                checkLive();
+                string path = Path.GetFullPath(relative, workingDirectory);
+                if (!char.IsAsciiLetter(path[0]) || path[1] != ':' || path.AsSpan(2).Contains(':') ||
+                    new DriveInfo(Path.GetPathRoot(path)!).DriveType != DriveType.Fixed)
+                    throw new InvalidDataException("Csc observations require fixed-volume inputs.");
+                var input = GeneratedOutputCapture.OpenPinnedRead(path);
+                inputLeases.Add(input);
+                long length = input.Length;
+                if (length < 0 || length > 64L * 1024 * 1024 || (inputBytes += length) > 256L * 1024 * 1024)
+                    throw new InvalidDataException("Local Csc input observations exceed the byte budget.");
+                byte[] bytes = new byte[(int)length];
+                input.ReadExactlyAsync(bytes, token).AsTask().GetAwaiter().GetResult();
+                if (input.ReadByte() != -1) throw new IOException("Csc input changed length.");
+                inputs.Add(new(kind, path, Convert.ToHexStringLower(SHA256.HashData(bytes)),
+                    ImmutableCollectionsMarshal.AsImmutableArray(bytes)));
+            }
+            var declared = inputs.ToImmutable();
+            (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
+                workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
+                privateResponsePath);
+            ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
+            if (exitCode != 0)
+                return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
+                    null, null, default, declared));
 
-        GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(selectedGeneratedRoot,
-            selectedCaptureDirectory, Environment.ProcessId, processId, exitCode, compilerPath,
-            HashFileSha256(compilerPath, token), expanded, responseSha, null, generatedLease, token);
-        checkLive();
-        return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, responseLength,
-            published.ReceiptSha256, published.CaptureDirectory,
-            published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray()));
+            GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(selectedGeneratedRoot,
+                selectedCaptureDirectory, Environment.ProcessId, processId, exitCode, compilerPath,
+                HashFileSha256(compilerPath, token), expanded, responseSha, null, generatedLease, token);
+            checkLive();
+            return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
+                published.ReceiptSha256, published.CaptureDirectory,
+                published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray(), declared));
+        }
+        finally
+        {
+            foreach (var input in inputLeases) input.Dispose();
+        }
 
         static bool IsSharedCompilerSwitch(string argument)
         {
@@ -140,7 +174,7 @@ public static class CscCaptureHost
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc) RunStandardRoslyn(
         string dotnetPath, string compilerPath, string workingDirectory,
         string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
-        Action checkLive, CancellationToken token)
+        Action checkLive, CancellationToken token, string? pinnedResponsePath = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dotnetPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(compilerPath);
@@ -160,7 +194,8 @@ public static class CscCaptureHost
         string[] commandArguments = arguments.Take(8193).ToArray();
         if (commandArguments.Length != arguments.Count || commandArguments.Length is < 1 or > 8192 ||
             commandArguments.Any(argument => argument is null || argument.Length > 32767 ||
-                argument != argument.Trim() || argument.StartsWith('@') || argument.Any(char.IsControl)) ||
+                argument != argument.Trim() || argument.StartsWith('@') &&
+                (pinnedResponsePath is null || argument != "@" + pinnedResponsePath) || argument.Any(char.IsControl)) ||
             commandArguments.Sum(argument => (long)argument.Length) > 32767)
             throw new InvalidDataException("Standard Roslyn arguments exceed bounds or contain a response file.");
         if (commandArguments.Any(argument =>
@@ -1296,7 +1331,7 @@ public static class CscCaptureHost
     }
 
     internal static IEnumerable<(string Kind, string RelativePath)> CompilerInputPaths(
-        string cwd, string[] arguments, CancellationToken token)
+        string cwd, string[] arguments, CancellationToken token, bool allowAbsolute = false)
     {
         Dictionary<string, string> paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int inputCount = 0;
@@ -1346,13 +1381,14 @@ public static class CscCaptureHost
                 throw new InvalidDataException("Expected one unambiguous compiler input per argument.");
             string path = Path.GetFullPath(value, cwd);
             string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
-            if (Path.IsPathRooted(relative) || relative is "." or ".." || relative.StartsWith("../", StringComparison.Ordinal) ||
-                relative.Contains(':') || relative.Any(char.IsControl))
+            if (relative.Any(char.IsControl) || !allowAbsolute &&
+                (Path.IsPathRooted(relative) || relative is "." or ".." || relative.StartsWith("../", StringComparison.Ordinal) ||
+                 relative.Contains(':')))
                 throw new InvalidDataException("Csc input is outside the staged inventory.");
             bool first = paths.TryAdd(path, kind);
             if ((!first && (kind != "analyzer" || paths[path] != kind)) || ++inputCount > 512)
                 throw new InvalidDataException("Duplicate, conflicting or excessive Csc input paths.");
-            yield return (kind, relative);
+            yield return (kind, allowAbsolute ? path : relative);
         }
     }
 
