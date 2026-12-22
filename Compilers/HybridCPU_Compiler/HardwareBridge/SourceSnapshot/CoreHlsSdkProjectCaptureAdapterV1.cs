@@ -2370,9 +2370,21 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
-        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false)
+        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false) =>
+        ProjectPin(projectId, expected, replacement, token, reconcile, null, out _);
+
+    internal CoreHlsProjectPinV1 MeasureProjectReplacement(CoreHlsProjectPinV1 expected,
+        CoreHlsCaptureRunV1 replacement, Guid correlationId, out CoreHlsProjectPinMeasurementV1? measurement,
+        CancellationToken token) =>
+        ProjectPin(expected.ProjectId, expected, replacement, token, false, correlationId, out measurement);
+
+    private CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
+        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile,
+        Guid? correlationId, out CoreHlsProjectPinMeasurementV1? measurement)
     {
-        lock (_gate)
+        measurement = null;
+        EnterSnapshotGate(token);
+        try
         {
             token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -2380,14 +2392,18 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
                 throw new NotSupportedException("Unsupported project pin schema.");
             CaptureWorkspace workspace = _workspace ?? throw new InvalidOperationException("No persistent workspace.");
             if (replacement is not null) _ = ResolveEntry(replacement, checkWorkspace: false);
-            return workspace.ProjectPin(projectId, expected, replacement, token, reconcile);
+            return correlationId is { } id
+                ? workspace.MeasureProjectReplacement(expected!, replacement!, id, out measurement, token)
+                : workspace.ProjectPin(projectId, expected, replacement, token, reconcile);
         }
+        finally { Monitor.Exit(_gate); }
     }
 
     internal void ClaimProjectReplacement(CoreHlsProjectPinV1 before, CoreHlsAdvanceUncertainException pending,
         CoreHlsCaptureRunV1 run, CancellationToken token)
     {
-        lock (_gate)
+        EnterSnapshotGate(token);
+        try
         {
             token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -2395,6 +2411,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             if (!workspace.OwnsAdvance(pending) || !pending.ClaimProjectReplacement(workspace, before, run))
                 throw new InvalidDataException("The original project replacement has already been claimed or belongs to another session.");
         }
+        finally { Monitor.Exit(_gate); }
     }
 
     internal void VerifyRecoveredPublication(CoreHlsProjectPinV1 revision,
@@ -2425,12 +2442,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     internal DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token)
     {
-        lock (_gate)
+        EnterSnapshotGate(token);
+        try
         {
             token.ThrowIfCancellationRequested();
             _ = ResolveEntry(run, checkWorkspace: false);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).Renew(run, token);
         }
+        finally { Monitor.Exit(_gate); }
     }
 
     internal byte[] PublishReopenedProject(CoreHlsProjectRetentionV1 expected, CoreHlsCompilationRequestV1 restored,
@@ -2560,23 +2579,37 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     internal bool WithRetainedCheckpoint(CoreHlsProjectRetentionV1 expected, string manifest,
         Action<byte[]> use, CancellationToken token)
     {
-        lock (_gate)
+        EnterSnapshotGate(token);
+        try
         {
+            token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                 .WithRetainedCheckpoint(expected, manifest, use, token);
         }
+        finally { Monitor.Exit(_gate); }
     }
 
     internal CoreHlsCheckpointSelectionV1 FindCompilerCheckpoints(CoreHlsProjectRetentionV1 expected,
         IReadOnlyList<string> required, CancellationToken token)
     {
-        lock (_gate)
+        EnterSnapshotGate(token);
+        try
         {
+            token.ThrowIfCancellationRequested();
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                 .FindCompilerCheckpoints(expected, required, token);
         }
+        finally { Monitor.Exit(_gate); }
+    }
+
+    private void EnterSnapshotGate(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        int waitMilliseconds = token.CanBeCanceled ? 50 : Timeout.Infinite;
+        while (!Monitor.TryEnter(_gate, waitMilliseconds))
+            token.ThrowIfCancellationRequested();
     }
 
     internal CoreHlsCompilerStageArtifactV1 ReadStageArtifact(string sha256,
@@ -3017,8 +3050,29 @@ public sealed record CoreHlsLedgerMeasurementsV1(CoreHlsLedgerOperationMeasureme
     public static CoreHlsLedgerMeasurementsV1 Snapshot() => CaptureWorkspace.ReadLedgerMeasurements();
 }
 
+/// <summary>Diagnostics for one synchronous project replacement. Durations use Stopwatch.Frequency.
+/// Commit time includes ledger preparation, authority acknowledgement and installation.</summary>
+public sealed record CoreHlsProjectPinMeasurementV1(Guid CorrelationId, long LockAcquisitionTicks, long LockHeldTicks,
+    int LedgerReads, long LedgerReadBytes, long LedgerReadTicks,
+    int LedgerCommits, long LedgerPreparedBytes, long LedgerCommitTicks);
+
 internal sealed class CaptureWorkspace : IDisposable
 {
+    // The replacement and its storage calls are synchronous. Filter by workspace
+    // as well as thread so a nested call for a different workspace cannot mix samples.
+    [ThreadStatic] private static ProjectPinMeasurement? activeProjectPinMeasurement;
+
+    private sealed class ProjectPinMeasurement(CaptureWorkspace workspace)
+    {
+        internal readonly CaptureWorkspace Workspace = workspace;
+        internal long LockAcquisitionTicks, LockHeldTicks, ReadBytes, ReadTicks, PreparedBytes, CommitTicks;
+        internal int Reads, Commits;
+    }
+
+    private ProjectPinMeasurement? CurrentProjectPinMeasurement =>
+        activeProjectPinMeasurement is { } measurement && ReferenceEquals(measurement.Workspace, this)
+            ? measurement : null;
+
     // Each slot retains only the most recently completed operation in the process.
     private static CoreHlsLedgerOperationMeasurementV1? lastLedgerRead, lastLedgerCommit;
     internal static CoreHlsLedgerMeasurementsV1 ReadLedgerMeasurements() => new(
@@ -3140,7 +3194,7 @@ internal sealed class CaptureWorkspace : IDisposable
         return path;
     }
 
-    private sealed class AuthorityLock(FileStream machine, FileStream local) : IDisposable
+    private sealed class AuthorityLock(FileStream machine, FileStream local, ProjectPinMeasurement? measurement) : IDisposable
     {
         private readonly long acquired = System.Diagnostics.Stopwatch.GetTimestamp();
         private int measured;
@@ -3154,7 +3208,11 @@ internal sealed class CaptureWorkspace : IDisposable
                 finally
                 {
                     if (Interlocked.Exchange(ref measured, 1) == 0)
-                        Interlocked.Add(ref authorityLockHeldTicks, System.Diagnostics.Stopwatch.GetTimestamp() - acquired);
+                    {
+                        long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - acquired;
+                        Interlocked.Add(ref authorityLockHeldTicks, elapsed);
+                        if (measurement is not null) measurement.LockHeldTicks += elapsed;
+                    }
                 }
             }
         }
@@ -3184,16 +3242,22 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Linked machine authority lock.");
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         Interlocked.Increment(ref authorityLockAttempts);
-        try { return OpenAuthorityLock(lockPath); }
+        ProjectPinMeasurement? measurement = CurrentProjectPinMeasurement;
+        try { return OpenAuthorityLock(lockPath, measurement); }
         catch
         {
             Interlocked.Increment(ref authorityLockFailures);
             throw;
         }
-        finally { Interlocked.Add(ref authorityLockAcquisitionTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start); }
+        finally
+        {
+            long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
+            Interlocked.Add(ref authorityLockAcquisitionTicks, elapsed);
+            if (measurement is not null) measurement.LockAcquisitionTicks += elapsed;
+        }
     }
 
-    private AuthorityLock OpenAuthorityLock(string lockPath)
+    private AuthorityLock OpenAuthorityLock(string lockPath, ProjectPinMeasurement? measurement)
     {
         FileStream machine = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         try
@@ -3203,7 +3267,7 @@ internal sealed class CaptureWorkspace : IDisposable
             try
             {
                 GeneratedOutputCapture.CheckSingleLink(local);
-                return new(machine, local);
+                return new(machine, local, measurement);
             }
             catch { local.Dispose(); throw; }
         }
@@ -3243,6 +3307,12 @@ internal sealed class CaptureWorkspace : IDisposable
             long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
             Interlocked.Add(ref ledgerReadTicks, elapsed);
             Volatile.Write(ref lastLedgerRead, new(bytesRead, elapsed, outcome));
+            if (CurrentProjectPinMeasurement is { } measurement)
+            {
+                measurement.Reads++;
+                measurement.ReadBytes += bytesRead;
+                measurement.ReadTicks += elapsed;
+            }
         }
     }
 
@@ -3314,10 +3384,16 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!HeadExists(RecoveryFloorPath)) return null;
         if (remote is null) throw new InvalidDataException("A remote-bound workspace requires its authority.");
         using FileStream file = GeneratedOutputCapture.OpenPinnedRead(RecoveryFloorPath);
-        if (file.Length is <= 32 or > 4096) throw new InvalidDataException("Invalid recovery floor size.");
-        byte[] bytes = new byte[checked((int)file.Length)];
-        file.ReadExactly(bytes);
-        if (file.ReadByte() != -1) throw new InvalidDataException("Recovery floor changed during read.");
+        long length = file.Length;
+        if (length is <= 32 or > 4096) throw new InvalidDataException("Invalid recovery floor size.");
+        byte[] bytes = new byte[(int)length];
+        try { file.ReadExactly(bytes); }
+        catch (EndOfStreamException error)
+        {
+            throw new InvalidDataException("Recovery floor shrank during read.", error);
+        }
+        if (file.ReadByte() != -1 || file.Length != length)
+            throw new InvalidDataException("Recovery floor changed during read.");
         RecoveryFloor floor = WorkspaceAuthorityProtocol.Verify<RecoveryFloor>(bytes, key);
         if (floor.Schema != "hardwarebridge/workspace-generation/v1" || floor.Slot != remote.Slot ||
             floor.Workspace != Path.GetFileName(anchor) || floor.Head is not { Generation: > 0 } ||
@@ -3585,6 +3661,12 @@ internal sealed class CaptureWorkspace : IDisposable
             Interlocked.Add(ref ledgerCommitTicks, elapsed);
             Volatile.Write(ref lastLedgerCommit, new(preparedBytes, elapsed, outcome, generation,
                 proposedHead is null ? null : Convert.ToHexStringLower(proposedHead)));
+            if (CurrentProjectPinMeasurement is { } measurement)
+            {
+                measurement.Commits++;
+                measurement.PreparedBytes += preparedBytes;
+                measurement.CommitTicks += elapsed;
+            }
         }
     }
 
@@ -4375,6 +4457,23 @@ internal sealed class CaptureWorkspace : IDisposable
         new(CoreHlsCaptureEngineV1.ProjectPinSchema, projectId,
             Convert.ToHexStringLower(trustedHead ?? throw new InvalidDataException("Missing authenticated ledger.")),
             remoteHead?.Generation, state.ProjectCaptures?.ContainsKey(projectId) == true ? Project(state, projectId) : null);
+
+    internal CoreHlsProjectPinV1 MeasureProjectReplacement(CoreHlsProjectPinV1 expected,
+        CoreHlsCaptureRunV1 replacement, Guid correlationId, out CoreHlsProjectPinMeasurementV1? result,
+        CancellationToken token)
+    {
+        ProjectPinMeasurement? previous = activeProjectPinMeasurement;
+        var measurement = new ProjectPinMeasurement(this);
+        activeProjectPinMeasurement = measurement;
+        try { return ProjectPin(expected.ProjectId, expected, replacement, token); }
+        finally
+        {
+            activeProjectPinMeasurement = previous;
+            result = new(correlationId, measurement.LockAcquisitionTicks, measurement.LockHeldTicks,
+                measurement.Reads, measurement.ReadBytes, measurement.ReadTicks,
+                measurement.Commits, measurement.PreparedBytes, measurement.CommitTicks);
+        }
+    }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
         CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false)

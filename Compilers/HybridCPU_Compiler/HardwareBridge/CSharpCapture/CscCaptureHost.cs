@@ -249,12 +249,16 @@ public static class CscCaptureHost
                 if ((attributes & FileAttributes.ReparsePoint) != 0)
                     throw new IOException("Response input is a reparse point.");
                 pinnedResponse = GeneratedOutputCapture.OpenPinnedRead(responsePath);
-                if (pinnedResponse.Length is < 1 or > 2 * 1024 * 1024)
+                long length = pinnedResponse.Length;
+                if (length is < 1 or > 2 * 1024 * 1024)
                     throw new IOException("Response file exceeds the 2 MiB capture limit.");
-                responseLength = pinnedResponse.Length;
-                responseBytes = new byte[checked((int)pinnedResponse.Length)];
+                cancellationToken.ThrowIfCancellationRequested();
+                responseBytes = new byte[(int)length];
                 pinnedResponse.ReadExactly(responseBytes);
-                if (pinnedResponse.ReadByte() != -1) throw new IOException("Csc response grew during capture.");
+                if (pinnedResponse.ReadByte() != -1 || pinnedResponse.Length != length)
+                    throw new IOException("Csc response length changed during capture.");
+                cancellationToken.ThrowIfCancellationRequested();
+                responseLength = length;
                 responseSha256 = Convert.ToHexStringLower(SHA256.HashData(responseBytes));
                 using (FileStream responseCopy = new FileStream(responseCopyPath!, FileMode.CreateNew,
                            FileAccess.Write, FileShare.Read, bufferSize: 65536, FileOptions.WriteThrough))
@@ -264,9 +268,8 @@ public static class CscCaptureHost
                 }
                 TargetInputCapture.RejectReparsePath(responseCopyPath!);
                 pinnedCopy = GeneratedOutputCapture.OpenPinnedRead(responseCopyPath!);
-                if (pinnedCopy.Length != responseLength ||
-                    !CryptographicOperations.FixedTimeEquals(
-                        SHA256.HashData(pinnedCopy), Convert.FromHexString(responseSha256)))
+                if (pinnedCopy.Length != length ||
+                    HashPinnedLength(pinnedCopy, length, cancellationToken) != responseSha256)
                     throw new IOException("Response snapshot differs from the pinned compiler response bytes.");
                 AppendRecord(log, new Dictionary<string, object?>
                 {
@@ -668,10 +671,10 @@ public static class CscCaptureHost
                 TargetInputCapture.RejectReparsePath(path);
                 var unsigned = GeneratedOutputCapture.OpenPinnedRead(path);
                 compilerLeases.Add(unsigned);
-                if (unsigned.Length is < 2 or > 12 * 1024 * 1024 - 2048)
+                long length = unsigned.Length;
+                if (length is < 2 or > 12 * 1024 * 1024 - 2048)
                     throw new InvalidDataException("Invalid HC unsigned node size.");
-                completed.Add("compilerWitnessNodeSha256", Convert.ToHexStringLower(
-                    SHA256.HashDataAsync(unsigned, cancellationToken).GetAwaiter().GetResult()));
+                completed.Add("compilerWitnessNodeSha256", HashPinnedLength(unsigned, length, cancellationToken));
             }
             AppendRecord(log, completed);
             log.Flush(flushToDisk: true);
@@ -975,6 +978,25 @@ public static class CscCaptureHost
             StringComparer.Ordinal).ToList();
     }
 
+    private static string HashPinnedLength(FileStream stream, long length, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        Span<byte> buffer = stackalloc byte[16 * 1024];
+        for (long remaining = length; remaining > 0;)
+        {
+            token.ThrowIfCancellationRequested();
+            Span<byte> block = buffer[..(int)Math.Min(remaining, buffer.Length)];
+            stream.ReadExactly(block);
+            hash.AppendData(block);
+            remaining -= block.Length;
+        }
+        token.ThrowIfCancellationRequested();
+        if (stream.ReadByte() != -1 || stream.Length != length)
+            throw new InvalidDataException("Pinned Csc file length changed while reading.");
+        return Convert.ToHexStringLower(hash.GetHashAndReset());
+    }
+
     private static CompilerOutputPin[] CaptureCompilerOutputs(string cwd, string outputRoot, string[] arguments,
         List<FileStream> leases, CancellationToken token)
     {
@@ -989,14 +1011,14 @@ public static class CscCaptureHost
             TargetInputCapture.RejectReparsePath(path);
             FileStream stream = GeneratedOutputCapture.OpenPinnedRead(path);
             leases.Add(stream);
-            if (stream.Length is < 1 or > 128L * 1024 * 1024)
+            long length = stream.Length;
+            if (length is < 1 or > 128L * 1024 * 1024)
                 throw new InvalidDataException("Csc output length is outside its capture bound.");
-            total = checked(total + stream.Length);
+            total = checked(total + length);
             if (total > 256L * 1024 * 1024)
                 throw new InvalidDataException("Csc outputs exceed their aggregate capture bound.");
             string relative = local.Replace('\\', '/');
-            pins.Add(new(role, relative, stream.Length,
-                Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult())));
+            pins.Add(new(role, relative, length, HashPinnedLength(stream, length, token)));
         }
         return pins.ToArray();
     }
@@ -1018,7 +1040,7 @@ public static class CscCaptureHost
             total = checked(total + length);
             if (length > 64L * 1024 * 1024 || total > 256L * 1024 * 1024)
                 throw new InvalidDataException("Local Csc input leases exceed the capture budget.");
-            string hash = Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).GetAwaiter().GetResult());
+            string hash = HashPinnedLength(stream, length, token);
             inputs.Add(new(kind, relative, length, hash));
         }
     }

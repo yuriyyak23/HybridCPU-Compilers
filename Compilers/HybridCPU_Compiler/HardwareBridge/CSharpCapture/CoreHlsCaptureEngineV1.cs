@@ -335,6 +335,18 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return _snapshots.ProjectPin(expected.ProjectId, expected, replacement, token);
     }
 
+    /// <summary>Replace a project pin and return diagnostics scoped to that call.
+    /// The caller's correlation ID carries no workspace authority.</summary>
+    public CoreHlsProjectPinV1 ReplaceProjectPin(CoreHlsProjectPinV1 expected, CoreHlsCaptureRunV1 replacement,
+        Guid correlationId, out CoreHlsProjectPinMeasurementV1? measurement, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(expected);
+        ArgumentNullException.ThrowIfNull(replacement);
+        if (correlationId == Guid.Empty)
+            throw new ArgumentException("Expected a non-empty measurement correlation ID.", nameof(correlationId));
+        return _snapshots.MeasureProjectReplacement(expected, replacement, correlationId, out measurement, token);
+    }
+
     public CoreHlsProjectPinV1 ReleaseProjectPin(CoreHlsProjectPinV1 expected, CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(expected);
