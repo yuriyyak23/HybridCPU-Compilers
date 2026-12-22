@@ -146,7 +146,8 @@ public sealed class LocalCompilerHost
             {
                 var standardResult = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
                     tempDirectory, _appContainerSid, forwardedArguments, responseRoot!, generatedRoot!, captureDirectory!,
-                    () => lease.CheckLive(token), token);
+                    () => lease.CheckLive(token), token, runtimeFiles.SingleOrDefault(pin =>
+                        pin.Path == Path.Combine(lease.RequestScope.Root, "observer", "HardwareBridge.CSharpCapture.dll"))?.Path);
                 exitCode = standardResult.ExitCode;
                 pid = standardResult.ProcessId;
                 created = standardResult.CreationFileTimeUtc;

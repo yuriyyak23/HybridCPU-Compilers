@@ -22,7 +22,7 @@ public static class LocalProjectHost
             throw new InvalidDataException("Expected a standalone project with unlocked restore.");
         string At(string leaf) => Path.Combine(root, leaf);
         string staged = At("src"), obj = At(@"src\obj"), packages = At("packages");
-        using var sandbox = LocalAttemptIsolation.Create(root, [staged, packages],
+        using var sandbox = LocalAttemptIsolation.Create(root, [staged, packages, At("observer")],
             [At("temp"), At("generated"), Path.Combine(obj, "Release")]);
         Console.WriteLine($"Local attempt {root} SID {sandbox.AppContainerSid}");
         Directory.CreateDirectory(At("response"));
@@ -68,6 +68,8 @@ public static class LocalProjectHost
         var projectPin = PinFile(stagedProject);
         var assetsPin = PinFile(assets);
         string roslyn = Path.Combine(sdk, "Roslyn", "bincore");
+        string observer = Path.Combine(At("observer"), "HardwareBridge.CSharpCapture.dll");
+        File.Copy(typeof(LocalProjectHost).Assembly.Location, observer);
         var runtime = new[] { "csc.deps.json", "csc.runtimeconfig.json", "Microsoft.CodeAnalysis.dll",
             "Microsoft.CodeAnalysis.CSharp.dll" }.Select(name => Path.Combine(roslyn, name))
             .Concat(Directory.EnumerateFiles(sdk, "*.dll"))
@@ -78,7 +80,7 @@ public static class LocalProjectHost
                 .Where(dir => Path.GetFileName(dir).Length is 2 or 5)
                 .SelectMany(dir => Directory.EnumerateFiles(dir, "Microsoft.Build*.resources.dll")))
             .Concat(Directory.EnumerateFiles(Path.Combine(sdk, "SdkResolvers"), "*.dll", SearchOption.AllDirectories))
-            .Distinct(StringComparer.OrdinalIgnoreCase).Select(PinFile).ToImmutableArray();
+            .Append(observer).Distinct(StringComparer.OrdinalIgnoreCase).Select(PinFile).ToImmutableArray();
         var selection = new LocalCompilerHost.Selection(PinFile(Path.GetFullPath(Path.Combine(sdk, @"..\..\dotnet.exe"))),
             PinFile(Path.Combine(roslyn, "csc.dll")), staged, At("temp"), runtime, []);
         var probe = Path.Combine(AppContext.BaseDirectory, "CscLaunchProbe.exe");

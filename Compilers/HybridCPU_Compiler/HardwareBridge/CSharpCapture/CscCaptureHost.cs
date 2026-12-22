@@ -43,7 +43,7 @@ public static class CscCaptureHost
         RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
             string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
             string responseRoot, string generatedRoot, string captureDirectory,
-            Action checkLive, CancellationToken token)
+            Action checkLive, CancellationToken token, string? observer = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(responseRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(generatedRoot);
@@ -137,7 +137,7 @@ public static class CscCaptureHost
             string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
             (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
-                privateResponsePath, tracePath);
+                privateResponsePath, tracePath, observer);
             ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
             if (exitCode != 0)
                 return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
@@ -190,7 +190,7 @@ public static class CscCaptureHost
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc) RunStandardRoslyn(
         string dotnetPath, string compilerPath, string workingDirectory,
         string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
-        Action checkLive, CancellationToken token, string? pinnedResponsePath = null, string? tracePath = null)
+        Action checkLive, CancellationToken token, string? pinnedResponsePath = null, string? tracePath = null, string? observer = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dotnetPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(compilerPath);
@@ -255,12 +255,17 @@ public static class CscCaptureHost
 
         if (tracePath is not null)
         {
+            if (observer is not null)
+            {
+                startInfo.Environment["DOTNET_STARTUP_HOOKS"] = observer;
+                startInfo.Environment["CW_LOCAL_ROSLYN_EVENTS"] = Path.Combine(selectedTempDirectory, "roslyn-events.json");
+            }
             startInfo.Environment["DOTNET_EnableEventPipe"] = "1";
             startInfo.Environment["DOTNET_EventPipeOutputPath"] = tracePath;
             startInfo.Environment["DOTNET_EventPipeOutputStreaming"] = "1";
             startInfo.Environment["DOTNET_EventPipeCircularMB"] = "32";
             startInfo.Environment["DOTNET_EventPipeConfig"] =
-                "Microsoft-Windows-DotNETRuntime:4:5,Microsoft-CodeAnalysis-General:0:5";
+                "Microsoft-CodeAnalysis-General:5:5,Microsoft-Windows-DotNETRuntime:4:5";
         }
 
         using SafeFileHandle job = CompilerJob.Create(null);

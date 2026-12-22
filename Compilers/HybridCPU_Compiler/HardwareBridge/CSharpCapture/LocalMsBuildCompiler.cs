@@ -449,7 +449,7 @@ public static class LocalMsBuildCompiler
             start.Environment["DOTNET_HOST_PATH"] = compiler.Dotnet.Path;
             start.Environment["MSBuildSDKsPath"] = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
             foreach (string arg in new[] { "exec", build.MSBuild.Path, project, "-t:Compile", "-m:1", "-nr:false",
-                         "-noAutoResponse", "-p:UseSharedCompilation=false", "-p:BuildProjectReferences=false",
+                         "-noAutoResponse", "-p:UseSharedCompilation=false", "-p:ReportAnalyzer=true", "-p:BuildProjectReferences=false",
                          "-p:CscToolExe=CscLaunchProbe.exe", "-p:CscToolPath=" + probeDirectory,
                          "-p:TargetFramework=" + build.TargetFramework, "-p:Configuration=" + build.Configuration,
                          "-p:EmitCompilerGeneratedFiles=true", "-p:CompilerGeneratedFilesOutputPath=" + generatedRoot })
