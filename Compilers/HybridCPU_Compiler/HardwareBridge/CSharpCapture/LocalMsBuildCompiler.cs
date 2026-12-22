@@ -26,14 +26,171 @@ public static class LocalMsBuildCompiler
     {
         /// <summary>Retain the MSBuild binary log with imports in the private capture directory.</summary>
         public bool CapturePrivateImportLog { get; init; }
+        public LocalCompilerHost.ImagePin? AssetsFile { get; init; }
+        public LocalCompilerHost.ImagePin? LockFile { get; init; }
     }
 
     public sealed record ImportLog(string Path, long Bytes, string Sha256);
+
+    public sealed record DiagnosticTools(LocalCompilerHost.ImagePin GraphTool,
+        LocalCompilerHost.ImagePin CoreCli, ImmutableArray<LocalCompilerHost.ImagePin> Dependencies);
+
+    public sealed record VerifiedObservation(Completion Attempt, string ProjectionPath,
+        string ProjectionSha256, string EnvelopePath, string EnvelopeSha256);
 
     public sealed record Completion(LocalCompilerHost.Completion Compiler, BuildSelection Build,
         int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc)
     {
         public ImportLog? PrivateImportLog { get; internal init; }
+    }
+
+    /// <summary>Run Windows capture and the pinned diagnostic readers under one Host deadline.
+    /// The Host owns the private capture directory and all tool and runtime pins.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static async Task<VerifiedObservation> RunAndVerifyAsync(LocalCompilerHost host,
+        LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
+        DiagnosticTools tools, string requestPath, string snapshotSha256, string symbolSha256,
+        IReadOnlyDictionary<string, string> logicalPaths, CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+        if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
+            throw new ArgumentOutOfRangeException(nameof(scope));
+        long startTime = Stopwatch.GetTimestamp();
+        lifetime.CancelAfter(scope.Timeout);
+        var live = lifetime.Token;
+        var paths = logicalPaths.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
+        requestPath = CanonicalPath(requestPath);
+        string root = UnderRoot(build.CaptureDirectory, scope.Root);
+        using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
+        using var request = Open(new LocalCompilerHost.ImagePin(requestPath, scope.RequestSha256), live);
+        using var dotnet = Open(compiler.Dotnet, live);
+        using var graph = Open(tools.GraphTool, live);
+        using var core = Open(tools.CoreCli, live);
+        using var assets = build.AssetsFile is { } assetsPin ? Open(assetsPin, live) : null;
+        using var lockFile = build.LockFile is { } lockPin ? Open(lockPin, live) : null;
+        if (tools.Dependencies.IsDefaultOrEmpty || tools.Dependencies.Length > 256)
+            throw new InvalidDataException("Expected pinned diagnostic tool dependencies.");
+        var held = new List<FileStream>();
+        try
+        {
+            foreach (var dependency in tools.Dependencies) held.Add(Open(dependency, live));
+            Completion attempt = await RunAsync(host, scope, compiler,
+                build with { CapturePrivateImportLog = true }, live).ConfigureAwait(false);
+            if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)
+                throw new InvalidDataException("MSBuild did not supply a successful Local capture.");
+            using var binlog = Open(new LocalCompilerHost.ImagePin(log.Path, log.Sha256), live);
+            string projection = Path.Combine(root, scope.AttemptId.ToString("N") + ".imports.json");
+            string envelope = Path.Combine(root, scope.AttemptId.ToString("N") + ".local-attempt.json");
+            await RunReaderAsync(tools.GraphTool.Path, "project-local-imports-v1", log.Path, log.Sha256, projection)
+                .ConfigureAwait(false);
+            using var projectionFile = GeneratedOutputCapture.OpenPinnedRead(projection);
+            if (projectionFile.Length is < 1 or > 8 * 1024 * 1024)
+                throw new InvalidDataException("Local import projection exceeds its byte budget.");
+            byte[] projectionBytes = new byte[(int)projectionFile.Length];
+            await projectionFile.ReadExactlyAsync(projectionBytes, live).ConfigureAwait(false);
+            if (projectionFile.ReadByte() != -1) throw new IOException("Projection changed while reading.");
+            string projectionSha = Convert.ToHexStringLower(SHA256.HashData(projectionBytes));
+            VerifyTaskInputs(attempt, projectionBytes);
+            byte[] bytes = EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
+            string envelopeSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            await using (var file = new FileStream(envelope, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                await file.WriteAsync(bytes, live).ConfigureAwait(false);
+            using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
+            await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-capture", "--request", requestPath,
+                "--request-sha256", scope.RequestSha256, "--observation", envelope,
+                "--observation-sha256", envelopeSha, "--import-projection", projection).ConfigureAwait(false);
+            CheckLive();
+            return new(attempt, projection, projectionSha, envelope, envelopeSha);
+        }
+        finally
+        {
+            foreach (var file in held) file.Dispose();
+        }
+
+        void CheckLive()
+        {
+            live.ThrowIfCancellationRequested();
+            if (Stopwatch.GetElapsedTime(startTime) >= scope.Timeout)
+                throw new OperationCanceledException("Local diagnostic attempt expired.", live);
+        }
+
+        async Task RunReaderAsync(string assembly, params string[] arguments)
+        {
+            CheckLive();
+            var start = new ProcessStartInfo(compiler.Dotnet.Path)
+            {
+                UseShellExecute = false, StartSuspended = true, WorkingDirectory = root
+            };
+            foreach (string key in start.Environment.Keys.ToArray())
+                if (key.ToUpperInvariant() is not ("SYSTEMROOT" or "WINDIR" or "SYSTEMDRIVE"))
+                    start.Environment.Remove(key);
+            start.Environment["DOTNET_ROOT"] = Path.GetDirectoryName(compiler.Dotnet.Path)!;
+            start.Environment["TEMP"] = start.Environment["TMP"] = root;
+            start.ArgumentList.Add("exec");
+            start.ArgumentList.Add(assembly);
+            foreach (string argument in arguments) start.ArgumentList.Add(argument);
+            using var job = CscCaptureHost.CompilerJob.Create(null);
+            using var process = new Process { StartInfo = start };
+            if (!process.Start()) throw new IOException("Local diagnostic reader did not start.");
+            CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, null);
+            try
+            {
+                await process.WaitForExitAsync(live).ConfigureAwait(false);
+                CheckLive();
+                if (process.ExitCode != 0 || !CscCaptureHost.CompilerJob.Empty(job))
+                    throw new InvalidDataException("Local diagnostic reader refused the capture or left descendants running.");
+            }
+            catch
+            {
+                if (!CscCaptureHost.CompilerJob.Empty(job)) CscCaptureHost.CompilerJob.Terminate(job);
+                if (!CscCaptureHost.CompilerJob.WaitForEmpty(job))
+                    throw new IOException("Local diagnostic reader tree drain could not be confirmed.");
+                throw;
+            }
+        }
+    }
+
+    private static void VerifyTaskInputs(Completion attempt, byte[] projection)
+    {
+        using var document = JsonDocument.Parse(projection, new JsonDocumentOptions { MaxDepth = 12 });
+        var root = document.RootElement;
+        var build = attempt.Build;
+        var csc = attempt.Compiler.Capture ?? throw new InvalidDataException("Csc inputs are unavailable.");
+        string cwd = Path.GetDirectoryName(build.Project.Path)!;
+        bool SameProject(JsonElement item) => string.Equals(item.GetProperty("project").GetString(),
+            build.Project.Path, StringComparison.OrdinalIgnoreCase);
+        var events = root.GetProperty("cscInputs").EnumerateArray().Where(SameProject).Take(2).ToArray();
+        var declared = csc.DeclaredInputs.Where(row => row.Kind == "analyzer").Select(row => row.Path);
+        if (events.Length > 1 || (events.Length == 0 ? declared.Any() :
+            !events[0].GetProperty("analyzers").EnumerateArray()
+                .Select(row => Path.GetFullPath(row.GetString()!, cwd))
+                .SequenceEqual(declared, StringComparer.OrdinalIgnoreCase)))
+            throw new InvalidDataException("Final Csc Analyzer items differ from the pinned response inputs.");
+
+        CheckProperty(build.AssetsFile?.Path, "ProjectAssetsFile");
+        CheckProperty(build.LockFile?.Path, "NuGetLockFilePath");
+        string sdkPath = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
+        CheckProperty(sdkPath, "MSBuildSDKsPath");
+        var compilerImages = attempt.Compiler.Images.Where(image => image.Mvid.HasValue)
+            .ToDictionary(image => image.Path, StringComparer.OrdinalIgnoreCase);
+        foreach (var loaded in root.GetProperty("loadedAssemblies").EnumerateArray())
+        {
+            string path = loaded.GetProperty("path").GetString()!;
+            if (compilerImages.TryGetValue(path, out var pinned) &&
+                loaded.GetProperty("mvid").GetGuid() != pinned.Mvid)
+                throw new InvalidDataException("A reported MSBuild load differs from the pinned runtime identity.");
+        }
+
+        void CheckProperty(string? expected, string name)
+        {
+            if (expected is null) return;
+            string[] values = root.GetProperty("evaluationProperties").EnumerateArray()
+                .Where(row => SameProject(row) && row.GetProperty("name").GetString() == name)
+                .Select(row => Path.GetFullPath(row.GetProperty("value").GetString()!, cwd))
+                .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+            if (values is not [var path] || !StringComparer.OrdinalIgnoreCase.Equals(path, expected))
+                throw new InvalidDataException("An evaluated restore input differs from its Host pin.");
+        }
     }
 
     /// <summary>Build a diagnostic handoff from the retained Host completion and an independently pinned import projection.</summary>
@@ -69,6 +226,8 @@ public static class LocalMsBuildCompiler
             completion.Build.TargetFramework,
             completion.Build.Configuration,
             completion.Build.RuntimeIdentifier,
+            assetsFile = completion.Build.AssetsFile,
+            lockFile = completion.Build.LockFile,
             responseSha256 = capture.ResponseSha256,
             binlogSha256 = log.Sha256,
             binlogBytes = log.Bytes,
