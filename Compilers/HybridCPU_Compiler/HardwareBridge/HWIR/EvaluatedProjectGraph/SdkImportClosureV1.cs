@@ -494,7 +494,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 (long Length, string Sha, FileStream Lease) pin = pins[Path.GetFullPath(assets)];
                 // Authenticate every declared package file, including build
                 // imports, analyzer dependencies and transitive runtime assets.
-                using JsonDocument document = JsonDocument.Parse(pin.Lease);
+                using JsonDocument document = ReadPinnedNuGetDocument(pin, assets);
                 JsonElement root = document.RootElement;
                 RejectDuplicates(root);
                 var folders = root.GetProperty("packageFolders").EnumerateObject().Select(p => p.Name).ToArray();
@@ -728,7 +728,10 @@ internal sealed class SdkImportClosureV1 : IDisposable
                 Require(lockPath);
                 (long Length, string Sha, FileStream Lease) lockPin = pins[lockPath];
                 if (assetIdentity is not null)
-                    CheckPackageLock(lockPin.Lease, instance.GetPropertyValue("TargetFramework"), basePackages);
+                {
+                    using JsonDocument packageLock = ReadPinnedNuGetDocument(lockPin, lockPath);
+                    CheckPackageLock(packageLock.RootElement, instance.GetPropertyValue("TargetFramework"), basePackages);
+                }
                 lockIdentity = new { path = lockPath, byteLength = lockPin.Length, sha256 = lockPin.Sha };
             }
             else if (instance.GetPropertyValue("RestoreLockedMode").Equals("true", StringComparison.OrdinalIgnoreCase) ||
@@ -1067,11 +1070,19 @@ internal sealed class SdkImportClosureV1 : IDisposable
         return bytes;
     }
 
-    private static void CheckPackageLock(Stream stream, string framework,
+    private static JsonDocument ReadPinnedNuGetDocument((long Length, string Sha, FileStream Lease) pin, string path)
+    {
+        byte[] bytes = ReadPinnedDocument(pin.Lease, checked((int)pin.Length), pin.Sha,
+            "Approved NuGet document changed: " + path);
+        // The stream parser accepted a UTF-8 BOM. Hash the whole file before removing it.
+        ReadOnlyMemory<byte> json = bytes;
+        if (bytes.AsSpan().StartsWith("\uFEFF"u8)) json = json[3..];
+        return JsonDocument.Parse(json);
+    }
+
+    private static void CheckPackageLock(JsonElement root, string framework,
         Dictionary<string, (string Version, string Hash)> resolved)
     {
-        using JsonDocument document = JsonDocument.Parse(stream);
-        JsonElement root = document.RootElement;
         RejectDuplicates(root);
         if (root.GetProperty("version").GetInt32() is not (1 or 2) ||
             !root.GetProperty("dependencies").TryGetProperty(framework, out JsonElement group))
