@@ -121,10 +121,10 @@ internal static class LocalImportLogReader
             }
             if (entry is not ProjectImportedEventArgs row) return;
             if (imports.Count >= 8192 || row.ProjectFile is not { Length: > 0 and <= 4096 } importing ||
-                row.ImportedProjectFile is not { Length: <= 4096 } imported)
-                throw new InvalidDataException("Unsupported or excessive import event.");
+                row.ImportedProjectFile is { Length: > 4096 })
+                throw new InvalidDataException($"Unsupported import event owner={row.ProjectFile?.Length} target={row.ImportedProjectFile?.Length} ignored={row.ImportIgnored}.");
             imports.Add(new(imports.Count, row.BuildEventContext?.NodeId ?? -1,
-                row.BuildEventContext?.ProjectContextId ?? -1, importing, imported, row.ImportIgnored));
+                row.BuildEventContext?.ProjectContextId ?? -1, importing, row.ImportedProjectFile ?? string.Empty, row.ImportIgnored));
         };
         replay.Replay(events, CancellationToken.None);
         if (!finished || imports.Count == 0 || expanded.Position != expanded.Length)

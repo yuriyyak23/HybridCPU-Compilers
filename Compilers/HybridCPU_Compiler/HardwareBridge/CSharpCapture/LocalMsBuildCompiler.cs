@@ -50,7 +50,20 @@ public static class LocalMsBuildCompiler
     public static async Task<VerifiedObservation> RunAndVerifyAsync(LocalCompilerHost host,
         LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
         DiagnosticTools tools, string requestPath, string snapshotSha256, string symbolSha256,
-        IReadOnlyDictionary<string, string> logicalPaths, CancellationToken token = default)
+        IReadOnlyDictionary<string, string> logicalPaths, CancellationToken token = default) =>
+        await RunVerifiedAsync(host, scope, compiler, build, tools, requestPath, snapshotSha256, symbolSha256,
+            logicalPaths, false, token).ConfigureAwait(false);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static Task<VerifiedObservation> RunFreshAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
+        LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent, CancellationToken token) =>
+        RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(), true, token);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static async Task<VerifiedObservation> RunVerifiedAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
+        LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string requestPath,
+        string snapshotSha256, string symbolSha256, IReadOnlyDictionary<string, string> logicalPaths, bool fresh,
+        CancellationToken token)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -103,12 +116,15 @@ public static class LocalMsBuildCompiler
             if (projectionFile.ReadByte() != -1) throw new IOException("Projection changed while reading.");
             string projectionSha = Convert.ToHexStringLower(SHA256.HashData(projectionBytes));
             VerifyTaskInputs(attempt, projectionBytes, live);
-            byte[] bytes = EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
+            byte[] bytes = fresh ? FreshInputs(attempt, projectionSha) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
             string envelopeSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
             await using (var file = new FileStream(envelope, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 await file.WriteAsync(bytes, live).ConfigureAwait(false);
             using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
-            await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-capture", "--request", requestPath,
+            if (fresh)
+                await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "snapshot-local-capture", envelope,
+                    envelopeSha, Path.Combine(root, "snapshot-request.json")).ConfigureAwait(false);
+            else await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-capture", "--request", requestPath,
                 "--request-sha256", scope.RequestSha256, "--observation", envelope,
                 "--observation-sha256", envelopeSha, "--import-projection", projection).ConfigureAwait(false);
             CheckLive();
@@ -160,6 +176,34 @@ public static class LocalMsBuildCompiler
                 throw;
             }
         }
+    }
+
+    private static byte[] FreshInputs(Completion attempt, string projectionSha256)
+    {
+        var scope = attempt.Compiler.RequestScope;
+        var build = attempt.Build;
+        var capture = attempt.Compiler.Capture ?? throw new InvalidDataException("Missing compiler capture.");
+        if (capture.GeneratedFiles.IsDefault || capture.GeneratedOutputReceiptSha256 is null ||
+            capture.DeclaredInputs.IsDefaultOrEmpty || capture.DeclaredInputs.Length > 512)
+            throw new InvalidDataException("Incomplete Local compiler inventory.");
+        string cwd = Path.GetDirectoryName(build.Project.Path)!;
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "hardwarebridge/local-snapshot-input/v1", intentSha256 = scope.RequestSha256,
+            projectPath = build.Project.Path, projectSha256 = build.Project.Sha256,
+            sdkVersion = Path.GetFileName(Path.GetDirectoryName(build.MSBuild.Path)),
+            build.TargetFramework, build.Configuration, scope.InvocationId, scope.AttemptId,
+            capture.ResponseSha256, responseBase64 = Convert.ToBase64String(capture.ResponseBytes.AsSpan()),
+            projectionSha256, binlogSha256 = attempt.PrivateImportLog!.Sha256,
+            inputs = capture.DeclaredInputs.Select(x => new { x.Kind,
+                path = x.Kind == "source" ? Path.GetRelativePath(cwd, x.Path).Replace('\\', '/') :
+                    x.Kind + "/" + Path.GetFileName(x.Path),
+                physicalPath = x.Path, x.Sha256, bytes = x.Bytes.Length }),
+            outputs = capture.GeneratedFiles.Select(x => new { x.Path,
+                physicalPath = Path.Combine(capture.GeneratedCaptureDirectory!, x.Path), x.Sha256, x.Bytes })
+        }, JsonSerializerOptions.Web);
+        if (bytes.Length > 256 * 1024) throw new InvalidDataException("Local snapshot input exceeds budget.");
+        return bytes;
     }
 
     private static void VerifyTaskInputs(Completion attempt, byte[] projection, CancellationToken token)

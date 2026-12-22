@@ -109,12 +109,14 @@ public sealed class LocalAttemptIsolation : IDisposable
         security.AddAccessRule(new FileSystemAccessRule(currentUser,
             FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
         security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(AppContainerSid), appRights,
-            inherit, PropagationFlags.None, AccessControlType.Allow));
+            appRights == FileSystemRights.Traverse ? InheritanceFlags.None : inherit, PropagationFlags.None, AccessControlType.Allow));
         directory.SetAccessControl(security);
         var verified = directory.GetAccessControl(AccessControlSections.Access);
         var rules = verified.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
         if (!verified.AreAccessRulesProtected || rules.Length != 2 || rules.Any(rule =>
-                rule.AccessControlType != AccessControlType.Allow || rule.InheritanceFlags != inherit ||
+                rule.AccessControlType != AccessControlType.Allow || rule.InheritanceFlags !=
+                (rule.IdentityReference.Value == AppContainerSid && appRights == FileSystemRights.Traverse ? InheritanceFlags.None : inherit) ||
+                rule.FileSystemRights != ((rule.IdentityReference.Value == AppContainerSid ? appRights : FileSystemRights.FullControl) | FileSystemRights.Synchronize) ||
                 rule.IdentityReference.Value != AppContainerSid && rule.IdentityReference.Value != currentUser.Value))
             throw new InvalidDataException("Isolation directory ACL verification failed.");
     }

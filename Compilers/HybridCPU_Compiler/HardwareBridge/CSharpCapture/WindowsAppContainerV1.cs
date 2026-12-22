@@ -83,16 +83,49 @@ internal static class WindowsAppContainerV1
         }
     }
 
-    private static void VerifyToken(nint process, nint expectedSid)
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool DuplicateToken(SafeAccessTokenHandle source, int level, out SafeAccessTokenHandle token);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AccessMapping { public uint Read, Write, Execute, All; }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool AccessCheck(byte[] descriptor, SafeAccessTokenHandle token, uint desired,
+        ref AccessMapping mapping, [Out] byte[] privileges, ref uint length, out uint granted, out bool allowed);
+
+    // Check the effective restriction on this suspended Local process, including positive controls.
+    private static bool RestrictedPackageAccess(SafeAccessTokenHandle source, nint sid)
+    {
+        if (!DuplicateToken(source, 2, out var token)) throw new Win32Exception();
+        using (token)
+        {
+            bool Grants(string group)
+            {
+                var security = new System.Security.AccessControl.RawSecurityDescriptor(
+                    $"O:SYG:SYD:(A;;0x1;;;WD)(A;;0x1;;;{group})");
+                byte[] bytes = new byte[security.BinaryLength];
+                security.GetBinaryForm(bytes, 0);
+                var mapping = new AccessMapping { Read = 1, Write = 2, Execute = 4, All = 7 };
+                uint length = 1024;
+                if (!AccessCheck(bytes, token, 1, ref mapping, new byte[length], ref length, out uint granted, out bool allowed))
+                    throw new Win32Exception();
+                return allowed && granted == 1;
+            }
+            return Grants(new System.Security.Principal.SecurityIdentifier(sid).Value) &&
+                Grants("S-1-15-2-2") && !Grants("S-1-15-2-1");
+        }
+    }
+
+    private static void VerifyToken(nint process, nint expectedSid, bool local = false)
     {
         using SafeProcessHandle borrowed = new SafeProcessHandle(process, false);
-        if (!OpenProcessToken(borrowed, 0x0008, out SafeAccessTokenHandle? token)) throw new Win32Exception();
+        if (!OpenProcessToken(borrowed, local ? 0x000Au : 0x0008u, out SafeAccessTokenHandle? token)) throw new Win32Exception();
         using (token)
         {
             byte[] Query(int kind)
             {
                 GetTokenInformation(token, kind, 0, 0, out int size);
-                if (size is < 4 or > 65536) throw new InvalidDataException("Invalid token information size.");
+                if (size is < 4 or > 65536) throw new InvalidDataException($"Invalid token information size {size} for {kind}, error {Marshal.GetLastWin32Error()}.");
                 nint buffer = Marshal.AllocHGlobal(size);
                 try
                 {
@@ -105,7 +138,8 @@ internal static class WindowsAppContainerV1
             }
             const int tokenIsLessPrivilegedAppContainer = 46;
             if (BitConverter.ToInt32(Query(29), 0) != 1 || BitConverter.ToInt32(Query(30), 0) != 0 ||
-                BitConverter.ToInt32(Query(tokenIsLessPrivilegedAppContainer), 0) != 1)
+                (local ? !RestrictedPackageAccess(token, expectedSid) :
+                    BitConverter.ToInt32(Query(tokenIsLessPrivilegedAppContainer), 0) != 1))
                 throw new InvalidDataException("Expected a less privileged AppContainer without capabilities.");
             GetTokenInformation(token, 31, 0, 0, out int size);
             if (size < IntPtr.Size || size > 65536) throw new InvalidDataException("Invalid AppContainer SID information.");
@@ -186,7 +220,7 @@ internal static class WindowsAppContainerV1
         return command.ToString();
     }
 
-    public static SuspendedChild Start(ProcessStartInfo start, string appContainerSid)
+    public static SuspendedChild Start(ProcessStartInfo start, string appContainerSid, bool local = false)
     {
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         if (start.UseShellExecute || start.RedirectStandardInput || start.RedirectStandardOutput ||
@@ -225,7 +259,7 @@ internal static class WindowsAppContainerV1
             const uint flags = 0x00080000 | 0x00000004 | 0x00000400;
             if (!CreateProcess(start.FileName, command, 0, 0, false, flags, env, start.WorkingDirectory, ref startup, out ProcessInfo child))
                 throw new Win32Exception();
-            try { VerifyToken(child.Process, sid); }
+            try { VerifyToken(child.Process, sid, local); }
             catch
             {
                 using SafeProcessHandle process = new SafeProcessHandle(child.Process, true);

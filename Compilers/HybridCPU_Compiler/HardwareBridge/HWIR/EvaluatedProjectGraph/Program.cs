@@ -10,7 +10,7 @@ if (args is ["project-local-imports-v1", var binlog, var binlogSha256, var proje
     catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or
         UnauthorizedAccessException or NotSupportedException or InvalidOperationException or FormatException)
     {
-        Console.Error.WriteLine("REFUSED: invalid, incomplete or excessive local MSBuild log.");
+        Console.Error.WriteLine($"REFUSED: {error.GetBaseException().GetType().Name} {(error.GetBaseException() is InvalidDataException e ? e.Message : "binlog")}");
         Environment.ExitCode = 2;
     }
     return;

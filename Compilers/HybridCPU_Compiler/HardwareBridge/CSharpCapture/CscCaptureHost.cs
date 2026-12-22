@@ -233,11 +233,14 @@ public static class CscCaptureHost
         startInfo.Environment["DOTNET_MULTILEVEL_LOOKUP"] = "0";
         startInfo.Environment["TEMP"] = selectedTempDirectory;
         startInfo.Environment["TMP"] = selectedTempDirectory;
+        startInfo.Environment["USERPROFILE"] = selectedTempDirectory;
+        startInfo.Environment["LOCALAPPDATA"] = selectedTempDirectory;
+        startInfo.Environment["APPDATA"] = selectedTempDirectory;
 
         using SafeFileHandle job = CompilerJob.Create(null);
         startInfo.StartSuspended = true;
         checkLive();
-        using WindowsAppContainerV1.SuspendedChild sandbox = WindowsAppContainerV1.Start(startInfo, appContainerSid);
+        using WindowsAppContainerV1.SuspendedChild sandbox = WindowsAppContainerV1.Start(startInfo, appContainerSid, local: true);
         using Process child = sandbox.Process;
         long creationTime = 0;
         CompilerJob.AttachAndResume(job, child, token, () =>
@@ -1366,6 +1369,8 @@ public static class CscCaptureHost
                     "deterministic" or "deterministic+" or "utf8output" or "fullpaths" or
                     "errorreport" or "filealign" or "highentropyva" or "highentropyva+" or
                     "highentropyva-" or "reportanalyzer" or "preferreduilang" => "",
+                    "features" when allowAbsolute && colon > 0 &&
+                        argument[(colon + 1)..] == "InterceptorsNamespaces=;Microsoft.Extensions.Validation.Generated" => "",
                     "platform" when colon > 0 && argument[(colon + 1)..].Equals("anycpu", StringComparison.OrdinalIgnoreCase) => "",
                     _ => throw new InvalidDataException($"Unsupported Csc option /{option}.")
                 };
@@ -1377,7 +1382,8 @@ public static class CscCaptureHost
             }
             else if (!argument.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Unsupported positional Csc input.");
-            if (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', ',', '*', '?', '"', '\0']) >= 0)
+            if (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', '*', '?', '"', '\0']) >= 0 ||
+                value.Contains(',') && !(allowAbsolute && kind == "source"))
                 throw new InvalidDataException("Expected one unambiguous compiler input per argument.");
             string path = Path.GetFullPath(value, cwd);
             string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
