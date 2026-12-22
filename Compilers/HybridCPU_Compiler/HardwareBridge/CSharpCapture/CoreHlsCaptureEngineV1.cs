@@ -296,6 +296,11 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         LocalCompilerHost.Scope origin, CancellationToken token) =>
         _snapshots.ValidateLocalPublicationScope(scope, claimId, origin, token);
 
+    internal (Guid LeaseId, CoreHlsProjectPinV1 Revision) AdmitLocal(LocalPublicationScope scope, CancellationToken token) =>
+        _snapshots.AdmitLocal(scope, token);
+
+    internal void ReleaseLocal(Guid attempt, Guid lease) => _snapshots.ReleaseLocal(attempt, lease);
+
     /// <summary>Reconcile a lost acknowledgement against authenticated workspace
     /// state. Never retry Advance or infer success from matching project contents
     /// at a later generation. The caller must also review the returned retention.</summary>

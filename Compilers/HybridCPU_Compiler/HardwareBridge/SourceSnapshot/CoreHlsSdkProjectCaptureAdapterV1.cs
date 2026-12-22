@@ -2391,6 +2391,28 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal (Guid LeaseId, CoreHlsProjectPinV1 Revision) AdmitLocal(LocalPublicationScope scope, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).AdmitLocal(scope, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
+    internal void ReleaseLocal(Guid attempt, Guid lease)
+    {
+        EnterSnapshotGate(default);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).ReleaseLocal(attempt, lease);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     private CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
         CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile,
         Guid? correlationId, out CoreHlsProjectPinMeasurementV1? measurement)
@@ -3637,7 +3659,7 @@ internal sealed class CaptureWorkspace : IDisposable
         InstallFile(temp, Local(name), replace);
     }
 
-    private void Commit(State state)
+    private void Commit(State state, Action? validateScope = null)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         long preparedBytes = 0;
@@ -3647,7 +3669,7 @@ internal sealed class CaptureWorkspace : IDisposable
         Interlocked.Increment(ref ledgerCommits);
         try
         {
-            CommitCore(state, ref preparedBytes, ref generation, ref proposedHead);
+            CommitCore(state, ref preparedBytes, ref generation, ref proposedHead, validateScope);
             outcome = CoreHlsLedgerOperationOutcomeV1.Completed;
             Interlocked.Increment(ref ledgerCommitted);
         }
@@ -3683,7 +3705,8 @@ internal sealed class CaptureWorkspace : IDisposable
         }
     }
 
-    private void CommitCore(State state, ref long preparedBytes, ref long? generation, ref byte[]? proposedHead)
+    private void CommitCore(State state, ref long preparedBytes, ref long? generation, ref byte[]? proposedHead,
+        Action? validateScope = null)
     {
         state = state with { Version = (remote is null ? 9 : 10) + (state.PhysicalVariants is null ? 0 : 2),
             Generation = remote is null ? 0 : checked((remoteHead?.Generation ?? 0) + 1),
@@ -3709,9 +3732,11 @@ internal sealed class CaptureWorkspace : IDisposable
             if (remote is not null)
             {
                 if (ReadRecoveryFloor() != prior) throw new InvalidDataException("Recovery floor changed during prepare.");
+                validateScope?.Invoke();
                 remoteHead = remote.Advance(remoteHead, nextHead);
                 PersistRecoveryFloor(remoteHead, prior);
             }
+            if (remote is null) validateScope?.Invoke();
             InstallMachineHead(nextHead);
             InstallFile(Local(Prepared), Local(Ledger), true);
         }
@@ -4027,6 +4052,63 @@ internal sealed class CaptureWorkspace : IDisposable
         if (reused) Interlocked.Increment(ref reusedCaptures);
         else Interlocked.Increment(ref newCaptures);
         if (reopen) Interlocked.Increment(ref reopens);
+    }
+
+    internal (Guid LeaseId, CoreHlsProjectPinV1 Revision) AdmitLocal(LocalPublicationScope scope, CancellationToken token)
+    {
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        var retained = scope.RetainedRun;
+        var pin = retained.Request;
+        using var input = global::GeneratedOutputCapture.OpenPinnedRead(pin.Path);
+        if (input.Length is < 2 or > 12 * 1024 * 1024)
+            throw new InvalidDataException("Local capture exceeds store bounds.");
+        byte[] bytes = new byte[(int)input.Length];
+        input.ReadExactly(bytes);
+        if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != pin.Sha256)
+            throw new InvalidDataException("Local capture pin changed.");
+        using AuthorityLock gate = Lock();
+        State state = Load(token: token, reconcile: false);
+        if (CurrentProjectPin(state, scope.Predecessor.ProjectId) != scope.Predecessor)
+            throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
+        string id = RunKey("local/v1/" + scope.Origin.AttemptId.ToString("N"));
+        ValidateUnusedRun(state, id, token);
+        if (state.Active.Count >= capacity || state.Blobs.Count >= 4096 ||
+            bytes.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
+            throw new InvalidOperationException("Local store budget exhausted.");
+        string snapshot = retained.Compilation.LocalSnapshotSha256;
+        if (state.Blobs.TryGetValue(pin.Sha256, out var existing) && existing.Snapshot != snapshot)
+            throw new InvalidDataException("Local store snapshot conflict.");
+        state = ConsumeRun(state, id, token);
+        if (existing is null)
+        {
+            Write(pin.Sha256 + ".capture", bytes, false, token);
+            state.Blobs.Add(pin.Sha256, new Blob(pin.Sha256, snapshot, bytes.Length));
+        }
+        Guid leaseId = Guid.NewGuid();
+        var lease = new Lease(leaseId, pin.Sha256, checked(state.Clock + scope.Origin.Timeout.Ticks));
+        state.Active.Add(id, lease);
+        void Check()
+        {
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            RequireLiveLease(state, lease);
+        }
+        Check();
+        Commit(state, Check);
+        Check();
+        return (leaseId, CurrentProjectPin(state, scope.Predecessor.ProjectId));
+    }
+
+    internal void ReleaseLocal(Guid attempt, Guid leaseId)
+    {
+        if (attempt == Guid.Empty || leaseId == Guid.Empty)
+            throw new ArgumentException("Expected the issued Local attempt and lease.");
+        using AuthorityLock gate = Lock();
+        State state = Load(reconcile: false);
+        string id = RunKey("local/v1/" + attempt.ToString("N"));
+        if (!state.Active.TryGetValue(id, out var lease)) return;
+        if (lease.Id != leaseId) throw new InvalidDataException("Local lease ownership changed.");
+        state.Active.Remove(id);
+        CommitLeaseRemoval(state, [id], expiry: false);
     }
 
     private static long RequireLiveLease(State state, Lease lease, bool releasing = false)
@@ -4531,7 +4613,7 @@ internal sealed class CaptureWorkspace : IDisposable
         scope.CheckBinding(claimId, origin, token);
         State state = Load(token: token, reconcile: false);
         var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
-        if (current != scope.Predecessor) throw new CoreHlsPinConflictException(current);
+        if (current != scope.ExpectedLedgerRevision) throw new CoreHlsPinConflictException(current);
         scope.CheckBinding(claimId, origin, token);
     }
 

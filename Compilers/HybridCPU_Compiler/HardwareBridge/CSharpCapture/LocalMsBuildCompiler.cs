@@ -252,6 +252,7 @@ public static class LocalMsBuildCompiler
                     }
                     publication.Retain(new LocalRetainedRun(publication, requestPin, resultPin, envelopeSha, compilationPins));
                     publication.VerifyPredecessor(live);
+                    publication.AdmitToStore(live);
                     await retain!(publication, live).ConfigureAwait(false);
                     publication.VerifyPredecessor(live);
                 }

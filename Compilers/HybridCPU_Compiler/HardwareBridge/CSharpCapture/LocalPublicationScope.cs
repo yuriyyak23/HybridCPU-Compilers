@@ -7,6 +7,9 @@ public sealed class LocalPublicationScope : IDisposable
     private readonly Action _checkLive;
     private int _disposed;
     private LocalRetainedRun? _run;
+    private Guid? _storeLease;
+    private CoreHlsProjectPinV1? _admittedRevision;
+    internal CoreHlsProjectPinV1 ExpectedLedgerRevision => _admittedRevision ?? Predecessor;
 
     internal LocalPublicationScope(CoreHlsCaptureEngineV1 engine, string projectId, Guid claimId,
         LocalCompilerHost.Scope origin, Action checkLive, CancellationToken token)
@@ -26,6 +29,18 @@ public sealed class LocalPublicationScope : IDisposable
     public LocalCompilerHost.Scope Origin { get; }
     public Guid ClaimId { get; }
     public CoreHlsProjectPinV1 Predecessor { get; }
+
+    /// <summary>Register Local snapshot bytes with the persistent store. This does not publish a project pin.</summary>
+    public Guid AdmitToStore(CancellationToken token = default)
+    {
+        CheckLive();
+        if (_storeLease.HasValue) throw new InvalidOperationException("Local admission is single-use.");
+        var admission = _engine.AdmitLocal(this, token);
+        _storeLease = admission.LeaseId;
+        _admittedRevision = admission.Revision;
+        CheckLive();
+        return _storeLease.Value;
+    }
 
     /// <summary>Retained pins are usable only while the issuing Host callback is live.</summary>
     public LocalRetainedRun RetainedRun
@@ -65,7 +80,13 @@ public sealed class LocalPublicationScope : IDisposable
         CheckLive();
     }
 
-    public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // Revoke the in-process capability before attempting durable cleanup.
+        // Cleanup is permitted after expiry and does not inherit the canceled execution token.
+        if (_storeLease is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+    }
 
     /// <summary>Persist immutable Local evidence under an exclusive retention lock.
     /// This does not advance the workspace ledger or issue a commit receipt.</summary>
