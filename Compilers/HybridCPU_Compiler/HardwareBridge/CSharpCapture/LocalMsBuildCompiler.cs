@@ -135,6 +135,22 @@ public static class LocalMsBuildCompiler
             if (fresh)
             {
                 var run = attempt.Compiler;
+                LocalCompilerHost.ImagePin? generatorReport = null;
+                string report = Path.Combine(compiler.TempDirectory, "roslyn-events.json");
+                if (File.Exists(report))
+                {
+                    using var original = GeneratedOutputCapture.OpenPinnedRead(report);
+                    if (original.Length is > 0 and <= 4 * 1024 * 1024)
+                    {
+                        byte[] reportBytes = new byte[(int)original.Length];
+                        await original.ReadExactlyAsync(reportBytes, live).ConfigureAwait(false);
+                        string destination = Path.Combine(root, scope.AttemptId.ToString("N") + ".csc-report.json");
+                        await using (var file = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            await file.WriteAsync(reportBytes, live).ConfigureAwait(false);
+                        generatorReport = new(destination, Convert.ToHexStringLower(SHA256.HashData(reportBytes)));
+                        held.Add(Open(generatorReport, live, 4 * 1024 * 1024));
+                    }
+                }
                 LocalCompilerHost.ImagePin? traceProjection = null;
                 if (run.Capture?.Trace is { } trace)
                 {
@@ -155,7 +171,7 @@ public static class LocalMsBuildCompiler
                 {
                     scope.AttemptId, scope.InvocationId, hostProcessId = Environment.ProcessId, intentSha256 = scope.RequestSha256,
                     run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
-                    trace = run.Capture?.Trace, traceProjection,
+                    trace = run.Capture?.Trace, traceProjection, generatorReport,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
                     projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
@@ -449,11 +465,13 @@ public static class LocalMsBuildCompiler
             start.Environment["DOTNET_HOST_PATH"] = compiler.Dotnet.Path;
             start.Environment["MSBuildSDKsPath"] = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
             foreach (string arg in new[] { "exec", build.MSBuild.Path, project, "-t:Compile", "-m:1", "-nr:false",
-                         "-noAutoResponse", "-p:UseSharedCompilation=false", "-p:ReportAnalyzer=true", "-p:BuildProjectReferences=false",
+                         "-noAutoResponse", "-p:UseSharedCompilation=false", "-p:BuildProjectReferences=false",
                          "-p:CscToolExe=CscLaunchProbe.exe", "-p:CscToolPath=" + probeDirectory,
                          "-p:TargetFramework=" + build.TargetFramework, "-p:Configuration=" + build.Configuration,
                          "-p:EmitCompilerGeneratedFiles=true", "-p:CompilerGeneratedFilesOutputPath=" + generatedRoot })
                 start.ArgumentList.Add(arg);
+            if (compiler.RuntimeFiles.Any(pin => pin.Path == Path.Combine(scope.Root, "observer", "HardwareBridge.CSharpCapture.dll")))
+                start.ArgumentList.Add("-p:ReportAnalyzer=true");
             if (build.RuntimeIdentifier is { } runtime) start.ArgumentList.Add("-p:RuntimeIdentifier=" + runtime);
             if (importLog is not null) start.ArgumentList.Add("-bl:LogFile=" + importLog + ";ProjectImports=Embed");
             using var job = CscCaptureHost.CompilerJob.Create(null);
