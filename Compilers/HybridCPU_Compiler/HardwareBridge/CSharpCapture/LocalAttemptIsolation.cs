@@ -6,6 +6,7 @@ using System.Security.Principal;
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
 /// <summary>Creates a disposable LPAC profile and fresh, explicitly scoped attempt directories.</summary>
+[System.Runtime.Versioning.SupportedOSPlatform("windows")]
 public sealed class LocalAttemptIsolation : IDisposable
 {
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
@@ -25,7 +26,7 @@ public sealed class LocalAttemptIsolation : IDisposable
     /// <summary>
     /// Creates a unique no-capability LPAC profile. All paths must be fresh directories.
     /// Read-only paths receive read/list/execute access. Writable paths receive Modify.
-    /// Every path is retained for ACL restoration and removal when this object is disposed.
+    /// Disposal removes the profile. The private attempt tree remains available for review.
     /// </summary>
     public static LocalAttemptIsolation Create(string root, IEnumerable<string> readOnlyDirectories,
         IEnumerable<string> writableDirectories)
@@ -94,7 +95,6 @@ public sealed class LocalAttemptIsolation : IDisposable
         }
         catch
         {
-            RestoreAndRemove();
             throw;
         }
     }
@@ -139,10 +139,10 @@ public sealed class LocalAttemptIsolation : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        RestoreAndRemove();
+        RemoveProfile();
     }
 
-    private void RestoreAndRemove()
+    private void RemoveProfile()
     {
         int result = DeleteAppContainerProfile(_profileName);
         if (result < 0) throw new Win32Exception(result, "Could not remove the Local attempt AppContainer profile.");

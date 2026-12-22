@@ -60,7 +60,7 @@ internal static class Program
                 catch (OperationCanceledException) { return 130; }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"Local project refused: {ex}");
+                    Console.Error.WriteLine($"Local project refused: {ex.GetType().Name} {ex.Message}");
                     return 2;
                 }
             }

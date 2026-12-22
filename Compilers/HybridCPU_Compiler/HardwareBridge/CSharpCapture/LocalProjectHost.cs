@@ -29,7 +29,11 @@ public static class LocalProjectHost
         Directory.CreateDirectory(At("capture"));
         string stagedProject = Path.Combine(staged, Path.GetFileName(project));
         File.Copy(project, stagedProject);
-        foreach (var file in Directory.EnumerateFiles(source, "*.cs").Take(513))
+        string[] sources = Directory.EnumerateFiles(source, "*.cs").Take(513).ToArray();
+        if (sources.Length is 0 or > 512 || Directory.EnumerateDirectories(source)
+            .Any(dir => Path.GetFileName(dir) is not ("bin" or "obj")))
+            throw new InvalidDataException("Expected a flat standalone source inventory.");
+        foreach (var file in sources)
             File.Copy(file, Path.Combine(staged, Path.GetFileName(file)));
         string restore = Path.Combine(source, "obj");
         foreach (string suffix in new[] { ".nuget.g.props", ".nuget.g.targets" })
@@ -66,9 +70,15 @@ public static class LocalProjectHost
         string roslyn = Path.Combine(sdk, "Roslyn", "bincore");
         var runtime = new[] { "csc.deps.json", "csc.runtimeconfig.json", "Microsoft.CodeAnalysis.dll",
             "Microsoft.CodeAnalysis.CSharp.dll" }.Select(name => Path.Combine(roslyn, name))
-            .Concat(Directory.EnumerateFiles(sdk, "Microsoft.Build*.dll"))
+            .Concat(Directory.EnumerateFiles(sdk, "*.dll"))
+            .Concat(Directory.EnumerateFiles(System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory(), "*.dll"))
+            .Concat(Directory.EnumerateDirectories(Path.Combine(sdk, "Sdks"), "Microsoft.SourceLink.*")
+                .SelectMany(folder => Directory.EnumerateFiles(folder, "*.dll", SearchOption.AllDirectories)))
+            .Concat(Directory.EnumerateDirectories(sdk)
+                .Where(dir => Path.GetFileName(dir).Length is 2 or 5)
+                .SelectMany(dir => Directory.EnumerateFiles(dir, "Microsoft.Build*.resources.dll")))
             .Concat(Directory.EnumerateFiles(Path.Combine(sdk, "SdkResolvers"), "*.dll", SearchOption.AllDirectories))
-            .Select(PinFile).ToImmutableArray();
+            .Distinct(StringComparer.OrdinalIgnoreCase).Select(PinFile).ToImmutableArray();
         var selection = new LocalCompilerHost.Selection(PinFile(Path.GetFullPath(Path.Combine(sdk, @"..\..\dotnet.exe"))),
             PinFile(Path.Combine(roslyn, "csc.dll")), staged, At("temp"), runtime, []);
         var probe = Path.Combine(AppContext.BaseDirectory, "CscLaunchProbe.exe");

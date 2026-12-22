@@ -115,8 +115,28 @@ public static class LocalMsBuildCompiler
             await projectionFile.ReadExactlyAsync(projectionBytes, live).ConfigureAwait(false);
             if (projectionFile.ReadByte() != -1) throw new IOException("Projection changed while reading.");
             string projectionSha = Convert.ToHexStringLower(SHA256.HashData(projectionBytes));
-            VerifyTaskInputs(attempt, projectionBytes, live);
-            byte[] bytes = fresh ? FreshInputs(attempt, projectionSha) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
+            var loads = VerifyTaskInputs(attempt, projectionBytes, live);
+            string executionSha = "";
+            if (fresh)
+            {
+                var run = attempt.Compiler;
+                byte[] evidence = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    scope.AttemptId, scope.InvocationId, intentSha256 = scope.RequestSha256,
+                    run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
+                    attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
+                    run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
+                    projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
+                    loads.ReportedLoads, unmatchedLoads = loads.UnpinnedLoads, closure = loads.Status
+                }, JsonSerializerOptions.Web);
+                if (evidence.Length > 4 * 1024 * 1024) throw new InvalidDataException("Execution record exceeds bound.");
+                string execution = Path.Combine(root, scope.AttemptId.ToString("N") + ".execution.json");
+                await using (var stream = new FileStream(execution, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    await stream.WriteAsync(evidence, live).ConfigureAwait(false);
+                executionSha = Convert.ToHexStringLower(SHA256.HashData(evidence));
+                held.Add(Open(new LocalCompilerHost.ImagePin(execution, executionSha), live));
+            }
+            byte[] bytes = fresh ? FreshInputs(attempt, projectionSha, executionSha) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
             string envelopeSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
             await using (var file = new FileStream(envelope, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 await file.WriteAsync(bytes, live).ConfigureAwait(false);
@@ -178,7 +198,7 @@ public static class LocalMsBuildCompiler
         }
     }
 
-    private static byte[] FreshInputs(Completion attempt, string projectionSha256)
+    private static byte[] FreshInputs(Completion attempt, string projectionSha256, string executionSha256)
     {
         var scope = attempt.Compiler.RequestScope;
         var build = attempt.Build;
@@ -194,7 +214,7 @@ public static class LocalMsBuildCompiler
             sdkVersion = Path.GetFileName(Path.GetDirectoryName(build.MSBuild.Path)),
             build.TargetFramework, build.Configuration, scope.InvocationId, scope.AttemptId,
             capture.ResponseSha256, responseBase64 = Convert.ToBase64String(capture.ResponseBytes.AsSpan()),
-            projectionSha256, binlogSha256 = attempt.PrivateImportLog!.Sha256,
+            projectionSha256, executionSha256, binlogSha256 = attempt.PrivateImportLog!.Sha256,
             inputs = capture.DeclaredInputs.Select(x => new { x.Kind,
                 path = x.Kind == "source" ? Path.GetRelativePath(cwd, x.Path).Replace('\\', '/') :
                     x.Kind + "/" + Path.GetFileName(x.Path),
@@ -206,7 +226,7 @@ public static class LocalMsBuildCompiler
         return bytes;
     }
 
-    private static void VerifyTaskInputs(Completion attempt, byte[] projection, CancellationToken token)
+    private static LocalRuntimeObservationVerification.Assessment VerifyTaskInputs(Completion attempt, byte[] projection, CancellationToken token)
     {
         using var document = JsonDocument.Parse(projection, new JsonDocumentOptions { MaxDepth = 12 });
         var root = document.RootElement;
@@ -227,7 +247,7 @@ public static class LocalMsBuildCompiler
         CheckProperty(build.LockFile?.Path, "NuGetLockFilePath");
         string sdkPath = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
         CheckProperty(sdkPath, "MSBuildSDKsPath");
-        LocalRuntimeObservationVerification.Verify(projection, attempt.Compiler.Images, token);
+        return LocalRuntimeObservationVerification.Verify(projection, attempt.Compiler.Images, token);
 
         void CheckProperty(string? expected, string name)
         {
