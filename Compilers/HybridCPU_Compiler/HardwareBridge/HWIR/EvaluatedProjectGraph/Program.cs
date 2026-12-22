@@ -4,6 +4,18 @@ using Microsoft.Build.Evaluation;
 using Microsoft.Build.Execution;
 using Microsoft.Build.Graph;
 
+if (args is ["project-local-imports-v1", var binlog, var binlogSha256, var projection])
+{
+    try { LocalImportLogReader.Project(binlog, binlogSha256, projection); }
+    catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException or
+        UnauthorizedAccessException or NotSupportedException or InvalidOperationException or FormatException)
+    {
+        Console.Error.WriteLine("REFUSED: invalid, incomplete or excessive local MSBuild log.");
+        Environment.ExitCode = 2;
+    }
+    return;
+}
+
 // Native .NET projection of externally pinned MSBuild Csc task-event evidence.
 // The projection remains task-event-only: it is not OS argv, file-read, or trust evidence.
 if (args.Length > 0 && args[0] == "project-task-events-v1")

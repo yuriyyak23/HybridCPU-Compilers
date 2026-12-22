@@ -6,6 +6,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using HardwareBridge.CscLaunchProbe;
 using Microsoft.Win32.SafeHandles;
 
@@ -33,6 +34,51 @@ public static class LocalMsBuildCompiler
         int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc)
     {
         public ImportLog? PrivateImportLog { get; internal init; }
+    }
+
+    /// <summary>Build a diagnostic handoff from the retained Host completion and an independently pinned import projection.</summary>
+    public static byte[] EncodeObservation(Completion completion, string snapshotSha256, string symbolSha256,
+        string projectionSha256, IReadOnlyDictionary<string, string> logicalPaths)
+    {
+        ArgumentNullException.ThrowIfNull(logicalPaths);
+        if (completion.Compiler is not { ExitCode: 0, Capture: { } capture } ||
+            completion.PrivateImportLog is not { } log || capture.DeclaredInputs.IsDefaultOrEmpty ||
+            !Digest(snapshotSha256) || !Digest(symbolSha256) || !Digest(projectionSha256))
+            throw new InvalidDataException("A completed Local attempt and independent pins are required.");
+        var sources = new List<object>();
+        var references = new List<object>();
+        foreach (var row in capture.DeclaredInputs)
+        {
+            if (!logicalPaths.TryGetValue(row.Path, out string? path) || path is not { Length: > 0 and <= 4096 })
+                throw new InvalidDataException("Missing logical mapping for a declared compiler input.");
+            var observed = new { path, bytes = row.Bytes.Length, sha256 = row.Sha256 };
+            if (row.Kind == "source") sources.Add(observed);
+            else if (row.Kind == "metadataReference") references.Add(observed);
+            else throw new InvalidDataException("The flat snapshot handoff cannot represent this Csc input kind.");
+        }
+        var scope = completion.Compiler.RequestScope;
+        var sdkDirectory = Path.GetDirectoryName(completion.Build.MSBuild.Path)!;
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "circuitweave.local-compiler-attempt/v1",
+            invocationId = scope.InvocationId,
+            attemptId = scope.AttemptId,
+            requestSha256 = scope.RequestSha256,
+            projectPath = completion.Build.Project.Path,
+            sdkVersion = Path.GetFileName(sdkDirectory),
+            completion.Build.TargetFramework,
+            completion.Build.Configuration,
+            completion.Build.RuntimeIdentifier,
+            responseSha256 = capture.ResponseSha256,
+            binlogSha256 = log.Sha256,
+            binlogBytes = log.Bytes,
+            projectionSha256,
+            observation = new { schema = "circuitweave.local-csc-observation/v1", snapshotSha256, symbolSha256, sources, references }
+        }, JsonSerializerOptions.Web);
+        if (bytes.Length > 256 * 1024) throw new InvalidDataException("Local attempt envelope exceeds its byte budget.");
+        return bytes;
+
+        static bool Digest(string value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
     }
 
     /// <summary>The project and its MSBuild imports/tasks must be trusted by the host.
