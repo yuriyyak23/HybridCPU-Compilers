@@ -51,11 +51,18 @@ public sealed class LocalPublicationScope : IDisposable
     /// <summary>Detect a stale ledger. A successful read does not grant commit authority.</summary>
     public void VerifyPredecessor(CancellationToken token = default)
     {
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, token);
+    }
+
+    internal void CheckBinding(Guid claimId, LocalCompilerHost.Scope origin, CancellationToken token)
+    {
         CheckLive();
         token.ThrowIfCancellationRequested();
-        var current = _engine.ReadProjectPin(Predecessor.ProjectId, token);
+        if (claimId == Guid.Empty || claimId != ClaimId || origin != Origin)
+            throw new InvalidDataException("Local publication claim or Host origin differs.");
+        if (Predecessor.Schema != CoreHlsCaptureEngineV1.ProjectPinSchema)
+            throw new NotSupportedException("Unsupported Local predecessor schema.");
         CheckLive();
-        if (current != Predecessor) throw new CoreHlsPinConflictException(current);
     }
 
     public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
@@ -69,7 +76,7 @@ public sealed class LocalPublicationScope : IDisposable
         // The trusted Host provisions this directory. Do not silently create an authority root.
         if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
             throw new InvalidDataException("Expected a provisioned Local retention directory.");
-        using var rootIdentity = HardwareBridge.CscLaunchProbe.GeneratedOutputCapture.PinDirectoryIdentity(root);
+        using var rootIdentity = global::GeneratedOutputCapture.PinDirectoryIdentity(root);
         using var gate = new FileStream(Path.Combine(root, "local-retention.lock"), FileMode.OpenOrCreate,
             FileAccess.ReadWrite, FileShare.None);
         VerifyPredecessor(token);
@@ -78,7 +85,7 @@ public sealed class LocalPublicationScope : IDisposable
         {
             CheckLive();
             token.ThrowIfCancellationRequested();
-            using var file = HardwareBridge.CscLaunchProbe.GeneratedOutputCapture.OpenPinnedRead(pin.Path);
+            using var file = global::GeneratedOutputCapture.OpenPinnedRead(pin.Path);
             if (file.Length < 2 || file.Length > maximum) throw new InvalidDataException("Retention bounds exceeded.");
             byte[] bytes = new byte[(int)file.Length];
             file.ReadExactly(bytes);

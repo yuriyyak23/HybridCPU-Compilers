@@ -2378,6 +2378,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         CancellationToken token) =>
         ProjectPin(expected.ProjectId, expected, replacement, token, false, correlationId, out measurement);
 
+    internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
+        LocalCompilerHost.Scope origin, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ValidateLocalPublicationScope(scope, claimId, origin, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     private CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
         CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile,
         Guid? correlationId, out CoreHlsProjectPinMeasurementV1? measurement)
@@ -4507,6 +4520,19 @@ internal sealed class CaptureWorkspace : IDisposable
             throw;
         }
         return CurrentProjectPin(state, projectId);
+    }
+
+    internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
+        LocalCompilerHost.Scope origin, CancellationToken token)
+    {
+        scope.CheckBinding(claimId, origin, token);
+        ValidateProjectId(scope.Predecessor.ProjectId);
+        using AuthorityLock gate = Lock();
+        scope.CheckBinding(claimId, origin, token);
+        State state = Load(token: token, reconcile: false);
+        var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
+        if (current != scope.Predecessor) throw new CoreHlsPinConflictException(current);
+        scope.CheckBinding(claimId, origin, token);
     }
 
     private void ChangePinLocked(State state, string projectId, string snapshot, string capture,
