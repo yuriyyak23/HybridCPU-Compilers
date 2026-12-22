@@ -14,7 +14,7 @@ public sealed class LocalAttemptIsolation : IDisposable
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
     private static extern int DeleteAppContainerProfile(string name);
     [DllImport("kernel32.dll")]
-    private static extern nint LocalFree(nint memory);
+    private static extern nint FreeSid(nint sid);
 
     private readonly string _profileName;
     private readonly List<(string Path, DirectorySecurity Original)> _directories;
@@ -37,12 +37,10 @@ public sealed class LocalAttemptIsolation : IDisposable
         string fullRoot = Canonical(root);
         string[] read = readOnlyDirectories.Select(Canonical).ToArray();
         string[] write = writableDirectories.Select(Canonical).ToArray();
-        string[] all = [fullRoot, .. read, .. write];
+        string[] all = [.. read, .. write];
         if (all.Distinct(StringComparer.OrdinalIgnoreCase).Count() != all.Length ||
-            all.Any(path => !Below(path, fullRoot) || path.Equals(fullRoot, StringComparison.OrdinalIgnoreCase)) ||
-            read.Length + write.Length is < 1 or > 32 ||
-            all.Any(path => all.Any(other => !path.Equals(other, StringComparison.OrdinalIgnoreCase) && Below(path, other))))
-            throw new InvalidDataException("Isolation directories must be distinct direct descendants of one fresh root.");
+            all.Any(path => !Below(path, fullRoot)) || read.Length + write.Length is < 1 or > 32)
+            throw new InvalidDataException("Isolation directories must be distinct descendants of one fresh root.");
         if (Directory.Exists(fullRoot) || File.Exists(fullRoot))
             throw new IOException("Local attempt root already exists.");
 
@@ -61,7 +59,7 @@ public sealed class LocalAttemptIsolation : IDisposable
             DeleteAppContainerProfile(name);
             throw;
         }
-        finally { LocalFree(sid); }
+        finally { FreeSid(sid); }
     }
 
     private LocalAttemptIsolation(string name, string sid, string root, string[] read, string[] write)
@@ -73,9 +71,28 @@ public sealed class LocalAttemptIsolation : IDisposable
         try
         {
             Directory.CreateDirectory(root);
-            Configure(root, FileSystemRights.FullControl);
-            foreach (string path in read) { Directory.CreateDirectory(path); Configure(path, FileSystemRights.ReadAndExecute); }
-            foreach (string path in write) { Directory.CreateDirectory(path); Configure(path, FileSystemRights.Modify); }
+            var rights = new Dictionary<string, FileSystemRights>(StringComparer.OrdinalIgnoreCase)
+                { [root] = FileSystemRights.Traverse };
+            foreach (string path in read) AddPath(path, FileSystemRights.ReadAndExecute);
+            foreach (string path in write) AddPath(path, FileSystemRights.Modify);
+            foreach (string path in rights.Keys.OrderBy(item => item.Length)) Directory.CreateDirectory(path);
+            foreach (var item in rights.OrderBy(item => item.Key.Length)) Configure(item.Key, item.Value);
+
+            void AddPath(string path, FileSystemRights finalRights)
+            {
+                string current = path;
+                while (!current.Equals(root, StringComparison.OrdinalIgnoreCase))
+                {
+                    bool final = current.Equals(path, StringComparison.OrdinalIgnoreCase);
+                    FileSystemRights candidate = final ? finalRights : FileSystemRights.Traverse;
+                    if (rights.TryGetValue(current, out FileSystemRights existing))
+                    {
+                        if (final) rights[current] = existing | candidate;
+                    }
+                    else rights.Add(current, candidate);
+                    current = Path.GetDirectoryName(current)!;
+                }
+            }
         }
         catch
         {
@@ -87,14 +104,11 @@ public sealed class LocalAttemptIsolation : IDisposable
     private void Configure(string path, FileSystemRights appRights)
     {
         DirectoryInfo directory = new(path);
-        DirectorySecurity original = directory.GetAccessControl(AccessControlSections.Access);
-        if (original.GetAccessRules(true, false, typeof(SecurityIdentifier)).Count != 0)
-            throw new InvalidDataException("Fresh isolation directory unexpectedly has explicit access rules.");
-        _directories.Add((path, original));
         var security = new DirectorySecurity();
         security.SetAccessRuleProtection(true, false);
         var inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-        security.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!,
+        SecurityIdentifier currentUser = WindowsIdentity.GetCurrent().User ?? throw new InvalidDataException("Current user SID is unavailable.");
+        security.AddAccessRule(new FileSystemAccessRule(currentUser,
             FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
         security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(AppContainerSid), appRights,
             inherit, PropagationFlags.None, AccessControlType.Allow));
@@ -103,8 +117,7 @@ public sealed class LocalAttemptIsolation : IDisposable
         var rules = verified.GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>().ToArray();
         if (!verified.AreAccessRulesProtected || rules.Length != 2 || rules.Any(rule =>
                 rule.AccessControlType != AccessControlType.Allow || rule.InheritanceFlags != inherit ||
-                rule.IdentityReference.Value != AppContainerSid &&
-                rule.IdentityReference.Value != WindowsIdentity.GetCurrent().User!.Value))
+                rule.IdentityReference.Value != AppContainerSid && rule.IdentityReference.Value != currentUser.Value))
             throw new InvalidDataException("Isolation directory ACL verification failed.");
     }
 
@@ -131,20 +144,8 @@ public sealed class LocalAttemptIsolation : IDisposable
 
     private void RestoreAndRemove()
     {
-        List<Exception> errors = [];
-        foreach (var (path, original) in _directories.AsEnumerable().Reverse())
-        {
-            try
-            {
-                if (!Directory.Exists(path)) continue;
-                new DirectoryInfo(path).SetAccessControl(original);
-                Directory.Delete(path, recursive: false);
-            }
-            catch (Exception error) { errors.Add(error); }
-        }
         _directories.Clear();
         int result = DeleteAppContainerProfile(_profileName);
-        if (result < 0) errors.Add(new Win32Exception(result, "Could not remove the Local attempt AppContainer profile."));
-        if (errors.Count != 0) throw new AggregateException("Local attempt isolation cleanup did not complete.", errors);
+        if (result < 0) throw new Win32Exception(result, "Could not remove the Local attempt AppContainer profile.");
     }
 }
