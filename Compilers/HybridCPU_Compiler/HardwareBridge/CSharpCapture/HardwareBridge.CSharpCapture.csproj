@@ -15,6 +15,7 @@
     <Compile Include="CscCaptureHost.cs" />
     <Compile Include="LocalCompilerHost.cs" />
     <Compile Include="LocalMsBuildCompiler.cs" />
+    <Compile Include="LocalRuntimeObservationVerification.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
     <Compile Include="CoreHlsExecutionEvidenceV1.cs" />
     <Compile Include="CompilerWitnessReader.cs" />

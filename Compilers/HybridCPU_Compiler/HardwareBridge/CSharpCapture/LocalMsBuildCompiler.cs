@@ -73,6 +73,18 @@ public static class LocalMsBuildCompiler
         var held = new List<FileStream>();
         try
         {
+            // MSBuild may load SDK images before the compiler lease is consumed.
+            // Retain the same files through both diagnostic readers.
+            if (compiler.RuntimeFiles.IsDefault || compiler.RuntimeFiles.Length > 4096)
+                throw new InvalidDataException("A bounded runtime inventory is required.");
+            long runtimeBytes = 0;
+            foreach (var image in compiler.RuntimeFiles.Prepend(compiler.Compiler))
+            {
+                var stream = Open(image, live, 512L * 1024 * 1024);
+                held.Add(stream);
+                if ((runtimeBytes += stream.Length) > 8L * 1024 * 1024 * 1024)
+                    throw new InvalidDataException("Local runtime inventory exceeds its byte budget.");
+            }
             foreach (var dependency in tools.Dependencies) held.Add(Open(dependency, live));
             Completion attempt = await RunAsync(host, scope, compiler,
                 build with { CapturePrivateImportLog = true }, live).ConfigureAwait(false);
@@ -90,7 +102,7 @@ public static class LocalMsBuildCompiler
             await projectionFile.ReadExactlyAsync(projectionBytes, live).ConfigureAwait(false);
             if (projectionFile.ReadByte() != -1) throw new IOException("Projection changed while reading.");
             string projectionSha = Convert.ToHexStringLower(SHA256.HashData(projectionBytes));
-            VerifyTaskInputs(attempt, projectionBytes);
+            VerifyTaskInputs(attempt, projectionBytes, live);
             byte[] bytes = EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
             string envelopeSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
             await using (var file = new FileStream(envelope, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -150,7 +162,7 @@ public static class LocalMsBuildCompiler
         }
     }
 
-    private static void VerifyTaskInputs(Completion attempt, byte[] projection)
+    private static void VerifyTaskInputs(Completion attempt, byte[] projection, CancellationToken token)
     {
         using var document = JsonDocument.Parse(projection, new JsonDocumentOptions { MaxDepth = 12 });
         var root = document.RootElement;
@@ -171,15 +183,7 @@ public static class LocalMsBuildCompiler
         CheckProperty(build.LockFile?.Path, "NuGetLockFilePath");
         string sdkPath = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
         CheckProperty(sdkPath, "MSBuildSDKsPath");
-        var compilerImages = attempt.Compiler.Images.Where(image => image.Mvid.HasValue)
-            .ToDictionary(image => image.Path, StringComparer.OrdinalIgnoreCase);
-        foreach (var loaded in root.GetProperty("loadedAssemblies").EnumerateArray())
-        {
-            string path = loaded.GetProperty("path").GetString()!;
-            if (compilerImages.TryGetValue(path, out var pinned) &&
-                loaded.GetProperty("mvid").GetGuid() != pinned.Mvid)
-                throw new InvalidDataException("A reported MSBuild load differs from the pinned runtime identity.");
-        }
+        LocalRuntimeObservationVerification.Verify(projection, attempt.Compiler.Images, token);
 
         void CheckProperty(string? expected, string name)
         {
@@ -202,6 +206,10 @@ public static class LocalMsBuildCompiler
             completion.PrivateImportLog is not { } log || capture.DeclaredInputs.IsDefaultOrEmpty ||
             !Digest(snapshotSha256) || !Digest(symbolSha256) || !Digest(projectionSha256))
             throw new InvalidDataException("A completed Local attempt and independent pins are required.");
+        if (capture.GeneratedFiles.IsDefault || capture.GeneratedFiles.Length > 4096 ||
+            capture.GeneratedOutputReceiptSha256 is not { } receipt || !Digest(receipt))
+            throw new InvalidDataException("A completed generated-output observation is required.");
+        var inputs = new List<object>();
         var sources = new List<object>();
         var references = new List<object>();
         foreach (var row in capture.DeclaredInputs)
@@ -211,13 +219,22 @@ public static class LocalMsBuildCompiler
             var observed = new { path, bytes = row.Bytes.Length, sha256 = row.Sha256 };
             if (row.Kind == "source") sources.Add(observed);
             else if (row.Kind == "metadataReference") references.Add(observed);
-            else throw new InvalidDataException("The flat snapshot handoff cannot represent this Csc input kind.");
+            else if (row.Kind is "analyzer" or "additionalFile" or "analyzerConfig" or "embeddedFile")
+                inputs.Add(new { row.Kind, physicalPath = row.Path, path, bytes = row.Bytes.Length, row.Sha256 });
+            else throw new InvalidDataException("Unsupported Local compiler input.");
         }
         var scope = completion.Compiler.RequestScope;
         var sdkDirectory = Path.GetDirectoryName(completion.Build.MSBuild.Path)!;
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            schema = "circuitweave.local-compiler-attempt/v1",
+            schema = "circuitweave.local-compiler-attempt/v2",
+            extras = new
+            {
+                projectSha256 = completion.Build.Project.Sha256,
+                receiptSha256 = receipt,
+                inputs,
+                outputs = capture.GeneratedFiles.Select(file => new { file.Path, file.Bytes, file.Sha256 })
+            },
             invocationId = scope.InvocationId,
             attemptId = scope.AttemptId,
             requestSha256 = scope.RequestSha256,
@@ -475,14 +492,14 @@ public static class LocalMsBuildCompiler
         catch { peer.Dispose(); throw; }
     }
 
-    private static FileStream Open(LocalCompilerHost.ImagePin pin, CancellationToken token)
+    private static FileStream Open(LocalCompilerHost.ImagePin pin, CancellationToken token, long limit = 128L * 1024 * 1024)
     {
         token.ThrowIfCancellationRequested();
         var stream = GeneratedOutputCapture.OpenPinnedRead(CanonicalPath(pin.Path));
         try
         {
-            if (stream.Length is < 1 or > 128 * 1024 * 1024 ||
-                Convert.ToHexStringLower(SHA256.HashData(stream)) != pin.Sha256)
+            if (stream.Length < 1 || stream.Length > limit ||
+                Convert.ToHexStringLower(SHA256.HashDataAsync(stream, token).AsTask().GetAwaiter().GetResult()) != pin.Sha256)
                 throw new InvalidDataException("MSBuild, project or probe input differs from the host pin.");
             token.ThrowIfCancellationRequested();
             return stream;
