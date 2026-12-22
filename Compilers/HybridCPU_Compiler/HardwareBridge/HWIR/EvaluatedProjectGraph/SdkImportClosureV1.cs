@@ -130,12 +130,11 @@ internal sealed class SdkImportClosureV1 : IDisposable
         if (sha.Length != 64 || !sha.All(char.IsAsciiHexDigitLower))
             throw new InvalidDataException("Expected independent lowercase manifest SHA-256.");
         using FileStream manifest = OpenFile(manifestPath);
-        if (manifest.Length is < 1 or > 2 * 1024 * 1024)
+        long manifestLength = manifest.Length;
+        if (manifestLength is < 1 or > 2 * 1024 * 1024)
             throw new InvalidDataException("Pin manifest exceeds bounds.");
-        byte[] bytes = new byte[(int)manifest.Length];
-        manifest.ReadExactly(bytes);
-        if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha)
-            throw new InvalidDataException("Pin manifest differs from independent SHA-256.");
+        byte[] bytes = ReadPinnedDocument(manifest, (int)manifestLength, sha,
+            "Pin manifest differs from independent SHA-256 or sampled length.");
         using JsonDocument document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 32 });
         RejectDuplicates(document.RootElement);
         JsonElement root = document.RootElement;
@@ -923,7 +922,7 @@ internal sealed class SdkImportClosureV1 : IDisposable
     {
         Require(path);
         (long Length, string Sha, FileStream Lease) pin = pins[path];
-        if (pin.Lease.Length != pin.Length || Convert.ToHexStringLower(SHA256.HashData(pin.Lease)) != pin.Sha)
+        if (Convert.ToHexStringLower(HashPinnedFile(pin.Lease, pin.Length, HashAlgorithmName.SHA256)) != pin.Sha)
             throw new InvalidDataException("Approved input changed: " + path);
         pin.Lease.Position = 0;
         using FileStream current = OpenFile(path);
@@ -941,6 +940,26 @@ internal sealed class SdkImportClosureV1 : IDisposable
             (leasedId.Low == 0 && leasedId.High == 0) ||
             (leasedId.Volume, leasedId.Low, leasedId.High) != (currentId.Volume, currentId.Low, currentId.High))
             throw new InvalidDataException("Approved input path binding changed: " + path);
+    }
+
+    private static byte[] HashPinnedFile(FileStream stream, long length, HashAlgorithmName algorithm)
+    {
+        if (stream.Length != length)
+            throw new InvalidDataException("Approved input length changed.");
+        using IncrementalHash hash = IncrementalHash.CreateHash(algorithm);
+        Span<byte> buffer = stackalloc byte[8192];
+        long remaining = length;
+        while (remaining > 0)
+        {
+            int count = stream.Read(buffer[..(int)Math.Min(remaining, buffer.Length)]);
+            if (count == 0)
+                throw new InvalidDataException("Approved input became shorter while hashing.");
+            hash.AppendData(buffer[..count]);
+            remaining -= count;
+        }
+        if (stream.ReadByte() != -1 || stream.Length != length)
+            throw new InvalidDataException("Approved input length changed while hashing.");
+        return hash.GetHashAndReset();
     }
 
     private IEnumerable<string> Files(string root)
@@ -1016,12 +1035,16 @@ internal sealed class SdkImportClosureV1 : IDisposable
             return archivePath;
         }
         Require(sidecarPath);
-        using StreamReader reader = new StreamReader(pins[sidecarPath].Lease, System.Text.Encoding.UTF8, true, 128, true);
+        var sidecar = pins[sidecarPath];
+        byte[] sidecarBytes = ReadPinnedDocument(sidecar.Lease, (int)sidecar.Length, sidecar.Sha,
+            "Approved package hash file changed: " + identity);
+        using StreamReader reader = new(new MemoryStream(sidecarBytes), System.Text.Encoding.UTF8, true);
         Require(archivePath);
         FileStream archive = pins[archivePath].Lease;
         // The global packages folder pins the complete .nupkg. Assets and lock
         // files use NuGet's content hash, which can differ for signed archives.
-        string archiveHash = Convert.ToBase64String(SHA512.HashData(archive));
+        string archiveHash = Convert.ToBase64String(
+            HashPinnedFile(archive, pins[archivePath].Length, HashAlgorithmName.SHA512));
         if (reader.ReadToEnd().Trim() != archiveHash)
             throw new InvalidDataException("Package archive differs from .nupkg.sha512: " + identity);
         archive.Position = 0;
@@ -1032,6 +1055,16 @@ internal sealed class SdkImportClosureV1 : IDisposable
             throw new InvalidDataException("NuGet identity or content hash differs from assets: " + identity);
         verifiedArchives.Add(sidecarPath, (identity, declared));
         return archivePath;
+    }
+
+    private static byte[] ReadPinnedDocument(FileStream stream, int length, string sha, string refusal)
+    {
+        byte[] bytes = new byte[length];
+        stream.ReadExactly(bytes);
+        if (stream.ReadByte() != -1 || stream.Length != length ||
+            Convert.ToHexStringLower(SHA256.HashData(bytes)) != sha)
+            throw new InvalidDataException(refusal);
+        return bytes;
     }
 
     private static void CheckPackageLock(Stream stream, string framework,
