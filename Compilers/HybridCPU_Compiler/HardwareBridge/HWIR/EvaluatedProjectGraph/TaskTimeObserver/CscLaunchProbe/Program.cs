@@ -49,6 +49,21 @@ internal static class Program
                     return 2;
                 }
             }
+            if (OperatingSystem.IsWindows() && args is ["--local-project-v1", var projectFile, var sdkDirectory,
+                var graphTool, var coreTool, var outputParent])
+            {
+                try
+                {
+                    return LocalProjectHost.RunAsync(projectFile, sdkDirectory, graphTool, coreTool, outputParent,
+                        cancellation.Token).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException) { return 130; }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Local project refused: {ex.GetType().Name} {ex.Message}");
+                    return 2;
+                }
+            }
             if (args is ["--capture-scoped-hls" or "--serve-scoped-hls" or "--issue-scoped-hls" or
                 "--plan-scoped-hls" or "--control-scoped-hls" or "--observe-scoped-hls" or
                 "--approve-plan-hls" or "--approve-observation-hls" or "--telemetry-scoped-hls" or "--telemetry-index-v1", ..])

@@ -1,0 +1,98 @@
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Pin = HybridCPU.Compiler.HardwareBridge.CSharpCapture.LocalCompilerHost.ImagePin;
+
+namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
+
+/// <summary>Local diagnostic for a trusted standalone net11.0 project with previously restored assets.</summary>
+[System.Runtime.Versioning.SupportedOSPlatform("windows")]
+public static class LocalProjectHost
+{
+    public static async Task<int> RunAsync(string project, string sdk, string graph, string core,
+        string outputParent, CancellationToken token)
+    {
+        project = Path.GetFullPath(project);
+        sdk = Path.GetFullPath(sdk);
+        var source = Path.GetDirectoryName(project)!;
+        var id = Guid.NewGuid();
+        var root = Path.Combine(Path.GetFullPath(outputParent), id.ToString("N"));
+        if (!Directory.Exists(outputParent) || !project.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
+            File.Exists(Path.Combine(source, "packages.lock.json")))
+            throw new InvalidDataException("Expected a standalone project with unlocked restore.");
+        string At(string leaf) => Path.Combine(root, leaf);
+        string staged = At("src"), obj = At(@"src\obj"), packages = At("packages");
+        using var sandbox = LocalAttemptIsolation.Create(root, [staged, packages],
+            [At("temp"), At("generated"), Path.Combine(obj, "Release")]);
+        Console.WriteLine($"Local attempt {root} SID {sandbox.AppContainerSid}");
+        Directory.CreateDirectory(At("response"));
+        Directory.CreateDirectory(At("capture"));
+        string stagedProject = Path.Combine(staged, Path.GetFileName(project));
+        File.Copy(project, stagedProject);
+        foreach (var file in Directory.EnumerateFiles(source, "*.cs").Take(513))
+            File.Copy(file, Path.Combine(staged, Path.GetFileName(file)));
+        string restore = Path.Combine(source, "obj");
+        foreach (string suffix in new[] { ".nuget.g.props", ".nuget.g.targets" })
+        {
+            string leaf = Path.GetFileName(project) + suffix;
+            File.Copy(Path.Combine(restore, leaf), Path.Combine(obj, leaf));
+        }
+        // Preserve the original restore input and explicitly record the private package-root relocation.
+        string original = Path.Combine(restore, "project.assets.json");
+        var restorePin = PinFile(original);
+        string raw = File.ReadAllText(original);
+        using var doc = JsonDocument.Parse(raw);
+        string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages") + "\\";
+        var libraries = doc.RootElement.GetProperty("libraries").EnumerateObject().ToArray();
+        if (libraries.Length != 1 || libraries[0].Value.GetProperty("path").GetString() !=
+            "microsoft.extensions.logging.abstractions/11.0.0" ||
+            !doc.RootElement.GetProperty("packageFolders").TryGetProperty(cache, out _))
+            throw new InvalidDataException("Unsupported standalone package inventory.");
+        string package = libraries[0].Value.GetProperty("path").GetString()!;
+        foreach (var entry in libraries[0].Value.GetProperty("files").EnumerateArray())
+        {
+            string leaf = entry.GetString()!;
+            if (Path.IsPathRooted(leaf) || leaf.Contains(':') || leaf.Split('/', '\\').Contains(".."))
+                throw new InvalidDataException("Invalid package file.");
+            string dst = Path.Combine(packages, package, leaf);
+            Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+            File.Copy(Path.Combine(cache, package, leaf), dst);
+        }
+        string assets = Path.Combine(obj, "project.assets.json");
+        File.WriteAllText(assets, raw.Replace(JsonSerializer.Serialize(cache), JsonSerializer.Serialize(packages + "\\"),
+            StringComparison.Ordinal));
+        var projectPin = PinFile(stagedProject);
+        var assetsPin = PinFile(assets);
+        string roslyn = Path.Combine(sdk, "Roslyn", "bincore");
+        var runtime = new[] { "csc.deps.json", "csc.runtimeconfig.json", "Microsoft.CodeAnalysis.dll",
+            "Microsoft.CodeAnalysis.CSharp.dll" }.Select(name => Path.Combine(roslyn, name))
+            .Concat(Directory.EnumerateFiles(sdk, "Microsoft.Build*.dll"))
+            .Concat(Directory.EnumerateFiles(Path.Combine(sdk, "SdkResolvers"), "*.dll", SearchOption.AllDirectories))
+            .Select(PinFile).ToImmutableArray();
+        var selection = new LocalCompilerHost.Selection(PinFile(Path.GetFullPath(Path.Combine(sdk, @"..\..\dotnet.exe"))),
+            PinFile(Path.Combine(roslyn, "csc.dll")), staged, At("temp"), runtime, []);
+        var probe = Path.Combine(AppContext.BaseDirectory, "CscLaunchProbe.exe");
+        IEnumerable<string> Support(string tool) => Directory.EnumerateFiles(Path.GetDirectoryName(tool)!)
+            .Where(p => p.EndsWith(".dll") || p.EndsWith(".json")).Where(p => !p.Equals(tool, StringComparison.OrdinalIgnoreCase));
+        var build = new LocalMsBuildCompiler.BuildSelection(projectPin, PinFile(Path.Combine(sdk, "MSBuild.dll")),
+            Support(probe).Prepend(probe).Select(PinFile).ToImmutableArray(), At("response"), At("generated"),
+            At("capture"), "net11.0", "Release") { AssetsFile = assetsPin };
+        var tools = new LocalMsBuildCompiler.DiagnosticTools(PinFile(graph), PinFile(core),
+            Support(graph).Concat(Support(core)).Select(PinFile).ToImmutableArray());
+        string intent = At("intent.json");
+        File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, projectPin, restorePin, assetsPin,
+            selection, build, tools, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
+        var scope = new LocalCompilerHost.Scope(Guid.NewGuid(), id, PinFile(intent).Sha256, root, 1, TimeSpan.FromMinutes(3));
+        await LocalMsBuildCompiler.RunFreshAsync(new LocalCompilerHost(sandbox.AppContainerSid), scope, selection,
+            build, tools, intent, token).ConfigureAwait(false);
+        return 0;
+
+        Pin PinFile(string file)
+        {
+            token.ThrowIfCancellationRequested();
+            using var stream = GeneratedOutputCapture.OpenPinnedRead(Path.GetFullPath(file));
+            if (stream.Length is < 1 or > 134217728) throw new InvalidDataException("Invalid Local file length.");
+            return new(Path.GetFullPath(file), Convert.ToHexStringLower(SHA256.HashData(stream)));
+        }
+    }
+}

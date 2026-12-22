@@ -14,6 +14,8 @@
     <Compile Include="CoreHlsExactEvaluationV2.cs" />
     <Compile Include="CscCaptureHost.cs" />
     <Compile Include="LocalCompilerHost.cs" />
+    <Compile Include="LocalAttemptIsolation.cs" />
+    <Compile Include="LocalProjectHost.cs" />
     <Compile Include="LocalMsBuildCompiler.cs" />
     <Compile Include="LocalRuntimeObservationVerification.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
