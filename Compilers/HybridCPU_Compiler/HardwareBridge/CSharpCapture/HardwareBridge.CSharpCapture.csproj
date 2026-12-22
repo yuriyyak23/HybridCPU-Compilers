@@ -18,6 +18,7 @@
     <Compile Include="LocalAttemptIsolation.cs" />
     <Compile Include="LocalProjectHost.cs" />
     <Compile Include="LocalMsBuildCompiler.cs" />
+    <Compile Include="LocalPublicationScope.cs" />
     <Compile Include="LocalRuntimeObservationVerification.cs" />
     <Compile Include="SourceWriteObservationV1.cs" />
     <Compile Include="CoreHlsExecutionEvidenceV1.cs" />

@@ -9,8 +9,30 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 public static class LocalProjectHost
 {
-    public static async Task<int> RunAsync(string project, string sdk, string graph, string core,
-        string outputParent, CancellationToken token, string? contextPath = null, string? contextSha = null)
+    public static Task<int> RunAsync(string project, string sdk, string graph, string core,
+        string outputParent, CancellationToken token, string? contextPath = null, string? contextSha = null) =>
+        RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha);
+
+    /// <summary>Host opt-in retention callback under the same sandbox and Local deadline.
+    /// This entry does not publish or issue an applied-run ExpectedContext.</summary>
+    public static Task<int> RunForPublicationAsync(string project, string sdk, string graph, string core,
+        string outputParent, CancellationToken token, string contextPath, string contextSha,
+        CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
+        Func<LocalPublicationScope, CancellationToken, Task> retain)
+    {
+        ArgumentNullException.ThrowIfNull(workspace);
+        ArgumentNullException.ThrowIfNull(retain);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
+        if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
+        return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
+            workspace, projectId, claimId, retain);
+    }
+
+    private static async Task<int> RunCoreAsync(string project, string sdk, string graph, string core,
+        string outputParent, CancellationToken token, string? contextPath, string? contextSha,
+        CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
+        Func<LocalPublicationScope, CancellationToken, Task>? retain = null)
     {
         project = Path.GetFullPath(project);
         sdk = Path.GetFullPath(sdk);
@@ -102,8 +124,13 @@ public static class LocalProjectHost
         File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, projectPin, restorePin, assetsPin,
             selection, build, tools, semanticContext, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
         var scope = new LocalCompilerHost.Scope(Guid.NewGuid(), id, PinFile(intent).Sha256, root, 1, TimeSpan.FromMinutes(3));
-        await LocalMsBuildCompiler.RunFreshAsync(new LocalCompilerHost(sandbox.AppContainerSid), scope, selection,
-            build, tools, intent, semanticContext, token).ConfigureAwait(false);
+        var host = new LocalCompilerHost(sandbox.AppContainerSid);
+        if (workspace is null)
+            await LocalMsBuildCompiler.RunFreshAsync(host, scope, selection,
+                build, tools, intent, semanticContext, token).ConfigureAwait(false);
+        else
+            await LocalMsBuildCompiler.RunFreshForPublicationAsync(host, scope, selection,
+                build, tools, intent, semanticContext!, workspace, projectId!, claimId, retain!, token).ConfigureAwait(false);
         return 0;
 
         Pin PinFile(string file)

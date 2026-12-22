@@ -59,11 +59,30 @@ public static class LocalMsBuildCompiler
         LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin? context, CancellationToken token) =>
         RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(), true, context, token);
 
+    /// <summary>Retain one fresh Local result inside the live Host attempt. The callback
+    /// receives no CAS authority. Handles expire when it returns.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static Task<VerifiedObservation> RunFreshForPublicationAsync(LocalCompilerHost host,
+        LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
+        DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
+        CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
+        Func<LocalPublicationScope, CancellationToken, Task> retain, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(workspace);
+        ArgumentNullException.ThrowIfNull(retain);
+        if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
+        return RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
+            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain);
+    }
+
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static async Task<VerifiedObservation> RunVerifiedAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
         LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string requestPath,
         string snapshotSha256, string symbolSha256, IReadOnlyDictionary<string, string> logicalPaths, bool fresh,
-        LocalCompilerHost.ImagePin? context, CancellationToken token)
+        LocalCompilerHost.ImagePin? context, CancellationToken token,
+        CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
+        Func<LocalPublicationScope, CancellationToken, Task>? retain = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -71,6 +90,8 @@ public static class LocalMsBuildCompiler
         long startTime = Stopwatch.GetTimestamp();
         lifetime.CancelAfter(scope.Timeout);
         var live = lifetime.Token;
+        using var publication = workspace is null ? null : new LocalPublicationScope(workspace,
+            projectId!, claimId, scope, CheckLive, live);
         var paths = logicalPaths.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
         requestPath = CanonicalPath(requestPath);
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
@@ -203,10 +224,44 @@ public static class LocalMsBuildCompiler
                 "--request-sha256", scope.RequestSha256, "--observation", envelope,
                 "--observation-sha256", envelopeSha, "--import-projection", projection).ConfigureAwait(false);
             CheckLive();
+            if (publication is not null)
+            {
+                // Both files remain pinned, together with the capture and tool inventory,
+                // through the callback. Historical files cannot mint this handle.
+                var requestPin = RetainCoreFile(Path.Combine(root, "snapshot-request.json"),
+                    "circuitweave.local-snapshot-request/v2", out var requestJson);
+                using (requestJson)
+                {
+                    var resultPin = RetainCoreFile(Path.Combine(root, "scalar-stage.json"),
+                        "circuitweave.local-scalar-stage/v2", out var resultJson);
+                    LocalCompilationPins compilationPins;
+                    using (resultJson)
+                    {
+                        var input = requestJson.RootElement;
+                        var result = resultJson.RootElement;
+                        if (input.GetProperty("intentSha256").GetString() != scope.RequestSha256 ||
+                            input.GetProperty("projectionSha256").GetString() != projectionSha ||
+                            input.GetProperty("executionSha256").GetString() != executionSha ||
+                            result.GetProperty("localSnapshotSha256").GetString() != input.GetProperty("snapshotSha256").GetString() ||
+                            result.GetProperty("contextSha256").GetString() != context!.Sha256 ||
+                            result.GetProperty("status").GetString() != "CandidateOnly" ||
+                            result.GetProperty("publication").GetString() != "NotRun")
+                            throw new InvalidDataException("Local retention differs from this Host execution.");
+                        compilationPins = new(Digest(input, "snapshotSha256"), Digest(result, "semanticSnapshotSha256"),
+                            Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"));
+                    }
+                    publication.Retain(new LocalRetainedRun(publication, requestPin, resultPin, envelopeSha, compilationPins));
+                    publication.VerifyPredecessor(live);
+                    await retain!(publication, live).ConfigureAwait(false);
+                    publication.VerifyPredecessor(live);
+                }
+            }
+            CheckLive();
             return new(attempt, projection, projectionSha, envelope, envelopeSha);
         }
         finally
         {
+            publication?.Dispose();
             foreach (var file in held) file.Dispose();
         }
 
@@ -215,6 +270,39 @@ public static class LocalMsBuildCompiler
             live.ThrowIfCancellationRequested();
             if (Stopwatch.GetElapsedTime(startTime) >= scope.Timeout)
                 throw new OperationCanceledException("Local diagnostic attempt expired.", live);
+        }
+
+        LocalCompilerHost.ImagePin RetainCoreFile(string path, string schema, out JsonDocument document)
+        {
+            CheckLive();
+            var file = GeneratedOutputCapture.OpenPinnedRead(path);
+            held.Add(file);
+            long maximum = schema == "circuitweave.local-scalar-stage/v2" ? 65_536 : 12 * 1024 * 1024;
+            if (file.Length < 2 || file.Length > maximum)
+                throw new InvalidDataException("Local retained document exceeds bounds.");
+            byte[] raw = new byte[(int)file.Length];
+            file.ReadExactly(raw);
+            CheckLive();
+            var parsed = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+            try
+            {
+                var value = parsed.RootElement;
+                if (value.GetProperty("schema").GetString() != schema ||
+                    value.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                    value.GetProperty("attemptId").GetGuid() != scope.AttemptId)
+                    throw new InvalidDataException("Local retained document belongs to another Host attempt.");
+                document = parsed;
+                return new(path, Convert.ToHexStringLower(SHA256.HashData(raw)));
+            }
+            catch { parsed.Dispose(); throw; }
+        }
+
+        static string Digest(JsonElement document, string name)
+        {
+            string value = document.GetProperty(name).GetString() ?? "";
+            if (value.Length != 64 || value.Any(c => c is not (>= '0' and <= '9' or >= 'a' and <= 'f')))
+                throw new InvalidDataException("Invalid Local compilation pin.");
+            return value;
         }
 
         async Task RunReaderAsync(string assembly, params string[] arguments)
