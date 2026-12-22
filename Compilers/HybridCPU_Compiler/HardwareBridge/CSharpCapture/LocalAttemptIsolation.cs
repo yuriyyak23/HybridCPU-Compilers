@@ -13,11 +13,10 @@ public sealed class LocalAttemptIsolation : IDisposable
         nint capabilities, uint capabilityCount, out nint sid);
     [DllImport("userenv.dll", CharSet = CharSet.Unicode)]
     private static extern int DeleteAppContainerProfile(string name);
-    [DllImport("kernel32.dll")]
+    [DllImport("advapi32.dll")]
     private static extern nint FreeSid(nint sid);
 
     private readonly string _profileName;
-    private readonly List<(string Path, DirectorySecurity Original)> _directories;
     private bool _disposed;
 
     public string AppContainerSid { get; }
@@ -67,7 +66,6 @@ public sealed class LocalAttemptIsolation : IDisposable
         _profileName = name;
         AppContainerSid = sid;
         Root = root;
-        _directories = [];
         try
         {
             Directory.CreateDirectory(root);
@@ -144,7 +142,6 @@ public sealed class LocalAttemptIsolation : IDisposable
 
     private void RestoreAndRemove()
     {
-        _directories.Clear();
         int result = DeleteAppContainerProfile(_profileName);
         if (result < 0) throw new Win32Exception(result, "Could not remove the Local attempt AppContainer profile.");
     }
