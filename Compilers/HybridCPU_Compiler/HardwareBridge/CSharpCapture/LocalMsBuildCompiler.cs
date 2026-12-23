@@ -244,6 +244,8 @@ public static class LocalMsBuildCompiler
             string executionSha = "";
             string? imagesSha = null;
             string? isolationSha = null;
+            string? isolationReceiptSha = null;
+            string? resolverRuntimeSha = null;
             if (fresh)
             {
                 var run = attempt.Compiler;
@@ -282,24 +284,47 @@ public static class LocalMsBuildCompiler
                     traceProjection = new(traceOutput, Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, live)));
                     retainedDocuments.Add(traceProjection);
                 }
+                // RunAsync returns only after both jobs drain. Only the compiler
+                // has the AppContainer token that the Host verifies before resume.
+                var isolation = new
+                {
+                    compilerAppContainerSid = host.AppContainerSid,
+                    compilerTokenVerified = true,
+                    compilerJobDrained = true,
+                    msBuildJobDrained = true
+                };
+                var msBuildHostImage = attempt.MSBuildHostImage ??
+                    throw new InvalidDataException("Missing MSBuild process image.");
+                byte[] isolationBytes = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    schema = "hardwarebridge/local-isolation-observation/v1",
+                    scope.AttemptId, scope.InvocationId, intentSha256 = scope.RequestSha256, deadlineUtc,
+                    hostProcessId = Environment.ProcessId,
+                    compilerProcessId = run.ProcessId, compilerCreatedUtc = run.CreationFileTimeUtc,
+                    attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
+                    msBuildHostImageSha256 = msBuildHostImage.Sha256, isolation
+                }, JsonSerializerOptions.Web);
+                if (isolationBytes.Length > 8192)
+                    throw new InvalidDataException("Local isolation observation exceeds its byte budget.");
+                string isolationPath = Path.Combine(root, scope.AttemptId.ToString("N") + ".isolation.json");
+                await using (var stream = new FileStream(isolationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    await stream.WriteAsync(isolationBytes, live).ConfigureAwait(false);
+                isolationReceiptSha = Convert.ToHexStringLower(SHA256.HashData(isolationBytes));
+                var isolationPin = new LocalCompilerHost.ImagePin(isolationPath, isolationReceiptSha);
+                held.Add(Open(isolationPin, live, 8192));
+                retainedDocuments.Add(isolationPin);
+
                 byte[] evidence = JsonSerializer.SerializeToUtf8Bytes(new
                 {
                     scope.AttemptId, scope.InvocationId, hostProcessId = Environment.ProcessId, intentSha256 = scope.RequestSha256,
                     run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
-                    // RunAsync returns only after the compiler and MSBuild jobs drain.
-                    // WindowsAppContainerV1.Start verifies the compiler token before resume.
-                    isolation = new
-                    {
-                        compilerAppContainerSid = host.AppContainerSid,
-                        compilerTokenVerified = true,
-                        compilerJobDrained = true,
-                        msBuildJobDrained = true
-                    },
+                    isolation, isolationReceiptSha256 = isolationReceiptSha,
                     trace = run.Capture?.Trace, traceProjection, generatorReport,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
-                    msBuildHostImage = attempt.MSBuildHostImage ?? throw new InvalidDataException("Missing MSBuild process image."),
+                    msBuildHostImage,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
                     projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
+                    resolverRuntimeLoads = loads.Loads,
                     loads.ReportedLoads, loads.PinnedLoads, unmatchedLoads = loads.UnpinnedLoads, closure = loads.Status
                 }, JsonSerializerOptions.Web);
                 if (evidence.Length > 4 * 1024 * 1024) throw new InvalidDataException("Execution record exceeds bound.");
@@ -314,6 +339,8 @@ public static class LocalMsBuildCompiler
                     imagesSha = Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(rawImages)));
                     string rawIsolation = document.RootElement.GetProperty("isolation").GetRawText();
                     isolationSha = Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(rawIsolation)));
+                    string rawRuntime = document.RootElement.GetProperty("resolverRuntimeLoads").GetRawText();
+                    resolverRuntimeSha = Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(rawRuntime)));
                 }
                 held.Add(Open(new LocalCompilerHost.ImagePin(execution, executionSha), live));
             }
@@ -447,6 +474,7 @@ public static class LocalMsBuildCompiler
                             HwirArtifactSha256 = hwirArtifactSha256,
                             CompanionArtifactSha256 = companionArtifactSha256,
                             SemanticProfile = semanticProfile,
+                            CompilationTrace = ReadCompilationTrace(result),
                             ValidatorDigest = result.TryGetProperty("validatorDigest", out _)
                                 ? Digest(result, "validatorDigest") : null
                         };
@@ -463,9 +491,11 @@ public static class LocalMsBuildCompiler
                             executionSha, imagesSha ?? throw new InvalidDataException("Missing compiler inventory."))
                             {
                                 IsolationObservationSha256 = isolationSha,
+                                IsolationReceiptSha256 = isolationReceiptSha,
                                 SemanticContextSha256 = context!.Sha256,
                                 CaptureEnvelopeSha256 = envelopeSha,
                                 RuntimeObservation = new(loads.ReportedLoads, loads.PinnedLoads, loads.UnpinnedLoads),
+                                ResolverRuntimeObservationSha256 = resolverRuntimeSha,
                                 ProducerSourceSnapshotSha256 = producerSourceSnapshotSha256,
                                 ProducerProvenanceSha256 = producerProvenanceSha256
                             })
@@ -613,6 +643,32 @@ public static class LocalMsBuildCompiler
         }, JsonSerializerOptions.Web);
         if (bytes.Length > 256 * 1024) throw new InvalidDataException("Local snapshot input exceeds budget.");
         return bytes;
+    }
+
+    private static LocalCompilationTrace? ReadCompilationTrace(JsonElement result)
+    {
+        bool hasInvocation = result.TryGetProperty("compilationInvocationId", out var invocation);
+        bool hasStages = result.TryGetProperty("compilationStages", out var stages);
+        if (!hasInvocation && !hasStages) return null;
+        (string Stage, string Status)[] expected =
+        [
+            ("BindingAuthorization", "NotRun"), ("SymbolResolution", "NotRun"),
+            ("SourceAdmission", "Completed"), ("HardwareIrValidation", "Completed"),
+            ("RtlEmission", "NotRun"), ("IndependentVerification", "NotRun"), ("EvidencePromotion", "NotRun")
+        ];
+        if (!hasInvocation || invocation.ValueKind != JsonValueKind.String ||
+            !invocation.TryGetGuid(out var id) || id == Guid.Empty || !hasStages ||
+            stages.ValueKind != JsonValueKind.Array || stages.GetArrayLength() != expected.Length)
+            throw new InvalidDataException("Invalid Local compiler stage trace.");
+        for (int i = 0; i < expected.Length; i++)
+        {
+            var row = stages[i];
+            if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Count() != 2 ||
+                row.GetProperty("stage").GetString() != expected[i].Stage ||
+                row.GetProperty("status").GetString() != expected[i].Status)
+                throw new InvalidDataException("Local scalar stage trace differs from the accepted candidate path.");
+        }
+        return new(id, Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(stages.GetRawText()))));
     }
 
     private static LocalRuntimeObservationVerification.Assessment VerifyTaskInputs(Completion attempt, byte[] projection, CancellationToken token)

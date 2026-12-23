@@ -4145,7 +4145,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         var retained = scope.RetainedRun;
-        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 20)
+        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 21)
             throw new InvalidDataException("Local capture documents unavailable.");
         var rows = new List<object>();
         long total = 0;

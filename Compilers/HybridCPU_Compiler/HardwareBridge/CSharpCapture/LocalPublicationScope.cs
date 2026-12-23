@@ -182,6 +182,7 @@ public sealed class LocalPublicationScope : IDisposable
             if (!Matches(session.RootElement, "schema", "circuitweave.csharp-hls-applied-run-session/v2") ||
                 !Matches(session.RootElement, "invocationId", admission.InvocationId.ToString("N")) ||
                 !Matches(session.RootElement, "attemptId", admission.AttemptId.ToString("N")) ||
+                !Matches(session.RootElement, "requestSha256", admission.IntentSha256) ||
                 !Matches(session.RootElement, "snapshotSha256", admission.Compilation.SemanticSnapshotSha256) ||
                 !Matches(session.RootElement, "semanticProfile", admission.Compilation.SemanticProfile) ||
                 !Matches(session.RootElement, "producerImageSha256", admission.HostExecution?.CoreCliSha256) ||
@@ -192,6 +193,8 @@ public sealed class LocalPublicationScope : IDisposable
                 !Matches(execution.RootElement, "schema", "circuitweave.csharp-hls-applied-run-execution/v2") ||
                 !Matches(execution.RootElement, "sessionSha256", request.Session.Sha256) ||
                 !Matches(execution.RootElement, "runtimeInventorySha256", inventory) ||
+                !Matches(execution.RootElement, "compilationSha256", admission.HostExecution?.CandidateResultSha256) ||
+                !Matches(execution.RootElement, "isolationReceiptSha256", admission.HostExecution?.IsolationReceiptSha256) ||
                 !Matches(result.RootElement, "schema", "circuitweave.csharp-hls-applied-run-result/v2") ||
                 !Matches(result.RootElement, "executionSha256", request.Execution.Sha256) ||
                 !Matches(result.RootElement, "authority", "Local") ||
@@ -428,7 +431,11 @@ public sealed record LocalCompilationPins(string LocalSnapshotSha256, string Sem
     public string? HwirArtifactSha256 { get; init; }
     public string? CompanionArtifactSha256 { get; init; }
     public string? SemanticProfile { get; init; }
+    public LocalCompilationTrace? CompilationTrace { get; init; }
 }
+
+/// <summary>Observed domain invocation and exact ordered stage bytes, without policy assessment.</summary>
+public sealed record LocalCompilationTrace(Guid DomainInvocationId, string StagesSha256);
 
 /// <summary>Host observations only. CompilerImages hashes the ordered execution.json images array,
 /// not a full runtime closure or an isolation receipt.</summary>
@@ -436,9 +443,11 @@ public sealed record LocalHostExecutionPins(string CoreCliSha256, string MSBuild
     string SnapshotRequestSha256, string CandidateResultSha256, string ExecutionSha256, string CompilerImagesSha256)
 {
     public string? IsolationObservationSha256 { get; init; }
+    public string? IsolationReceiptSha256 { get; init; }
     public string? SemanticContextSha256 { get; init; }
     public string? CaptureEnvelopeSha256 { get; init; }
     public LocalRuntimeObservation? RuntimeObservation { get; init; }
+    public string? ResolverRuntimeObservationSha256 { get; init; }
     public string? ProducerSourceSnapshotSha256 { get; init; }
     public string? ProducerProvenanceSha256 { get; init; }
 }
