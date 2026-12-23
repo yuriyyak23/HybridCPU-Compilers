@@ -3,6 +3,38 @@ using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
+public enum LocalScalarResumeRefusalReason
+{
+    PolicyPinMismatch,
+    ResultPinMismatch
+}
+
+/// <summary>The Local scalar checkpoint or resumed output failed a pinned comparison.</summary>
+public class LocalScalarResumeRefusedException : IOException
+{
+    internal LocalScalarResumeRefusedException(Guid attemptId, LocalScalarResumeRefusalReason reason, string message)
+        : base(message)
+    {
+        AttemptId = attemptId;
+        Reason = reason;
+    }
+
+    public Guid AttemptId { get; }
+    public LocalScalarResumeRefusalReason Reason { get; }
+}
+
+/// <summary>The selected Local scalar checkpoint was produced under a different resolved policy.</summary>
+public sealed class LocalScalarResumePolicyMismatchException : LocalScalarResumeRefusedException
+{
+    internal LocalScalarResumePolicyMismatchException(Guid attemptId)
+        : base(attemptId, LocalScalarResumeRefusalReason.PolicyPinMismatch,
+            "The Local scalar checkpoint policy differs from the current Host policy.") { }
+}
+
+internal sealed record LocalScalarCheckpointInputs(string? SemanticSnapshotSha256, string? SymbolDigest,
+    string? Profile, string ContextSha256, string CoreCliSha256, string CompilerSha256,
+    string MSBuildSha256, string? ProducerSourceSnapshotSha256, string? PolicySha256, string? CompanionSha256);
+
 
 /// <summary>Host-owned Local retention. This capability never authorizes a workspace write.</summary>
 public sealed class LocalPublicationScope : IDisposable
@@ -671,6 +703,9 @@ public sealed class LocalPublicationScope : IDisposable
         return document;
     }
 
+    internal (PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalScalarCheckpointInputs inputs, CancellationToken token) =>
+        _engine.ReadPreflightPredecessorBir(this, inputs, token);
+
     /// <summary>Read an exact matching predecessor BIR under this live Local admission.</summary>
     public PublicationDocument ReadPredecessorBir(CancellationToken token = default)
     {
@@ -882,6 +917,8 @@ public sealed record LocalCompilationPins(string LocalSnapshotSha256, string Sem
     public bool VerifiedStaticSchedule { get; internal init; }
     /// <summary>The pinned compile invocation was fresh and did not open a checkpoint.</summary>
     public bool VerifiedFreshCompile { get; internal init; }
+    public bool VerifiedResumedCompile { get; internal init; }
+    public CoreHlsLocalPublishedProject? ScalarCheckpointOrigin { get; internal init; }
 }
 
 /// <summary>Observed domain invocation and exact ordered stage bytes, without policy assessment.</summary>

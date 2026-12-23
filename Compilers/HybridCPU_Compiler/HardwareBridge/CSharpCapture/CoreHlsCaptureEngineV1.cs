@@ -50,7 +50,12 @@ public sealed record CoreHlsLocalAdmissionRecoveryPin(CoreHlsLocalAdmissionAttem
 /// <summary>Original authenticated Local project pointer and its durable publication generation.</summary>
 public sealed record CoreHlsLocalPublishedProject(Guid InvocationId, Guid AttemptId, Guid ClaimId,
     Guid LeaseId, string IntentSha256, long LeaseDeadlineUtcTicks, string CaptureSha256,
-    string AppliedRunManifestSha256, string WorkspaceManifestSha256, string? PredecessorManifestSha256, long Generation, string SnapshotAddress);
+    string AppliedRunManifestSha256, string WorkspaceManifestSha256, string? PredecessorManifestSha256, long Generation, string SnapshotAddress)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    [System.Text.Json.Serialization.JsonInclude]
+    public string? ScalarCheckpointCaptureSha256 { get; internal init; }
+}
 
 public sealed record CoreHlsLocalPublicationReceipt(string ProjectId, CoreHlsLocalPublishedProject Publication,
     string LedgerSha256, long? AuthorityGeneration);
@@ -344,6 +349,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadLocal(scope, token, copyBytes: true);
+
+    internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalPublicationScope scope,
+        LocalScalarCheckpointInputs inputs, CancellationToken token) =>
+        _snapshots.ReadPreflightPredecessorBir(scope, inputs, token);
 
     internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadPredecessorBir(scope, token);

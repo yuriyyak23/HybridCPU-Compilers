@@ -2450,6 +2450,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalPublicationScope scope,
+        LocalScalarCheckpointInputs inputs, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReadPreflightPredecessorBir(scope, inputs, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token)
     {
         EnterSnapshotGate(token);
@@ -3654,6 +3667,9 @@ internal sealed class CaptureWorkspace : IDisposable
                  entry.LeaseDeadlineUtcTicks > DateTime.MaxValue.Ticks ||
                  !IsSha256(entry.AppliedRunManifestSha256) || !IsSha256(entry.WorkspaceManifestSha256) || !IsSha256(entry.SnapshotAddress) ||
                  entry.PredecessorManifestSha256 is { } predecessor && !IsSha256(predecessor) ||
+                 entry.ScalarCheckpointCaptureSha256 is { } checkpoint &&
+                     (!IsSha256(checkpoint) || checkpoint == entry.CaptureSha256 ||
+                      entry.PredecessorManifestSha256 is null || !state.Blobs.ContainsKey(checkpoint)) ||
                  !IsSha256(entry.CaptureSha256) || !state.Blobs.ContainsKey(entry.CaptureSha256)) ||
              local.Keys.Any(id => state.ProjectCaptures?.ContainsKey(id) == true) ||
              local.Values.Select(entry => entry.Generation).Distinct().Count() != local.Count))
@@ -4260,6 +4276,10 @@ internal sealed class CaptureWorkspace : IDisposable
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         if (CurrentProjectPin(state, scope.Predecessor.ProjectId) != scope.Predecessor)
             throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
+        if (retained.Compilation.VerifiedResumedCompile &&
+            (retained.Compilation.ScalarCheckpointOrigin is not { } checkpointOrigin ||
+             state.LocalPublications?.GetValueOrDefault(predecessor.ProjectId) != checkpointOrigin))
+            throw new InvalidDataException("The resumed scalar checkpoint origin differs from the committed predecessor.");
         string id = LocalRunKey(origin.AttemptId);
         ValidateUnusedRun(state, id, token);
         if (scope.StagedWorkspace is not null)
@@ -4364,6 +4384,39 @@ internal sealed class CaptureWorkspace : IDisposable
         return blob;
     }
 
+    internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalPublicationScope scope,
+        LocalScalarCheckpointInputs inputs, CancellationToken token)
+    {
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        using AuthorityLock gate = Lock(token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        RequireLocalHead(scope.Predecessor, token);
+        if (state.LocalPublications?.GetValueOrDefault(scope.Predecessor.ProjectId) is not { } predecessor ||
+            !state.Blobs.TryGetValue(predecessor.CaptureSha256, out var capture))
+            throw new InvalidDataException("Missing the committed Local predecessor capture.");
+        using var pathPin = global::GeneratedOutputCapture.OpenPinnedRead(Local(capture.Capture + ".capture"));
+        var checkpoint = ReadLocalPredecessorBirBytes(scope, predecessor, capture, inputs, token, out var hwirSha256);
+        RequireLocalHead(scope.Predecessor, token);
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        // Take a second handle while the verified path is pinned by AuthorityLock.
+        // Delete sharing lets a concurrent collector unlink an obsolete capture.
+        FileStream captureHandle = new(Local(capture.Capture + ".capture"), FileMode.Open,
+            FileAccess.Read, FileShare.Read | FileShare.Delete);
+        try
+        {
+            if (captureHandle.Length != capture.Length ||
+                Convert.ToHexStringLower(SHA256.HashData(captureHandle)) != capture.Capture)
+                throw new InvalidDataException("Local predecessor capture changed before it could be held.");
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            return (checkpoint, predecessor, hwirSha256, captureHandle);
+        }
+        catch
+        {
+            captureHandle.Dispose();
+            throw;
+        }
+    }
+
     internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token)
     {
         var origin = scope.Origin;
@@ -4379,6 +4432,25 @@ internal sealed class CaptureWorkspace : IDisposable
             !state.Blobs.TryGetValue(predecessor.CaptureSha256, out var capture))
             throw new InvalidDataException("Missing the admitted Local predecessor capture.");
 
+        var retained = scope.RetainedRun;
+        var current = retained.Compilation;
+        var execution = retained.HostExecution;
+        if (current.BehavioralBoundarySha256 is not { } expectedBir || execution.SemanticContextSha256 is not { } context)
+            throw new InvalidDataException("The admitted compilation has no compatible scalar BIR.");
+        var checkpoint = ReadLocalPredecessorBirBytes(scope, predecessor, capture,
+            new(current.SemanticSnapshotSha256, current.SemanticSymbolDigest, current.SemanticProfile,
+                context, execution.CoreCliSha256, execution.CompilerSha256, execution.MSBuildSha256,
+                execution.ProducerSourceSnapshotSha256, retained.PolicySha256, current.CompanionArtifactSha256),
+            token, out _, expectedBir);
+        RequireLocalHead(admission.Revision, token);
+        RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
+        return checkpoint;
+    }
+
+    private LocalPublicationScope.PublicationDocument ReadLocalPredecessorBirBytes(LocalPublicationScope scope,
+        CoreHlsLocalPublishedProject predecessor, Blob capture, LocalScalarCheckpointInputs inputs,
+        CancellationToken token, out string hwirSha256, string? expectedBirSha256 = null)
+    {
         const int maximumBirBytes = 16 * 1024 * 1024;
         if (capture.Length is < 2 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
             throw new InvalidDataException("Local predecessor capture exceeds read bounds.");
@@ -4393,10 +4465,9 @@ internal sealed class CaptureWorkspace : IDisposable
         using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
         var root = document.RootElement;
         var old = root.GetProperty("Compilation");
-        var retained = scope.RetainedRun;
-        var current = retained.Compilation;
         var oldExecution = root.GetProperty("HostExecution");
-        var currentExecution = retained.HostExecution;
+        string? pin = old.GetProperty("BehavioralBoundarySha256").GetString();
+        hwirSha256 = old.GetProperty("HwirSha256").GetString() ?? "";
         if (root.GetProperty("schema").GetString() != "hardwarebridge/local-store-capture/v2" ||
             root.GetProperty("InvocationId").GetGuid() != predecessor.InvocationId ||
             root.GetProperty("AttemptId").GetGuid() != predecessor.AttemptId ||
@@ -4405,18 +4476,20 @@ internal sealed class CaptureWorkspace : IDisposable
             root.GetProperty("leaseId").GetGuid() != predecessor.LeaseId ||
             root.GetProperty("leaseDeadlineUtcTicks").GetInt64() != predecessor.LeaseDeadlineUtcTicks ||
             old.GetProperty("LocalSnapshotSha256").GetString() != capture.Snapshot ||
-            currentExecution.SemanticContextSha256 is null ||
-            oldExecution.GetProperty("SemanticContextSha256").GetString() != currentExecution.SemanticContextSha256 ||
-            oldExecution.GetProperty("CoreCliSha256").GetString() != currentExecution.CoreCliSha256 ||
-            oldExecution.GetProperty("CompilerSha256").GetString() != currentExecution.CompilerSha256 ||
-            oldExecution.GetProperty("MSBuildSha256").GetString() != currentExecution.MSBuildSha256 ||
-            oldExecution.GetProperty("ProducerSourceSnapshotSha256").GetString() != currentExecution.ProducerSourceSnapshotSha256 ||
-            current.BehavioralBoundarySha256 is not { } pin ||
-            old.GetProperty("BehavioralBoundarySha256").GetString() != pin ||
-            old.GetProperty("SemanticSnapshotSha256").GetString() != current.SemanticSnapshotSha256 ||
-            old.GetProperty("SemanticSymbolDigest").GetString() != current.SemanticSymbolDigest ||
-            old.GetProperty("SemanticProfile").GetString() != current.SemanticProfile)
+            !IsSha256(hwirSha256) || !IsSha256(pin) || (expectedBirSha256 is not null && pin != expectedBirSha256) ||
+            oldExecution.GetProperty("SemanticContextSha256").GetString() != inputs.ContextSha256 ||
+            oldExecution.GetProperty("CoreCliSha256").GetString() != inputs.CoreCliSha256 ||
+            oldExecution.GetProperty("CompilerSha256").GetString() != inputs.CompilerSha256 ||
+            oldExecution.GetProperty("MSBuildSha256").GetString() != inputs.MSBuildSha256 ||
+            oldExecution.GetProperty("ProducerSourceSnapshotSha256").GetString() != inputs.ProducerSourceSnapshotSha256 ||
+            old.GetProperty("SemanticSnapshotSha256").GetString() != inputs.SemanticSnapshotSha256 ||
+            !IsSha256(inputs.CompanionSha256) ||
+            old.GetProperty("CompanionArtifactSha256").GetString() != inputs.CompanionSha256 ||
+            old.GetProperty("SemanticSymbolDigest").GetString() != inputs.SymbolDigest ||
+            old.GetProperty("SemanticProfile").GetString() != inputs.Profile)
             throw new InvalidDataException("Local predecessor BIR differs from the admitted compilation.");
+        if (root.GetProperty("PolicySha256").GetString() != inputs.PolicySha256)
+            throw new LocalScalarResumePolicyMismatchException(scope.Origin.AttemptId);
 
         var rows = root.GetProperty("documents").EnumerateArray().Where(row =>
             Path.GetFileName(row.GetProperty("Path").GetString()) == "scalar-stage.json.scalar-bir.json").Take(2).ToArray();
@@ -4426,9 +4499,7 @@ internal sealed class CaptureWorkspace : IDisposable
         byte[] bytes = Convert.FromBase64String(encoded);
         if (bytes.Length is < 2 or > maximumBirBytes || Convert.ToHexStringLower(SHA256.HashData(bytes)) != pin)
             throw new InvalidDataException("Local predecessor BIR bytes differ from the pin.");
-        RequireLocalHead(admission.Revision, token);
-        RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
-        return new(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(bytes), pin);
+        return new(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(bytes), pin!);
     }
 
     internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token, bool copyBytes)
@@ -5161,7 +5232,10 @@ internal sealed class CaptureWorkspace : IDisposable
         using var staged = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), scope.StagedWorkspace, token, out var snapshotAddress, out var verifyStagedInventory, authorization.Admission);
         var publication = new CoreHlsLocalPublishedProject(origin.InvocationId, origin.AttemptId, claim,
             lease.Id, origin.RequestSha256, lease.Until, admission.CaptureSha256,
-            authorization.AppliedRunManifest.Sha256, authorization.WorkspaceManifest.Sha256, predecessor, generation, snapshotAddress);
+            authorization.AppliedRunManifest.Sha256, authorization.WorkspaceManifest.Sha256, predecessor, generation, snapshotAddress)
+        {
+            ScalarCheckpointCaptureSha256 = scope.RetainedRun.Compilation.ScalarCheckpointOrigin?.CaptureSha256
+        };
         Dictionary<string, CoreHlsLocalPublishedProject> updates = state.LocalPublications is { } publications
             ? new(publications, StringComparer.Ordinal) : new(StringComparer.Ordinal);
         if (current is null && updates.Count >= 4096)
@@ -5736,7 +5810,14 @@ internal sealed class CaptureWorkspace : IDisposable
             token, out _, digest => { if (!liveStages.Contains(digest)) retire.Push(digest); });
         HashSet<string> pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
-        if (state.LocalPublications is { } local) pinned.UnionWith(local.Values.Select(entry => entry.CaptureSha256));
+        if (state.LocalPublications is { } local)
+        {
+            foreach (var entry in local.Values)
+            {
+                pinned.Add(entry.CaptureSha256);
+                if (entry.ScalarCheckpointCaptureSha256 is { } checkpoint) pinned.Add(checkpoint);
+            }
+        }
         string[] unpinned = state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray();
         Stack<FileStream> protectedFiles = new Stack<FileStream>();
         try

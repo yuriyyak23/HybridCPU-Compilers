@@ -374,18 +374,22 @@ public static class LocalMsBuildCompiler
                 await file.WriteAsync(bytes, live).ConfigureAwait(false);
             using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
             JsonElement? preparedScalar = null;
+            LocalPublicationScope.PublicationDocument? resumedBir = null;
+            CoreHlsLocalPublishedProject? resumedOrigin = null;
+            string? expectedResumedHwirSha256 = null;
+            bool resumeScalar = publication is not null && Environment.GetEnvironmentVariable("CW_LOCAL_RESUME_SCALAR") == "1";
             if (fresh)
             {
                 string snapshotPath = Path.Combine(root, "snapshot-request.json");
                 await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "snapshot-local-capture", envelope,
                     envelopeSha, snapshotPath).ConfigureAwait(false);
                 if (publication is not null && context is not null &&
-                    Environment.GetEnvironmentVariable("CW_LOCAL_PREPARE_SCALAR") == "1")
+                    (resumeScalar || Environment.GetEnvironmentVariable("CW_LOCAL_PREPARE_SCALAR") == "1"))
                 {
                     string preparedPath = Path.Combine(root, "scalar-input-pins.json");
                     await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "prepare-local-scalar", envelope,
                         envelopeSha, snapshotPath, context.Path, context.Sha256, preparedPath).ConfigureAwait(false);
-                    var preparedPin = RetainCoreFile(preparedPath, "circuitweave.local-scalar-input-pins/v1", out var preparedJson);
+                    _ = RetainCoreFile(preparedPath, "circuitweave.local-scalar-input-pins/v1", out var preparedJson);
                     using (preparedJson)
                     {
                         var input = preparedJson.RootElement;
@@ -400,10 +404,54 @@ public static class LocalMsBuildCompiler
                             throw new InvalidDataException("Prepared scalar inputs differ from the live Host attempt.");
                         preparedScalar = input.Clone();
                     }
-                    retainedDocuments.Add(preparedPin);
                     CheckLive();
                 }
-                if (context is not null)
+                if (resumeScalar && preparedScalar is { } prepared)
+                {
+                    FileStream? selectedCapture = null;
+                    var checkpointInputs = new LocalScalarCheckpointInputs(Digest(prepared, "semanticSnapshotSha256"),
+                        Digest(prepared, "symbolDigest"), prepared.GetProperty("semanticProfile").GetString(),
+                        context!.Sha256, tools.CoreCli.Sha256, compiler.Compiler.Sha256, build.MSBuild.Sha256,
+                        producerSourceSnapshotSha256, hostPolicy?.Sha256, Digest(prepared, "companionSha256"));
+                    try
+                    {
+                        var selected = publication!.ReadPreflightPredecessorBir(checkpointInputs, live);
+                        selectedCapture = selected.CaptureHandle;
+                        held.Push(selectedCapture);
+                        (resumedBir, resumedOrigin, expectedResumedHwirSha256) =
+                            (selected.Checkpoint, selected.Origin, selected.HwirSha256);
+                    }
+                    catch (LocalScalarResumePolicyMismatchException) when (
+                        Environment.GetEnvironmentVariable("CW_LOCAL_RECOMPILE_ON_POLICY_MISMATCH") == "1")
+                    {
+                        CheckLive();
+                        resumeScalar = false;
+                    }
+                    if (resumedBir is not null)
+                    {
+                        string birPath = Path.Combine(root, "predecessor-scalar-bir.json");
+                        await using (var file = new FileStream(birPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                            await file.WriteAsync(resumedBir.Bytes.AsMemory(), live).ConfigureAwait(false);
+                        held.Push(Open(new LocalCompilerHost.ImagePin(birPath, resumedBir.Sha256), live, 16 * 1024 * 1024));
+                        await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "resume-local-scalar", envelope,
+                            envelopeSha, snapshotPath, context.Path, context.Sha256, Path.Combine(root, "scalar-stage.json"),
+                            birPath, resumedBir.Sha256, checkpointInputs.SemanticSnapshotSha256!).ConfigureAwait(false);
+                        selectedCapture!.Position = 0;
+                        string heldCaptureSha256 = Convert.ToHexStringLower(
+                            await SHA256.HashDataAsync(selectedCapture, live).ConfigureAwait(false));
+                        if (heldCaptureSha256 != resumedOrigin!.CaptureSha256)
+                            throw new LocalScalarResumeRefusedException(scope.AttemptId,
+                                LocalScalarResumeRefusalReason.ResultPinMismatch,
+                                "The held predecessor capture changed during scalar resume.");
+                        var (confirmedBir, confirmedOrigin, confirmedHwirSha256, confirmedCapture) =
+                            publication!.ReadPreflightPredecessorBir(checkpointInputs, live);
+                        using var confirmedCaptureHandle = confirmedCapture;
+                        if (confirmedOrigin != resumedOrigin || confirmedBir.Sha256 != resumedBir.Sha256 ||
+                            confirmedHwirSha256 != expectedResumedHwirSha256)
+                            throw new InvalidDataException("Local predecessor changed during scalar resume.");
+                    }
+                }
+                if (context is not null && resumedBir is null)
                     await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "compile-local-scalar", envelope,
                         envelopeSha, snapshotPath, context.Path, context.Sha256,
                         Path.Combine(root, "scalar-stage.json")).ConfigureAwait(false);
@@ -617,6 +665,15 @@ public static class LocalMsBuildCompiler
                         bool verifiedFreshCompile = fresh && verifiedSnapshotRequest == requestPin.Sha256 &&
                             compilationTrace is not null && result.TryGetProperty("checkpointUse", out var checkpointUse) &&
                             checkpointUse.GetString() == "FreshWithoutCheckpoint";
+                        bool verifiedResumedCompile = resumedBir is not null &&
+                            verifiedSnapshotRequest == requestPin.Sha256 && compilationTrace is not null &&
+                            result.GetProperty("checkpointUse").GetString() == "ResumedScalarBir" &&
+                            behavioralBoundarySha256 == resumedBir.Sha256 &&
+                            hwirArtifactSha256 == expectedResumedHwirSha256;
+                        if (resumeScalar && !verifiedResumedCompile)
+                            throw new LocalScalarResumeRefusedException(scope.AttemptId,
+                                LocalScalarResumeRefusalReason.ResultPinMismatch,
+                                "Local compilation result differs from the pinned predecessor BIR or HWIR.");
                         compilationPins = new(Digest(input, "snapshotSha256"), Digest(result, "semanticSnapshotSha256"),
                             Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"))
                         {
@@ -637,6 +694,8 @@ public static class LocalMsBuildCompiler
                             VerifiedAliasFreeScalarBoundary = verifiedAliasFreeScalarBoundary,
                             VerifiedStaticSchedule = verifiedStaticSchedule,
                             VerifiedFreshCompile = verifiedFreshCompile,
+                            VerifiedResumedCompile = verifiedResumedCompile,
+                            ScalarCheckpointOrigin = verifiedResumedCompile ? resumedOrigin : null,
                             VerifiedPureScalarEffects = verifiedPureScalarEffects
                         };
                         retainedDocuments.Add(new(Path.Combine(root, "snapshot-request.json.analyzers.json"),
@@ -727,7 +786,7 @@ public static class LocalMsBuildCompiler
             CheckLive();
             var file = GeneratedOutputCapture.OpenPinnedRead(path);
             held.Push(file);
-            long maximum = schema == "circuitweave.local-scalar-stage/v2" ? 65_536 : CoreCSharpHlsRequestV2.MaxRequestBytes;
+            long maximum = schema is "circuitweave.local-scalar-stage/v2" or "circuitweave.local-scalar-input-pins/v1" ? 65_536 : CoreCSharpHlsRequestV2.MaxRequestBytes;
             if (file.Length < 2 || file.Length > maximum)
                 throw new InvalidDataException("Local retained document exceeds bounds.");
             byte[] raw = new byte[(int)file.Length];
@@ -755,12 +814,24 @@ public static class LocalMsBuildCompiler
             return value;
         }
 
+        async Task<byte[]> ReadReaderErrorAsync(Stream stream)
+        {
+            const int maximumBytes = 8192;
+            using var retained = new MemoryStream(maximumBytes);
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = await stream.ReadAsync(buffer, live).ConfigureAwait(false)) != 0)
+                retained.Write(buffer, 0, Math.Min(count, maximumBytes - (int)retained.Length));
+            return retained.ToArray();
+        }
+
         async Task RunReaderAsync(string assembly, params string[] arguments)
         {
             CheckLive();
             var start = new ProcessStartInfo(compiler.Dotnet.Path)
             {
-                UseShellExecute = false, StartSuspended = true, WorkingDirectory = root
+                UseShellExecute = false, StartSuspended = true, CreateNoWindow = true, WorkingDirectory = root,
+                RedirectStandardOutput = true, RedirectStandardError = true
             };
             foreach (string key in start.Environment.Keys.ToArray())
                 if (key.ToUpperInvariant() is not ("SYSTEMROOT" or "WINDIR" or "SYSTEMDRIVE"))
@@ -774,12 +845,35 @@ public static class LocalMsBuildCompiler
             using var process = new Process { StartInfo = start };
             if (!process.Start()) throw new IOException("Local diagnostic reader did not start.");
             CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, null);
+            Task stdout = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, live);
+            Task<byte[]> stderr = ReadReaderErrorAsync(process.StandardError.BaseStream);
             try
             {
                 await process.WaitForExitAsync(live).ConfigureAwait(false);
                 CheckLive();
-                if (process.ExitCode != 0 || !CscCaptureHost.CompilerJob.Empty(job))
-                    throw new InvalidDataException("Local diagnostic reader refused the capture or left descendants running.");
+                if (process.ExitCode != 0)
+                {
+                    if (CscCaptureHost.CompilerJob.Empty(job))
+                    {
+                        byte[] diagnostic = await stderr.ConfigureAwait(false);
+                        if (diagnostic.Length != 0)
+                            await using (var file = new FileStream(Path.Combine(root, "diagnostic-reader-error.log"),
+                                FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                                await file.WriteAsync(diagnostic, live).ConfigureAwait(false);
+                    }
+                    throw new InvalidDataException($"Local diagnostic reader {Path.GetFileName(assembly)} refused the capture (exit {process.ExitCode}).");
+                }
+
+                // Process-exit notification can precede the job's final accounting update.
+                long drainStarted = Stopwatch.GetTimestamp();
+                while (!CscCaptureHost.CompilerJob.Empty(job))
+                {
+                    if (Stopwatch.GetElapsedTime(drainStarted) >= TimeSpan.FromMilliseconds(500))
+                        throw new InvalidDataException($"Local diagnostic reader {Path.GetFileName(assembly)} left processes running.");
+                    await Task.Delay(20, live).ConfigureAwait(false);
+                }
+                CheckLive();
+                await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
             }
             catch
             {
