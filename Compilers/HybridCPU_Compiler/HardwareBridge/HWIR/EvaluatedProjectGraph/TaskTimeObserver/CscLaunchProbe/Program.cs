@@ -83,9 +83,28 @@ internal static class Program
             if (OperatingSystem.IsWindows() && args is ["--local-retain-project-v1", var localProject,
                 var localSdk, var localGraph, var localCore, var localOutput,
                 var localContext, var localContextSha, var workspacePath, var authorityKeyPath,
-                var localProjectId, var claimText, .. var policyOptions] && Guid.TryParse(claimText, out var localClaim) &&
-                localClaim != Guid.Empty && policyOptions is ([] or ["--policy", _, "--policy-sha256", _]))
+                var localProjectId, var claimText, .. var retentionOptions] && Guid.TryParse(claimText, out var localClaim) &&
+                localClaim != Guid.Empty)
             {
+                LocalCompilerHost.ImagePin? policyPin = null;
+                if (retentionOptions is ["--policy", var policyPath, "--policy-sha256", var policySha, ..])
+                {
+                    policyPin = new(policyPath, policySha);
+                    retentionOptions = retentionOptions[4..];
+                }
+                LocalCompilerHost.ImagePin? producerProvenancePin = null;
+                if (retentionOptions is ["--producer-provenance", var provenancePath, "--producer-provenance-sha256", var provenanceSha] &&
+                    Path.IsPathFullyQualified(provenancePath) && provenanceSha.Length == 64 &&
+                    provenanceSha.All(char.IsAsciiHexDigitLower))
+                {
+                    producerProvenancePin = new(provenancePath, provenanceSha);
+                }
+                else if (retentionOptions.Length != 0)
+                {
+                    Console.Error.WriteLine("CWHLS2010: invalid Local retention options.");
+                    return 2;
+                }
+
                 byte[] authorityKey = [];
                 try
                 {
@@ -109,8 +128,7 @@ internal static class Program
                                 captureSha256 = admission.CaptureSha256, policySha256 = admission.PolicySha256,
                                 publication = "NotRun" });
                             return Task.CompletedTask;
-                        }, policyOptions.Length == 0 ? null : new LocalCompilerHost.ImagePin(
-                            policyOptions[1], policyOptions[3])).GetAwaiter().GetResult();
+                        }, policyPin, producerProvenancePin).GetAwaiter().GetResult();
                     if (exitCode == 0)
                         Console.WriteLine(retainedDiagnostic ?? throw new InvalidDataException("Missing Local retention outcome."));
                     return exitCode;
