@@ -10,6 +10,8 @@ public sealed class LocalPublicationScope : IDisposable
     private readonly CoreHlsCaptureEngineV1 _engine;
     private readonly Action _checkLive;
     internal string? StagedWorkspace { get; }
+    public delegate Task PublicationConsumer(ConfirmedPublicationContext context, Action revalidate, CancellationToken token);
+    private readonly PublicationConsumer? _consumer;
     private int _disposed;
     private LocalRetainedRun? _run;
     internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision, string CaptureSha256, string? PredecessorManifestSha256);
@@ -18,6 +20,7 @@ public sealed class LocalPublicationScope : IDisposable
     private Guid? _cleanupLease;
     private int _admissionStarted;
     private int _authorizationStarted;
+    private int _deliveryInProgress;
     private readonly CancellationToken _hostLifetime;
     private readonly Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? _authorize;
     private PublicationAuthorizationRequest? _authorizedPublication;
@@ -25,14 +28,14 @@ public sealed class LocalPublicationScope : IDisposable
     internal StoreAdmission? Admission => Volatile.Read(ref _admission);
     internal enum AuthorizationValidation { Registered, BeforeDecision, Confirm }
 
-    private CoreHlsLocalPublicationReceipt? _confirmedPublication;
+    private CoreHlsLocalPublicationRecoveryPin? _confirmedPublication;
     private System.Runtime.ExceptionServices.ExceptionDispatchInfo? _uncertainPublication;
 
     internal void RequireKnownPublicationOutcome() => Volatile.Read(ref _uncertainPublication)?.Throw();
-    internal CoreHlsLocalPublicationReceipt? ConfirmedPublication => Volatile.Read(ref _confirmedPublication);
+    internal CoreHlsLocalPublicationReceipt? ConfirmedPublication => Volatile.Read(ref _confirmedPublication)?.Proposal;
 
     internal CoreHlsLocalPublicationReceipt CommitPublication(PublicationAuthorizationRequest authorization,
-        Func<CoreHlsLocalPublicationReceipt> commit) =>
+        Func<CoreHlsLocalPublicationRecoveryPin> commit) =>
         CommitWhileLive(() =>
         {
             if (!ReferenceEquals(AuthorizedPublication, authorization) || ConfirmedPublication is not null)
@@ -42,7 +45,7 @@ public sealed class LocalPublicationScope : IDisposable
             {
                 var receipt = commit();
                 Volatile.Write(ref _confirmedPublication, receipt);
-                return receipt;
+                return receipt.Proposal;
             }
             catch (CoreHlsAdvanceUncertainException pending)
             {
@@ -83,7 +86,7 @@ public sealed class LocalPublicationScope : IDisposable
 
     internal LocalPublicationScope(CoreHlsCaptureEngineV1 engine, string projectId, Guid claimId,
         LocalCompilerHost.Scope origin, DateTimeOffset deadlineUtc, Action checkLive, CancellationToken token,
-        Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize, string? stagedWorkspace)
+        Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize, string? stagedWorkspace, PublicationConsumer? consumer)
     {
         ArgumentNullException.ThrowIfNull(engine);
         if (claimId == Guid.Empty || origin.InvocationId == Guid.Empty || origin.AttemptId == Guid.Empty)
@@ -92,6 +95,7 @@ public sealed class LocalPublicationScope : IDisposable
         _checkLive = checkLive;
         _authorize = authorize;
         StagedWorkspace = stagedWorkspace;
+        _consumer = consumer;
         _hostLifetime = token;
         Origin = origin;
         DeadlineUtc = deadlineUtc;
@@ -305,7 +309,11 @@ public sealed class LocalPublicationScope : IDisposable
                 if (id is null || !ids.Add(id))
                     throw new InvalidDataException("Ambiguous Local workspace artifact identity.");
                 if (!pins.Remove(id, out var expected))
+                {
+                    if (id.StartsWith(prefix, StringComparison.Ordinal))
+                        throw new InvalidDataException("Unexpected Local applied-run artifact in the staged manifest.");
                     continue;
+                }
                 long length = artifact.GetProperty("byteLength").GetInt64();
                 string kind = id == hardwareId ? "hardwareIr" : "candidateRunProvenance";
                 int maximum = id == hardwareId ? 32 * 1024 * 1024 : id == designId ? 2 * 1024 * 1024 : 65_536;
@@ -408,12 +416,19 @@ public sealed class LocalPublicationScope : IDisposable
         }
     }
 
-    // Only the trusted in-process Host path may advance the ledger.
-    internal CoreHlsLocalPublicationReceipt CommitAuthorizedPublication(PublicationAuthorizationRequest authorization,
+    // The trusted Host provides its admission consumer before enabling the mutation path.
+    internal async Task<CoreHlsLocalPublicationReceipt> CommitAndDeliverAuthorizedPublicationAsync(
+        PublicationAuthorizationRequest authorization,
+
         CancellationToken token)
     {
+        ArgumentNullException.ThrowIfNull(authorization);
+        if (_consumer is null) throw new InvalidOperationException("The Host has no bound publication consumer.");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
-        return _engine.LocalPublicationOutcome(this, authorization, advance: true, lifetime.Token, StagedWorkspace);
+        var live = lifetime.Token;
+        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: true, live);
+        await DeliverConfirmedCommitAsync(live).ConfigureAwait(false);
+        return receipt;
     }
 
     public sealed record ExpectedDocumentPins(string Policy, string Session, string Execution, string Result,
@@ -443,7 +458,7 @@ public sealed class LocalPublicationScope : IDisposable
         CheckLive();
         var authorization = AuthorizedPublication ??
             throw new InvalidOperationException("The live Host has no confirmed Local publication decision.");
-        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, lifetime.Token, StagedWorkspace);
+        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, lifetime.Token);
         var publication = receipt.Publication;
         byte[] raw = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -479,30 +494,61 @@ public sealed class LocalPublicationScope : IDisposable
 
     /// <summary>Deliver the confirmed document set under the original Host lifetime.
     /// The consumer revalidates the original ticket immediately before admission.</summary>
-    public async Task DeliverConfirmedCommitAsync(
-        Func<ConfirmedPublicationContext, Action, CancellationToken, Task> admit,
-        CancellationToken token = default)
+    public async Task DeliverConfirmedCommitAsync(CancellationToken token = default)
     {
-        ArgumentNullException.ThrowIfNull(admit);
+        var admit = _consumer ?? throw new InvalidOperationException("The Host has no bound publication consumer.");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         var live = lifetime.Token;
+        CheckBinding(ClaimId, Origin, live);
+        if (Interlocked.CompareExchange(ref _deliveryInProgress, 1, 0) != 0)
+            throw new InvalidOperationException("Local publication delivery is already in progress.");
+        Exception? deliveryFailure = null;
         try
         {
             var context = ReadConfirmedCommit(live);
             void Revalidate()
             {
                 var current = _engine.LocalPublicationOutcome(this, context.Authorization,
-                    advance: false, live, StagedWorkspace);
+                    advance: false, live);
                 if (current != context.Receipt)
                     throw new InvalidDataException("Local publication changed during delivery.");
             }
             await admit(context, Revalidate, live).ConfigureAwait(false);
             Revalidate();
         }
+        catch (Exception failure)
+        {
+            deliveryFailure = failure;
+            PreserveConfirmedPublication(failure);
+            throw;
+        }
         finally
         {
-            // A retained admission callback expires with this delivery as well as with the Host.
-            await lifetime.CancelAsync().ConfigureAwait(false);
+            try
+            {
+                // A retained admission callback expires with this delivery as well as with the Host.
+                await lifetime.CancelAsync().ConfigureAwait(false);
+            }
+            catch (Exception revocationFailure) when (revocationFailure is not OutOfMemoryException)
+            {
+                if (deliveryFailure is null)
+                {
+                    PreserveConfirmedPublication(revocationFailure);
+                    throw;
+                }
+                deliveryFailure.Data["CircuitWeave.HardwareBridge.LocalDeliveryRevocationFailure"] = revocationFailure;
+            }
+            finally { Volatile.Write(ref _deliveryInProgress, 0); }
+        }
+    }
+
+    internal void PreserveConfirmedPublication(Exception failure)
+    {
+        lock (_leaseGate)
+        {
+            if (_confirmedPublication is not { } committed) return;
+            _cleanupLease = null;
+            failure.Data["CircuitWeave.HardwareBridge.ConfirmedLocalPublication"] = committed;
         }
     }
 
@@ -589,7 +635,16 @@ public sealed class LocalPublicationScope : IDisposable
         }
         // Revoke the in-process capability before attempting durable cleanup.
         // Cleanup is permitted after expiry and does not inherit the canceled execution token.
-        if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+        if (cleanup is not { } lease) return;
+        try
+        {
+            _engine.ReleaseLocal(Origin.AttemptId, lease);
+        }
+        catch (Exception failure)
+        {
+            PreserveConfirmedPublication(failure);
+            throw;
+        }
     }
 
     /// <summary>Persist immutable Local evidence under an exclusive retention lock.

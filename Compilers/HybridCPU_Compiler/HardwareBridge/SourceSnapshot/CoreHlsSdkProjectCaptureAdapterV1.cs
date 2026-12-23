@@ -2416,14 +2416,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
-        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token, string? stagedWorkspace = null)
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token)
     {
         EnterSnapshotGate(token);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .LocalPublicationOutcome(scope, authorization, advance, token, stagedWorkspace);
+                .LocalPublicationOutcome(scope, authorization, advance, token);
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -4254,7 +4254,11 @@ internal sealed class CaptureWorkspace : IDisposable
         // Advance the clock in the same proposal as the new lease.
         state = state with { Clock = RequireLiveLease(state, lease) };
         state.Active.Add(id, lease);
-        void BeforeAdvance() => RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
+        void BeforeAdvance()
+        {
+            RequireLocalHead(predecessor, token);
+            RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
+        }
         BeforeAdvance();
         try { state = scope.CommitWhileLive(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
         catch (CoreHlsAdvanceUncertainException pending)
@@ -4266,6 +4270,7 @@ internal sealed class CaptureWorkspace : IDisposable
         // The admission itself advanced the ledger. Only the revision may have changed.
         Interlocked.Add(ref expirations, expired.Length);
         var admitted = CurrentProjectPin(state, predecessor.ProjectId);
+        RequireLocalHead(admitted, token);
         RequireLocalBindingLocked(state, scope, origin, claim, admitted, lease, token);
         return new(leaseId, admitted, pin.Sha256,
             state.LocalPublications?.GetValueOrDefault(predecessor.ProjectId)?.WorkspaceManifestSha256);
@@ -4926,6 +4931,15 @@ internal sealed class CaptureWorkspace : IDisposable
         var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
         var admission = scope.Admission;
         bool pendingDecision = validation != LocalPublicationScope.AuthorizationValidation.Registered;
+        if (pendingDecision && authorization is null)
+            throw new InvalidOperationException("Missing Host authorization.");
+        if (pendingDecision)
+        {
+            if (state.ProjectCaptures?.ContainsKey(current.ProjectId) == true ||
+                state.LocalPublications?.GetValueOrDefault(current.ProjectId)?.WorkspaceManifestSha256 !=
+                    admission?.PredecessorManifestSha256)
+                throw new InvalidDataException("Local project lineage differs from the admitted predecessor.");
+        }
         if (pendingDecision)
             ValidateUnusedRun(state, LocalClaimKey(claimId), token);
         if (authorization is not null &&
@@ -4947,26 +4961,25 @@ internal sealed class CaptureWorkspace : IDisposable
             if (authorization is not null)
             {
                 using var capture = OpenVerifiedBlob(blob, token);
+                Action? verifyInventory = null;
+                using var staged = pendingDecision
+                    ? PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(),
+                        scope.StagedWorkspace, token, out _, out verifyInventory, authorization.Admission)
+                    : null;
+                verifyInventory?.Invoke();
                 RequireLocalHead(current, token);
                 RequireLocalBindingLocked(state, scope, origin, claimId, admission.Revision, lease, token);
+                if (validation == LocalPublicationScope.AuthorizationValidation.Confirm)
+                    scope.ConfirmAuthorization(authorization, token);
             }
         }
         scope.CheckBinding(claimId, origin, token);
-        if (validation == LocalPublicationScope.AuthorizationValidation.Confirm)
-        {
-            var decision = authorization ?? throw new InvalidOperationException("Missing Host authorization.");
-            using var staged = PinLocalSnapshot(decision.WorkspaceManifest.Bytes.AsMemory(), scope.StagedWorkspace, token, out _, out var verifyInventory);
-            RequireLocalHead(current, token);
-            RequireLocalBindingLocked(state, scope, origin, claimId, admission!.Revision,
-                new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks), token);
-            verifyInventory();
-            scope.ConfirmAuthorization(decision, token);
-        }
     }
+
 
     // Gated primitive. The production Host must first authenticate the consumer context and stage the immutable snapshot.
     internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
-        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token, string? stagedWorkspace = null)
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token)
     {
         var origin = scope.Origin;
         Guid claim = scope.ClaimId;
@@ -4983,7 +4996,7 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             var revision = CurrentProjectPin(state, projectId);
             RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
-            using var snapshot = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), stagedWorkspace, token, out var confirmedAddress, out var verifyReadbackInventory);
+            using var snapshot = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), scope.StagedWorkspace, token, out var confirmedAddress, out var verifyReadbackInventory, authorization.Admission);
             if (confirmedAddress != confirmed.Publication.SnapshotAddress ||
                 confirmed.Publication.InvocationId != origin.InvocationId ||
                 confirmed.Publication.AttemptId != origin.AttemptId || confirmed.Publication.ClaimId != claim ||
@@ -4991,8 +5004,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 confirmed.Publication.IntentSha256 != origin.RequestSha256 ||
                 confirmed.Publication.CaptureSha256 != admission.CaptureSha256)
                 throw new InvalidDataException("Live scope or staged snapshot differs from the original publication.");
-            var receipt = VerifyLocalPublicationReceipt(state, confirmed, token);
-            verifyReadbackInventory();
+            var receipt = VerifyLocalPublicationReceipt(state, confirmed, token, verifyReadbackInventory);
             RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
             return receipt;
         }
@@ -5009,7 +5021,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (current?.WorkspaceManifestSha256 != predecessor || current?.ClaimId == claim || current?.AttemptId == origin.AttemptId)
             throw new InvalidDataException("Local publication predecessor or original claim differs from the ledger.");
         long generation = checked((state.LocalPublications?.Values.Max(entry => entry.Generation) ?? 0) + 1);
-        using var staged = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), stagedWorkspace, token, out var snapshotAddress, out var verifyStagedInventory);
+        using var staged = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), scope.StagedWorkspace, token, out var snapshotAddress, out var verifyStagedInventory, authorization.Admission);
         var publication = new CoreHlsLocalPublishedProject(origin.InvocationId, origin.AttemptId, claim,
             lease.Id, origin.RequestSha256, lease.Until, admission.CaptureSha256,
             authorization.AppliedRunManifest.Sha256, authorization.WorkspaceManifest.Sha256, predecessor, generation, snapshotAddress);
@@ -5029,6 +5041,7 @@ internal sealed class CaptureWorkspace : IDisposable
                 if (!ReferenceEquals(scope.AuthorizedPublication, authorization))
                     throw new InvalidDataException("Local publication authorization changed before the ledger advance.");
                 verifyStagedInventory();
+                RequireLocalHead(admission.Revision, token);
                 RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
             }
             BeforeAdvance();
@@ -5042,22 +5055,29 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw;
             }
             var committed = CurrentProjectPin(state, projectId);
-            return new(projectId, publication, committed.LedgerSha256, committed.Generation);
+            return new(Path.GetFileName(anchor), remote?.Slot ?? "",
+                new(projectId, publication, committed.LedgerSha256, committed.Generation));
         });
     }
 
     private static PublicationDirectories PinLocalSnapshot(ReadOnlyMemory<byte> workspaceManifest,
-        string? workspace, CancellationToken token, out string snapshotAddress, out Action verifyInventory)
+        string? workspace, CancellationToken token, out string snapshotAddress, out Action verifyInventory,
+        LocalAdmissionContext? admission = null)
     {
         if (!OperatingSystem.IsWindows() || workspace is null || !Path.IsPathFullyQualified(workspace))
             throw new InvalidDataException("Local publication requires a pinned Windows staging workspace.");
         using var manifest = JsonDocument.Parse(workspaceManifest,
             new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
+        const int maximumSnapshotFiles = 152;
+        var indexedArtifacts = manifest.RootElement.GetProperty("artifacts");
+        // The detached manifest occupies a slot even if there are no sidecars.
+        if (indexedArtifacts.GetArrayLength() >= maximumSnapshotFiles)
+            throw new InvalidDataException("Local snapshot file count exceeds bounds.");
         var files = new SortedDictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "studio.project.json" };
         string? address = null;
         long total = 0;
-        foreach (var row in manifest.RootElement.GetProperty("artifacts").EnumerateArray())
+        foreach (var row in indexedArtifacts.EnumerateArray())
         {
             token.ThrowIfCancellationRequested();
             string[]? path = row.GetProperty("relativePath").GetString()?.Split('/');
@@ -5117,6 +5137,30 @@ internal sealed class CaptureWorkspace : IDisposable
                 held.Handles.Push(file);
                 VerifyContent(file, new(pin.Sha, "", checked((int)pin.Length)), token);
             }
+            // The publisher addresses the entire flat payload, including
+            // deliberately unindexed build-state and provenance sidecars.
+            total += detachedBytes.Length;
+            string[] actual = Directory.EnumerateFileSystemEntries(directory).Take(maximumSnapshotFiles + 1).ToArray();
+            if (actual.Length > maximumSnapshotFiles)
+                throw new InvalidDataException("Local snapshot file count exceeds bounds.");
+            foreach (string path in actual)
+            {
+                token.ThrowIfCancellationRequested();
+                string name = Path.GetFileName(path);
+                if (files.ContainsKey(name)) continue;
+                if (name.Length is < 1 or > 120 || name[0] == '.' || name[^1] == '.' ||
+                    !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') || !names.Add(name))
+                    throw new InvalidDataException("Invalid unindexed Local snapshot file name.");
+                var sidecar = GeneratedOutputCapture.OpenPinnedRead(path);
+                held.Handles.Push(sidecar);
+                long length = sidecar.Length;
+                if (length is < 1 or > 32L * 1024 * 1024 || (total += length) > 128L * 1024 * 1024)
+                    throw new InvalidDataException("Unindexed Local snapshot payload exceeds bounds.");
+                string digest = Convert.ToHexStringLower(SHA256.HashDataAsync(sidecar, token).GetAwaiter().GetResult());
+                if (sidecar.Position != length || sidecar.Length != length)
+                    throw new InvalidDataException("Unindexed Local snapshot file changed.");
+                files.Add(name, (length, digest));
+            }
             var input = new System.Text.StringBuilder("CircuitWeave/StudioSnapshot/v2\n");
             foreach (var (name, pin) in files)
                 input.Append(name).Append(':').Append(pin.Length.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -5130,6 +5174,24 @@ internal sealed class CaptureWorkspace : IDisposable
                 if (entries.Length != files.Count || entries.Any(entry => !files.ContainsKey(Path.GetFileName(entry))))
                     throw new InvalidDataException("Local staged snapshot file inventory changed.");
             };
+            if (admission is not null)
+            {
+                const string buildStateName = "studio-build-state.json";
+                if (!files.TryGetValue(buildStateName, out var pin) || pin.Length > 4 * 1024 * 1024 ||
+                    admission.Compilation.ValidatorDigest is null)
+                    throw new InvalidDataException("Local snapshot has no bounded build state or validator pin.");
+                using var buildStateFile = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(directory, buildStateName));
+                byte[] raw = new byte[checked((int)pin.Length)];
+                buildStateFile.ReadExactly(raw);
+                using var buildState = JsonDocument.Parse(raw, options);
+                var state = buildState.RootElement;
+                if (state.GetProperty("schemaVersion").GetString() != "cwstudio.build-state/v1" ||
+                    state.GetProperty("projectId").GetString() != admission.Predecessor.ProjectId ||
+                    state.GetProperty("status").GetString() != "candidateOnly" ||
+                    state.GetProperty("sourceDigest").GetString() != admission.Compilation.SemanticSnapshotSha256 ||
+                    state.GetProperty("hwirDigest").GetString() != admission.Compilation.ValidatorDigest)
+                    throw new InvalidDataException("Local snapshot build state differs from the admitted candidate.");
+            }
             verifyInventory();
             return held;
         }
@@ -5157,13 +5219,11 @@ internal sealed class CaptureWorkspace : IDisposable
         using var snapshot = PinLocalSnapshot(owned, stagedWorkspace, token, out var address, out var verifyInventory);
         if (address != proposal.Publication.SnapshotAddress)
             throw new InvalidDataException("Local recovery snapshot address differs from the original publication.");
-        var receipt = VerifyLocalPublicationReceipt(state, proposal, token);
-        verifyInventory();
-        return receipt;
+        return VerifyLocalPublicationReceipt(state, proposal, token, verifyInventory);
     }
 
     private CoreHlsLocalPublicationReceipt VerifyLocalPublicationReceipt(State state,
-        CoreHlsLocalPublicationReceipt receipt, CancellationToken token)
+        CoreHlsLocalPublicationReceipt receipt, CancellationToken token, Action? verifyPinnedInputs = null)
     {
         var current = CurrentProjectPin(state, receipt.ProjectId);
         if (current.LedgerSha256 != receipt.LedgerSha256 || current.Generation != receipt.AuthorityGeneration ||
@@ -5172,7 +5232,9 @@ internal sealed class CaptureWorkspace : IDisposable
             !state.Blobs.TryGetValue(receipt.Publication.CaptureSha256, out var capture))
             throw new InvalidDataException("Authority does not report the original Local publication.");
         using var pinned = OpenVerifiedBlob(capture, token);
+        verifyPinnedInputs?.Invoke();
         RequireLocalHead(current, token);
+        token.ThrowIfCancellationRequested();
         return receipt;
     }
 

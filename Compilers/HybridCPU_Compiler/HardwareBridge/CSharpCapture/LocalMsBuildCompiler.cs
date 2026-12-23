@@ -70,14 +70,15 @@ public static class LocalMsBuildCompiler
         DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
         CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
         Func<LocalPublicationScope, CancellationToken, Task> retain, CancellationToken token = default,
-        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null)
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
+        LocalPublicationScope.PublicationConsumer? consumer = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(retain);
         if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
         return RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
-            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain, authorize, stagedWorkspace);
+            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain, authorize, stagedWorkspace, consumer);
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -87,7 +88,8 @@ public static class LocalMsBuildCompiler
         LocalCompilerHost.ImagePin? context, CancellationToken token,
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null,
-        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null)
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
+        LocalPublicationScope.PublicationConsumer? consumer = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -97,7 +99,7 @@ public static class LocalMsBuildCompiler
         lifetime.CancelAfter(scope.Timeout);
         var live = lifetime.Token;
         using var publication = workspace is null ? null : new LocalPublicationScope(workspace,
-            projectId!, claimId, scope, deadlineUtc, CheckLive, live, authorize, stagedWorkspace);
+            projectId!, claimId, scope, deadlineUtc, CheckLive, live, authorize, stagedWorkspace, consumer);
         var paths = logicalPaths.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
         requestPath = CanonicalPath(requestPath);
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
@@ -152,7 +154,7 @@ public static class LocalMsBuildCompiler
                         Match("stagedWorkspace", stagedWorkspace);
                     if (stagedWorkspace is not null)
                     {
-                        if (authorize is null || !StringComparer.OrdinalIgnoreCase.Equals(CanonicalPath(stagedWorkspace), stagedWorkspace))
+                        if (authorize is null || consumer is null || !StringComparer.OrdinalIgnoreCase.Equals(CanonicalPath(stagedWorkspace), stagedWorkspace))
                             throw new InvalidDataException("Expected a canonical Host staging directory.");
                         var parents = new Stack<string>();
                         for (DirectoryInfo? directory = new(stagedWorkspace); directory?.Parent is not null; directory = directory.Parent)
@@ -218,6 +220,8 @@ public static class LocalMsBuildCompiler
                 foreach (var probe in build.ProbeFiles) held.Push(Open(probe, live));
             }
             CheckLive();
+            if (stagedWorkspace is not null && (hostPolicy is null || producerProvenanceSha256 is null))
+                throw new InvalidDataException("Local publication requires verified policy and producer provenance.");
             if (hostPolicy is { } policyPin)
                 await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-policy",
                     policyPin.Path, policyPin.Sha256).ConfigureAwait(false);
@@ -534,7 +538,9 @@ public static class LocalMsBuildCompiler
                         { PolicySha256 = hostPolicy?.Sha256 });
                     publication.VerifyPredecessor(live);
                     publication.AdmitToStore(live);
-                    publication.VerifyPredecessor(live);
+                    // Verify the store-owned bytes, not just the ledger reference,
+                    // before exposing admission to the original Host callback.
+                    _ = publication.ReadAdmissionContext(live);
                     await retain!(publication, live).ConfigureAwait(false);
                     if (publication.ConfirmedPublication is null)
                         publication.VerifyPredecessor(live);
@@ -548,6 +554,7 @@ public static class LocalMsBuildCompiler
         catch (Exception failure)
         {
             executionFailure = failure;
+            publication?.PreserveConfirmedPublication(failure);
             throw;
         }
         finally
@@ -740,9 +747,24 @@ public static class LocalMsBuildCompiler
 
         CheckProperty(build.AssetsFile?.Path, "ProjectAssetsFile");
         CheckProperty(build.LockFile?.Path, "NuGetLockFilePath");
+        CheckRestoreArchive(build.AssetsFile, requireEntry: true);
+        CheckRestoreArchive(build.LockFile, requireEntry: false);
         string sdkPath = Path.Combine(Path.GetDirectoryName(build.MSBuild.Path)!, "Sdks");
         CheckProperty(sdkPath, "MSBuildSDKsPath");
         return LocalRuntimeObservationVerification.Verify(projection, attempt.Compiler.Images, token);
+
+        void CheckRestoreArchive(LocalCompilerHost.ImagePin? expected, bool requireEntry)
+        {
+            if (expected is null) return;
+            string archivePath = expected.Path.Replace(":", "", StringComparison.Ordinal).Replace('\\', '/');
+            var rows = root.GetProperty("embeddedImports").EnumerateArray()
+                .Where(row => string.Equals(row.GetProperty("archivePath").GetString()?.Replace('\\', '/'),
+                    archivePath, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            token.ThrowIfCancellationRequested();
+            if (rows.Length == 0 && !requireEntry) return;
+            if (rows is not [var file] || file.GetProperty("sha256").GetString() != expected.Sha256)
+                throw new InvalidDataException("Archived restore input differs from its Host pin.");
+        }
 
         void CheckProperty(string? expected, string name)
         {

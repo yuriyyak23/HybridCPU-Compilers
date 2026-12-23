@@ -27,7 +27,8 @@ public static class LocalProjectHost
         string outputParent, CancellationToken token, string contextPath, string contextSha,
         CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
         Func<LocalPublicationScope, CancellationToken, Task> retain, Pin? policyPin, Pin? producerProvenancePin,
-        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null)
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
+        LocalPublicationScope.PublicationConsumer? consumer = null)
     {
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(retain);
@@ -35,7 +36,7 @@ public static class LocalProjectHost
         ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
         if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
         return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
-            workspace, projectId, claimId, retain, policyPin, producerProvenancePin, authorize, stagedWorkspace);
+            workspace, projectId, claimId, retain, policyPin, producerProvenancePin, authorize, stagedWorkspace, consumer);
     }
 
     private static async Task<int> RunCoreAsync(string project, string sdk, string graph, string core,
@@ -43,12 +44,15 @@ public static class LocalProjectHost
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null, Pin? policyPin = null,
         Pin? producerProvenancePin = null,
-        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null)
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
+        LocalPublicationScope.PublicationConsumer? consumer = null)
     {
         if (stagedWorkspace is not null)
         {
-            if (authorize is null || !Path.IsPathFullyQualified(stagedWorkspace))
+            if (authorize is null || consumer is null || !Path.IsPathFullyQualified(stagedWorkspace))
                 throw new ArgumentException("Expected a Host-owned absolute staging workspace.", nameof(stagedWorkspace));
+            if (policyPin is null || producerProvenancePin is null)
+                throw new InvalidOperationException("Local publication requires frozen policy and producer provenance pins.");
             stagedWorkspace = Path.GetFullPath(stagedWorkspace);
         }
         if (producerProvenancePin is not null)
@@ -165,7 +169,7 @@ public static class LocalProjectHost
                 build, tools, intent, semanticContext, token).ConfigureAwait(false);
         else
             await LocalMsBuildCompiler.RunFreshForPublicationAsync(host, scope, selection,
-                build, tools, intent, semanticContext!, workspace, projectId!, claimId, retain!, token, authorize, stagedWorkspace).ConfigureAwait(false);
+                build, tools, intent, semanticContext!, workspace, projectId!, claimId, retain!, token, authorize, stagedWorkspace, consumer).ConfigureAwait(false);
         return 0;
 
         Pin PinFile(string file)

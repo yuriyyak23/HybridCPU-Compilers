@@ -329,8 +329,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         _snapshots.AdmitLocal(scope, token);
 
     internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
-        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token, string? stagedWorkspace = null) =>
-        _snapshots.LocalPublicationOutcome(scope, authorization, advance, token, stagedWorkspace);
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token) =>
+        _snapshots.LocalPublicationOutcome(scope, authorization, advance, token);
 
     internal void ReleaseLocal(Guid attempt, Guid lease) => _snapshots.ReleaseLocal(attempt, lease);
 
