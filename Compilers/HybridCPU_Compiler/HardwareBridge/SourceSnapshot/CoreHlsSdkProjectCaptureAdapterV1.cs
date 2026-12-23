@@ -4224,6 +4224,12 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
         string id = LocalRunKey(origin.AttemptId);
         ValidateUnusedRun(state, id, token);
+        if (scope.StagedWorkspace is not null)
+        {
+            if (state.ProjectCaptures?.ContainsKey(predecessor.ProjectId) == true)
+                throw new InvalidDataException("The selected project is retained by the legacy publication route.");
+            ValidateUnusedRun(state, LocalClaimKey(claim), token);
+        }
         var lease = new Lease(leaseId, pin.Sha256, leaseDeadline);
         long now = RequireLiveLease(state, lease);
         // Retire expired slots in the same proposal, without an unrelated
@@ -4952,7 +4958,10 @@ internal sealed class CaptureWorkspace : IDisposable
              authorization.Admission.InvocationId != origin.InvocationId ||
              authorization.Admission.AttemptId != origin.AttemptId ||
              authorization.Admission.ClaimId != claimId ||
+             authorization.Admission.IntentSha256 != origin.RequestSha256 ||
+             authorization.Admission.DeadlineUtc != scope.DeadlineUtc ||
              authorization.Admission.Predecessor != scope.Predecessor ||
+             authorization.Admission.PredecessorManifestSha256 != admission.PredecessorManifestSha256 ||
              authorization.Admission.LeaseId != admission.LeaseId ||
              authorization.Admission.AdmittedRevision != admission.Revision ||
              authorization.Admission.CaptureSha256 != admission.CaptureSha256))
@@ -5187,6 +5196,10 @@ internal sealed class CaptureWorkspace : IDisposable
                 using var buildStateFile = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(directory, buildStateName));
                 byte[] raw = new byte[checked((int)pin.Length)];
                 buildStateFile.ReadExactly(raw);
+                if (buildStateFile.ReadByte() != -1 ||
+                    Convert.ToHexStringLower(SHA256.HashData(raw)) != pin.Sha)
+                    throw new InvalidDataException("Local build state bytes differ from the staged snapshot.");
+                token.ThrowIfCancellationRequested();
                 using var buildState = JsonDocument.Parse(raw, options);
                 var state = buildState.RootElement;
                 if (state.GetProperty("schemaVersion").GetString() != "cwstudio.build-state/v1" ||
