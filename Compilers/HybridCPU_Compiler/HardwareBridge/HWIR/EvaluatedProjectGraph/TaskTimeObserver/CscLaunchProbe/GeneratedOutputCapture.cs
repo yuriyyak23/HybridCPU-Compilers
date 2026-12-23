@@ -265,7 +265,7 @@ internal static class GeneratedOutputCapture
     {
         // FILE_FLAG_BACKUP_SEMANTICS and FILE_FLAG_OPEN_REPARSE_POINT. Omit delete
         // sharing so the compiler's output directory cannot be renamed while leased.
-        SafeFileHandle handle = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
+        SafeFileHandle handle = OpenDirectory(WindowsFilePath(root), 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
         try
         {
             if (handle.IsInvalid) throw new IOException("Cannot lease the pre-created generated output directory.",
@@ -341,7 +341,7 @@ internal static class GeneratedOutputCapture
         {
             const uint genericRead = 0x80000000;
             const uint openReparsePoint = 0x00200000;
-            SafeFileHandle handle = OpenDirectory(path, genericRead, FileShare.Read, IntPtr.Zero,
+            SafeFileHandle handle = OpenDirectory(WindowsFilePath(path), genericRead, FileShare.Read, IntPtr.Zero,
                 FileMode.Open, openReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid)
             {
@@ -361,9 +361,7 @@ internal static class GeneratedOutputCapture
             CheckSingleLink(stream);
             if (OperatingSystem.IsWindows())
             {
-                string full = Path.GetFullPath(path);
-                string expected = full.StartsWith(@"\\?\", StringComparison.Ordinal) ? full :
-                    full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+                string expected = WindowsFilePath(path);
                 StringBuilder finalPath = new System.Text.StringBuilder(expected.Length + 1);
                 uint size = GetFinalPathNameByHandleW(stream.SafeFileHandle, finalPath, (uint)finalPath.Capacity, 0);
                 if (size == 0 || size >= finalPath.Capacity ||
@@ -375,10 +373,17 @@ internal static class GeneratedOutputCapture
         catch { stream.Dispose(); throw; }
     }
 
+    private static string WindowsFilePath(string path)
+    {
+        string full = Path.GetFullPath(path);
+        if (full.StartsWith(@"\\?\", StringComparison.Ordinal)) return full;
+        return full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+    }
+
     internal static void VerifyRoot(string root, Microsoft.Win32.SafeHandles.SafeFileHandle lease)
     {
         ValidateNoReparseComponents(root);
-        using SafeFileHandle current = OpenDirectory(root, 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
+        using SafeFileHandle current = OpenDirectory(WindowsFilePath(root), 0x80, FileShare.ReadWrite, IntPtr.Zero, FileMode.Open, 0x02200000, IntPtr.Zero);
         if (current.IsInvalid || !GetFileInformationByHandle(current, out HandleInfo actual) ||
             !GetFileInformationByHandle(lease, out HandleInfo pinned) ||
             (actual.Attributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != (uint)FileAttributes.Directory ||
