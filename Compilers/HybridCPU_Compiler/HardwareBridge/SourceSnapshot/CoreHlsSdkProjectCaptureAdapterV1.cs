@@ -2403,6 +2403,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal DateTimeOffset RenewLocalLease(LocalPublicationScope scope, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).RenewLocalLease(scope, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal CoreHlsProjectPinV1 ReconcileLocalAdmission(CoreHlsAdvanceUncertainException pending, CancellationToken token)
     {
         EnterSnapshotGate(token);
@@ -4337,11 +4348,41 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         // The admission itself advanced the ledger. Only the revision may have changed.
         Interlocked.Add(ref expirations, expired.Length);
+        // Refresh the authenticated head before returning the revision. The
+        // guarded commit updates the authority bytes, and later readback must
+        // compare against that exact post-admission head.
+        state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         var admitted = CurrentProjectPin(state, predecessor.ProjectId);
         RequireLocalHead(admitted, token);
         RequireLocalBindingLocked(state, scope, origin, claim, admitted, lease, token);
         return new(leaseId, admitted, pin.Sha256,
             state.LocalPublications?.GetValueOrDefault(predecessor.ProjectId)?.WorkspaceManifestSha256);
+    }
+
+    internal DateTimeOffset RenewLocalLease(LocalPublicationScope scope, CancellationToken token)
+    {
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        LocalPublicationScope.StoreAdmission admission = scope.Admission ??
+            throw new InvalidOperationException("Local capture has not been admitted.");
+        string id = LocalRunKey(scope.Origin.AttemptId);
+        using AuthorityLock gate = Lock(token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        if (!state.Active.TryGetValue(id, out Lease? lease) || lease.Id != admission.LeaseId ||
+            lease.Capture != admission.CaptureSha256 || !state.Blobs.TryGetValue(lease.Capture, out Blob? capture) ||
+            capture.Snapshot != scope.RetainedRun.Compilation.LocalSnapshotSha256)
+            throw new InvalidDataException("Cannot renew an expired or foreign Local store lease.");
+        using var verifiedCapture = OpenVerifiedBlob(capture, token);
+        long now = RequireLiveLease(state, lease);
+        long boundedUntil = Math.Min(checked(now + TimeSpan.TicksPerHour), scope.DeadlineUtc.UtcTicks);
+        if (boundedUntil <= now)
+            throw new OperationCanceledException("The Host publication deadline has expired.");
+        Lease renewed = lease with { Until = boundedUntil };
+        state = state with { Clock = now };
+        state.Active[id] = renewed;
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        CommitLiveLease(state, id, renewed, capture.Snapshot, token: token);
+        token.ThrowIfCancellationRequested();
+        return new DateTimeOffset(renewed.Until, TimeSpan.Zero);
     }
 
     // AuthorityLock must cover both this check and the consuming operation.

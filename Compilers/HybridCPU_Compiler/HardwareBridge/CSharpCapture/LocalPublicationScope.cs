@@ -737,6 +737,18 @@ public sealed class LocalPublicationScope : IDisposable
         return admission.LeaseId;
     }
 
+    /// <summary>Extends the Host-owned Local store admission after rechecking its exact capture and snapshot.</summary>
+    public DateTimeOffset RenewStoreLease(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        CheckLive();
+        if (Admission is null)
+            throw new InvalidOperationException("Local capture has not been admitted.");
+        DateTimeOffset renewed = _engine.RenewLocalLease(this, lifetime.Token);
+        CheckLive();
+        return renewed;
+    }
+
     /// <summary>Retained pins are usable only while the issuing Host callback is live.</summary>
     public LocalRetainedRun RetainedRun
     {

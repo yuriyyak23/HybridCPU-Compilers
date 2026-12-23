@@ -333,6 +333,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     internal LocalPublicationScope.StoreAdmission AdmitLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.AdmitLocal(scope, token);
 
+    internal DateTimeOffset RenewLocalLease(LocalPublicationScope scope, CancellationToken token) =>
+        _snapshots.RenewLocalLease(scope, token);
+
     internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
         LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token) =>
         _snapshots.LocalPublicationOutcome(scope, authorization, advance, token);
