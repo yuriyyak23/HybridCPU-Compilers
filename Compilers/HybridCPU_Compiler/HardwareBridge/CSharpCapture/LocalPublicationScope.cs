@@ -59,6 +59,17 @@ public sealed class LocalPublicationScope : IDisposable
     private PublicationAuthorizationRequest? _authorizedPublication;
     internal PublicationAuthorizationRequest? AuthorizedPublication => Volatile.Read(ref _authorizedPublication);
     internal StoreAdmission? Admission => Volatile.Read(ref _admission);
+    internal void RefreshAdmissionRevision(CoreHlsProjectPinV1 revision)
+    {
+        lock (_leaseGate)
+        {
+            CheckLive();
+            StoreAdmission admission = _admission ?? throw new InvalidOperationException("Local capture has not been admitted.");
+            if (admission.Revision.Retention != revision.Retention)
+                throw new CoreHlsPinConflictException(revision);
+            Volatile.Write(ref _admission, admission with { Revision = revision });
+        }
+    }
     internal enum AuthorizationValidation { Registered, BeforeDecision, Confirm }
 
     private CoreHlsLocalPublicationRecoveryPin? _confirmedPublication;

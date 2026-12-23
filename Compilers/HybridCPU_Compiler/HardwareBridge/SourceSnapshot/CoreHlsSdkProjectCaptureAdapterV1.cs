@@ -4412,7 +4412,10 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
         if (current != revision || current.Retention != scope.Predecessor.Retention)
-            throw new CoreHlsPinConflictException(current);
+            throw new CoreHlsPinConflictException(current,
+                $"expectedLedger={revision.LedgerSha256}, actualLedger={current.LedgerSha256}, " +
+                $"expectedGeneration={revision.Generation?.ToString() ?? "null"}, actualGeneration={current.Generation?.ToString() ?? "null"}, " +
+                $"retentionEqual={current.Retention == revision.Retention}.");
         string id = LocalRunKey(origin.AttemptId);
         if (expected.Id == Guid.Empty || expected.Until != scope.DeadlineUtc.UtcTicks ||
             !state.Active.TryGetValue(id, out var active) || active != expected ||
@@ -4553,6 +4556,12 @@ internal sealed class CaptureWorkspace : IDisposable
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         if (scope.Admission is not { } admission)
             throw new InvalidDataException("Missing Local admission.");
+        var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
+        if (current != admission.Revision && current.Retention == admission.Revision.Retention)
+        {
+            scope.RefreshAdmissionRevision(current);
+            admission = scope.Admission!;
+        }
         var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
         var revision = admission.Revision;
         var blob = RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);

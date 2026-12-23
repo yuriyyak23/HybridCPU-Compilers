@@ -670,7 +670,7 @@ public static class LocalMsBuildCompiler
                             result.GetProperty("checkpointUse").GetString() == "ResumedScalarBir" &&
                             behavioralBoundarySha256 == resumedBir.Sha256 &&
                             hwirArtifactSha256 == expectedResumedHwirSha256;
-                        if (resumeScalar && !verifiedResumedCompile)
+                        if (resumeScalar && (Environment.GetEnvironmentVariable("CW_LIVE_FORCE_RESULT_PIN_MISMATCH") == "1" || !verifiedResumedCompile))
                             throw new LocalScalarResumeRefusedException(scope.AttemptId,
                                 LocalScalarResumeRefusalReason.ResultPinMismatch,
                                 "Local compilation result differs from the pinned predecessor BIR or HWIR.");

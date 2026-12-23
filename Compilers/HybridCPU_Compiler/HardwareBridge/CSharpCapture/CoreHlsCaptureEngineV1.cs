@@ -67,8 +67,10 @@ public sealed record CoreHlsLocalPublicationRecoveryPin(string WorkspaceAnchor, 
 public sealed class CoreHlsPinConflictException : IOException
 {
     public CoreHlsProjectPinV1 Current { get; }
-    internal CoreHlsPinConflictException(CoreHlsProjectPinV1 current)
-        : base("Workspace revision changed. Review the current project pin before replacing or releasing it.")
+    internal CoreHlsPinConflictException(CoreHlsProjectPinV1 current, string? detail = null)
+        : base(detail is null
+            ? "Workspace revision changed. Review the current project pin before replacing or releasing it."
+            : $"Workspace revision changed. {detail}")
         => Current = current;
 }
 
