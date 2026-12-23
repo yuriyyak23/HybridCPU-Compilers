@@ -9,9 +9,10 @@ public sealed class LocalPublicationScope : IDisposable
 {
     private readonly CoreHlsCaptureEngineV1 _engine;
     private readonly Action _checkLive;
+    internal string? StagedWorkspace { get; }
     private int _disposed;
     private LocalRetainedRun? _run;
-    internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision, string CaptureSha256);
+    internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision, string CaptureSha256, string? PredecessorManifestSha256);
     private StoreAdmission? _admission;
     private readonly object _leaseGate = new();
     private Guid? _cleanupLease;
@@ -22,8 +23,12 @@ public sealed class LocalPublicationScope : IDisposable
     private PublicationAuthorizationRequest? _authorizedPublication;
     internal PublicationAuthorizationRequest? AuthorizedPublication => Volatile.Read(ref _authorizedPublication);
     internal StoreAdmission? Admission => Volatile.Read(ref _admission);
+    internal enum AuthorizationValidation { Registered, BeforeDecision, Confirm }
 
     private CoreHlsLocalPublicationReceipt? _confirmedPublication;
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? _uncertainPublication;
+
+    internal void RequireKnownPublicationOutcome() => Volatile.Read(ref _uncertainPublication)?.Throw();
     internal CoreHlsLocalPublicationReceipt? ConfirmedPublication => Volatile.Read(ref _confirmedPublication);
 
     internal CoreHlsLocalPublicationReceipt CommitPublication(PublicationAuthorizationRequest authorization,
@@ -32,9 +37,19 @@ public sealed class LocalPublicationScope : IDisposable
         {
             if (!ReferenceEquals(AuthorizedPublication, authorization) || ConfirmedPublication is not null)
                 throw new InvalidDataException("A Local commit requires the original uncommitted authorization.");
-            var receipt = commit();
-            Volatile.Write(ref _confirmedPublication, receipt);
-            return receipt;
+            RequireKnownPublicationOutcome();
+            try
+            {
+                var receipt = commit();
+                Volatile.Write(ref _confirmedPublication, receipt);
+                return receipt;
+            }
+            catch (CoreHlsAdvanceUncertainException pending)
+            {
+                Volatile.Write(ref _uncertainPublication,
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending));
+                throw;
+            }
         });
 
     // The workspace lock is already held. Dispose releases this gate before
@@ -68,7 +83,7 @@ public sealed class LocalPublicationScope : IDisposable
 
     internal LocalPublicationScope(CoreHlsCaptureEngineV1 engine, string projectId, Guid claimId,
         LocalCompilerHost.Scope origin, DateTimeOffset deadlineUtc, Action checkLive, CancellationToken token,
-        Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize)
+        Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize, string? stagedWorkspace)
     {
         ArgumentNullException.ThrowIfNull(engine);
         if (claimId == Guid.Empty || origin.InvocationId == Guid.Empty || origin.AttemptId == Guid.Empty)
@@ -76,6 +91,7 @@ public sealed class LocalPublicationScope : IDisposable
         _engine = engine;
         _checkLive = checkLive;
         _authorize = authorize;
+        StagedWorkspace = stagedWorkspace;
         _hostLifetime = token;
         Origin = origin;
         DeadlineUtc = deadlineUtc;
@@ -100,7 +116,8 @@ public sealed class LocalPublicationScope : IDisposable
         CheckLive();
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
             Predecessor, admission.Revision, admission.CaptureSha256, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
-                HostExecution = RetainedRun.HostExecution };
+                HostExecution = RetainedRun.HostExecution,
+                PredecessorManifestSha256 = admission.PredecessorManifestSha256 };
     }
 
     public sealed record StagedPublicationDocuments(ReadOnlyMemory<byte> Policy, ReadOnlyMemory<byte> Session,
@@ -118,6 +135,9 @@ public sealed class LocalPublicationScope : IDisposable
         StagedPublicationDocuments documents, CancellationToken token)
     {
         var authorize = _authorize ?? throw new InvalidOperationException("Local Host publication authority is unavailable.");
+        if (StagedWorkspace is null || !Path.IsPathFullyQualified(StagedWorkspace) ||
+            Path.GetFullPath(StagedWorkspace) != StagedWorkspace)
+            throw new InvalidOperationException("Local Host has no canonical staging workspace.");
         token.ThrowIfCancellationRequested();
         CheckLive();
         ArgumentNullException.ThrowIfNull(documents);
@@ -142,13 +162,18 @@ public sealed class LocalPublicationScope : IDisposable
         var workspace = Own(documents.WorkspaceManifest, 4 * 1024 * 1024);
         var request = new PublicationAuthorizationRequest(ReadAdmissionContext(live),
             policy, session, execution, result, applied, workspace);
+        if (request.Admission.HostExecution is not { } host ||
+            request.Admission.Compilation.VerifiedSnapshotRequestSha256 != host.SnapshotRequestSha256 ||
+            request.Admission.Compilation.CompilationTrace is null)
+            throw new InvalidDataException("Local publication requires exact Core compilation input and stage bindings.");
         ValidateManifestBinding(request, live);
         CheckBinding(ClaimId, Origin, live);
         if (Interlocked.Exchange(ref _authorizationStarted, 1) != 0)
             throw new InvalidOperationException("Local publication claim authorization is single-use.");
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, AuthorizationValidation.BeforeDecision);
         if (!await authorize(request, live).ConfigureAwait(false))
             throw new InvalidOperationException("Host refused the Local publication claim.");
-        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, confirmAuthorization: true);
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, AuthorizationValidation.Confirm);
         return request;
     }
 
@@ -205,6 +230,7 @@ public sealed class LocalPublicationScope : IDisposable
                 !Matches(session.RootElement, "producerImageSha256", admission.HostExecution?.CoreCliSha256) ||
                 !Matches(session.RootElement, "producerSourceSnapshotSha256", admission.HostExecution?.ProducerSourceSnapshotSha256) ||
                 !Matches(session.RootElement, "runtimeInventorySha256", inventory) ||
+                session.RootElement.GetProperty("predecessorManifestSha256").GetString() != admission.PredecessorManifestSha256 ||
                 !Matches(session.RootElement, "deadlineUtc", deadline) ||
                 !Matches(session.RootElement, "policySha256", request.Policy.Sha256) ||
                 !Matches(execution.RootElement, "schema", "circuitweave.csharp-hls-applied-run-execution/v2") ||
@@ -233,6 +259,10 @@ public sealed class LocalPublicationScope : IDisposable
                 [manifestId] = (request.AppliedRunManifest.Sha256, request.AppliedRunManifest.Bytes.Length),
                 [designId] = (design, null)
             };
+            var compilation = request.Admission.Compilation;
+            if (compilation.DesignArtifactId is not { } hardwareId || compilation.HwirArtifactSha256 is not { } hardwareSha ||
+                !pins.TryAdd(hardwareId, (hardwareSha, null)))
+                throw new InvalidDataException("Missing or ambiguous Local HWIR artifact pin.");
             var artifacts = workspace.GetProperty("artifacts");
             if (artifacts.GetArrayLength() > 152)
                 throw new InvalidDataException("Local workspace manifest exceeds its artifact bound.");
@@ -246,9 +276,11 @@ public sealed class LocalPublicationScope : IDisposable
                 if (!pins.Remove(id, out var expected))
                     continue;
                 long length = artifact.GetProperty("byteLength").GetInt64();
+                string kind = id == hardwareId ? "hardwareIr" : "candidateRunProvenance";
+                int maximum = id == hardwareId ? 32 * 1024 * 1024 : id == designId ? 2 * 1024 * 1024 : 65_536;
                 if (artifact.GetProperty("sha256").GetString() != expected.Sha256 ||
-                    artifact.GetProperty("kind").GetString() != "candidateRunProvenance" ||
-                    length < 2 || length > (id == designId ? 2 * 1024 * 1024 : 65_536) ||
+                    artifact.GetProperty("kind").GetString() != kind ||
+                    length < 2 || length > maximum ||
                     expected.Length is { } exact && length != exact)
                     throw new InvalidDataException("Local workspace artifact differs from its manifest pin.");
             }
@@ -346,12 +378,29 @@ public sealed class LocalPublicationScope : IDisposable
     }
 
     // Only the trusted in-process Host path may advance the ledger.
-    internal CoreHlsLocalPublicationReceipt CommitAuthorizedPublication(PublicationAuthorizationRequest authorization, string stagedWorkspace,
+    internal CoreHlsLocalPublicationReceipt CommitAuthorizedPublication(PublicationAuthorizationRequest authorization,
         CancellationToken token) =>
-        _engine.LocalPublicationOutcome(this, authorization, advance: true, token, stagedWorkspace);
+        _engine.LocalPublicationOutcome(this, authorization, advance: true, token, StagedWorkspace);
+
+    public sealed record ExpectedDocumentPins(string Policy, string Session, string Execution, string Result,
+        string Manifest, string Commit);
+
+    public sealed record ExpectedLocalSelection(string Mode, string Profile, string RequirementsVersion,
+        ImmutableArray<string> ProviderIds);
+
+    public sealed record ExpectedPublicationContext(ExpectedDocumentPins Documents,
+        Guid InvocationId, Guid AttemptId, Guid ClaimId, ExpectedLocalSelection Requested,
+        string RequestSha256, string SnapshotSha256, string SemanticProfile, string ProducerImageSha256,
+        string ProducerSourceSnapshotSha256, string RuntimeInventorySha256, string CompilationSha256,
+        string IsolationReceiptSha256, string DesignSetSha256, string WorkspaceManifestSha256,
+        string? PredecessorManifestSha256, DateTimeOffset DeadlineUtc, string LedgerSha256, long Generation)
+    {
+        public string AuthorityScope => "Local";
+        public bool CommitConfirmed => true;
+    }
 
     public sealed record ConfirmedPublicationContext(PublicationAuthorizationRequest Authorization,
-        CoreHlsLocalPublicationReceipt Receipt, PublicationDocument Commit);
+        CoreHlsLocalPublicationReceipt Receipt, PublicationDocument Commit, ExpectedPublicationContext Expected);
 
     /// <summary>Read the draft 1 commit document without advancing the workspace or minting a lease.</summary>
     public ConfirmedPublicationContext ReadConfirmedCommit(CancellationToken token = default)
@@ -359,7 +408,7 @@ public sealed class LocalPublicationScope : IDisposable
         CheckLive();
         var authorization = AuthorizedPublication ??
             throw new InvalidOperationException("The live Host has no confirmed Local publication decision.");
-        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, token);
+        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, token, StagedWorkspace);
         var publication = receipt.Publication;
         byte[] raw = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -371,9 +420,55 @@ public sealed class LocalPublicationScope : IDisposable
             generation = receipt.AuthorityGeneration ?? publication.Generation,
             ledgerSha256 = receipt.LedgerSha256
         });
+        var commit = new PublicationDocument(ImmutableArray.Create(raw.AsSpan()),
+            Convert.ToHexStringLower(SHA256.HashData(raw)));
+        var admission = authorization.Admission;
+        var execution = admission.HostExecution ?? throw new InvalidDataException("Missing Local Host execution facts.");
+        using var frozenPolicy = JsonDocument.Parse(authorization.Policy.Bytes.AsMemory());
+        var policy = frozenPolicy.RootElement;
+        static string Required(string? pin) => pin ?? throw new InvalidDataException("Missing confirmed Local context value.");
+        var expected = new ExpectedPublicationContext(
+            new(Required(admission.PolicySha256), authorization.Session.Sha256, authorization.Execution.Sha256,
+                authorization.Result.Sha256, publication.AppliedRunManifestSha256, commit.Sha256),
+            admission.InvocationId, admission.AttemptId, admission.ClaimId,
+            new(Required(policy.GetProperty("mode").GetString()), Required(policy.GetProperty("profile").GetString()),
+                Required(policy.GetProperty("requirementsVersion").GetString()), []),
+            admission.IntentSha256, admission.Compilation.SemanticSnapshotSha256, Required(admission.Compilation.SemanticProfile),
+            execution.CoreCliSha256, Required(execution.ProducerSourceSnapshotSha256), Required(execution.RuntimeInventorySha256),
+            execution.CandidateResultSha256, Required(execution.IsolationReceiptSha256), Required(admission.Compilation.DesignIndexSha256),
+            publication.WorkspaceManifestSha256, admission.PredecessorManifestSha256, admission.DeadlineUtc,
+            receipt.LedgerSha256, receipt.AuthorityGeneration ?? publication.Generation);
         CheckBinding(ClaimId, Origin, token);
-        return new(authorization, receipt, new(ImmutableArray.Create(raw.AsSpan()),
-            Convert.ToHexStringLower(SHA256.HashData(raw))));
+        return new(authorization, receipt, commit, expected);
+    }
+
+    /// <summary>Deliver the confirmed document set under the original Host lifetime.
+    /// The consumer revalidates the original ticket immediately before admission.</summary>
+    public async Task DeliverConfirmedCommitAsync(
+        Func<ConfirmedPublicationContext, Action, CancellationToken, Task> admit,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(admit);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        try
+        {
+            var context = ReadConfirmedCommit(live);
+            void Revalidate()
+            {
+                var current = _engine.LocalPublicationOutcome(this, context.Authorization,
+                    advance: false, live, StagedWorkspace);
+                if (current != context.Receipt)
+                    throw new InvalidDataException("Local publication changed during delivery.");
+            }
+            await admit(context, Revalidate, live).ConfigureAwait(false);
+            Revalidate();
+        }
+        finally
+        {
+            // A retained admission callback expires with this delivery as well as with the Host.
+            await lifetime.CancelAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
@@ -551,11 +646,13 @@ public sealed record LocalCompilationPins(string LocalSnapshotSha256, string Sem
 {
     public string? ValidatorDigest { get; init; }
     public string? DesignIndexSha256 { get; init; }
+    public string? DesignArtifactId { get; init; }
     public string? DesignProposalSha256 { get; init; }
     public string? HwirArtifactSha256 { get; init; }
     public string? CompanionArtifactSha256 { get; init; }
     public string? SemanticProfile { get; init; }
     public LocalCompilationTrace? CompilationTrace { get; init; }
+    public string? VerifiedSnapshotRequestSha256 { get; init; }
 }
 
 /// <summary>Observed domain invocation and exact ordered stage bytes, without policy assessment.</summary>
@@ -590,5 +687,6 @@ public sealed record LocalAdmissionContext(Guid InvocationId, Guid AttemptId, Gu
 {
     public LocalHostExecutionPins? HostExecution { get; init; }
     public string? PolicySha256 { get; init; }
+    public string? PredecessorManifestSha256 { get; init; }
     public string Publication => "NotRun";
 }

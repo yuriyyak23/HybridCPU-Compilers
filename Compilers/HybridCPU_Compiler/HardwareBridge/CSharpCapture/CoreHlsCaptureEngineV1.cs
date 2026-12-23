@@ -49,7 +49,7 @@ public sealed record CoreHlsLocalAdmissionRecoveryPin(CoreHlsLocalAdmissionAttem
 
 /// <summary>Original authenticated Local project pointer and its durable publication generation.</summary>
 public sealed record CoreHlsLocalPublishedProject(Guid InvocationId, Guid AttemptId, Guid ClaimId, string CaptureSha256,
-    string AppliedRunManifestSha256, string WorkspaceManifestSha256, string? PredecessorManifestSha256, long Generation);
+    string AppliedRunManifestSha256, string WorkspaceManifestSha256, string? PredecessorManifestSha256, long Generation, string SnapshotAddress);
 
 public sealed record CoreHlsLocalPublicationReceipt(string ProjectId, CoreHlsLocalPublishedProject Publication,
     string LedgerSha256, long? AuthorityGeneration);
@@ -321,8 +321,8 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
         LocalCompilerHost.Scope origin, CancellationToken token,
-        LocalPublicationScope.PublicationAuthorizationRequest? authorization = null, bool confirmAuthorization = false) =>
-        _snapshots.ValidateLocalPublicationScope(scope, claimId, origin, token, authorization, confirmAuthorization);
+        LocalPublicationScope.PublicationAuthorizationRequest? authorization = null, LocalPublicationScope.AuthorizationValidation validation = LocalPublicationScope.AuthorizationValidation.Registered) =>
+        _snapshots.ValidateLocalPublicationScope(scope, claimId, origin, token, authorization, validation);
 
     internal LocalPublicationScope.StoreAdmission AdmitLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.AdmitLocal(scope, token);
@@ -382,6 +382,19 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         using var workspace = new CaptureWorkspace(directory, authorityKey, maxPinnedSnapshots, maxRetainedBytes,
             create: false, recoveryOnly: true);
         return workspace.ReconcileLocalPublication(recovery, token);
+    }
+
+    /// <summary>Confirm the original Local receipt and verify the corresponding staged snapshot after restart.</summary>
+    public static CoreHlsLocalPublicationReceipt ReconcileLocalPublication(string directory, ReadOnlySpan<byte> authorityKey,
+        CoreHlsLocalPublicationRecoveryPin recovery, string stagedWorkspace, ReadOnlyMemory<byte> workspaceManifest,
+        int maxPinnedSnapshots = 8, long maxRetainedBytes = 512L * 1024 * 1024, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(recovery);
+        ArgumentException.ThrowIfNullOrWhiteSpace(stagedWorkspace);
+        token.ThrowIfCancellationRequested();
+        using var workspace = new CaptureWorkspace(directory, authorityKey, maxPinnedSnapshots, maxRetainedBytes,
+            create: false, recoveryOnly: true);
+        return workspace.ReconcileLocalPublication(recovery, token, stagedWorkspace, workspaceManifest);
     }
 
     /// <summary>Reconcile a lost acknowledgement against authenticated workspace

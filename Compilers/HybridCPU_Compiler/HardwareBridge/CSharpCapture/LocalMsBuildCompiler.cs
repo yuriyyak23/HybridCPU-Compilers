@@ -70,14 +70,14 @@ public static class LocalMsBuildCompiler
         DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
         CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
         Func<LocalPublicationScope, CancellationToken, Task> retain, CancellationToken token = default,
-        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null)
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(retain);
         if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
         return RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
-            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain, authorize);
+            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain, authorize, stagedWorkspace);
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -87,7 +87,7 @@ public static class LocalMsBuildCompiler
         LocalCompilerHost.ImagePin? context, CancellationToken token,
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null,
-        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null)
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -97,7 +97,7 @@ public static class LocalMsBuildCompiler
         lifetime.CancelAfter(scope.Timeout);
         var live = lifetime.Token;
         using var publication = workspace is null ? null : new LocalPublicationScope(workspace,
-            projectId!, claimId, scope, deadlineUtc, CheckLive, live, authorize);
+            projectId!, claimId, scope, deadlineUtc, CheckLive, live, authorize, stagedWorkspace);
         var paths = logicalPaths.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
         requestPath = CanonicalPath(requestPath);
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
@@ -112,7 +112,7 @@ public static class LocalMsBuildCompiler
         using var lockFile = build.LockFile is { } lockPin ? Open(lockPin, live) : null;
         if (tools.Dependencies.IsDefaultOrEmpty || tools.Dependencies.Length > 256)
             throw new InvalidDataException("Expected pinned diagnostic tool dependencies.");
-        var held = new List<FileStream>();
+        var held = new Stack<IDisposable>();
         Exception? executionFailure = null;
         var retainedDocuments = new List<LocalCompilerHost.ImagePin>();
         LocalCompilerHost.ImagePin? hostPolicy = null;
@@ -148,13 +148,31 @@ public static class LocalMsBuildCompiler
                     Match("semanticContext", context);
                     Match("appContainerSid", host.AppContainerSid);
                     Match("retention", new { projectId, claimId, predecessor = publication.Predecessor });
+                    if (stagedWorkspace is not null || intent.TryGetProperty("stagedWorkspace", out _))
+                        Match("stagedWorkspace", stagedWorkspace);
+                    if (stagedWorkspace is not null)
+                    {
+                        if (authorize is null || !StringComparer.OrdinalIgnoreCase.Equals(CanonicalPath(stagedWorkspace), stagedWorkspace))
+                            throw new InvalidDataException("Expected a canonical Host staging directory.");
+                        var parents = new Stack<string>();
+                        for (DirectoryInfo? directory = new(stagedWorkspace); directory?.Parent is not null; directory = directory.Parent)
+                        {
+                            CheckLive();
+                            parents.Push(directory.FullName);
+                        }
+                        foreach (string parent in parents)
+                        {
+                            CheckLive();
+                            held.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
+                        }
+                    }
                     if (intent.TryGetProperty("producerProvenancePin", out var provenance) &&
                         provenance.ValueKind != JsonValueKind.Null)
                     {
                         var pin = new LocalCompilerHost.ImagePin(provenance.GetProperty("path").GetString()!,
                             Digest(provenance, "sha256"));
                         var provenanceFile = Open(pin, live, 65_536);
-                        held.Add(provenanceFile);
+                        held.Push(provenanceFile);
                         provenanceFile.Position = 0;
                         byte[] provenanceBytes = new byte[checked((int)provenanceFile.Length)];
                         await provenanceFile.ReadExactlyAsync(provenanceBytes, live).ConfigureAwait(false);
@@ -174,7 +192,7 @@ public static class LocalMsBuildCompiler
                 {
                     var pin = new LocalCompilerHost.ImagePin(policy.GetProperty("path").GetString()!,
                         policy.GetProperty("sha256").GetString()!);
-                    held.Add(Open(pin, live, 65_536));
+                    held.Push(Open(pin, live, 65_536));
                     retainedDocuments.Add(pin);
                     hostPolicy = pin;
                 }
@@ -187,17 +205,17 @@ public static class LocalMsBuildCompiler
             foreach (var image in compiler.RuntimeFiles.Prepend(compiler.Compiler))
             {
                 var stream = Open(image, live, 512L * 1024 * 1024);
-                held.Add(stream);
+                held.Push(stream);
                 if ((runtimeBytes += stream.Length) > 8L * 1024 * 1024 * 1024)
                     throw new InvalidDataException("Local runtime inventory exceeds its byte budget.");
             }
-            foreach (var dependency in tools.Dependencies) held.Add(Open(dependency, live));
+            foreach (var dependency in tools.Dependencies) held.Push(Open(dependency, live));
             if (publication is not null)
             {
                 if (build.ProbeFiles.IsDefaultOrEmpty || build.ProbeFiles.Length > 256)
                     throw new InvalidDataException("Invalid Host probe inventory.");
-                held.Add(Open(build.MSBuild, live));
-                foreach (var probe in build.ProbeFiles) held.Add(Open(probe, live));
+                held.Push(Open(build.MSBuild, live));
+                foreach (var probe in build.ProbeFiles) held.Push(Open(probe, live));
             }
             CheckLive();
             if (hostPolicy is { } policyPin)
@@ -227,7 +245,7 @@ public static class LocalMsBuildCompiler
                     throw new InvalidDataException("Generated-output receipt is unavailable.");
                 generatedReceipt = new(UnderRoot(generated + ".receipt.json", root), receiptSha);
                 retainedDocuments.Add(generatedReceipt);
-                held.Add(Open(generatedReceipt, live, 8 * 1024 * 1024));
+                held.Push(Open(generatedReceipt, live, 8 * 1024 * 1024));
             }
             string projection = Path.Combine(root, scope.AttemptId.ToString("N") + ".imports.json");
             string envelope = Path.Combine(root, scope.AttemptId.ToString("N") + ".local-attempt.json");
@@ -264,22 +282,22 @@ public static class LocalMsBuildCompiler
                             await file.WriteAsync(reportBytes, live).ConfigureAwait(false);
                         generatorReport = new(destination, Convert.ToHexStringLower(SHA256.HashData(reportBytes)));
                         retainedDocuments.Add(generatorReport);
-                        held.Add(Open(generatorReport, live, 4 * 1024 * 1024));
+                        held.Push(Open(generatorReport, live, 4 * 1024 * 1024));
                     }
                 }
                 LocalCompilerHost.ImagePin? traceProjection = null;
                 if (run.Capture?.Trace is { } trace)
                 {
                     retainedDocuments.Add(trace);
-                    held.Add(Open(trace, live, 16 * 1024 * 1024));
+                    held.Push(Open(trace, live, 16 * 1024 * 1024));
                     string traceOutput = Path.Combine(root, scope.AttemptId.ToString("N") + ".csc-trace.json");
                     string probeDll = Path.Combine(Path.GetDirectoryName(build.ProbeFiles[0].Path)!, "CscLaunchProbe.dll");
                     var probePin = build.ProbeFiles.Single(pin => StringComparer.OrdinalIgnoreCase.Equals(pin.Path, probeDll));
-                    held.Add(Open(probePin, live));
+                    held.Push(Open(probePin, live));
                     await RunReaderAsync(probeDll, "--project-local-csc-trace-v1", trace.Path, trace.Sha256,
                         run.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture), traceOutput).ConfigureAwait(false);
                     var stream = GeneratedOutputCapture.OpenPinnedRead(traceOutput);
-                    held.Add(stream);
+                    held.Push(stream);
                     if (stream.Length is < 1 or > 8 * 1024 * 1024)
                         throw new InvalidDataException("Local compiler trace projection exceeds its byte budget.");
                     traceProjection = new(traceOutput, Convert.ToHexStringLower(await SHA256.HashDataAsync(stream, live)));
@@ -320,7 +338,7 @@ public static class LocalMsBuildCompiler
                 {
                     scope.AttemptId, scope.InvocationId, hostProcessId = Environment.ProcessId, intentSha256 = scope.RequestSha256,
                     run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
-                    isolation, isolationReceiptSha256 = isolationReceiptSha,
+                    isolation, isolationReceiptSha256 = isolationReceiptSha, deadlineUtc,
                     trace = run.Capture?.Trace, traceProjection, generatorReport,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     msBuildHostImage, runtimeInventorySha256 = runtimeInventorySha,
@@ -344,7 +362,7 @@ public static class LocalMsBuildCompiler
                     string rawRuntime = document.RootElement.GetProperty("resolverRuntimeLoads").GetRawText();
                     resolverRuntimeSha = Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(rawRuntime)));
                 }
-                held.Add(Open(new LocalCompilerHost.ImagePin(execution, executionSha), live));
+                held.Push(Open(new LocalCompilerHost.ImagePin(execution, executionSha), live));
             }
             byte[] bytes = fresh ? FreshInputs(attempt, projectionSha, executionSha, generatedReceipt!) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
             string envelopeSha = Convert.ToHexStringLower(SHA256.HashData(bytes));
@@ -382,11 +400,14 @@ public static class LocalMsBuildCompiler
                         var result = resultJson.RootElement;
                         string? verifiedPolicySha256 = result.TryGetProperty("verifiedPolicySha256", out var verifiedPolicy)
                             ? verifiedPolicy.GetString() : null;
+                        string? verifiedSnapshotRequest = result.TryGetProperty("snapshotRequestSha256", out _)
+                            ? Digest(result, "snapshotRequestSha256") : null;
                         if (result.GetProperty("manifestSha256").GetString() != envelopeSha ||
                             input.GetProperty("intentSha256").GetString() != scope.RequestSha256 ||
                             input.GetProperty("projectionSha256").GetString() != projectionSha ||
                             input.GetProperty("executionSha256").GetString() != executionSha ||
                             result.GetProperty("localSnapshotSha256").GetString() != input.GetProperty("snapshotSha256").GetString() ||
+                            (verifiedSnapshotRequest is not null && verifiedSnapshotRequest != requestPin.Sha256) ||
                             result.GetProperty("contextSha256").GetString() != context!.Sha256 ||
                             verifiedPolicySha256 != hostPolicy?.Sha256 ||
                             result.GetProperty("status").GetString() != "CandidateOnly" ||
@@ -397,7 +418,9 @@ public static class LocalMsBuildCompiler
                         {
                             var hwir = new LocalCompilerHost.ImagePin(resultPin.Path + ".hwir.json",
                                 Digest(result, "hwirArtifactSha256"));
-                            held.Add(Open(hwir, live, CoreCSharpHlsRequestV2.MaxRequestBytes));
+                            if (Digest(result, "hwirSha256") != hwir.Sha256)
+                                throw new InvalidDataException("Local compilation result differs from the retained HWIR bytes.");
+                            held.Push(Open(hwir, live, CoreCSharpHlsRequestV2.MaxRequestBytes));
                             retainedDocuments.Add(hwir);
                             hwirArtifactSha256 = hwir.Sha256;
                         }
@@ -408,17 +431,18 @@ public static class LocalMsBuildCompiler
                                 throw new InvalidDataException("Invalid retained companion marker.");
                             var companion = new LocalCompilerHost.ImagePin(resultPin.Path + ".companion.json",
                                 Digest(result, "companionSha256"));
-                            held.Add(Open(companion, live, 12 * 1024 * 1024));
+                            held.Push(Open(companion, live, 12 * 1024 * 1024));
                             retainedDocuments.Add(companion);
                             companionArtifactSha256 = companion.Sha256;
                         }
                         string? designIndexSha256 = null;
+                        string? designArtifactId = null;
                         if (result.TryGetProperty("designIndexSha256", out _))
                         {
                             var index = new LocalCompilerHost.ImagePin(resultPin.Path + ".design-index.json",
                                 Digest(result, "designIndexSha256"));
                             var indexFile = Open(index, live, 2 * 1024 * 1024);
-                            held.Add(indexFile);
+                            held.Push(indexFile);
                             indexFile.Position = 0;
                             byte[] indexBytes = new byte[checked((int)indexFile.Length)];
                             await indexFile.ReadExactlyAsync(indexBytes, live).ConfigureAwait(false);
@@ -442,6 +466,9 @@ public static class LocalMsBuildCompiler
                                 throw new InvalidDataException("Staged Local root differs from the verified HWIR candidate.");
                             retainedDocuments.Add(index);
                             designIndexSha256 = index.Sha256;
+                            designArtifactId = designRoot.GetProperty("designArtifactId").GetString();
+                            if (designArtifactId is not { Length: > 0 and <= 120 })
+                                throw new InvalidDataException("Staged Local design artifact identity is missing.");
                         }
                         string? designProposalSha256 = null;
                         if (result.TryGetProperty("designProposalSha256", out var proposalDigest) &&
@@ -451,7 +478,7 @@ public static class LocalMsBuildCompiler
                                 throw new InvalidDataException("A Local design proposal requires a verified index.");
                             var proposal = new LocalCompilerHost.ImagePin(resultPin.Path + ".design-proposal.json",
                                 Digest(result, "designProposalSha256"));
-                            held.Add(Open(proposal, live, 4 * 1024 * 1024));
+                            held.Push(Open(proposal, live, 4 * 1024 * 1024));
                             retainedDocuments.Add(proposal);
                             designProposalSha256 = proposal.Sha256;
                         }
@@ -472,11 +499,13 @@ public static class LocalMsBuildCompiler
                             Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"))
                         {
                             DesignIndexSha256 = designIndexSha256,
+                            DesignArtifactId = designArtifactId,
                             DesignProposalSha256 = designProposalSha256,
                             HwirArtifactSha256 = hwirArtifactSha256,
                             CompanionArtifactSha256 = companionArtifactSha256,
                             SemanticProfile = semanticProfile,
                             CompilationTrace = ReadCompilationTrace(result),
+                            VerifiedSnapshotRequestSha256 = verifiedSnapshotRequest,
                             ValidatorDigest = result.TryGetProperty("validatorDigest", out _)
                                 ? Digest(result, "validatorDigest") : null
                         };
@@ -554,7 +583,7 @@ public static class LocalMsBuildCompiler
                 await stream.WriteAsync(bytes, live).ConfigureAwait(false);
             string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
             var pin = new LocalCompilerHost.ImagePin(path, digest);
-            held.Add(Open(pin, live, limit));
+            held.Push(Open(pin, live, limit));
             retainedDocuments.Add(pin);
             return digest;
         }
@@ -563,7 +592,7 @@ public static class LocalMsBuildCompiler
         {
             CheckLive();
             var file = GeneratedOutputCapture.OpenPinnedRead(path);
-            held.Add(file);
+            held.Push(file);
             long maximum = schema == "circuitweave.local-scalar-stage/v2" ? 65_536 : CoreCSharpHlsRequestV2.MaxRequestBytes;
             if (file.Length < 2 || file.Length > maximum)
                 throw new InvalidDataException("Local retained document exceeds bounds.");
