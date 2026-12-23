@@ -2559,6 +2559,20 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal void VerifyRetainedRunLease(CoreHlsCaptureRunV1 run, CoreHlsProjectRetentionV1 project,
+        CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            _ = ResolveEntry(run, checkWorkspace: false);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .Check(run, release: false, project, token, skipMaintenance: true);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal byte[] PublishReopenedProject(CoreHlsProjectRetentionV1 expected, CoreHlsCompilationRequestV1 restored,
         string requestPath, string manifestPath, CoreHlsTransitionV1? transition, CancellationToken token)
     {
@@ -3161,7 +3175,10 @@ public sealed record CoreHlsLedgerMeasurementsV1(CoreHlsLedgerOperationMeasureme
 /// Commit time includes ledger preparation, authority acknowledgement and installation.</summary>
 public sealed record CoreHlsProjectPinMeasurementV1(Guid CorrelationId, long LockAcquisitionTicks, long LockHeldTicks,
     int LedgerReads, long LedgerReadBytes, long LedgerReadTicks,
-    int LedgerCommits, long LedgerPreparedBytes, long LedgerCommitTicks);
+    int LedgerCommits, long LedgerPreparedBytes, long LedgerCommitTicks)
+{
+    public long StopwatchFrequency { get; internal init; }
+}
 
 internal sealed class CaptureWorkspace : IDisposable
 {
@@ -4367,22 +4384,26 @@ internal sealed class CaptureWorkspace : IDisposable
         string id = LocalRunKey(scope.Origin.AttemptId);
         using AuthorityLock gate = Lock(token);
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
-        if (!state.Active.TryGetValue(id, out Lease? lease) || lease.Id != admission.LeaseId ||
-            lease.Capture != admission.CaptureSha256 || !state.Blobs.TryGetValue(lease.Capture, out Blob? capture) ||
-            capture.Snapshot != scope.RetainedRun.Compilation.LocalSnapshotSha256)
-            throw new InvalidDataException("Cannot renew an expired or foreign Local store lease.");
+        var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
+        var capture = RequireLocalBindingLocked(state, scope, scope.Origin, scope.ClaimId, admission.Revision, lease, token);
         using var verifiedCapture = OpenVerifiedBlob(capture, token);
         long now = RequireLiveLease(state, lease);
-        long boundedUntil = Math.Min(checked(now + TimeSpan.TicksPerHour), scope.DeadlineUtc.UtcTicks);
-        if (boundedUntil <= now)
-            throw new OperationCanceledException("The Host publication deadline has expired.");
-        Lease renewed = lease with { Until = boundedUntil };
         state = state with { Clock = now };
-        state.Active[id] = renewed;
-        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
-        CommitLiveLease(state, id, renewed, capture.Snapshot, token: token);
+        void BeforeAdvance()
+        {
+            scope.CheckLeaseRenewalAllowed();
+            RequireLocalHead(admission.Revision, token);
+            RequireLocalBindingLocked(state, scope, scope.Origin, scope.ClaimId, admission.Revision, lease, token);
+        }
+        scope.CommitWhileLive(() =>
+        {
+            BeforeAdvance();
+            var confirmed = CommitLiveLease(state, id, lease, capture.Snapshot, BeforeAdvance, token);
+            scope.RefreshAdmissionRevision(CurrentProjectPin(confirmed, scope.Predecessor.ProjectId));
+            return true;
+        });
         token.ThrowIfCancellationRequested();
-        return new DateTimeOffset(renewed.Until, TimeSpan.Zero);
+        return scope.DeadlineUtc;
     }
 
     // AuthorityLock must cover both this check and the consuming operation.
@@ -4556,12 +4577,6 @@ internal sealed class CaptureWorkspace : IDisposable
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         if (scope.Admission is not { } admission)
             throw new InvalidDataException("Missing Local admission.");
-        var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
-        if (current != admission.Revision && current.Retention == admission.Revision.Retention)
-        {
-            scope.RefreshAdmissionRevision(current);
-            admission = scope.Admission!;
-        }
         var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
         var revision = admission.Revision;
         var blob = RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
@@ -4689,12 +4704,14 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal void Check(CoreHlsCaptureRunV1 run, bool release, CoreHlsProjectRetentionV1? project = null,
-        CancellationToken token = default, CoreHlsProjectPinV1? reconciledRevision = null)
+        CancellationToken token = default, CoreHlsProjectPinV1? reconciledRevision = null,
+        bool skipMaintenance = false)
     {
         if (reconciledRevision is not null && (release || project is null || reconciledRevision.Retention != project))
             throw new InvalidOperationException("Reconciliation requires the exact retained project.");
         using AuthorityLock gate = Lock();
-        State state = Load(token: token, reconcile: reconciledRevision is not null);
+        State state = Load(token: token, reconcile: reconciledRevision is not null, skipMaintenance: skipMaintenance,
+            requireResolvedPreparation: skipMaintenance);
         CheckRevision(state, reconciledRevision);
         if (reconciledRevision is not null && remote!.Read(token) != remoteHead)
             throw new InvalidDataException("Authority changed during scalar request reconciliation.");
@@ -4709,7 +4726,13 @@ internal sealed class CaptureWorkspace : IDisposable
         // An exact expired lease may be released without granting any new
         // authority. All other operations still require a live lease.
         RequireLiveLease(state, lease, releasing: release);
-        if (project is not null && Project(state, project.ProjectId) != project)
+        if (project is not null && skipMaintenance)
+        {
+            var current = CurrentProjectPin(state, project.ProjectId);
+            if (current.Retention != project)
+                throw new CoreHlsPinConflictException(current);
+        }
+        else if (project is not null && Project(state, project.ProjectId) != project)
             throw new InvalidDataException("Project pin changed during compiler input reuse.");
         if (release)
         {
@@ -5127,7 +5150,10 @@ internal sealed class CaptureWorkspace : IDisposable
             activeProjectPinMeasurement = previous;
             result = new(correlationId, measurement.LockAcquisitionTicks, measurement.LockHeldTicks,
                 measurement.Reads, measurement.ReadBytes, measurement.ReadTicks,
-                measurement.Commits, measurement.PreparedBytes, measurement.CommitTicks);
+                measurement.Commits, measurement.PreparedBytes, measurement.CommitTicks)
+            {
+                StopwatchFrequency = System.Diagnostics.Stopwatch.Frequency
+            };
         }
     }
 

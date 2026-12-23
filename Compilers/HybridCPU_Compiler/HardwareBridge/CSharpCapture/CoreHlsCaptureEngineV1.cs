@@ -657,6 +657,14 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public DateTimeOffset RenewLease(CoreHlsCaptureRunV1 run, CancellationToken token = default) =>
         _snapshots.RenewLease(run, token);
 
+    /// <summary>Verify the existing run lease and retained project without renewing the run.</summary>
+    public void VerifyRetainedRunLease(CoreHlsCaptureRunV1 run, CoreHlsProjectRetentionV1 project,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(project);
+        _snapshots.VerifyRetainedRunLease(run, project, token);
+    }
+
     /// <summary>Preserve an accepted variant and all its stage roots under a separate caller-owned pin.
     /// Use the returned identity for reopen and UnpinProject when the variant is retired.</summary>
     public CoreHlsProjectRetentionV1 RetainProjectVariant(CoreHlsProjectRetentionV1 expected,

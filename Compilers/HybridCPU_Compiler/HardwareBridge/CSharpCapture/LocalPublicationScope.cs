@@ -70,6 +70,12 @@ public sealed class LocalPublicationScope : IDisposable
             Volatile.Write(ref _admission, admission with { Revision = revision });
         }
     }
+    internal void CheckLeaseRenewalAllowed()
+    {
+        CheckLive();
+        if (Volatile.Read(ref _authorizationStarted) != 0)
+            throw new InvalidOperationException("Renew the Local lease before publication authorization.");
+    }
     internal enum AuthorizationValidation { Registered, BeforeDecision, Confirm }
 
     private CoreHlsLocalPublicationRecoveryPin? _confirmedPublication;
@@ -166,6 +172,8 @@ public sealed class LocalPublicationScope : IDisposable
             throw new InvalidOperationException("Admission has not been confirmed.");
         _engine.VerifyLocalCapture(this, lifetime.Token);
         CheckBinding(ClaimId, Origin, lifetime.Token);
+        if (Admission is { } current && !ReferenceEquals(current, admission))
+            throw new CoreHlsPinConflictException(current.Revision);
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
             Predecessor, admission.Revision, admission.CaptureSha256, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
                 HostExecution = RetainedRun.HostExecution,
@@ -297,8 +305,15 @@ public sealed class LocalPublicationScope : IDisposable
         };
         ValidateManifestBinding(request, live);
         CheckBinding(ClaimId, Origin, live);
-        if (Interlocked.Exchange(ref _authorizationStarted, 1) != 0)
-            throw new InvalidOperationException("Local publication claim authorization is single-use.");
+        lock (_leaseGate)
+        {
+            CheckBinding(ClaimId, Origin, live);
+            if (Admission is { } current && current.Revision != admission.AdmittedRevision)
+                throw new CoreHlsPinConflictException(current.Revision);
+            if (_authorizationStarted != 0)
+                throw new InvalidOperationException("Local publication claim authorization is single-use.");
+            Volatile.Write(ref _authorizationStarted, 1);
+        }
         _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, AuthorizationValidation.BeforeDecision);
         if (!await authorize(request, live).ConfigureAwait(false))
             throw new InvalidOperationException("Host refused the Local publication claim.");
@@ -668,9 +683,13 @@ public sealed class LocalPublicationScope : IDisposable
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         var live = lifetime.Token;
-        var admission = ReadAdmissionContext(live);
-        if (admission.HostExecution is not { CompilerAppContainerSid: { } sid, IsolationReceiptSha256: { } pin })
+        CheckBinding(ClaimId, Origin, live);
+        var admission = Admission ?? throw new InvalidOperationException("Admission has not been confirmed.");
+        if (RetainedRun.HostExecution is not { CompilerAppContainerSid: { } sid, IsolationReceiptSha256: { } pin })
+        {
+            _ = ReadAdmissionContext(live);
             return null;
+        }
 
         var receipt = await ReadEvidenceAsync(Origin.AttemptId.ToString("N") + ".isolation.json",
             pin, 8192, live).ConfigureAwait(false);
@@ -679,17 +698,19 @@ public sealed class LocalPublicationScope : IDisposable
         var root = json.RootElement;
         var isolation = root.GetProperty("isolation");
         if (root.GetProperty("schema").GetString() != "hardwarebridge/local-isolation-observation/v1" ||
-            root.GetProperty("invocationId").GetGuid() != admission.InvocationId ||
-            root.GetProperty("attemptId").GetGuid() != admission.AttemptId ||
-            root.GetProperty("intentSha256").GetString() != admission.IntentSha256 ||
+            root.GetProperty("invocationId").GetGuid() != Origin.InvocationId ||
+            root.GetProperty("attemptId").GetGuid() != Origin.AttemptId ||
+            root.GetProperty("intentSha256").GetString() != Origin.RequestSha256 ||
             !root.GetProperty("deadlineUtc").TryGetDateTimeOffset(out var deadline) || deadline.Offset != TimeSpan.Zero ||
-            deadline != admission.DeadlineUtc || isolation.GetProperty("compilerAppContainerSid").GetString() != sid ||
+            deadline != DeadlineUtc || isolation.GetProperty("compilerAppContainerSid").GetString() != sid ||
             !isolation.GetProperty("compilerTokenVerified").GetBoolean() ||
             !isolation.GetProperty("compilerJobDrained").GetBoolean() || !isolation.GetProperty("msBuildJobDrained").GetBoolean())
             throw new InvalidDataException("Local compiler isolation observation differs from the original Host admission.");
 
         _engine.VerifyLocalCapture(this, live);
         CheckBinding(ClaimId, Origin, live);
+        if (Admission is { } current && !ReferenceEquals(current, admission))
+            throw new CoreHlsPinConflictException(current.Revision);
         return receipt;
     }
 
