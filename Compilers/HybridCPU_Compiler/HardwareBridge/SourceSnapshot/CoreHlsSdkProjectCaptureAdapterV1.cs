@@ -4709,7 +4709,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         if (reconciledRevision is not null && (release || project is null || reconciledRevision.Retention != project))
             throw new InvalidOperationException("Reconciliation requires the exact retained project.");
-        using AuthorityLock gate = Lock();
+        using AuthorityLock gate = Lock(token);
         State state = Load(token: token, reconcile: reconciledRevision is not null, skipMaintenance: skipMaintenance,
             requireResolvedPreparation: skipMaintenance);
         CheckRevision(state, reconciledRevision);

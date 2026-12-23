@@ -791,6 +791,8 @@ public sealed partial class CoreHlsCaptureEngineV1
             CheckLive();
         }
 
+        public DateTimeOffset DeadlineUtc => Challenge.EndUtc;
+
         public void CheckLive()
         {
             if (Volatile.Read(ref closed) != 0) throw new ObjectDisposedException(nameof(InputLease));
