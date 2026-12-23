@@ -245,6 +245,7 @@ public static class LocalMsBuildCompiler
             string? imagesSha = null;
             string? isolationSha = null;
             string? isolationReceiptSha = null;
+            string? runtimeInventorySha = null;
             string? resolverRuntimeSha = null;
             if (fresh)
             {
@@ -304,15 +305,16 @@ public static class LocalMsBuildCompiler
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     msBuildHostImageSha256 = msBuildHostImage.Sha256, isolation
                 }, JsonSerializerOptions.Web);
-                if (isolationBytes.Length > 8192)
-                    throw new InvalidDataException("Local isolation observation exceeds its byte budget.");
-                string isolationPath = Path.Combine(root, scope.AttemptId.ToString("N") + ".isolation.json");
-                await using (var stream = new FileStream(isolationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    await stream.WriteAsync(isolationBytes, live).ConfigureAwait(false);
-                isolationReceiptSha = Convert.ToHexStringLower(SHA256.HashData(isolationBytes));
-                var isolationPin = new LocalCompilerHost.ImagePin(isolationPath, isolationReceiptSha);
-                held.Add(Open(isolationPin, live, 8192));
-                retainedDocuments.Add(isolationPin);
+                isolationReceiptSha = await RetainObservationAsync(".isolation.json", isolationBytes, 8192).ConfigureAwait(false);
+                byte[] runtimeInventory = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    schema = "hardwarebridge/local-runtime-inventory/v1",
+                    scope.AttemptId, scope.InvocationId, intentSha256 = scope.RequestSha256,
+                    msBuildHostImage, build.MSBuild, compiler = compiler.Compiler, run.Images,
+                    resolverRuntimeLoads = loads.Loads, closure = loads.Status
+                }, JsonSerializerOptions.Web);
+                runtimeInventorySha = await RetainObservationAsync(".runtime-inventory.json", runtimeInventory,
+                    4 * 1024 * 1024).ConfigureAwait(false);
 
                 byte[] evidence = JsonSerializer.SerializeToUtf8Bytes(new
                 {
@@ -321,7 +323,7 @@ public static class LocalMsBuildCompiler
                     isolation, isolationReceiptSha256 = isolationReceiptSha,
                     trace = run.Capture?.Trace, traceProjection, generatorReport,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
-                    msBuildHostImage,
+                    msBuildHostImage, runtimeInventorySha256 = runtimeInventorySha,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
                     projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
                     resolverRuntimeLoads = loads.Loads,
@@ -492,6 +494,7 @@ public static class LocalMsBuildCompiler
                             {
                                 IsolationObservationSha256 = isolationSha,
                                 IsolationReceiptSha256 = isolationReceiptSha,
+                                RuntimeInventorySha256 = runtimeInventorySha,
                                 SemanticContextSha256 = context!.Sha256,
                                 CaptureEnvelopeSha256 = envelopeSha,
                                 RuntimeObservation = new(loads.ReportedLoads, loads.PinnedLoads, loads.UnpinnedLoads),
@@ -504,7 +507,10 @@ public static class LocalMsBuildCompiler
                     publication.AdmitToStore(live);
                     publication.VerifyPredecessor(live);
                     await retain!(publication, live).ConfigureAwait(false);
-                    publication.VerifyPredecessor(live);
+                    if (publication.ConfirmedPublication is null)
+                        publication.VerifyPredecessor(live);
+                    else
+                        _ = publication.ReadConfirmedCommit(live);
                 }
             }
             CheckLive();
@@ -536,6 +542,21 @@ public static class LocalMsBuildCompiler
             live.ThrowIfCancellationRequested();
             if (Stopwatch.GetElapsedTime(startTime) >= scope.Timeout)
                 throw new OperationCanceledException("Local diagnostic attempt expired.", live);
+        }
+
+        async Task<string> RetainObservationAsync(string suffix, byte[] bytes, int limit)
+        {
+            CheckLive();
+            if (bytes.Length is < 2 || bytes.Length > limit)
+                throw new InvalidDataException("Local Host observation exceeds its byte budget.");
+            string path = Path.Combine(root, scope.AttemptId.ToString("N") + suffix);
+            await using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                await stream.WriteAsync(bytes, live).ConfigureAwait(false);
+            string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            var pin = new LocalCompilerHost.ImagePin(path, digest);
+            held.Add(Open(pin, live, limit));
+            retainedDocuments.Add(pin);
+            return digest;
         }
 
         LocalCompilerHost.ImagePin RetainCoreFile(string path, string schema, out JsonDocument document)

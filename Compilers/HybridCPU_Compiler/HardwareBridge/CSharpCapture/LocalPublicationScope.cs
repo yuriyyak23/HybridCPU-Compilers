@@ -23,9 +23,23 @@ public sealed class LocalPublicationScope : IDisposable
     internal PublicationAuthorizationRequest? AuthorizedPublication => Volatile.Read(ref _authorizedPublication);
     internal StoreAdmission? Admission => Volatile.Read(ref _admission);
 
+    private CoreHlsLocalPublicationReceipt? _confirmedPublication;
+    internal CoreHlsLocalPublicationReceipt? ConfirmedPublication => Volatile.Read(ref _confirmedPublication);
+
+    internal CoreHlsLocalPublicationReceipt CommitPublication(PublicationAuthorizationRequest authorization,
+        Func<CoreHlsLocalPublicationReceipt> commit) =>
+        CommitWhileLive(() =>
+        {
+            if (!ReferenceEquals(AuthorizedPublication, authorization) || ConfirmedPublication is not null)
+                throw new InvalidDataException("A Local commit requires the original uncommitted authorization.");
+            var receipt = commit();
+            Volatile.Write(ref _confirmedPublication, receipt);
+            return receipt;
+        });
+
     // The workspace lock is already held. Dispose releases this gate before
     // acquiring the workspace lock for durable cleanup.
-    internal T CommitAdmission<T>(Func<T> commit)
+    internal T CommitWhileLive<T>(Func<T> commit)
     {
         lock (_leaseGate)
         {
@@ -115,8 +129,8 @@ public sealed class LocalPublicationScope : IDisposable
             if (source.Length < 2 || source.Length > maximum)
                 throw new InvalidDataException("Local publication document exceeds bounds.");
             var bytes = ImmutableArray.Create(source.Span);
-            if (bytes[^1] != (byte)'}')
-                throw new InvalidDataException("Local publication document has trailing bytes.");
+            if (bytes[0] != (byte)'{' || bytes[^1] != (byte)'}')
+                throw new InvalidDataException("Local publication document has bytes outside its JSON object.");
             return new(bytes, Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan())));
         }
 
@@ -170,6 +184,9 @@ public sealed class LocalPublicationScope : IDisposable
                 Pin("executionSha256") != request.Execution.Sha256 || Pin("resultSha256") != request.Result.Sha256)
                 throw new InvalidDataException("Local applied-run document differs from its manifest pin.");
             string inventory = Pin("runtimeInventorySha256");
+            if (inventory != request.Admission.HostExecution?.RuntimeInventorySha256)
+                throw new InvalidDataException("Local runtime inventory differs from the issued Host observation.");
+            using var policy = JsonDocument.Parse(request.Policy.Bytes.AsMemory(), options);
             using var session = JsonDocument.Parse(request.Session.Bytes.AsMemory(), options);
             using var execution = JsonDocument.Parse(request.Execution.Bytes.AsMemory(), options);
             using var result = JsonDocument.Parse(request.Result.Bytes.AsMemory(), options);
@@ -204,6 +221,8 @@ public sealed class LocalPublicationScope : IDisposable
             if (request.Policy.Sha256 != request.Admission.PolicySha256 ||
                 design != request.Admission.Compilation.DesignIndexSha256)
                 throw new InvalidDataException("Local publication policy or design set differs from admission.");
+
+            ValidateAssessment(policy.RootElement, session.RootElement, execution.RootElement, result.RootElement, token);
 
             var pins = new Dictionary<string, (string Sha256, int? Length)>(StringComparer.Ordinal)
             {
@@ -242,6 +261,80 @@ public sealed class LocalPublicationScope : IDisposable
         }
     }
 
+    private static void ValidateAssessment(JsonElement policy, JsonElement session, JsonElement execution,
+        JsonElement result, CancellationToken token)
+    {
+        if (policy.EnumerateObject().Count() != 7 || session.EnumerateObject().Count() != 13 ||
+            execution.EnumerateObject().Count() != 6 || result.EnumerateObject().Count() != 9 ||
+            policy.GetProperty("schema").GetString() != "circuitweave.csharp-hls-applied-run-policy/v2")
+            throw new InvalidDataException("Invalid Local draft 1 policy or result shape.");
+        string? mode = policy.GetProperty("mode").GetString();
+        string? profile = policy.GetProperty("profile").GetString();
+        var predecessor = session.GetProperty("predecessorManifestSha256");
+        if (mode is not ("Prototype" or "Engineering" or "Qualification") ||
+            profile is not ("Standard" or "ExtendedLocal") ||
+            policy.GetProperty("requirementsVersion").GetString() != "1" ||
+            policy.GetProperty("providerIds").GetArrayLength() != 0 ||
+            predecessor.ValueKind != JsonValueKind.Null &&
+                (predecessor.GetString() is not { Length: 64 } pin || !pin.All(char.IsAsciiHexDigitLower)))
+            throw new InvalidDataException("Unsupported Local draft 1 selection or predecessor.");
+
+        void MatchSelection(JsonElement selection)
+        {
+            if (selection.EnumerateObject().Count() != 4 ||
+                selection.GetProperty("mode").GetString() != mode ||
+                selection.GetProperty("profile").GetString() != profile ||
+                selection.GetProperty("requirementsVersion").GetString() != "1" ||
+                selection.GetProperty("providerIds").GetArrayLength() != 0)
+                throw new InvalidDataException("Local applied-run selection differs from the frozen policy.");
+        }
+
+        MatchSelection(session.GetProperty("requested"));
+        MatchSelection(result.GetProperty("applied"));
+        var required = ReadPolicyIds(policy.GetProperty("requiredChecks"));
+        var observations = ReadPolicyIds(policy.GetProperty("declaredObservations"));
+        var declared = new HashSet<string>(required, StringComparer.Ordinal);
+        declared.UnionWith(observations);
+        var checks = execution.GetProperty("checks");
+        if (required.Count == 0 || (profile == "Standard" && observations.Count != 0) ||
+            checks.GetArrayLength() > 128 || checks.GetArrayLength() != declared.Count)
+            throw new InvalidDataException("Local checks differ from the frozen policy bounds.");
+
+        bool complete = true;
+        foreach (var check in checks.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string? id = check.GetProperty("id").GetString();
+            string? outcome = check.GetProperty("outcome").GetString();
+            var reason = check.GetProperty("reasonCode");
+            bool passed = outcome == "Passed";
+            if (check.EnumerateObject().Count() != 3 || id is null || !declared.Remove(id) ||
+                outcome is not ("Passed" or "Failed" or "NotRun") ||
+                (passed ? reason.ValueKind != JsonValueKind.Null : reason.GetString() is not { Length: > 0 and <= 256 }) ||
+                (!passed && required.Contains(id)))
+                throw new InvalidDataException("An applied-run check is invalid or mandatory evidence is missing.");
+            complete &= passed;
+        }
+
+        string qualification = mode == "Qualification" ? "NotRun" : "NotRequested";
+        if (result.GetProperty("compilation").GetString() != "CandidateOnly" ||
+            result.GetProperty("verification").GetString() != "Passed" ||
+            result.GetProperty("evidence").GetString() != (complete ? "Complete" : "Incomplete") ||
+            result.GetProperty("qualification").GetString() != qualification)
+            throw new InvalidDataException("Local result status differs from the declared checks.");
+    }
+
+    private static HashSet<string> ReadPolicyIds(JsonElement rows)
+    {
+        if (rows.GetArrayLength() > 128)
+            throw new InvalidDataException("Local policy exceeds the check limit.");
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in rows.EnumerateArray())
+            if (row.GetString() is not { Length: > 0 and <= 256 } id || !ids.Add(id))
+                throw new InvalidDataException("Invalid or duplicate Local policy check identity.");
+        return ids;
+    }
+
     // Called under AuthorityLock after validating the exact admitted capture and revision.
     internal void ConfirmAuthorization(PublicationAuthorizationRequest authorization, CancellationToken token)
     {
@@ -250,6 +343,37 @@ public sealed class LocalPublicationScope : IDisposable
             CheckBinding(authorization.Admission.ClaimId, Origin, token);
             Volatile.Write(ref _authorizedPublication, authorization);
         }
+    }
+
+    // Only the trusted in-process Host path may advance the ledger.
+    internal CoreHlsLocalPublicationReceipt CommitAuthorizedPublication(PublicationAuthorizationRequest authorization, string stagedWorkspace,
+        CancellationToken token) =>
+        _engine.LocalPublicationOutcome(this, authorization, advance: true, token, stagedWorkspace);
+
+    public sealed record ConfirmedPublicationContext(PublicationAuthorizationRequest Authorization,
+        CoreHlsLocalPublicationReceipt Receipt, PublicationDocument Commit);
+
+    /// <summary>Read the draft 1 commit document without advancing the workspace or minting a lease.</summary>
+    public ConfirmedPublicationContext ReadConfirmedCommit(CancellationToken token = default)
+    {
+        CheckLive();
+        var authorization = AuthorizedPublication ??
+            throw new InvalidOperationException("The live Host has no confirmed Local publication decision.");
+        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, token);
+        var publication = receipt.Publication;
+        byte[] raw = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "circuitweave.csharp-hls-applied-run-commit/v2",
+            attemptId = publication.AttemptId.ToString("N"),
+            claimId = publication.ClaimId.ToString("N"),
+            predecessorManifestSha256 = publication.PredecessorManifestSha256,
+            manifestSha256 = publication.AppliedRunManifestSha256,
+            generation = receipt.AuthorityGeneration ?? publication.Generation,
+            ledgerSha256 = receipt.LedgerSha256
+        });
+        CheckBinding(ClaimId, Origin, token);
+        return new(authorization, receipt, new(ImmutableArray.Create(raw.AsSpan()),
+            Convert.ToHexStringLower(SHA256.HashData(raw))));
     }
 
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
@@ -444,6 +568,7 @@ public sealed record LocalHostExecutionPins(string CoreCliSha256, string MSBuild
 {
     public string? IsolationObservationSha256 { get; init; }
     public string? IsolationReceiptSha256 { get; init; }
+    public string? RuntimeInventorySha256 { get; init; }
     public string? SemanticContextSha256 { get; init; }
     public string? CaptureEnvelopeSha256 { get; init; }
     public LocalRuntimeObservation? RuntimeObservation { get; init; }

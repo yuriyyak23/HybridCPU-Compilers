@@ -47,6 +47,17 @@ public sealed record CoreHlsLocalAdmissionAttempt(Guid InvocationId, Guid Attemp
 public sealed record CoreHlsLocalAdmissionRecoveryPin(CoreHlsLocalAdmissionAttempt Attempt,
     string WorkspaceAnchor, string AuthoritySlot, string LedgerSha256, long? LedgerGeneration);
 
+/// <summary>Original authenticated Local project pointer and its durable publication generation.</summary>
+public sealed record CoreHlsLocalPublishedProject(Guid InvocationId, Guid AttemptId, Guid ClaimId, string CaptureSha256,
+    string AppliedRunManifestSha256, string WorkspaceManifestSha256, string? PredecessorManifestSha256, long Generation);
+
+public sealed record CoreHlsLocalPublicationReceipt(string ProjectId, CoreHlsLocalPublishedProject Publication,
+    string LedgerSha256, long? AuthorityGeneration);
+
+/// <summary>Exact proposed revision retained independently by the original Host.</summary>
+public sealed record CoreHlsLocalPublicationRecoveryPin(string WorkspaceAnchor, string AuthoritySlot,
+    CoreHlsLocalPublicationReceipt Proposal);
+
 public sealed class CoreHlsPinConflictException : IOException
 {
     public CoreHlsProjectPinV1 Current { get; }
@@ -67,6 +78,7 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
     public long? PreviousGeneration { get; }
     public string? PreviousLedgerSha256 { get; }
     public CoreHlsLocalAdmissionAttempt? LocalAdmission { get; internal set; }
+    public CoreHlsLocalPublicationRecoveryPin? LocalPublicationRecovery { get; internal set; }
     public CoreHlsLocalAdmissionRecoveryPin? LocalAdmissionRecovery => LocalAdmission is { } admission
         ? new(admission, Workspace, Slot, ProposedLedgerSha256, ProposedGeneration == 0 ? null : ProposedGeneration)
         : null;
@@ -315,6 +327,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     internal LocalPublicationScope.StoreAdmission AdmitLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.AdmitLocal(scope, token);
 
+    internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token, string? stagedWorkspace = null) =>
+        _snapshots.LocalPublicationOutcome(scope, authorization, advance, token, stagedWorkspace);
+
     internal void ReleaseLocal(Guid attempt, Guid lease) => _snapshots.ReleaseLocal(attempt, lease);
 
     /// <summary>Confirms the original Local retention revision. Returns a historical observation without an active lease.</summary>
@@ -352,8 +368,20 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         ArgumentNullException.ThrowIfNull(recovery);
         token.ThrowIfCancellationRequested();
         using var workspace = new CaptureWorkspace(directory, authorityKey, maxPinnedSnapshots, maxRetainedBytes,
-            create: false, localAdmissionRecoveryOnly: true);
+            create: false, recoveryOnly: true);
         return workspace.ReconcileLocalAdmission(recovery, token);
+    }
+
+    /// <summary>Read the exact original publication after a lost acknowledgment. No lease or publish capability is issued.</summary>
+    public static CoreHlsLocalPublicationReceipt ReconcileLocalPublication(string directory, ReadOnlySpan<byte> authorityKey,
+        CoreHlsLocalPublicationRecoveryPin recovery, int maxPinnedSnapshots = 8,
+        long maxRetainedBytes = 512L * 1024 * 1024, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(recovery);
+        token.ThrowIfCancellationRequested();
+        using var workspace = new CaptureWorkspace(directory, authorityKey, maxPinnedSnapshots, maxRetainedBytes,
+            create: false, recoveryOnly: true);
+        return workspace.ReconcileLocalPublication(recovery, token);
     }
 
     /// <summary>Reconcile a lost acknowledgement against authenticated workspace

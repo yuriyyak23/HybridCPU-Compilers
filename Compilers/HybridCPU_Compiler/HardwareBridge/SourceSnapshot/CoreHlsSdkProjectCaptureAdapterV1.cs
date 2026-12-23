@@ -2415,6 +2415,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token, string? stagedWorkspace = null)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .LocalPublicationOutcome(scope, authorization, advance, token, stagedWorkspace);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal void ReleaseLocal(Guid attempt, Guid lease)
     {
         EnterSnapshotGate(default);
@@ -3163,7 +3176,9 @@ internal sealed class CaptureWorkspace : IDisposable
         Dictionary<string, CoreHlsCompilerStageRootV1[]>? StageRoots = null,
         string[]? RunSegments = null, RunPage[][]? RunPages = null, long Generation = 0,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-        Dictionary<string, VariantOwner>? PhysicalVariants = null);
+        Dictionary<string, VariantOwner>? PhysicalVariants = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        Dictionary<string, CoreHlsLocalPublishedProject>? LocalPublications = null);
     private sealed record RunPage(string First, string Digest);
     private sealed record OutputPin(string Path, int Length, string Sha256);
     private sealed record PublicationIntent(string Project, string Capture, OutputPin Request, OutputPin Receipt)
@@ -3197,7 +3212,7 @@ internal sealed class CaptureWorkspace : IDisposable
     };
 
     internal CaptureWorkspace(string directory, ReadOnlySpan<byte> authorityKey, int capacity, long budget, bool create,
-        bool localAdmissionRecoveryOnly = false)
+        bool recoveryOnly = false)
     {
         if (!Path.IsPathFullyQualified(directory) || authorityKey.Length != 32 || capacity is < 1 or > 4096)
             throw new ArgumentException("Expected a private absolute workspace, bounded capacity and a 256-bit key.");
@@ -3227,10 +3242,10 @@ internal sealed class CaptureWorkspace : IDisposable
         remote = RemoteWorkspaceAuthority.FromHost(root);
         this.capacity = capacity;
         this.budget = budget;
-        if (localAdmissionRecoveryOnly && create)
-            throw new ArgumentException("Local admission recovery requires an existing workspace.", nameof(create));
+        if (recoveryOnly && create)
+            throw new ArgumentException("Local recovery requires an existing workspace.", nameof(create));
         key = authorityKey.ToArray();
-        if (localAdmissionRecoveryOnly) return;
+        if (recoveryOnly) return;
         using AuthorityLock gate = Lock();
         if (create)
         {
@@ -3601,6 +3616,16 @@ internal sealed class CaptureWorkspace : IDisposable
                     pair.Value.Select(stage => (stage.Stage, stage.StageKeySha256)).Distinct().Count() != pair.Value.Length)) ||
             state.Capacity != capacity || state.Budget != budget || now < state.Clock)
             throw new InvalidDataException("Workspace contract or clock mismatch.");
+        if (state.LocalPublications is { } local &&
+            (local.Count is < 1 or > 4096 ||
+             local.Values.Any(entry => entry is null || entry.InvocationId == Guid.Empty || entry.AttemptId == Guid.Empty ||
+                 entry.ClaimId == Guid.Empty || entry.Generation <= 0 ||
+                 !IsSha256(entry.AppliedRunManifestSha256) || !IsSha256(entry.WorkspaceManifestSha256) ||
+                 entry.PredecessorManifestSha256 is { } predecessor && !IsSha256(predecessor) ||
+                 !IsSha256(entry.CaptureSha256) || !state.Blobs.ContainsKey(entry.CaptureSha256)) ||
+             local.Keys.Any(id => state.ProjectCaptures?.ContainsKey(id) == true) ||
+             local.Values.Select(entry => entry.Generation).Distinct().Count() != local.Count))
+            throw new InvalidDataException("Invalid Local publication ledger.");
         if (state.PhysicalVariants is { } owners)
         {
             HashSet<Guid> identities = new HashSet<Guid>();
@@ -4145,7 +4170,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         var retained = scope.RetainedRun;
-        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 21)
+        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 22)
             throw new InvalidDataException("Local capture documents unavailable.");
         var rows = new List<object>();
         long total = 0;
@@ -4209,7 +4234,7 @@ internal sealed class CaptureWorkspace : IDisposable
         state.Active.Add(id, lease);
         void BeforeAdvance() => RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
         BeforeAdvance();
-        try { state = scope.CommitAdmission(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
+        try { state = scope.CommitWhileLive(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
         catch (CoreHlsAdvanceUncertainException pending)
         {
             pending.LocalAdmission = new(origin.InvocationId, origin.AttemptId, claim, leaseId,
@@ -4595,6 +4620,8 @@ internal sealed class CaptureWorkspace : IDisposable
         (string Snapshot, string Capture)? expected)
     {
         Dictionary<string, string>? pins = state.ProjectCaptures;
+        if (state.LocalPublications?.ContainsKey(projectId) == true)
+            throw new InvalidDataException("Local publication requires its issuing Host scope.");
         string? current = pins?.GetValueOrDefault(projectId);
         if (current != capture && state.PhysicalVariants?.ContainsKey(projectId) == true)
             throw new InvalidDataException("Release the exact physical retention before rebinding this identity.");
@@ -4897,6 +4924,179 @@ internal sealed class CaptureWorkspace : IDisposable
         scope.CheckBinding(claimId, origin, token);
         if (confirmAuthorization)
             scope.ConfirmAuthorization(authorization ?? throw new InvalidOperationException("Missing Host authorization."), token);
+    }
+
+    // Gated primitive. The production Host must first authenticate the consumer context and stage the immutable snapshot.
+    internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token, string? stagedWorkspace = null)
+    {
+        var origin = scope.Origin;
+        Guid claim = scope.ClaimId;
+        string projectId = scope.Predecessor.ProjectId;
+        ValidateProjectId(projectId);
+        using AuthorityLock gate = Lock();
+        scope.CheckBinding(claim, origin, token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        if (scope.Admission is not { } admission || !ReferenceEquals(scope.AuthorizedPublication, authorization))
+            throw new InvalidDataException("Local publication requires the confirmed admission and Host decision.");
+        var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
+        if (scope.ConfirmedPublication is { } confirmed)
+        {
+            var revision = CurrentProjectPin(state, projectId);
+            RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
+            var receipt = VerifyLocalPublicationReceipt(state, confirmed, token);
+            RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
+            return receipt;
+        }
+        if (!advance)
+            throw new InvalidOperationException("Local project publication has not been confirmed.");
+        var capture = RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
+        if (state.ProjectCaptures?.ContainsKey(projectId) == true)
+            throw new InvalidDataException("The selected project is retained by the legacy publication route.");
+
+        using var session = JsonDocument.Parse(authorization.Session.Bytes.AsMemory());
+        string? predecessor = session.RootElement.GetProperty("predecessorManifestSha256").GetString();
+        var current = state.LocalPublications?.GetValueOrDefault(projectId);
+        if (current?.WorkspaceManifestSha256 != predecessor || current?.ClaimId == claim || current?.AttemptId == origin.AttemptId)
+            throw new InvalidDataException("Local publication predecessor or original claim differs from the ledger.");
+        long generation = checked((state.LocalPublications?.Values.Max(entry => entry.Generation) ?? 0) + 1);
+        var publication = new CoreHlsLocalPublishedProject(origin.InvocationId, origin.AttemptId, claim, admission.CaptureSha256,
+            authorization.AppliedRunManifest.Sha256, authorization.WorkspaceManifest.Sha256, predecessor, generation);
+        Dictionary<string, CoreHlsLocalPublishedProject> updates = state.LocalPublications is { } publications
+            ? new(publications, StringComparer.Ordinal) : new(StringComparer.Ordinal);
+        if (current is null && updates.Count >= 4096)
+            throw new InvalidOperationException("Local project publication limit reached.");
+        updates[projectId] = publication;
+
+        using var staged = PinLocalSnapshot(authorization, stagedWorkspace, token);
+        using var file = OpenVerifiedBlob(capture, token);
+        RequireLocalHead(admission.Revision, token);
+        return scope.CommitPublication(authorization, () =>
+        {
+            void BeforeAdvance()
+            {
+                if (!ReferenceEquals(scope.AuthorizedPublication, authorization))
+                    throw new InvalidDataException("Local publication authorization changed before the ledger advance.");
+                RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
+            }
+            try { Commit(state with { LocalPublications = updates }, BeforeAdvance, token); }
+            catch (CoreHlsAdvanceUncertainException pending)
+            {
+                var proposal = new CoreHlsLocalPublicationReceipt(projectId, publication, pending.ProposedLedgerSha256,
+                    pending.ProposedGeneration == 0 ? null : pending.ProposedGeneration);
+                pending.LocalPublicationRecovery = new(Path.GetFileName(anchor), remote?.Slot ?? "", proposal);
+                throw;
+            }
+            var committed = CurrentProjectPin(state, projectId);
+            return new(projectId, publication, committed.LedgerSha256, committed.Generation);
+        });
+    }
+
+    private static PublicationDirectories PinLocalSnapshot(LocalPublicationScope.PublicationAuthorizationRequest authorization,
+        string? workspace, CancellationToken token)
+    {
+        if (!OperatingSystem.IsWindows() || workspace is null || !Path.IsPathFullyQualified(workspace))
+            throw new InvalidDataException("Local publication requires a pinned Windows staging workspace.");
+        using var manifest = JsonDocument.Parse(authorization.WorkspaceManifest.Bytes.AsMemory());
+        var files = new SortedDictionary<string, (long Length, string Sha)>(StringComparer.Ordinal);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "studio.project.json" };
+        string? address = null;
+        long total = 0;
+        foreach (var row in manifest.RootElement.GetProperty("artifacts").EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            string[]? path = row.GetProperty("relativePath").GetString()?.Split('/');
+            string? sha = row.GetProperty("sha256").GetString();
+            long length = row.GetProperty("byteLength").GetInt64();
+            if (path is not ["snapshots", var digest, var name] || !IsSha256(digest) ||
+                (address is not null && address != digest) || name.Length is < 1 or > 120 ||
+                name[0] == '.' || name[^1] == '.' ||
+                !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.') ||
+                !names.Add(name) || !IsSha256(sha) || length is < 1 or > 32 * 1024 * 1024 ||
+                (total += length) > 128L * 1024 * 1024)
+                throw new InvalidDataException("Invalid Local staged artifact inventory.");
+            address = digest;
+            files.Add(name, (length, sha!));
+        }
+        if (address is null) throw new InvalidDataException("Missing Local snapshot address.");
+        string directory = Path.Combine(workspace, "snapshots", address);
+        var held = new PublicationDirectories();
+        try
+        {
+            var parents = new Stack<string>();
+            for (DirectoryInfo? parent = new(directory); parent?.Parent is not null; parent = parent.Parent)
+                parents.Push(parent.FullName);
+            foreach (string parent in parents)
+                held.Handles.Push(GeneratedOutputCapture.PinDirectoryIdentity(parent));
+            var detached = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(directory, "studio.project.json"));
+            held.Handles.Push(detached);
+            if (detached.Length is < 2 or > 4 * 1024 * 1024 || total + detached.Length > 128L * 1024 * 1024)
+                throw new InvalidDataException("Local detached manifest exceeds bounds.");
+            byte[] detachedBytes = new byte[checked((int)detached.Length)];
+            detached.ReadExactly(detachedBytes);
+            var options = new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false };
+            using var selfContained = JsonDocument.Parse(detachedBytes, options);
+            var reconstructed = System.Text.Json.Nodes.JsonNode.Parse(selfContained.RootElement.GetRawText())!;
+            var artifacts = reconstructed["artifacts"]?.AsArray() ??
+                throw new InvalidDataException("Local snapshot has no detached artifact inventory.");
+            if (artifacts.Count != files.Count)
+                throw new InvalidDataException("Local detached manifest differs from the authorized inventory.");
+            foreach (var artifact in artifacts)
+            {
+                token.ThrowIfCancellationRequested();
+                string? name = artifact?["relativePath"]?.GetValue<string>();
+                if (name is null || !files.ContainsKey(name))
+                    throw new InvalidDataException("Local detached manifest has an invalid artifact path.");
+                artifact!["relativePath"] = "snapshots/" + address + "/" + name;
+            }
+            using var rebuilt = JsonDocument.Parse(reconstructed.ToJsonString(), options);
+            if (!JsonElement.DeepEquals(rebuilt.RootElement, manifest.RootElement))
+                throw new InvalidDataException("Local detached manifest differs from the authorized workspace manifest.");
+            files.Add("studio.project.json", (detachedBytes.Length,
+                Convert.ToHexStringLower(SHA256.HashData(detachedBytes))));
+            foreach (var (name, pin) in files)
+            {
+                if (name == "studio.project.json") continue;
+                var file = GeneratedOutputCapture.OpenPinnedRead(Path.Combine(directory, name));
+                held.Handles.Push(file);
+                VerifyContent(file, new(pin.Sha, "", checked((int)pin.Length)), token);
+            }
+            var input = new System.Text.StringBuilder("CircuitWeave/StudioSnapshot/v2\n");
+            foreach (var (name, pin) in files)
+                input.Append(name).Append(':').Append(pin.Length.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                    .Append(':').Append(pin.Sha).Append('\n');
+            if (IdentityKey(input.ToString()) != address ||
+                Directory.EnumerateFileSystemEntries(directory).Take(files.Count + 1).Count() != files.Count)
+                throw new InvalidDataException("Local staged snapshot differs from its address or file inventory.");
+            return held;
+        }
+        catch { held.Dispose(); throw; }
+    }
+
+    internal CoreHlsLocalPublicationReceipt ReconcileLocalPublication(CoreHlsLocalPublicationRecoveryPin recovery,
+        CancellationToken token)
+    {
+        if (recovery.WorkspaceAnchor != Path.GetFileName(anchor) || recovery.AuthoritySlot != (remote?.Slot ?? "") ||
+            recovery.Proposal is not { Publication: not null } proposal || !IsSha256(proposal.LedgerSha256) ||
+            (remote is null ? proposal.AuthorityGeneration is not null : proposal.AuthorityGeneration is not > 0))
+            throw new InvalidDataException("Expected the original publication recovery pins from this workspace.");
+        ValidateProjectId(proposal.ProjectId);
+        using AuthorityLock gate = Lock();
+        State state = Load(token: token, expectedRecovery: new(proposal.AuthorityGeneration ?? 0, proposal.LedgerSha256));
+        return VerifyLocalPublicationReceipt(state, proposal, token);
+    }
+
+    private CoreHlsLocalPublicationReceipt VerifyLocalPublicationReceipt(State state,
+        CoreHlsLocalPublicationReceipt receipt, CancellationToken token)
+    {
+        var current = CurrentProjectPin(state, receipt.ProjectId);
+        if (current.LedgerSha256 != receipt.LedgerSha256 || current.Generation != receipt.AuthorityGeneration ||
+            state.LocalPublications?.GetValueOrDefault(receipt.ProjectId) != receipt.Publication ||
+            !state.Blobs.TryGetValue(receipt.Publication.CaptureSha256, out var capture))
+            throw new InvalidDataException("Authority does not report the original Local publication.");
+        using var pinned = OpenVerifiedBlob(capture, token);
+        RequireLocalHead(current, token);
+        return receipt;
     }
 
     private void ChangePinLocked(State state, string projectId, string snapshot, string capture,
@@ -5234,6 +5434,7 @@ internal sealed class CaptureWorkspace : IDisposable
             token, out _, digest => { if (!liveStages.Contains(digest)) retire.Push(digest); });
         HashSet<string> pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
+        if (state.LocalPublications is { } local) pinned.UnionWith(local.Values.Select(entry => entry.CaptureSha256));
         string[] unpinned = state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray();
         Stack<FileStream> protectedFiles = new Stack<FileStream>();
         try
