@@ -114,6 +114,24 @@ public static class LocalMsBuildCompiler
         {
             using var intentDocument = JsonDocument.Parse(File.ReadAllBytes(requestPath),
                 new JsonDocumentOptions { MaxDepth = 16 });
+            if (publication is not null)
+            {
+                var intent = intentDocument.RootElement;
+                // The public caller supplies the launch arguments separately from intent.json.
+                // Compare exact Host encodings, including ordered tool and runtime pins.
+                void Match<T>(string name, T expected)
+                {
+                    if (intent.GetProperty(name).GetRawText() != JsonSerializer.Serialize(expected, JsonSerializerOptions.Web))
+                        throw new InvalidDataException($"Local Host intent differs from {name}.");
+                }
+                Match("id", scope.AttemptId);
+                Match("selection", compiler);
+                Match("build", build);
+                Match("tools", tools);
+                Match("semanticContext", context);
+                Match("appContainerSid", host.AppContainerSid);
+                Match("retention", new { projectId, claimId });
+            }
             if (intentDocument.RootElement.TryGetProperty("policyPin", out var policy) && policy.ValueKind != JsonValueKind.Null)
             {
                 var pin = new LocalCompilerHost.ImagePin(policy.GetProperty("path").GetString()!,
@@ -138,6 +156,13 @@ public static class LocalMsBuildCompiler
                     throw new InvalidDataException("Local runtime inventory exceeds its byte budget.");
             }
             foreach (var dependency in tools.Dependencies) held.Add(Open(dependency, live));
+            if (publication is not null)
+            {
+                if (build.ProbeFiles.IsDefaultOrEmpty || build.ProbeFiles.Length > 256)
+                    throw new InvalidDataException("Invalid Host probe inventory.");
+                held.Add(Open(build.MSBuild, live));
+                foreach (var probe in build.ProbeFiles) held.Add(Open(probe, live));
+            }
             CheckLive();
             if (hostPolicy is { } policyPin)
                 await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "verify-local-policy",
@@ -150,6 +175,10 @@ public static class LocalMsBuildCompiler
                 build with { CapturePrivateImportLog = true }, live).ConfigureAwait(false);
             if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)
                 throw new InvalidDataException("MSBuild did not supply a successful Local capture.");
+            if (publication is not null && !attempt.Compiler.Images
+                .Select(image => new LocalCompilerHost.ImagePin(image.Path, image.Sha256))
+                .SequenceEqual(compiler.RuntimeFiles.Prepend(compiler.Compiler).Prepend(compiler.Dotnet)))
+                throw new InvalidDataException("Local compiler images differ from the ordered Host selection.");
             using var binlog = Open(new LocalCompilerHost.ImagePin(log.Path, log.Sha256), live);
             retainedDocuments.Add(new(log.Path, log.Sha256));
             if (build.AssetsFile is { } retainedAssets) retainedDocuments.Add(retainedAssets);
@@ -177,6 +206,8 @@ public static class LocalMsBuildCompiler
             string projectionSha = Convert.ToHexStringLower(SHA256.HashData(projectionBytes));
             var loads = VerifyTaskInputs(attempt, projectionBytes, live);
             string executionSha = "";
+            string? imagesSha = null;
+            string? isolationSha = null;
             if (fresh)
             {
                 var run = attempt.Compiler;
@@ -219,6 +250,15 @@ public static class LocalMsBuildCompiler
                 {
                     scope.AttemptId, scope.InvocationId, hostProcessId = Environment.ProcessId, intentSha256 = scope.RequestSha256,
                     run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
+                    // RunAsync returns only after the compiler and MSBuild jobs drain.
+                    // WindowsAppContainerV1.Start verifies the compiler token before resume.
+                    isolation = new
+                    {
+                        compilerAppContainerSid = host.AppContainerSid,
+                        compilerTokenVerified = true,
+                        compilerJobDrained = true,
+                        msBuildJobDrained = true
+                    },
                     trace = run.Capture?.Trace, traceProjection, generatorReport,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
@@ -230,6 +270,14 @@ public static class LocalMsBuildCompiler
                 await using (var stream = new FileStream(execution, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     await stream.WriteAsync(evidence, live).ConfigureAwait(false);
                 executionSha = Convert.ToHexStringLower(SHA256.HashData(evidence));
+                if (publication is not null)
+                {
+                    using var document = JsonDocument.Parse(evidence);
+                    string rawImages = document.RootElement.GetProperty("images").GetRawText();
+                    imagesSha = Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(rawImages)));
+                    string rawIsolation = document.RootElement.GetProperty("isolation").GetRawText();
+                    isolationSha = Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(rawIsolation)));
+                }
                 held.Add(Open(new LocalCompilerHost.ImagePin(execution, executionSha), live));
             }
             byte[] bytes = fresh ? FreshInputs(attempt, projectionSha, executionSha, generatedReceipt!) : EncodeObservation(attempt, snapshotSha256, symbolSha256, projectionSha, paths);
@@ -284,7 +332,11 @@ public static class LocalMsBuildCompiler
                         new(Path.Combine(root, scope.AttemptId.ToString("N") + ".execution.json"), executionSha),
                         new(requestPath, scope.RequestSha256), context!]);
                     publication.Retain(new LocalRetainedRun(publication, requestPin, resultPin, envelopeSha, compilationPins,
-                        retainedDocuments.ToImmutableArray()) { PolicySha256 = hostPolicy?.Sha256 });
+                        retainedDocuments.ToImmutableArray(), new LocalHostExecutionPins(tools.CoreCli.Sha256,
+                            build.MSBuild.Sha256, compiler.Compiler.Sha256, requestPin.Sha256, resultPin.Sha256,
+                            executionSha, imagesSha ?? throw new InvalidDataException("Missing compiler inventory."))
+                            { IsolationObservationSha256 = isolationSha })
+                        { PolicySha256 = hostPolicy?.Sha256 });
                     publication.VerifyPredecessor(live);
                     publication.AdmitToStore(live);
                     await retain!(publication, live).ConfigureAwait(false);

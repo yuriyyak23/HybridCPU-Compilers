@@ -2413,13 +2413,13 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
-    internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token)
+    internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token, bool copyBytes)
     {
         EnterSnapshotGate(token);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).ReadLocal(scope, token);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).ReadLocal(scope, token, copyBytes);
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -4098,8 +4098,18 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Local capture document pin changed.");
             rows.Add(new { document.Path, document.Sha256, bytes = Convert.ToBase64String(raw) });
         }
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new { schema = "hardwarebridge/local-store-capture/v1",
-            scope.Origin.InvocationId, scope.Origin.AttemptId, scope.ClaimId, scope.Predecessor, documents = rows });
+        var origin = scope.Origin;
+        Guid claim = scope.ClaimId;
+        var predecessor = scope.Predecessor;
+        Guid leaseId = Guid.NewGuid();
+        long leaseDeadline = scope.DeadlineUtc.UtcTicks;
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "hardwarebridge/local-store-capture/v2",
+            origin.InvocationId, origin.AttemptId, origin.RequestSha256, origin.Generation,
+            claimId = claim, predecessor, leaseId, leaseDeadlineUtcTicks = leaseDeadline,
+            retained.Compilation, retained.PolicySha256, retained.HostExecution, documents = rows
+        });
         if (bytes.Length > CoreCSharpHlsRequestV2.MaxRequestBytes)
             throw new InvalidDataException("Local bundle exceeds the persistent workspace blob bound.");
         var pin = new LocalCompilerHost.ImagePin("", Convert.ToHexStringLower(SHA256.HashData(bytes)));
@@ -4122,17 +4132,14 @@ internal sealed class CaptureWorkspace : IDisposable
             state.Blobs.Add(pin.Sha256, new Blob(pin.Sha256, snapshot, bytes.Length));
         }
         using var verifiedCapture = OpenVerifiedBlob(state.Blobs[pin.Sha256], token);
-        Guid leaseId = Guid.NewGuid();
         scope.RegisterLeaseCleanup(leaseId);
-        var lease = new Lease(leaseId, pin.Sha256, checked(state.Clock + scope.Origin.Timeout.Ticks));
+        // Admission occurs after compilation. Limit the persisted lease to the
+        // original attempt deadline, including when the Host cannot dispose it.
+        var lease = new Lease(leaseId, pin.Sha256, leaseDeadline);
         state.Active.Add(id, lease);
-        void Check()
-        {
-            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
-            RequireLiveLease(state, lease);
-        }
-        Check();
-        try { CommitLiveLease(state, id, lease, snapshot, Check); }
+        void BeforeAdvance() => RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
+        BeforeAdvance();
+        try { state = CommitLiveLease(state, id, lease, snapshot, BeforeAdvance); }
         catch (CoreHlsAdvanceUncertainException pending)
         {
             pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"] = scope.Origin.AttemptId;
@@ -4142,32 +4149,55 @@ internal sealed class CaptureWorkspace : IDisposable
             pending.Data["CircuitWeave.HardwareBridge.LocalCapture"] = pin.Sha256;
             throw;
         }
-        Check();
+        // The admission itself advanced the ledger. Only the revision may have changed.
+        var admitted = CurrentProjectPin(state, predecessor.ProjectId);
+        RequireLocalBindingLocked(state, scope, origin, claim, admitted, lease, token);
         retained.StoreCaptureSha256 = pin.Sha256;
-        return (leaseId, CurrentProjectPin(state, scope.Predecessor.ProjectId));
+        return (leaseId, admitted);
     }
 
-    internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token)
+    // AuthorityLock must cover both this check and the consuming operation.
+    private Blob RequireLocalBindingLocked(State state, LocalPublicationScope scope,
+        LocalCompilerHost.Scope origin, Guid claim, CoreHlsProjectPinV1 revision, Lease expected,
+        CancellationToken token)
     {
-        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
+        if (current != revision || current.Retention != scope.Predecessor.Retention)
+            throw new CoreHlsPinConflictException(current);
+        string id = RunKey("local/v1/" + origin.AttemptId.ToString("N"));
+        if (expected.Id == Guid.Empty || expected.Until != scope.DeadlineUtc.UtcTicks ||
+            !state.Active.TryGetValue(id, out var active) || active != expected ||
+            !state.Blobs.TryGetValue(expected.Capture, out var blob) || blob.Capture != expected.Capture ||
+            blob.Snapshot != scope.RetainedRun.Compilation.LocalSnapshotSha256)
+            throw new InvalidDataException("Local attempt, lease or snapshot binding changed.");
+        RequireLiveLease(state, active);
+        scope.CheckBinding(claim, origin, token);
+        return blob;
+    }
+
+    internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token, bool copyBytes)
+    {
+        var origin = scope.Origin;
+        Guid claim = scope.ClaimId;
+        scope.CheckBinding(claim, origin, token);
         using AuthorityLock gate = Lock();
         State state = Load(token: token, reconcile: false);
-        var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
-        if (current != scope.ExpectedLedgerRevision) throw new CoreHlsPinConflictException(current);
-        string id = RunKey("local/v1/" + scope.Origin.AttemptId.ToString("N"));
-        if (scope.StoreLease is not { } issued || !state.Active.TryGetValue(id, out var lease) ||
-            lease.Id != issued || lease.Capture != scope.RetainedRun.StoreCaptureSha256 ||
-            !state.Blobs.TryGetValue(lease.Capture, out var blob))
-            throw new InvalidDataException("Local store lease or capture changed.");
-        RequireLiveLease(state, lease);
+        if (scope.Admission is not { } admission || scope.RetainedRun.StoreCaptureSha256 is not { } capture)
+            throw new InvalidDataException("Missing Local admission.");
+        var lease = new Lease(admission.LeaseId, capture, scope.DeadlineUtc.UtcTicks);
+        var revision = admission.Revision;
+        var blob = RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
         if (blob.Length is < 2 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
             throw new InvalidDataException("Local bundle exceeds read bounds.");
         using var file = OpenVerifiedBlob(blob, token);
-        file.Position = 0;
-        byte[] bytes = new byte[blob.Length];
-        file.ReadExactly(bytes);
-        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
-        RequireLiveLease(state, lease);
+        byte[] bytes = [];
+        if (copyBytes)
+        {
+            file.Position = 0;
+            bytes = new byte[blob.Length];
+            file.ReadExactly(bytes);
+        }
+        RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
         return bytes;
     }
 
@@ -4256,7 +4286,7 @@ internal sealed class CaptureWorkspace : IDisposable
         return confirmed;
     }
 
-    private void CommitLiveLease(State state, string id, Lease expected, string snapshot, Action? validateScope = null)
+    private State CommitLiveLease(State state, string id, Lease expected, string snapshot, Action? validateScope = null)
     {
         try { Commit(state, validateScope); }
         catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending))
@@ -4269,8 +4299,9 @@ internal sealed class CaptureWorkspace : IDisposable
                     blob.Snapshot != snapshot)
                     throw new InvalidDataException("Recovered lease differs from the original proposal.");
                 RequireLiveLease(confirmed, actual);
-                validateScope?.Invoke();
-                return;
+                // Load verified the original proposed head. The pre-advance guard
+                // compares the predecessor and must not run against that new head.
+                return confirmed;
             }
             catch (Exception failure) when (failure is not OutOfMemoryException)
             {
@@ -4281,6 +4312,7 @@ internal sealed class CaptureWorkspace : IDisposable
         // Authority may acknowledge after the lease deadline. Keep the durable
         // outcome but do not deliver an expired lease to the importer or renewer.
         RequireLiveLease(state, expected);
+        return state;
     }
 
     private void CommitLeaseRemoval(State state, List<string> removed, bool expiry)
@@ -4687,14 +4719,14 @@ internal sealed class CaptureWorkspace : IDisposable
         scope.CheckBinding(claimId, origin, token);
         State state = Load(token: token, reconcile: false);
         var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
-        if (current != scope.ExpectedLedgerRevision) throw new CoreHlsPinConflictException(current);
-        if (scope.StoreLease is { } issuedLease)
+        var admission = scope.Admission;
+        if (current != (admission?.Revision ?? scope.Predecessor)) throw new CoreHlsPinConflictException(current);
+        if (admission is not null)
         {
-            string id = RunKey("local/v1/" + origin.AttemptId.ToString("N"));
-            if (!state.Active.TryGetValue(id, out var lease) || lease.Id != issuedLease ||
-                lease.Capture != scope.RetainedRun.StoreCaptureSha256)
-                throw new InvalidDataException("Local admission lease is no longer active.");
-            RequireLiveLease(state, lease);
+            var capture = scope.RetainedRun.StoreCaptureSha256 ??
+                throw new InvalidDataException("Local admission capture missing.");
+            RequireLocalBindingLocked(state, scope, origin, claimId, admission.Revision,
+                new Lease(admission.LeaseId, capture, scope.DeadlineUtc.UtcTicks), token);
         }
         scope.CheckBinding(claimId, origin, token);
     }

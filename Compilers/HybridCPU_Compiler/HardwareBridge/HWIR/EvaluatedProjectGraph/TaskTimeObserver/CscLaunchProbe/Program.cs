@@ -99,8 +99,11 @@ internal static class Program
                         localClaim, (scope, token) =>
                         {
                             var admission = scope.ReadAdmissionContext(token);
+                            var execution = admission.HostExecution ??
+                                throw new InvalidDataException("Missing Host execution pins.");
                             Console.WriteLine(JsonSerializer.Serialize(new { status = "LocalRetained",
                                 scope.Origin.InvocationId, scope.Origin.AttemptId, scope.ClaimId,
+                                execution.ExecutionSha256, execution.CompilerImagesSha256,
                                 captureSha256 = admission.CaptureSha256, policySha256 = admission.PolicySha256,
                                 publication = "NotRun" }));
                             return Task.CompletedTask;

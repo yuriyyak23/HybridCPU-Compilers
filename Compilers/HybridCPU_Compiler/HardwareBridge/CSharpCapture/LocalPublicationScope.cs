@@ -7,13 +7,12 @@ public sealed class LocalPublicationScope : IDisposable
     private readonly Action _checkLive;
     private int _disposed;
     private LocalRetainedRun? _run;
-    private Guid? _storeLease;
+    internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision);
+    private StoreAdmission? _admission;
     private readonly object _leaseGate = new();
     private Guid? _cleanupLease;
     private int _admissionStarted;
-    internal Guid? StoreLease => _storeLease;
-    private CoreHlsProjectPinV1? _admittedRevision;
-    internal CoreHlsProjectPinV1 ExpectedLedgerRevision => _admittedRevision ?? Predecessor;
+    internal StoreAdmission? Admission => Volatile.Read(ref _admission);
 
     internal void RegisterLeaseCleanup(Guid lease)
     {
@@ -51,23 +50,22 @@ public sealed class LocalPublicationScope : IDisposable
     public LocalAdmissionContext ReadAdmissionContext(CancellationToken token = default)
     {
         CheckLive();
-        if (_storeLease is not { } lease || _admittedRevision is not { } revision)
+        if (Admission is not { } admission)
             throw new InvalidOperationException("Admission has not been confirmed.");
-        VerifyPredecessor(token);
-        byte[] retained = ReadAdmittedCapture(token);
-        string capture = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(retained));
-        if (capture != RetainedRun.StoreCaptureSha256)
-            throw new InvalidDataException("Local admission capture changed.");
+        _engine.VerifyLocalCapture(this, token);
+        string capture = RetainedRun.StoreCaptureSha256 ??
+            throw new InvalidDataException("Local admission capture missing.");
         CheckLive();
-        return new(Origin.InvocationId, Origin.AttemptId, ClaimId, lease, Origin.RequestSha256, DeadlineUtc,
-            Predecessor, revision, capture, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256 };
+        return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
+            Predecessor, admission.Revision, capture, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
+                HostExecution = RetainedRun.HostExecution };
     }
 
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
     public byte[] ReadAdmittedCapture(CancellationToken token = default)
     {
         CheckLive();
-        if (_storeLease is null) throw new InvalidOperationException("Local capture has not been admitted.");
+        if (Admission is null) throw new InvalidOperationException("Local capture has not been admitted.");
         return _engine.ReadLocal(this, token);
     }
 
@@ -78,10 +76,9 @@ public sealed class LocalPublicationScope : IDisposable
         if (Interlocked.CompareExchange(ref _admissionStarted, 1, 0) != 0)
             throw new InvalidOperationException("Local admission is single-use, including an unconfirmed outcome.");
         var admission = _engine.AdmitLocal(this, token);
-        _storeLease = admission.LeaseId;
-        _admittedRevision = admission.Revision;
+        Volatile.Write(ref _admission, new StoreAdmission(admission.LeaseId, admission.Revision));
         CheckLive();
-        return _storeLease.Value;
+        return admission.LeaseId;
     }
 
     /// <summary>Retained pins are usable only while the issuing Host callback is live.</summary>
@@ -205,14 +202,16 @@ public sealed class LocalRetainedRun
     private readonly string _envelopeSha256;
     private readonly LocalCompilationPins _compilation;
     internal System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> Documents { get; }
+    internal LocalHostExecutionPins HostExecution { get; }
     internal string? PolicySha256 { get; init; }
     internal string? StoreCaptureSha256 { get; set; }
     internal LocalRetainedRun(LocalPublicationScope owner, LocalCompilerHost.ImagePin request,
         LocalCompilerHost.ImagePin result, string envelopeSha256, LocalCompilationPins compilation,
-        System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> documents)
+        System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> documents, LocalHostExecutionPins hostExecution)
     {
         (_owner, _request, _result, _envelopeSha256, _compilation) = (owner, request, result, envelopeSha256, compilation);
         Documents = documents;
+        HostExecution = hostExecution;
     }
 
     public LocalCompilerHost.ImagePin Request { get { _owner.CheckLive(); return _request; } }
@@ -225,11 +224,20 @@ public sealed class LocalRetainedRun
 public sealed record LocalCompilationPins(string LocalSnapshotSha256, string SemanticSnapshotSha256,
     string SourceSymbolSha256, string SemanticSymbolDigest, string HwirSha256);
 
+/// <summary>Host observations only. CompilerImages hashes the ordered execution.json images array,
+/// not a full runtime closure or an isolation receipt.</summary>
+public sealed record LocalHostExecutionPins(string CoreCliSha256, string MSBuildSha256, string CompilerSha256,
+    string SnapshotRequestSha256, string CandidateResultSha256, string ExecutionSha256, string CompilerImagesSha256)
+{
+    public string? IsolationObservationSha256 { get; init; }
+}
+
 /// <summary>Immutable Local store admission observation. Publication remains NotRun.</summary>
 public sealed record LocalAdmissionContext(Guid InvocationId, Guid AttemptId, Guid ClaimId, Guid LeaseId,
     string IntentSha256, DateTimeOffset DeadlineUtc, CoreHlsProjectPinV1 Predecessor, CoreHlsProjectPinV1 AdmittedRevision,
     string CaptureSha256, LocalCompilationPins Compilation)
 {
+    public LocalHostExecutionPins? HostExecution { get; init; }
     public string? PolicySha256 { get; init; }
     public string Publication => "NotRun";
 }

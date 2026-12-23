@@ -131,7 +131,9 @@ public static class LocalProjectHost
         }
         string intent = At("intent.json");
         File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, projectPin, restorePin, assetsPin,
-            selection, build, tools, semanticContext, policyPin, sandbox.AppContainerSid }, JsonSerializerOptions.Web));
+            selection, build, tools, semanticContext, policyPin, sandbox.AppContainerSid,
+            retention = workspace is null ? null : new { projectId, claimId }
+        }, JsonSerializerOptions.Web));
         var scope = new LocalCompilerHost.Scope(Guid.NewGuid(), id, PinFile(intent).Sha256, root, 1, TimeSpan.FromMinutes(3));
         var host = new LocalCompilerHost(sandbox.AppContainerSid);
         if (workspace is null)

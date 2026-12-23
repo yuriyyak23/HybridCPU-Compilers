@@ -38,6 +38,7 @@ public sealed class LocalCompilerHost
     }
 
     private readonly string _appContainerSid;
+    internal string AppContainerSid => _appContainerSid;
 
     /// <summary>The host supplies the provisioned sandbox identity from its own configuration.</summary>
     public LocalCompilerHost(string appContainerSid)
