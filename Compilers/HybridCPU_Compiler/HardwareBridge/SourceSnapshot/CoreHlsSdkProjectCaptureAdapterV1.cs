@@ -2370,8 +2370,8 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
     }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
-        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false) =>
-        ProjectPin(projectId, expected, replacement, token, reconcile, null, out _);
+        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false, bool localRead = false) =>
+        ProjectPin(projectId, expected, replacement, token, reconcile, null, out _, localRead);
 
     internal CoreHlsProjectPinV1 MeasureProjectReplacement(CoreHlsProjectPinV1 expected,
         CoreHlsCaptureRunV1 replacement, Guid correlationId, out CoreHlsProjectPinMeasurementV1? measurement,
@@ -2379,19 +2379,20 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         ProjectPin(expected.ProjectId, expected, replacement, token, false, correlationId, out measurement);
 
     internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
-        LocalCompilerHost.Scope origin, CancellationToken token)
+        LocalCompilerHost.Scope origin, CancellationToken token,
+        LocalPublicationScope.PublicationAuthorizationRequest? authorization = null, bool confirmAuthorization = false)
     {
         EnterSnapshotGate(token);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ValidateLocalPublicationScope(scope, claimId, origin, token);
+                .ValidateLocalPublicationScope(scope, claimId, origin, token, authorization, confirmAuthorization);
         }
         finally { Monitor.Exit(_gate); }
     }
 
-    internal (Guid LeaseId, CoreHlsProjectPinV1 Revision) AdmitLocal(LocalPublicationScope scope, CancellationToken token)
+    internal LocalPublicationScope.StoreAdmission AdmitLocal(LocalPublicationScope scope, CancellationToken token)
     {
         EnterSnapshotGate(token);
         try
@@ -2426,7 +2427,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     private CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
         CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile,
-        Guid? correlationId, out CoreHlsProjectPinMeasurementV1? measurement)
+        Guid? correlationId, out CoreHlsProjectPinMeasurementV1? measurement, bool localRead = false)
     {
         measurement = null;
         EnterSnapshotGate(token);
@@ -2440,7 +2441,7 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             if (replacement is not null) _ = ResolveEntry(replacement, checkWorkspace: false);
             return correlationId is { } id
                 ? workspace.MeasureProjectReplacement(expected!, replacement!, id, out measurement, token)
-                : workspace.ProjectPin(projectId, expected, replacement, token, reconcile);
+                : workspace.ProjectPin(projectId, expected, replacement, token, reconcile, localRead);
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -3192,7 +3193,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (!Path.IsPathFullyQualified(profile))
             throw new InvalidOperationException("Workspace authority requires a private local user profile.");
         string identity = OperatingSystem.IsWindows() ? root.ToUpperInvariant() : root;
-        string name = RunKey(identity) + ".head";
+        string name = IdentityKey(identity) + ".head";
         legacyAnchor = Path.Combine(profile, "CircuitWeave", "HardwareBridge", "Authority", name);
         string machine = OperatingSystem.IsWindows()
             ? Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
@@ -3461,17 +3462,23 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private State Load(bool enrollLegacy = false, CancellationToken token = default,
-        CoreHlsAdvanceUncertainException? expectedAdvance = null, bool reconcile = false)
+        CoreHlsAdvanceUncertainException? expectedAdvance = null, bool reconcile = false, bool requireResolvedPreparation = false, bool skipMaintenance = false)
     {
         token.ThrowIfCancellationRequested();
         byte[] bytes;
         AuthorityHead? priorFloor = ReadRecoveryFloor();
         remoteHead = remote?.Read(token);
-        if (reconcile && remoteHead is null)
+        if ((reconcile || (skipMaintenance && remote is not null)) && remoteHead is null)
             throw new InvalidDataException("Reconciliation requires an enrolled authority head.");
-        if (expectedAdvance is not null && (remoteHead is not { } exactHead ||
-            exactHead.Generation != expectedAdvance.ProposedGeneration || exactHead.Digest != expectedAdvance.ProposedLedgerSha256))
-            throw new InvalidDataException("Authority does not report the proposed ledger revision.");
+        if (expectedAdvance is not null)
+        {
+            bool exact = remote is null
+                ? OwnsMachineAdvance(expectedAdvance) &&
+                    Convert.ToHexStringLower(ReadHead(anchor)) == expectedAdvance.ProposedLedgerSha256
+                : remoteHead is { } head && head.Generation == expectedAdvance.ProposedGeneration &&
+                    head.Digest == expectedAdvance.ProposedLedgerSha256;
+            if (!exact) throw new InvalidDataException("Authority does not report the proposed ledger revision.");
+        }
         if (priorFloor is not null && (remoteHead is null || remoteHead.Generation < priorFloor.Generation ||
             remoteHead.Generation == priorFloor.Generation && remoteHead != priorFloor))
             throw new InvalidDataException("External authority conflicts with the durable machine generation.");
@@ -3591,7 +3598,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
         if (state.Publication is { } pending)
         {
-            if (expectedAdvance is not null || reconcile)
+            if (expectedAdvance is not null || reconcile || skipMaintenance)
                 throw new InvalidDataException("Retention recovery cannot finalize another publication.");
             if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(pending.Capture) ||
                 !ValidOutput(pending.Request) || !ValidOutput(pending.Receipt) ||
@@ -3612,7 +3619,11 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         // Recover authenticated prepared bytes only. Enrollment, publication and
         // lease expiry maintenance below can advance the authoritative ledger.
-        if (expectedAdvance is not null || reconcile) return state;
+        // Load promotes authenticated preparations. A remaining preparation
+        // can still reference blobs and stages outside the current ledger.
+        if (requireResolvedPreparation && HeadExists(Local(Prepared)))
+            throw new InvalidDataException("Prepared workspace advance remains unresolved. Reclamation deferred.");
+        if (expectedAdvance is not null || reconcile || skipMaintenance) return state;
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
@@ -3652,25 +3663,41 @@ internal sealed class CaptureWorkspace : IDisposable
         WorkspaceAuthorityProtocol.SyncDirectory(destination);
     }
 
-    private void Write(string name, ReadOnlySpan<byte> bytes, bool replace, CancellationToken token = default)
+    private void Write(string name, ReadOnlySpan<byte> bytes, bool replace, CancellationToken token = default, Action? beforeInstall = null)
     {
         string temp = Local("pending.v1");
-        using (FileStream output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+        bool owned = false;
+        try
         {
-            while (!bytes.IsEmpty)
+            using (FileStream output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                token.ThrowIfCancellationRequested();
-                int count = Math.Min(bytes.Length, 65536);
-                output.Write(bytes[..count]);
-                bytes = bytes[count..];
+                owned = true;
+                while (!bytes.IsEmpty)
+                {
+                    token.ThrowIfCancellationRequested();
+                    int count = Math.Min(bytes.Length, 65536);
+                    output.Write(bytes[..count]);
+                    bytes = bytes[count..];
+                }
+                output.Flush(true);
             }
-            output.Flush(true);
+            token.ThrowIfCancellationRequested();
+            beforeInstall?.Invoke();
         }
-        token.ThrowIfCancellationRequested();
+        catch (Exception refusal) when (beforeInstall is not null && owned)
+        {
+            // CreateNew succeeded and installation has not started.
+            try { File.Delete(temp); }
+            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+            {
+                refusal.Data["CircuitWeave.HardwareBridge.BundleCleanupFailure"] = cleanup;
+            }
+            throw;
+        }
         InstallFile(temp, Local(name), replace);
     }
 
-    private void Commit(State state, Action? validateScope = null)
+    private void Commit(State state, Action? validateScope = null, CancellationToken token = default)
     {
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         long preparedBytes = 0;
@@ -3680,7 +3707,7 @@ internal sealed class CaptureWorkspace : IDisposable
         Interlocked.Increment(ref ledgerCommits);
         try
         {
-            CommitCore(state, ref preparedBytes, ref generation, ref proposedHead, validateScope);
+            CommitCore(state, ref preparedBytes, ref generation, ref proposedHead, validateScope, token);
             outcome = CoreHlsLedgerOperationOutcomeV1.Completed;
             Interlocked.Increment(ref ledgerCommitted);
         }
@@ -3717,7 +3744,7 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private void CommitCore(State state, ref long preparedBytes, ref long? generation, ref byte[]? proposedHead,
-        Action? validateScope = null)
+        Action? validateScope, CancellationToken token)
     {
         state = state with { Version = (remote is null ? 9 : 10) + (state.PhysicalVariants is null ? 0 : 2),
             Generation = remote is null ? 0 : checked((remoteHead?.Generation ?? 0) + 1),
@@ -3733,7 +3760,7 @@ internal sealed class CaptureWorkspace : IDisposable
         AuthorityHead? prior = remote is null ? null : ReadRecoveryFloor();
         if (remote is not null && prior != remoteHead)
             throw new InvalidDataException("Machine generation changed during commit.");
-        Write(Prepared, bytes, replace: remote is null);
+        Write(Prepared, bytes, replace: remote is null, token, validateScope);
         preparedBytes = bytes.Length;
         Interlocked.Add(ref ledgerPreparedBytes, bytes.Length);
         bool advanceStarted = false;
@@ -3744,6 +3771,8 @@ internal sealed class CaptureWorkspace : IDisposable
             if (remote is not null)
             {
                 if (ReadRecoveryFloor() != prior) throw new InvalidDataException("Recovery floor changed during prepare.");
+                if (validateScope is not null && remote.Read(token) != remoteHead)
+                    throw new InvalidDataException("External authority changed during guarded prepare.");
                 validateScope?.Invoke();
                 advanceStarted = true;
                 remoteHead = remote.Advance(remoteHead, nextHead);
@@ -3764,11 +3793,11 @@ internal sealed class CaptureWorkspace : IDisposable
             }
             throw;
         }
-        catch (Exception error) when (remote is not null &&
+        catch (Exception error) when ((remote is not null || (validateScope is not null && advanceStarted)) &&
             error is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
         {
             throw new CoreHlsAdvanceUncertainException(state.Generation, Convert.ToHexStringLower(nextHead),
-                Path.GetFileName(anchor), remote.Slot, prior, error);
+                Path.GetFileName(anchor), remote?.Slot ?? "", prior, error);
         }
     }
 
@@ -3798,7 +3827,19 @@ internal sealed class CaptureWorkspace : IDisposable
 
     private static readonly System.Text.Encoding IdentityEncoding = new System.Text.UTF8Encoding(false, true);
 
+    private const string LocalRunPrefix = "local/v1/";
+
     private static string RunKey(string id)
+    {
+        if (id.StartsWith(LocalRunPrefix, StringComparison.Ordinal))
+            throw new InvalidDataException("A Local store lease requires its issuing Host scope.");
+        return IdentityKey(id);
+    }
+
+    private static string LocalRunKey(Guid attempt) =>
+        IdentityKey(LocalRunPrefix + attempt.ToString("N"));
+
+    private static string IdentityKey(string id)
     {
         try
         {
@@ -4078,11 +4119,11 @@ internal sealed class CaptureWorkspace : IDisposable
         if (reopen) Interlocked.Increment(ref reopens);
     }
 
-    internal (Guid LeaseId, CoreHlsProjectPinV1 Revision) AdmitLocal(LocalPublicationScope scope, CancellationToken token)
+    internal LocalPublicationScope.StoreAdmission AdmitLocal(LocalPublicationScope scope, CancellationToken token)
     {
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         var retained = scope.RetainedRun;
-        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 16)
+        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 20)
             throw new InvalidDataException("Local capture documents unavailable.");
         var rows = new List<object>();
         long total = 0;
@@ -4090,10 +4131,10 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             scope.CheckBinding(scope.ClaimId, scope.Origin, token);
             using var input = global::GeneratedOutputCapture.OpenPinnedRead(document.Path);
-            if (input.Length < 2 || input.Length > CoreCSharpHlsRequestV2.MaxRequestBytes || (total += input.Length) > CoreCSharpHlsRequestV2.MaxRequestBytes)
+            if (input.Length < 2 || input.Length > CoreCSharpHlsRequestV2.MaxRequestBytes || (total += 4 * ((input.Length + 2) / 3)) > CoreCSharpHlsRequestV2.MaxRequestBytes)
                 throw new InvalidDataException("Local capture exceeds store bounds.");
             byte[] raw = new byte[(int)input.Length];
-            input.ReadExactly(raw);
+            ReadLocalBytes(input, raw, scope, token);
             if (Convert.ToHexStringLower(SHA256.HashData(raw)) != document.Sha256)
                 throw new InvalidDataException("Local capture document pin changed.");
             rows.Add(new { document.Path, document.Sha256, bytes = Convert.ToBase64String(raw) });
@@ -4114,21 +4155,28 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Local bundle exceeds the persistent workspace blob bound.");
         var pin = new LocalCompilerHost.ImagePin("", Convert.ToHexStringLower(SHA256.HashData(bytes)));
         using AuthorityLock gate = Lock();
-        State state = Load(token: token, reconcile: false);
+        scope.CheckBinding(claim, origin, token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         if (CurrentProjectPin(state, scope.Predecessor.ProjectId) != scope.Predecessor)
             throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
-        string id = RunKey("local/v1/" + scope.Origin.AttemptId.ToString("N"));
+        string id = LocalRunKey(origin.AttemptId);
         ValidateUnusedRun(state, id, token);
-        if (state.Active.Count >= capacity || state.Blobs.Count >= 4096 ||
-            bytes.Length > budget - state.Blobs.Values.Sum(b => (long)b.Length))
-            throw new InvalidOperationException("Local store budget exhausted.");
+        if (state.Active.Count >= capacity)
+            throw new InvalidOperationException("Local store active lease capacity exhausted.");
+        if (state.Blobs.Count >= 4096)
+            throw new InvalidOperationException("Local store capture count limit reached.");
+        long availableBytes = budget - state.Blobs.Values.Sum(b => (long)b.Length);
+        if (bytes.Length > availableBytes)
+            throw new InvalidOperationException($"Local store byte budget exhausted. Required {bytes.Length} bytes, available {availableBytes} bytes.");
         string snapshot = retained.Compilation.LocalSnapshotSha256;
         if (state.Blobs.TryGetValue(pin.Sha256, out var existing) && existing.Snapshot != snapshot)
             throw new InvalidDataException("Local store snapshot conflict.");
+        scope.CheckBinding(claim, origin, token);
         state = ConsumeRun(state, id, token);
         if (existing is null)
         {
-            Write(pin.Sha256 + ".capture", bytes, false, token);
+            Write(pin.Sha256 + ".capture", bytes, false, token,
+                () => scope.CheckBinding(claim, origin, token));
             state.Blobs.Add(pin.Sha256, new Blob(pin.Sha256, snapshot, bytes.Length));
         }
         using var verifiedCapture = OpenVerifiedBlob(state.Blobs[pin.Sha256], token);
@@ -4139,7 +4187,7 @@ internal sealed class CaptureWorkspace : IDisposable
         state.Active.Add(id, lease);
         void BeforeAdvance() => RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
         BeforeAdvance();
-        try { state = CommitLiveLease(state, id, lease, snapshot, BeforeAdvance); }
+        try { state = scope.CommitAdmission(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
         catch (CoreHlsAdvanceUncertainException pending)
         {
             pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"] = scope.Origin.AttemptId;
@@ -4147,16 +4195,37 @@ internal sealed class CaptureWorkspace : IDisposable
             pending.Data["CircuitWeave.HardwareBridge.LocalClaim"] = scope.ClaimId;
             pending.Data["CircuitWeave.HardwareBridge.LocalLease"] = leaseId;
             pending.Data["CircuitWeave.HardwareBridge.LocalCapture"] = pin.Sha256;
+            pending.Data["CircuitWeave.HardwareBridge.LocalPredecessor"] = predecessor;
+            pending.Data["CircuitWeave.HardwareBridge.LocalDeadlineUtc"] = scope.DeadlineUtc;
             throw;
         }
         // The admission itself advanced the ledger. Only the revision may have changed.
         var admitted = CurrentProjectPin(state, predecessor.ProjectId);
         RequireLocalBindingLocked(state, scope, origin, claim, admitted, lease, token);
-        retained.StoreCaptureSha256 = pin.Sha256;
-        return (leaseId, admitted);
+        return new(leaseId, admitted, pin.Sha256);
     }
 
     // AuthorityLock must cover both this check and the consuming operation.
+    private static void ReadLocalBytes(FileStream file, Span<byte> bytes,
+        LocalPublicationScope scope, CancellationToken token)
+    {
+        while (!bytes.IsEmpty)
+        {
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            int count = Math.Min(64 * 1024, bytes.Length);
+            file.ReadExactly(bytes[..count]);
+            bytes = bytes[count..];
+        }
+    }
+
+    private void RequireLocalHead(CoreHlsProjectPinV1 revision, CancellationToken token)
+    {
+        if ((remote is not null &&
+             (remoteHead is null || remote.Read(token) != remoteHead || ReadRecoveryFloor() != remoteHead)) ||
+            Convert.ToHexStringLower(ReadHead(anchor)) != revision.LedgerSha256)
+            throw new InvalidDataException("Authority revision changed during Local verification.");
+    }
+
     private Blob RequireLocalBindingLocked(State state, LocalPublicationScope scope,
         LocalCompilerHost.Scope origin, Guid claim, CoreHlsProjectPinV1 revision, Lease expected,
         CancellationToken token)
@@ -4164,7 +4233,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
         if (current != revision || current.Retention != scope.Predecessor.Retention)
             throw new CoreHlsPinConflictException(current);
-        string id = RunKey("local/v1/" + origin.AttemptId.ToString("N"));
+        string id = LocalRunKey(origin.AttemptId);
         if (expected.Id == Guid.Empty || expected.Until != scope.DeadlineUtc.UtcTicks ||
             !state.Active.TryGetValue(id, out var active) || active != expected ||
             !state.Blobs.TryGetValue(expected.Capture, out var blob) || blob.Capture != expected.Capture ||
@@ -4181,22 +4250,30 @@ internal sealed class CaptureWorkspace : IDisposable
         Guid claim = scope.ClaimId;
         scope.CheckBinding(claim, origin, token);
         using AuthorityLock gate = Lock();
-        State state = Load(token: token, reconcile: false);
-        if (scope.Admission is not { } admission || scope.RetainedRun.StoreCaptureSha256 is not { } capture)
+        scope.CheckBinding(claim, origin, token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        if (scope.Admission is not { } admission)
             throw new InvalidDataException("Missing Local admission.");
-        var lease = new Lease(admission.LeaseId, capture, scope.DeadlineUtc.UtcTicks);
+        var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
         var revision = admission.Revision;
         var blob = RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
         if (blob.Length is < 2 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
             throw new InvalidDataException("Local bundle exceeds read bounds.");
-        using var file = OpenVerifiedBlob(blob, token);
+        using var file = copyBytes
+            ? global::GeneratedOutputCapture.OpenPinnedRead(Local(blob.Capture + ".capture"))
+            : OpenVerifiedBlob(blob, token);
         byte[] bytes = [];
         if (copyBytes)
         {
-            file.Position = 0;
+            if (file.Length != blob.Length)
+                throw new InvalidDataException("Local capture length differs from admission.");
             bytes = new byte[blob.Length];
-            file.ReadExactly(bytes);
+            ReadLocalBytes(file, bytes, scope, token);
+            if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != admission.CaptureSha256)
+                throw new InvalidDataException("Local capture bytes changed during readback.");
+            Interlocked.Add(ref verifiedBytes, blob.Length);
         }
+        RequireLocalHead(revision, token);
         RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
         return bytes;
     }
@@ -4206,8 +4283,8 @@ internal sealed class CaptureWorkspace : IDisposable
         if (attempt == Guid.Empty || leaseId == Guid.Empty)
             throw new ArgumentException("Expected the issued Local attempt and lease.");
         using AuthorityLock gate = Lock();
-        State state = Load(reconcile: false);
-        string id = RunKey("local/v1/" + attempt.ToString("N"));
+        State state = Load(requireResolvedPreparation: true, skipMaintenance: true);
+        string id = LocalRunKey(attempt);
         if (!state.Active.TryGetValue(id, out var lease)) return;
         if (lease.Id != leaseId) throw new InvalidDataException("Local lease ownership changed.");
         state.Active.Remove(id);
@@ -4275,21 +4352,28 @@ internal sealed class CaptureWorkspace : IDisposable
 
     // The lock spans the original commit and its readback. Do not catch a
     // maintenance advance from Load or issue another write to resolve ambiguity.
+    private bool OwnsMachineAdvance(CoreHlsAdvanceUncertainException pending) =>
+        remote is null && pending.Slot.Length == 0 && pending.ProposedGeneration == 0 &&
+        pending.Workspace == Path.GetFileName(anchor);
+
     private State ReadLeaseAdvance(CoreHlsAdvanceUncertainException pending)
     {
         using var recovery = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var token = recovery.Token;
         State confirmed = Load(token: token, expectedAdvance: pending);
-        if (remote!.Read(token) != remoteHead)
-            throw new InvalidDataException("Authority revision changed during lease recovery.");
+        bool sameHead = remote is null
+            ? Convert.ToHexStringLower(ReadHead(anchor)) == pending.ProposedLedgerSha256
+            : remote.Read(token) == remoteHead;
+        if (!sameHead) throw new InvalidDataException("Authority revision changed during lease recovery.");
         token.ThrowIfCancellationRequested();
         return confirmed;
     }
 
-    private State CommitLiveLease(State state, string id, Lease expected, string snapshot, Action? validateScope = null)
+    private State CommitLiveLease(State state, string id, Lease expected, string snapshot, Action? validateScope = null, CancellationToken token = default)
     {
-        try { Commit(state, validateScope); }
-        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending))
+        try { Commit(state, validateScope, token); }
+        catch (CoreHlsAdvanceUncertainException pending)
+            when (OwnsAdvance(pending) || validateScope is not null && OwnsMachineAdvance(pending))
         {
             try
             {
@@ -4677,15 +4761,15 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
-        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false)
+        CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile = false, bool localRead = false)
     {
         ValidateProjectId(projectId);
-        if (reconcile && (expected is not null || replacement is not null))
+        if ((reconcile || localRead) && (expected is not null || replacement is not null))
             throw new InvalidOperationException("Reconciliation cannot replace a project pin.");
         using AuthorityLock gate = Lock();
         // Expiring an unrelated lease would advance the very generation we
         // need to compare. Only promote authenticated prepared bytes here.
-        State state = Load(token: token, reconcile: reconcile);
+        State state = Load(token: token, reconcile: reconcile, requireResolvedPreparation: localRead, skipMaintenance: localRead);
         if (state.PhysicalVariants?.ContainsKey(projectId) == true)
             throw new InvalidDataException("Physical retention requires the exact variant identity and roots.");
         if (reconcile && remote!.Read(token) != remoteHead)
@@ -4711,24 +4795,42 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
-        LocalCompilerHost.Scope origin, CancellationToken token)
+        LocalCompilerHost.Scope origin, CancellationToken token,
+        LocalPublicationScope.PublicationAuthorizationRequest? authorization = null, bool confirmAuthorization = false)
     {
         scope.CheckBinding(claimId, origin, token);
         ValidateProjectId(scope.Predecessor.ProjectId);
         using AuthorityLock gate = Lock();
         scope.CheckBinding(claimId, origin, token);
-        State state = Load(token: token, reconcile: false);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         var current = CurrentProjectPin(state, scope.Predecessor.ProjectId);
         var admission = scope.Admission;
+        if (authorization is not null &&
+            ((confirmAuthorization ? scope.AuthorizedPublication is not null : !ReferenceEquals(scope.AuthorizedPublication, authorization)) ||
+             admission is null ||
+             authorization.Admission.InvocationId != origin.InvocationId ||
+             authorization.Admission.AttemptId != origin.AttemptId ||
+             authorization.Admission.ClaimId != claimId ||
+             authorization.Admission.Predecessor != scope.Predecessor ||
+             authorization.Admission.LeaseId != admission.LeaseId ||
+             authorization.Admission.AdmittedRevision != admission.Revision ||
+             authorization.Admission.CaptureSha256 != admission.CaptureSha256))
+            throw new InvalidDataException("Local authorization does not match the live admitted attempt.");
         if (current != (admission?.Revision ?? scope.Predecessor)) throw new CoreHlsPinConflictException(current);
         if (admission is not null)
         {
-            var capture = scope.RetainedRun.StoreCaptureSha256 ??
-                throw new InvalidDataException("Local admission capture missing.");
-            RequireLocalBindingLocked(state, scope, origin, claimId, admission.Revision,
-                new Lease(admission.LeaseId, capture, scope.DeadlineUtc.UtcTicks), token);
+            var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
+            var blob = RequireLocalBindingLocked(state, scope, origin, claimId, admission.Revision, lease, token);
+            if (authorization is not null)
+            {
+                using var capture = OpenVerifiedBlob(blob, token);
+                RequireLocalHead(current, token);
+                RequireLocalBindingLocked(state, scope, origin, claimId, admission.Revision, lease, token);
+            }
         }
         scope.CheckBinding(claimId, origin, token);
+        if (confirmAuthorization)
+            scope.ConfirmAuthorization(authorization ?? throw new InvalidOperationException("Missing Host authorization."), token);
     }
 
     private void ChangePinLocked(State state, string projectId, string snapshot, string capture,
@@ -5045,7 +5147,7 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         token.ThrowIfCancellationRequested();
         using AuthorityLock gate = Lock();
-        State state = Load(token: token);
+        State state = Load(token: token, requireResolvedPreparation: true);
         // Admission reads only the selected page. Collection also scrubs cold pages.
         var segments = state.RunSegments ?? [];
         for (int i = 0; i < segments.Length; i++)
@@ -5066,24 +5168,28 @@ internal sealed class CaptureWorkspace : IDisposable
             token, out _, digest => { if (!liveStages.Contains(digest)) retire.Push(digest); });
         HashSet<string> pinned = state.Active.Values.Select(l => l.Capture).ToHashSet(StringComparer.Ordinal);
         if (state.ProjectCaptures is { } pins) pinned.UnionWith(pins.Values);
+        string[] unpinned = state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray();
         Stack<FileStream> protectedFiles = new Stack<FileStream>();
         try
         {
             foreach (string id in pinned) protectedFiles.Push(OpenVerifiedBlob(state.Blobs[id], token));
-            foreach (string id in state.Blobs.Keys.Where(id => !pinned.Contains(id)).ToArray()) state.Blobs.Remove(id);
+            foreach (string id in unpinned) state.Blobs.Remove(id);
             token.ThrowIfCancellationRequested();
-            Commit(state);
+            // A sweep with no ledger changes must preserve live admission revisions.
+            if (unpinned.Length > 0) Commit(state, token.ThrowIfCancellationRequested, token);
         }
         finally
         {
             while (protectedFiles.TryPop(out FileStream? file)) file.Dispose();
         }
-        // The commit is final. A failed read-back defers reclamation; never
-        // retry Advance or recover a different generation into this sweep.
-        RemoveOrphans(state, afterCommit: true);
+        // Verify the exact authority head under the lock before unlinking, including
+        // a sweep that only removes files left by an earlier confirmed commit.
+        RemoveOrphans(state, afterCommit: unpinned.Length > 0, token);
+        if (retire.Count > 0) ConfirmCollectionHead(afterCommit: unpinned.Length > 0, token);
         // Delete dependents first. An interrupted sweep leaves complete closures.
         foreach (var digest in retire)
         {
+            token.ThrowIfCancellationRequested();
             File.Delete(Local(digest + ".stage"));
             if (checkpointEdges.Remove(digest)) checkpointOrder.Remove(digest);
         }

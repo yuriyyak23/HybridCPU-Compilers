@@ -67,14 +67,15 @@ public static class LocalMsBuildCompiler
         LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
         DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
         CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
-        Func<LocalPublicationScope, CancellationToken, Task> retain, CancellationToken token = default)
+        Func<LocalPublicationScope, CancellationToken, Task> retain, CancellationToken token = default,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null)
     {
         ArgumentNullException.ThrowIfNull(context);
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(retain);
         if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
         return RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
-            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain);
+            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain, authorize);
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -83,7 +84,8 @@ public static class LocalMsBuildCompiler
         string snapshotSha256, string symbolSha256, IReadOnlyDictionary<string, string> logicalPaths, bool fresh,
         LocalCompilerHost.ImagePin? context, CancellationToken token,
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
-        Func<LocalPublicationScope, CancellationToken, Task>? retain = null)
+        Func<LocalPublicationScope, CancellationToken, Task>? retain = null,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -93,13 +95,14 @@ public static class LocalMsBuildCompiler
         lifetime.CancelAfter(scope.Timeout);
         var live = lifetime.Token;
         using var publication = workspace is null ? null : new LocalPublicationScope(workspace,
-            projectId!, claimId, scope, deadlineUtc, CheckLive, live);
+            projectId!, claimId, scope, deadlineUtc, CheckLive, live, authorize);
         var paths = logicalPaths.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
         requestPath = CanonicalPath(requestPath);
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
         using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
         using var contextFile = context is null ? null : Open(context, live, 12 * 1024 * 1024);
-        using var request = Open(new LocalCompilerHost.ImagePin(requestPath, scope.RequestSha256), live);
+        using var request = Open(new LocalCompilerHost.ImagePin(requestPath, scope.RequestSha256),
+            live, fresh ? 4 * 1024 * 1024 : 128L * 1024 * 1024);
         using var dotnet = Open(compiler.Dotnet, live);
         using var graph = Open(tools.GraphTool, live);
         using var core = Open(tools.CoreCli, live);
@@ -108,41 +111,72 @@ public static class LocalMsBuildCompiler
         if (tools.Dependencies.IsDefaultOrEmpty || tools.Dependencies.Length > 256)
             throw new InvalidDataException("Expected pinned diagnostic tool dependencies.");
         var held = new List<FileStream>();
+        Exception? executionFailure = null;
         var retainedDocuments = new List<LocalCompilerHost.ImagePin>();
         LocalCompilerHost.ImagePin? hostPolicy = null;
-        if (fresh)
-        {
-            using var intentDocument = JsonDocument.Parse(File.ReadAllBytes(requestPath),
-                new JsonDocumentOptions { MaxDepth = 16 });
-            if (publication is not null)
-            {
-                var intent = intentDocument.RootElement;
-                // The public caller supplies the launch arguments separately from intent.json.
-                // Compare exact Host encodings, including ordered tool and runtime pins.
-                void Match<T>(string name, T expected)
-                {
-                    if (intent.GetProperty(name).GetRawText() != JsonSerializer.Serialize(expected, JsonSerializerOptions.Web))
-                        throw new InvalidDataException($"Local Host intent differs from {name}.");
-                }
-                Match("id", scope.AttemptId);
-                Match("selection", compiler);
-                Match("build", build);
-                Match("tools", tools);
-                Match("semanticContext", context);
-                Match("appContainerSid", host.AppContainerSid);
-                Match("retention", new { projectId, claimId });
-            }
-            if (intentDocument.RootElement.TryGetProperty("policyPin", out var policy) && policy.ValueKind != JsonValueKind.Null)
-            {
-                var pin = new LocalCompilerHost.ImagePin(policy.GetProperty("path").GetString()!,
-                    policy.GetProperty("sha256").GetString()!);
-                held.Add(Open(pin, live, 65_536));
-                retainedDocuments.Add(pin);
-                hostPolicy = pin;
-            }
-        }
+        string? producerSourceSnapshotSha256 = null;
+        string? producerProvenanceSha256 = null;
         try
         {
+            if (fresh)
+            {
+                request.Position = 0;
+                byte[] intentBytes = new byte[checked((int)request.Length)];
+                await request.ReadExactlyAsync(intentBytes, live).ConfigureAwait(false);
+                using var intentDocument = JsonDocument.Parse(intentBytes,
+                    new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
+                if (publication is not null)
+                {
+                    var intent = intentDocument.RootElement;
+                    // The public caller supplies the launch arguments separately from intent.json.
+                    // Compare exact Host encodings, including ordered tool and runtime pins.
+                    void Match<T>(string name, T expected)
+                    {
+                        if (intent.GetProperty(name).GetRawText() != JsonSerializer.Serialize(expected, JsonSerializerOptions.Web))
+                            throw new InvalidDataException($"Local Host intent differs from {name}.");
+                    }
+                    Match("id", scope.AttemptId);
+                    Match("invocationId", scope.InvocationId);
+                    Match("root", CanonicalPath(scope.Root));
+                    Match("generation", scope.Generation);
+                    Match("timeoutTicks", scope.Timeout.Ticks);
+                    Match("selection", compiler);
+                    Match("build", build);
+                    Match("tools", tools);
+                    Match("semanticContext", context);
+                    Match("appContainerSid", host.AppContainerSid);
+                    Match("retention", new { projectId, claimId, predecessor = publication.Predecessor });
+                    if (intent.TryGetProperty("producerProvenancePin", out var provenance) &&
+                        provenance.ValueKind != JsonValueKind.Null)
+                    {
+                        var pin = new LocalCompilerHost.ImagePin(provenance.GetProperty("path").GetString()!,
+                            Digest(provenance, "sha256"));
+                        var provenanceFile = Open(pin, live, 65_536);
+                        held.Add(provenanceFile);
+                        provenanceFile.Position = 0;
+                        byte[] provenanceBytes = new byte[checked((int)provenanceFile.Length)];
+                        await provenanceFile.ReadExactlyAsync(provenanceBytes, live).ConfigureAwait(false);
+                        using var document = JsonDocument.Parse(provenanceBytes,
+                            new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false });
+                        var producer = document.RootElement;
+                        if (producer.ValueKind != JsonValueKind.Object || producer.EnumerateObject().Count() != 3 ||
+                            producer.GetProperty("schema").GetString() != "hardwarebridge/local-producer-provenance/v1" ||
+                            Digest(producer, "producerImageSha256") != tools.CoreCli.Sha256)
+                            throw new InvalidDataException("Local producer provenance differs from the selected Core image.");
+                        producerSourceSnapshotSha256 = Digest(producer, "producerSourceSnapshotSha256");
+                        producerProvenanceSha256 = pin.Sha256;
+                        retainedDocuments.Add(pin);
+                    }
+                }
+                if (intentDocument.RootElement.TryGetProperty("policyPin", out var policy) && policy.ValueKind != JsonValueKind.Null)
+                {
+                    var pin = new LocalCompilerHost.ImagePin(policy.GetProperty("path").GetString()!,
+                        policy.GetProperty("sha256").GetString()!);
+                    held.Add(Open(pin, live, 65_536));
+                    retainedDocuments.Add(pin);
+                    hostPolicy = pin;
+                }
+            }
             // MSBuild may load SDK images before the compiler lease is consumed.
             // Retain the same files through both diagnostic readers.
             if (compiler.RuntimeFiles.IsDefault || compiler.RuntimeFiles.Length > 4096)
@@ -263,7 +297,7 @@ public static class LocalMsBuildCompiler
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
                     projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
-                    loads.ReportedLoads, unmatchedLoads = loads.UnpinnedLoads, closure = loads.Status
+                    loads.ReportedLoads, loads.PinnedLoads, unmatchedLoads = loads.UnpinnedLoads, closure = loads.Status
                 }, JsonSerializerOptions.Web);
                 if (evidence.Length > 4 * 1024 * 1024) throw new InvalidDataException("Execution record exceeds bound.");
                 string execution = Path.Combine(root, scope.AttemptId.ToString("N") + ".execution.json");
@@ -314,16 +348,105 @@ public static class LocalMsBuildCompiler
                     {
                         var input = requestJson.RootElement;
                         var result = resultJson.RootElement;
-                        if (input.GetProperty("intentSha256").GetString() != scope.RequestSha256 ||
+                        string? verifiedPolicySha256 = result.TryGetProperty("verifiedPolicySha256", out var verifiedPolicy)
+                            ? verifiedPolicy.GetString() : null;
+                        if (result.GetProperty("manifestSha256").GetString() != envelopeSha ||
+                            input.GetProperty("intentSha256").GetString() != scope.RequestSha256 ||
                             input.GetProperty("projectionSha256").GetString() != projectionSha ||
                             input.GetProperty("executionSha256").GetString() != executionSha ||
                             result.GetProperty("localSnapshotSha256").GetString() != input.GetProperty("snapshotSha256").GetString() ||
                             result.GetProperty("contextSha256").GetString() != context!.Sha256 ||
+                            verifiedPolicySha256 != hostPolicy?.Sha256 ||
                             result.GetProperty("status").GetString() != "CandidateOnly" ||
                             result.GetProperty("publication").GetString() != "NotRun")
                             throw new InvalidDataException("Local retention differs from this Host execution.");
+                        string? hwirArtifactSha256 = null;
+                        if (result.TryGetProperty("hwirArtifactSha256", out _))
+                        {
+                            var hwir = new LocalCompilerHost.ImagePin(resultPin.Path + ".hwir.json",
+                                Digest(result, "hwirArtifactSha256"));
+                            held.Add(Open(hwir, live, CoreCSharpHlsRequestV2.MaxRequestBytes));
+                            retainedDocuments.Add(hwir);
+                            hwirArtifactSha256 = hwir.Sha256;
+                        }
+                        string? companionArtifactSha256 = null;
+                        if (result.TryGetProperty("retainedCompanion", out var retainedCompanion))
+                        {
+                            if (retainedCompanion.ValueKind != JsonValueKind.True)
+                                throw new InvalidDataException("Invalid retained companion marker.");
+                            var companion = new LocalCompilerHost.ImagePin(resultPin.Path + ".companion.json",
+                                Digest(result, "companionSha256"));
+                            held.Add(Open(companion, live, 12 * 1024 * 1024));
+                            retainedDocuments.Add(companion);
+                            companionArtifactSha256 = companion.Sha256;
+                        }
+                        string? designIndexSha256 = null;
+                        if (result.TryGetProperty("designIndexSha256", out _))
+                        {
+                            var index = new LocalCompilerHost.ImagePin(resultPin.Path + ".design-index.json",
+                                Digest(result, "designIndexSha256"));
+                            var indexFile = Open(index, live, 2 * 1024 * 1024);
+                            held.Add(indexFile);
+                            indexFile.Position = 0;
+                            byte[] indexBytes = new byte[checked((int)indexFile.Length)];
+                            await indexFile.ReadExactlyAsync(indexBytes, live).ConfigureAwait(false);
+                            using var indexJson = JsonDocument.Parse(indexBytes,
+                                new JsonDocumentOptions { MaxDepth = 12, AllowDuplicateProperties = false });
+                            var design = indexJson.RootElement;
+                            var roots = design.GetProperty("roots");
+                            if (design.GetProperty("schema").GetString() != "circuitweave.csharp-hls-design-index/v3" ||
+                                roots.GetArrayLength() != 1 ||
+                                Digest(design, "snapshotSha256") != Digest(result, "semanticSnapshotSha256") ||
+                                Digest(design, "companionSha256") != companionArtifactSha256)
+                                throw new InvalidDataException("Staged Local design index differs from the candidate.");
+                            var designRoot = roots[0];
+
+                            if (designRoot.GetProperty("rootId").GetString() != design.GetProperty("defaultRootId").GetString() ||
+                                designRoot.GetProperty("status").GetString() != "CandidateHwirPublished" ||
+                                Digest(designRoot, "designArtifactSha256") != hwirArtifactSha256 ||
+                                Digest(designRoot, "canonicalHwirSha256") != hwirArtifactSha256 ||
+                                Digest(designRoot, "symbolIdentitySha256") != Digest(result, "symbolDigest") ||
+                                Digest(designRoot, "validatorDigest") != Digest(result, "validatorDigest"))
+                                throw new InvalidDataException("Staged Local root differs from the verified HWIR candidate.");
+                            retainedDocuments.Add(index);
+                            designIndexSha256 = index.Sha256;
+                        }
+                        string? designProposalSha256 = null;
+                        if (result.TryGetProperty("designProposalSha256", out var proposalDigest) &&
+                            proposalDigest.ValueKind != JsonValueKind.Null)
+                        {
+                            if (designIndexSha256 is null)
+                                throw new InvalidDataException("A Local design proposal requires a verified index.");
+                            var proposal = new LocalCompilerHost.ImagePin(resultPin.Path + ".design-proposal.json",
+                                Digest(result, "designProposalSha256"));
+                            held.Add(Open(proposal, live, 4 * 1024 * 1024));
+                            retainedDocuments.Add(proposal);
+                            designProposalSha256 = proposal.Sha256;
+                        }
+                        string? semanticProfile = null;
+                        if (result.TryGetProperty("semanticProfile", out var profile))
+                        {
+                            semanticProfile = profile.GetString();
+                            contextFile!.Position = 0;
+                            byte[] contextBytes = new byte[checked((int)contextFile.Length)];
+                            await contextFile.ReadExactlyAsync(contextBytes, live).ConfigureAwait(false);
+                            using var pinnedContext = JsonDocument.Parse(contextBytes,
+                                new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
+                            if (semanticProfile is not { Length: > 0 and <= 256 } ||
+                                semanticProfile != pinnedContext.RootElement.GetProperty("profileId").GetString())
+                                throw new InvalidDataException("Local semantic profile differs from Host context.");
+                        }
                         compilationPins = new(Digest(input, "snapshotSha256"), Digest(result, "semanticSnapshotSha256"),
-                            Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"));
+                            Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"))
+                        {
+                            DesignIndexSha256 = designIndexSha256,
+                            DesignProposalSha256 = designProposalSha256,
+                            HwirArtifactSha256 = hwirArtifactSha256,
+                            CompanionArtifactSha256 = companionArtifactSha256,
+                            SemanticProfile = semanticProfile,
+                            ValidatorDigest = result.TryGetProperty("validatorDigest", out _)
+                                ? Digest(result, "validatorDigest") : null
+                        };
                         retainedDocuments.Add(new(Path.Combine(root, "snapshot-request.json.analyzers.json"),
                             Digest(result, "analyzerProvenanceSha256")));
                     }
@@ -335,10 +458,18 @@ public static class LocalMsBuildCompiler
                         retainedDocuments.ToImmutableArray(), new LocalHostExecutionPins(tools.CoreCli.Sha256,
                             build.MSBuild.Sha256, compiler.Compiler.Sha256, requestPin.Sha256, resultPin.Sha256,
                             executionSha, imagesSha ?? throw new InvalidDataException("Missing compiler inventory."))
-                            { IsolationObservationSha256 = isolationSha })
+                            {
+                                IsolationObservationSha256 = isolationSha,
+                                SemanticContextSha256 = context!.Sha256,
+                                CaptureEnvelopeSha256 = envelopeSha,
+                                RuntimeObservation = new(loads.ReportedLoads, loads.PinnedLoads, loads.UnpinnedLoads),
+                                ProducerSourceSnapshotSha256 = producerSourceSnapshotSha256,
+                                ProducerProvenanceSha256 = producerProvenanceSha256
+                            })
                         { PolicySha256 = hostPolicy?.Sha256 });
                     publication.VerifyPredecessor(live);
                     publication.AdmitToStore(live);
+                    publication.VerifyPredecessor(live);
                     await retain!(publication, live).ConfigureAwait(false);
                     publication.VerifyPredecessor(live);
                 }
@@ -346,10 +477,25 @@ public static class LocalMsBuildCompiler
             CheckLive();
             return new(attempt, projection, projectionSha, envelope, envelopeSha);
         }
+        catch (Exception failure)
+        {
+            executionFailure = failure;
+            throw;
+        }
         finally
         {
-            publication?.Dispose();
-            foreach (var file in held) file.Dispose();
+            try
+            {
+                publication?.Dispose();
+            }
+            catch (Exception cleanup) when (executionFailure is not null && cleanup is not OutOfMemoryException)
+            {
+                executionFailure.Data["CircuitWeave.HardwareBridge.LocalLeaseCleanupFailure"] = cleanup;
+            }
+            finally
+            {
+                foreach (var file in held) file.Dispose();
+            }
         }
 
         void CheckLive()
@@ -370,7 +516,7 @@ public static class LocalMsBuildCompiler
             byte[] raw = new byte[(int)file.Length];
             file.ReadExactly(raw);
             CheckLive();
-            var parsed = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32 });
+            var parsed = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
             try
             {
                 var value = parsed.RootElement;

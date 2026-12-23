@@ -18,7 +18,16 @@ public static class LocalProjectHost
     public static Task<int> RunForPublicationAsync(string project, string sdk, string graph, string core,
         string outputParent, CancellationToken token, string contextPath, string contextSha,
         CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
-        Func<LocalPublicationScope, CancellationToken, Task> retain, Pin? policyPin = null)
+        Func<LocalPublicationScope, CancellationToken, Task> retain, Pin? policyPin = null) =>
+        RunForPublicationAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
+            workspace, projectId, claimId, retain, policyPin, producerProvenancePin: null);
+
+    /// <summary>The caller supplies the producer provenance pin from its trusted deployment inventory.</summary>
+    public static Task<int> RunForPublicationAsync(string project, string sdk, string graph, string core,
+        string outputParent, CancellationToken token, string contextPath, string contextSha,
+        CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
+        Func<LocalPublicationScope, CancellationToken, Task> retain, Pin? policyPin, Pin? producerProvenancePin,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null)
     {
         ArgumentNullException.ThrowIfNull(workspace);
         ArgumentNullException.ThrowIfNull(retain);
@@ -26,14 +35,18 @@ public static class LocalProjectHost
         ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
         if (claimId == Guid.Empty) throw new ArgumentException("Expected the original publication claim.", nameof(claimId));
         return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
-            workspace, projectId, claimId, retain, policyPin);
+            workspace, projectId, claimId, retain, policyPin, producerProvenancePin, authorize);
     }
 
     private static async Task<int> RunCoreAsync(string project, string sdk, string graph, string core,
         string outputParent, CancellationToken token, string? contextPath, string? contextSha,
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
-        Func<LocalPublicationScope, CancellationToken, Task>? retain = null, Pin? policyPin = null)
+        Func<LocalPublicationScope, CancellationToken, Task>? retain = null, Pin? policyPin = null,
+        Pin? producerProvenancePin = null,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null)
     {
+        if (producerProvenancePin is not null)
+            producerProvenancePin = producerProvenancePin with { Path = Path.GetFullPath(producerProvenancePin.Path) };
         if (policyPin is not null) policyPin = policyPin with { Path = Path.GetFullPath(policyPin.Path) };
         using var policyFile = policyPin is null ? null : GeneratedOutputCapture.OpenPinnedRead(Path.GetFullPath(policyPin.Path));
         if (policyFile is not null)
@@ -129,19 +142,24 @@ public static class LocalProjectHost
             if (semanticContext.Sha256 != contextSha)
                 throw new InvalidDataException("Local semantic context SHA differs from the caller pin.");
         }
+        var predecessor = workspace?.ReadLocalPredecessor(projectId!, token);
+        Guid invocationId = Guid.NewGuid();
+        const long generation = 1;
+        var timeout = TimeSpan.FromMinutes(3);
         string intent = At("intent.json");
-        File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, projectPin, restorePin, assetsPin,
-            selection, build, tools, semanticContext, policyPin, sandbox.AppContainerSid,
-            retention = workspace is null ? null : new { projectId, claimId }
+        File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, invocationId, projectPin, restorePin, assetsPin,
+            selection, build, tools, semanticContext, policyPin, producerProvenancePin, sandbox.AppContainerSid,
+            root, generation, timeoutTicks = timeout.Ticks,
+            retention = workspace is null ? null : new { projectId, claimId, predecessor }
         }, JsonSerializerOptions.Web));
-        var scope = new LocalCompilerHost.Scope(Guid.NewGuid(), id, PinFile(intent).Sha256, root, 1, TimeSpan.FromMinutes(3));
+        var scope = new LocalCompilerHost.Scope(invocationId, id, PinFile(intent).Sha256, root, generation, timeout);
         var host = new LocalCompilerHost(sandbox.AppContainerSid);
         if (workspace is null)
             await LocalMsBuildCompiler.RunFreshAsync(host, scope, selection,
                 build, tools, intent, semanticContext, token).ConfigureAwait(false);
         else
             await LocalMsBuildCompiler.RunFreshForPublicationAsync(host, scope, selection,
-                build, tools, intent, semanticContext!, workspace, projectId!, claimId, retain!, token).ConfigureAwait(false);
+                build, tools, intent, semanticContext!, workspace, projectId!, claimId, retain!, token, authorize).ConfigureAwait(false);
         return 0;
 
         Pin PinFile(string file)

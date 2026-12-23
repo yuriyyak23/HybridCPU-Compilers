@@ -1,3 +1,6 @@
+using System.Collections.Immutable;
+using System.Security.Cryptography;
+
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
 /// <summary>Host-owned Local retention. This capability never authorizes a workspace write.</summary>
@@ -7,12 +10,28 @@ public sealed class LocalPublicationScope : IDisposable
     private readonly Action _checkLive;
     private int _disposed;
     private LocalRetainedRun? _run;
-    internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision);
+    internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision, string CaptureSha256);
     private StoreAdmission? _admission;
     private readonly object _leaseGate = new();
     private Guid? _cleanupLease;
     private int _admissionStarted;
+    private int _authorizationStarted;
+    private readonly CancellationToken _hostLifetime;
+    private readonly Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? _authorize;
+    private PublicationAuthorizationRequest? _authorizedPublication;
+    internal PublicationAuthorizationRequest? AuthorizedPublication => Volatile.Read(ref _authorizedPublication);
     internal StoreAdmission? Admission => Volatile.Read(ref _admission);
+
+    // The workspace lock is already held. Dispose releases this gate before
+    // acquiring the workspace lock for durable cleanup.
+    internal T CommitAdmission<T>(Func<T> commit)
+    {
+        lock (_leaseGate)
+        {
+            CheckLive();
+            return commit();
+        }
+    }
 
     internal void RegisterLeaseCleanup(Guid lease)
     {
@@ -26,18 +45,21 @@ public sealed class LocalPublicationScope : IDisposable
     }
 
     internal LocalPublicationScope(CoreHlsCaptureEngineV1 engine, string projectId, Guid claimId,
-        LocalCompilerHost.Scope origin, DateTimeOffset deadlineUtc, Action checkLive, CancellationToken token)
+        LocalCompilerHost.Scope origin, DateTimeOffset deadlineUtc, Action checkLive, CancellationToken token,
+        Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize)
     {
         ArgumentNullException.ThrowIfNull(engine);
         if (claimId == Guid.Empty || origin.InvocationId == Guid.Empty || origin.AttemptId == Guid.Empty)
             throw new ArgumentException("Publication requires the original claim and Host attempt.");
         _engine = engine;
         _checkLive = checkLive;
+        _authorize = authorize;
+        _hostLifetime = token;
         Origin = origin;
         DeadlineUtc = deadlineUtc;
         ClaimId = claimId;
         checkLive();
-        Predecessor = engine.ReadProjectPin(projectId, token);
+        Predecessor = engine.ReadLocalPredecessor(projectId, token);
         checkLive();
     }
 
@@ -53,12 +75,51 @@ public sealed class LocalPublicationScope : IDisposable
         if (Admission is not { } admission)
             throw new InvalidOperationException("Admission has not been confirmed.");
         _engine.VerifyLocalCapture(this, token);
-        string capture = RetainedRun.StoreCaptureSha256 ??
-            throw new InvalidDataException("Local admission capture missing.");
         CheckLive();
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
-            Predecessor, admission.Revision, capture, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
+            Predecessor, admission.Revision, admission.CaptureSha256, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
                 HostExecution = RetainedRun.HostExecution };
+    }
+
+    public sealed record PublicationAuthorizationRequest(LocalAdmissionContext Admission,
+        string AppliedRunManifestSha256, string WorkspaceManifestSha256,
+        ImmutableArray<byte> AppliedRunManifest, ImmutableArray<byte> WorkspaceManifest);
+
+    /// <summary>Records a one-shot decision for exact staged manifest pins under the live Host scope.</summary>
+    public async Task<PublicationAuthorizationRequest> AuthorizePublicationClaimAsync(
+        ReadOnlyMemory<byte> appliedRunManifest, ReadOnlyMemory<byte> workspaceManifest,
+        CancellationToken token)
+    {
+        var authorize = _authorize ?? throw new InvalidOperationException("Local Host publication authority is unavailable.");
+        token.ThrowIfCancellationRequested();
+        CheckLive();
+        if (appliedRunManifest.Length is < 2 or > 65_536 ||
+            workspaceManifest.Length is < 2 or > 4 * 1024 * 1024)
+            throw new InvalidDataException("Local publication manifest exceeds bounds.");
+        var appliedBytes = ImmutableArray.Create(appliedRunManifest.Span);
+        var workspaceBytes = ImmutableArray.Create(workspaceManifest.Span);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        var request = new PublicationAuthorizationRequest(ReadAdmissionContext(live),
+            Convert.ToHexStringLower(SHA256.HashData(appliedBytes.AsSpan())),
+            Convert.ToHexStringLower(SHA256.HashData(workspaceBytes.AsSpan())),
+            appliedBytes, workspaceBytes);
+        if (Interlocked.Exchange(ref _authorizationStarted, 1) != 0)
+            throw new InvalidOperationException("Local publication claim authorization is single-use.");
+        if (!await authorize(request, live).ConfigureAwait(false))
+            throw new InvalidOperationException("Host refused the Local publication claim.");
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, confirmAuthorization: true);
+        return request;
+    }
+
+    // Called under AuthorityLock after validating the exact admitted capture and revision.
+    internal void ConfirmAuthorization(PublicationAuthorizationRequest authorization, CancellationToken token)
+    {
+        lock (_leaseGate)
+        {
+            CheckBinding(authorization.Admission.ClaimId, Origin, token);
+            Volatile.Write(ref _authorizedPublication, authorization);
+        }
     }
 
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
@@ -76,7 +137,7 @@ public sealed class LocalPublicationScope : IDisposable
         if (Interlocked.CompareExchange(ref _admissionStarted, 1, 0) != 0)
             throw new InvalidOperationException("Local admission is single-use, including an unconfirmed outcome.");
         var admission = _engine.AdmitLocal(this, token);
-        Volatile.Write(ref _admission, new StoreAdmission(admission.LeaseId, admission.Revision));
+        Volatile.Write(ref _admission, admission);
         CheckLive();
         return admission.LeaseId;
     }
@@ -99,6 +160,8 @@ public sealed class LocalPublicationScope : IDisposable
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         _checkLive();
+        if (DateTimeOffset.UtcNow >= DeadlineUtc)
+            throw new OperationCanceledException("Local Host publication scope expired.");
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
     }
 
@@ -106,6 +169,14 @@ public sealed class LocalPublicationScope : IDisposable
     public void VerifyPredecessor(CancellationToken token = default)
     {
         _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, token);
+    }
+
+    /// <summary>Revalidates the original Host decision against the live admission.</summary>
+    public void ValidateAuthorizedPublication(PublicationAuthorizationRequest authorization,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(authorization);
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, token, authorization);
     }
 
     internal void CheckBinding(Guid claimId, LocalCompilerHost.Scope origin, CancellationToken token)
@@ -117,6 +188,7 @@ public sealed class LocalPublicationScope : IDisposable
         if (Predecessor.Schema != CoreHlsCaptureEngineV1.ProjectPinSchema)
             throw new NotSupportedException("Unsupported Local predecessor schema.");
         CheckLive();
+        token.ThrowIfCancellationRequested();
     }
 
     public void Dispose()
@@ -204,7 +276,6 @@ public sealed class LocalRetainedRun
     internal System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> Documents { get; }
     internal LocalHostExecutionPins HostExecution { get; }
     internal string? PolicySha256 { get; init; }
-    internal string? StoreCaptureSha256 { get; set; }
     internal LocalRetainedRun(LocalPublicationScope owner, LocalCompilerHost.ImagePin request,
         LocalCompilerHost.ImagePin result, string envelopeSha256, LocalCompilationPins compilation,
         System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> documents, LocalHostExecutionPins hostExecution)
@@ -222,7 +293,15 @@ public sealed class LocalRetainedRun
 
 /// <summary>Source-symbol and repository-bound semantic-symbol digests have separate domains.</summary>
 public sealed record LocalCompilationPins(string LocalSnapshotSha256, string SemanticSnapshotSha256,
-    string SourceSymbolSha256, string SemanticSymbolDigest, string HwirSha256);
+    string SourceSymbolSha256, string SemanticSymbolDigest, string HwirSha256)
+{
+    public string? ValidatorDigest { get; init; }
+    public string? DesignIndexSha256 { get; init; }
+    public string? DesignProposalSha256 { get; init; }
+    public string? HwirArtifactSha256 { get; init; }
+    public string? CompanionArtifactSha256 { get; init; }
+    public string? SemanticProfile { get; init; }
+}
 
 /// <summary>Host observations only. CompilerImages hashes the ordered execution.json images array,
 /// not a full runtime closure or an isolation receipt.</summary>
@@ -230,6 +309,17 @@ public sealed record LocalHostExecutionPins(string CoreCliSha256, string MSBuild
     string SnapshotRequestSha256, string CandidateResultSha256, string ExecutionSha256, string CompilerImagesSha256)
 {
     public string? IsolationObservationSha256 { get; init; }
+    public string? SemanticContextSha256 { get; init; }
+    public string? CaptureEnvelopeSha256 { get; init; }
+    public LocalRuntimeObservation? RuntimeObservation { get; init; }
+    public string? ProducerSourceSnapshotSha256 { get; init; }
+    public string? ProducerProvenanceSha256 { get; init; }
+}
+
+/// <summary>Observed MSBuild load rows and unique verified managed images.</summary>
+public sealed record LocalRuntimeObservation(int ReportedLoads, int PinnedLoads, int UnmatchedLoads)
+{
+    public string Closure => "Incomplete";
 }
 
 /// <summary>Immutable Local store admission observation. Publication remains NotRun.</summary>

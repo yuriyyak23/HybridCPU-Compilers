@@ -292,11 +292,15 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     public CoreHlsProjectPinV1 ReadProjectPin(string projectId, CancellationToken token = default) =>
         _snapshots.ProjectPin(projectId, null, null, token);
 
-    internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
-        LocalCompilerHost.Scope origin, CancellationToken token) =>
-        _snapshots.ValidateLocalPublicationScope(scope, claimId, origin, token);
+    internal CoreHlsProjectPinV1 ReadLocalPredecessor(string projectId, CancellationToken token) =>
+        _snapshots.ProjectPin(projectId, null, null, token, localRead: true);
 
-    internal (Guid LeaseId, CoreHlsProjectPinV1 Revision) AdmitLocal(LocalPublicationScope scope, CancellationToken token) =>
+    internal void ValidateLocalPublicationScope(LocalPublicationScope scope, Guid claimId,
+        LocalCompilerHost.Scope origin, CancellationToken token,
+        LocalPublicationScope.PublicationAuthorizationRequest? authorization = null, bool confirmAuthorization = false) =>
+        _snapshots.ValidateLocalPublicationScope(scope, claimId, origin, token, authorization, confirmAuthorization);
+
+    internal LocalPublicationScope.StoreAdmission AdmitLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.AdmitLocal(scope, token);
 
     internal void ReleaseLocal(Guid attempt, Guid lease) => _snapshots.ReleaseLocal(attempt, lease);

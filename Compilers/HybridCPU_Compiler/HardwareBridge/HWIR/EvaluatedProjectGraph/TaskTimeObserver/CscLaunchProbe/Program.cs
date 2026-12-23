@@ -94,23 +94,54 @@ internal static class Program
                     authorityKey = new byte[32];
                     keyFile.ReadExactly(authorityKey);
                     using var workspace = new CoreHlsCaptureEngineV1(Path.GetFullPath(workspacePath), authorityKey, false);
-                    return LocalProjectHost.RunForPublicationAsync(localProject, localSdk, localGraph, localCore,
+                    string? retainedDiagnostic = null;
+                    int exitCode = LocalProjectHost.RunForPublicationAsync(localProject, localSdk, localGraph, localCore,
                         localOutput, cancellation.Token, localContext, localContextSha, workspace, localProjectId,
                         localClaim, (scope, token) =>
                         {
                             var admission = scope.ReadAdmissionContext(token);
                             var execution = admission.HostExecution ??
                                 throw new InvalidDataException("Missing Host execution pins.");
-                            Console.WriteLine(JsonSerializer.Serialize(new { status = "LocalRetained",
+                            retainedDiagnostic = JsonSerializer.Serialize(new { status = "LocalRetained",
                                 scope.Origin.InvocationId, scope.Origin.AttemptId, scope.ClaimId,
                                 execution.ExecutionSha256, execution.CompilerImagesSha256,
+                                designIndexSha256 = admission.Compilation.DesignIndexSha256,
                                 captureSha256 = admission.CaptureSha256, policySha256 = admission.PolicySha256,
-                                publication = "NotRun" }));
+                                publication = "NotRun" });
                             return Task.CompletedTask;
                         }, policyOptions.Length == 0 ? null : new LocalCompilerHost.ImagePin(
                             policyOptions[1], policyOptions[3])).GetAwaiter().GetResult();
+                    if (exitCode == 0)
+                        Console.WriteLine(retainedDiagnostic ?? throw new InvalidDataException("Missing Local retention outcome."));
+                    return exitCode;
                 }
                 catch (OperationCanceledException) { return 130; }
+                catch (CoreHlsAdvanceUncertainException pending)
+                    when (pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"] is Guid &&
+                          pending.Data["CircuitWeave.HardwareBridge.LocalLease"] is Guid &&
+                          pending.Data["CircuitWeave.HardwareBridge.LocalPredecessor"] is CoreHlsProjectPinV1 predecessor)
+                {
+                    Console.Error.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        status = "LocalAdmissionUnknown",
+                        attemptId = pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"],
+                        invocationId = pending.Data["CircuitWeave.HardwareBridge.LocalInvocation"],
+                        claimId = localClaim,
+                        leaseId = pending.Data["CircuitWeave.HardwareBridge.LocalLease"],
+                        deadlineUtc = pending.Data["CircuitWeave.HardwareBridge.LocalDeadlineUtc"],
+                        captureSha256 = pending.Data["CircuitWeave.HardwareBridge.LocalCapture"],
+                        predecessor = new
+                        {
+                            projectId = predecessor.ProjectId,
+                            ledgerSha256 = predecessor.LedgerSha256,
+                            generation = predecessor.Generation
+                        },
+                        proposedLedgerSha256 = pending.ProposedLedgerSha256,
+                        proposedGeneration = pending.ProposedGeneration > 0 ? (long?)pending.ProposedGeneration : null,
+                        publication = "NotRun"
+                    }));
+                    return 2;
+                }
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"Local retention refused: {ex.GetType().Name} {ex.Message}");
