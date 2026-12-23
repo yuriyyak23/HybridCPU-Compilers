@@ -381,8 +381,11 @@ public static class LocalMsBuildCompiler
             if (fresh)
             {
                 string snapshotPath = Path.Combine(root, "snapshot-request.json");
-                await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "snapshot-local-capture", envelope,
-                    envelopeSha, snapshotPath).ConfigureAwait(false);
+                string[] snapshotArguments = ["csharp-hls", "snapshot-local-capture", envelope, envelopeSha, snapshotPath];
+                if (context is not null)
+                    snapshotArguments = [.. snapshotArguments, "--semantic-context", context.Path,
+                        "--semantic-context-sha256", context.Sha256];
+                await RunReaderAsync(tools.CoreCli.Path, snapshotArguments).ConfigureAwait(false);
                 if (publication is not null && context is not null &&
                     (resumeScalar || Environment.GetEnvironmentVariable("CW_LOCAL_PREPARE_SCALAR") == "1"))
                 {
