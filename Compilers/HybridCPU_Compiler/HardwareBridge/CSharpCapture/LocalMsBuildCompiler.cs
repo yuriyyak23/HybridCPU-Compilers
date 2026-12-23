@@ -284,7 +284,7 @@ public static class LocalMsBuildCompiler
                         new(Path.Combine(root, scope.AttemptId.ToString("N") + ".execution.json"), executionSha),
                         new(requestPath, scope.RequestSha256), context!]);
                     publication.Retain(new LocalRetainedRun(publication, requestPin, resultPin, envelopeSha, compilationPins,
-                        retainedDocuments.ToImmutableArray()));
+                        retainedDocuments.ToImmutableArray()) { PolicySha256 = hostPolicy?.Sha256 });
                     publication.VerifyPredecessor(live);
                     publication.AdmitToStore(live);
                     await retain!(publication, live).ConfigureAwait(false);

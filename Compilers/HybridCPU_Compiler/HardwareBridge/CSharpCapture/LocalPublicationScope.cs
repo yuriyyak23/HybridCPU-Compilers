@@ -60,7 +60,7 @@ public sealed class LocalPublicationScope : IDisposable
             throw new InvalidDataException("Local admission capture changed.");
         CheckLive();
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, lease, Origin.RequestSha256, DeadlineUtc,
-            Predecessor, revision, capture, RetainedRun.Compilation);
+            Predecessor, revision, capture, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256 };
     }
 
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
@@ -205,6 +205,7 @@ public sealed class LocalRetainedRun
     private readonly string _envelopeSha256;
     private readonly LocalCompilationPins _compilation;
     internal System.Collections.Immutable.ImmutableArray<LocalCompilerHost.ImagePin> Documents { get; }
+    internal string? PolicySha256 { get; init; }
     internal string? StoreCaptureSha256 { get; set; }
     internal LocalRetainedRun(LocalPublicationScope owner, LocalCompilerHost.ImagePin request,
         LocalCompilerHost.ImagePin result, string envelopeSha256, LocalCompilationPins compilation,
@@ -229,5 +230,6 @@ public sealed record LocalAdmissionContext(Guid InvocationId, Guid AttemptId, Gu
     string IntentSha256, DateTimeOffset DeadlineUtc, CoreHlsProjectPinV1 Predecessor, CoreHlsProjectPinV1 AdmittedRevision,
     string CaptureSha256, LocalCompilationPins Compilation)
 {
+    public string? PolicySha256 { get; init; }
     public string Publication => "NotRun";
 }

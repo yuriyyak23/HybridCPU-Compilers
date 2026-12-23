@@ -3736,6 +3736,7 @@ internal sealed class CaptureWorkspace : IDisposable
         Write(Prepared, bytes, replace: remote is null);
         preparedBytes = bytes.Length;
         Interlocked.Add(ref ledgerPreparedBytes, bytes.Length);
+        bool advanceStarted = false;
         try
         {
             if (trustedHead is not null && !CryptographicOperations.FixedTimeEquals(trustedHead, ReadHead(anchor)))
@@ -3744,12 +3745,24 @@ internal sealed class CaptureWorkspace : IDisposable
             {
                 if (ReadRecoveryFloor() != prior) throw new InvalidDataException("Recovery floor changed during prepare.");
                 validateScope?.Invoke();
+                advanceStarted = true;
                 remoteHead = remote.Advance(remoteHead, nextHead);
                 PersistRecoveryFloor(remoteHead, prior);
             }
             if (remote is null) validateScope?.Invoke();
+            advanceStarted = true;
             InstallMachineHead(nextHead);
             InstallFile(Local(Prepared), Local(Ledger), true);
+        }
+        catch (Exception refusal) when (validateScope is not null && !advanceStarted)
+        {
+            // The locked proposal has not reached either authority.
+            try { File.Delete(Local(Prepared)); }
+            catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
+            {
+                refusal.Data["CircuitWeave.HardwareBridge.PreparedCleanupFailure"] = cleanup;
+            }
+            throw;
         }
         catch (Exception error) when (remote is not null &&
             error is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
@@ -4108,6 +4121,7 @@ internal sealed class CaptureWorkspace : IDisposable
             Write(pin.Sha256 + ".capture", bytes, false, token);
             state.Blobs.Add(pin.Sha256, new Blob(pin.Sha256, snapshot, bytes.Length));
         }
+        using var verifiedCapture = OpenVerifiedBlob(state.Blobs[pin.Sha256], token);
         Guid leaseId = Guid.NewGuid();
         scope.RegisterLeaseCleanup(leaseId);
         var lease = new Lease(leaseId, pin.Sha256, checked(state.Clock + scope.Origin.Timeout.Ticks));

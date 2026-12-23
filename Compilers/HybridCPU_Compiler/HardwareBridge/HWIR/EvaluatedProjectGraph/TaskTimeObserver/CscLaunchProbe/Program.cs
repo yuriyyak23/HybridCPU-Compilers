@@ -101,7 +101,7 @@ internal static class Program
                             var admission = scope.ReadAdmissionContext(token);
                             Console.WriteLine(JsonSerializer.Serialize(new { status = "LocalRetained",
                                 scope.Origin.InvocationId, scope.Origin.AttemptId, scope.ClaimId,
-                                captureSha256 = admission.CaptureSha256,
+                                captureSha256 = admission.CaptureSha256, policySha256 = admission.PolicySha256,
                                 publication = "NotRun" }));
                             return Task.CompletedTask;
                         }, policyOptions.Length == 0 ? null : new LocalCompilerHost.ImagePin(
