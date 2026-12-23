@@ -10,7 +10,7 @@ public sealed class LocalPublicationScope : IDisposable
     private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
     private readonly CoreHlsCaptureEngineV1 _engine;
     private readonly Action _checkLive;
-    internal string? StagedWorkspace { get; }
+    public string? StagedWorkspace { get; }
     public delegate Task PublicationConsumer(ConfirmedPublicationContext context, Action revalidate, CancellationToken token);
     private readonly PublicationConsumer? _consumer;
     private int _disposed;
@@ -486,7 +486,7 @@ public sealed class LocalPublicationScope : IDisposable
     }
 
     // The trusted Host provides its admission consumer before enabling the mutation path.
-    internal async Task<CoreHlsLocalPublicationReceipt> CommitAndDeliverAuthorizedPublicationAsync(
+    public async Task<CoreHlsLocalPublicationReceipt> CommitAndDeliverAuthorizedPublicationAsync(
         PublicationAuthorizationRequest authorization, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(authorization);

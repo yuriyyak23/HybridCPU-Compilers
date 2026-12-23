@@ -9,6 +9,7 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 public static class LocalProjectHost
 {
+    public const string HostGeneratedStagedWorkspace = "@host-attempt-design-workspace-v1";
     public static Task<int> RunAsync(string project, string sdk, string graph, string core,
         string outputParent, CancellationToken token, string? contextPath = null, string? contextSha = null) =>
         RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha);
@@ -49,11 +50,13 @@ public static class LocalProjectHost
     {
         if (stagedWorkspace is not null)
         {
-            if (authorize is null || consumer is null || !Path.IsPathFullyQualified(stagedWorkspace))
+            if (authorize is null || consumer is null ||
+                (stagedWorkspace != HostGeneratedStagedWorkspace && !Path.IsPathFullyQualified(stagedWorkspace)))
                 throw new ArgumentException("Expected a Host-owned absolute staging workspace.", nameof(stagedWorkspace));
             if (policyPin is null || producerProvenancePin is null)
                 throw new InvalidOperationException("Local publication requires frozen policy and producer provenance pins.");
-            stagedWorkspace = Path.GetFullPath(stagedWorkspace);
+            if (stagedWorkspace != HostGeneratedStagedWorkspace)
+                stagedWorkspace = Path.GetFullPath(stagedWorkspace);
         }
         if (producerProvenancePin is not null)
             producerProvenancePin = producerProvenancePin with { Path = Path.GetFullPath(producerProvenancePin.Path) };
@@ -76,11 +79,15 @@ public static class LocalProjectHost
             throw new InvalidDataException("Expected a standalone project with unlocked restore.");
         string At(string leaf) => Path.Combine(root, leaf);
         string staged = At("src"), obj = At(@"src\obj"), packages = At("packages");
+        if (stagedWorkspace == HostGeneratedStagedWorkspace)
+            stagedWorkspace = Path.Combine(root, "capture", "scalar-stage.json.design-workspace");
         using var sandbox = LocalAttemptIsolation.Create(root, [staged, packages, At("observer")],
             [At("temp"), At("generated"), Path.Combine(obj, "Release")]);
         Console.WriteLine($"Local attempt {root} SID {sandbox.AppContainerSid}");
         Directory.CreateDirectory(At("response"));
         Directory.CreateDirectory(At("capture"));
+        if (stagedWorkspace is not null)
+            Directory.CreateDirectory(stagedWorkspace);
         string stagedProject = Path.Combine(staged, Path.GetFileName(project));
         File.Copy(project, stagedProject);
         string[] sources = Directory.EnumerateFiles(source, "*.cs").Take(513).ToArray();
