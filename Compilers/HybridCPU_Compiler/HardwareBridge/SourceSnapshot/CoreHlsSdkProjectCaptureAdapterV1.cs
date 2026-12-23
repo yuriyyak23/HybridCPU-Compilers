@@ -2403,6 +2403,18 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal CoreHlsProjectPinV1 ReconcileLocalAdmission(CoreHlsAdvanceUncertainException pending, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReconcileLocalAdmission(pending, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal void ReleaseLocal(Guid attempt, Guid lease)
     {
         EnterSnapshotGate(default);
@@ -3184,7 +3196,8 @@ internal sealed class CaptureWorkspace : IDisposable
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     };
 
-    internal CaptureWorkspace(string directory, ReadOnlySpan<byte> authorityKey, int capacity, long budget, bool create)
+    internal CaptureWorkspace(string directory, ReadOnlySpan<byte> authorityKey, int capacity, long budget, bool create,
+        bool localAdmissionRecoveryOnly = false)
     {
         if (!Path.IsPathFullyQualified(directory) || authorityKey.Length != 32 || capacity is < 1 or > 4096)
             throw new ArgumentException("Expected a private absolute workspace, bounded capacity and a 256-bit key.");
@@ -3214,7 +3227,10 @@ internal sealed class CaptureWorkspace : IDisposable
         remote = RemoteWorkspaceAuthority.FromHost(root);
         this.capacity = capacity;
         this.budget = budget;
+        if (localAdmissionRecoveryOnly && create)
+            throw new ArgumentException("Local admission recovery requires an existing workspace.", nameof(create));
         key = authorityKey.ToArray();
+        if (localAdmissionRecoveryOnly) return;
         using AuthorityLock gate = Lock();
         if (create)
         {
@@ -3462,7 +3478,8 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private State Load(bool enrollLegacy = false, CancellationToken token = default,
-        CoreHlsAdvanceUncertainException? expectedAdvance = null, bool reconcile = false, bool requireResolvedPreparation = false, bool skipMaintenance = false)
+        CoreHlsAdvanceUncertainException? expectedAdvance = null, bool reconcile = false,
+        bool requireResolvedPreparation = false, bool skipMaintenance = false, AuthorityHead? expectedRecovery = null)
     {
         token.ThrowIfCancellationRequested();
         byte[] bytes;
@@ -3470,13 +3487,18 @@ internal sealed class CaptureWorkspace : IDisposable
         remoteHead = remote?.Read(token);
         if ((reconcile || (skipMaintenance && remote is not null)) && remoteHead is null)
             throw new InvalidDataException("Reconciliation requires an enrolled authority head.");
+        AuthorityHead? exactHead = expectedRecovery;
         if (expectedAdvance is not null)
         {
+            if (remote is null && !OwnsMachineAdvance(expectedAdvance))
+                throw new InvalidDataException("Workspace does not own the proposed ledger revision.");
+            exactHead = new(expectedAdvance.ProposedGeneration, expectedAdvance.ProposedLedgerSha256);
+        }
+        if (exactHead is not null)
+        {
             bool exact = remote is null
-                ? OwnsMachineAdvance(expectedAdvance) &&
-                    Convert.ToHexStringLower(ReadHead(anchor)) == expectedAdvance.ProposedLedgerSha256
-                : remoteHead is { } head && head.Generation == expectedAdvance.ProposedGeneration &&
-                    head.Digest == expectedAdvance.ProposedLedgerSha256;
+                ? exactHead.Generation == 0 && Convert.ToHexStringLower(ReadHead(anchor)) == exactHead.Digest
+                : remoteHead == exactHead;
             if (!exact) throw new InvalidDataException("Authority does not report the proposed ledger revision.");
         }
         if (priorFloor is not null && (remoteHead is null || remoteHead.Generation < priorFloor.Generation ||
@@ -3598,7 +3620,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Initial authority enrollment requires a trusted ledger SHA-256.");
         if (state.Publication is { } pending)
         {
-            if (expectedAdvance is not null || reconcile || skipMaintenance)
+            if (exactHead is not null || reconcile || skipMaintenance)
                 throw new InvalidDataException("Retention recovery cannot finalize another publication.");
             if (state.Version < 4 || state.ProjectCaptures is null || !state.Blobs.ContainsKey(pending.Capture) ||
                 !ValidOutput(pending.Request) || !ValidOutput(pending.Receipt) ||
@@ -3623,7 +3645,7 @@ internal sealed class CaptureWorkspace : IDisposable
         // can still reference blobs and stages outside the current ledger.
         if (requireResolvedPreparation && HeadExists(Local(Prepared)))
             throw new InvalidDataException("Prepared workspace advance remains unresolved. Reclamation deferred.");
-        if (expectedAdvance is not null || reconcile || skipMaintenance) return state;
+        if (exactHead is not null || reconcile || skipMaintenance) return state;
         if (!machineBound || remote is not null && remoteHead is null)
         {
             state = state with { Version = 9, ProjectCaptures = state.ProjectCaptures ?? new(StringComparer.Ordinal),
@@ -4190,13 +4212,8 @@ internal sealed class CaptureWorkspace : IDisposable
         try { state = scope.CommitAdmission(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
         catch (CoreHlsAdvanceUncertainException pending)
         {
-            pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"] = scope.Origin.AttemptId;
-            pending.Data["CircuitWeave.HardwareBridge.LocalInvocation"] = scope.Origin.InvocationId;
-            pending.Data["CircuitWeave.HardwareBridge.LocalClaim"] = scope.ClaimId;
-            pending.Data["CircuitWeave.HardwareBridge.LocalLease"] = leaseId;
-            pending.Data["CircuitWeave.HardwareBridge.LocalCapture"] = pin.Sha256;
-            pending.Data["CircuitWeave.HardwareBridge.LocalPredecessor"] = predecessor;
-            pending.Data["CircuitWeave.HardwareBridge.LocalDeadlineUtc"] = scope.DeadlineUtc;
+            pending.LocalAdmission = new(origin.InvocationId, origin.AttemptId, claim, leaseId,
+                pin.Sha256, snapshot, predecessor, scope.DeadlineUtc, origin.RequestSha256, origin.Generation);
             throw;
         }
         // The admission itself advanced the ledger. Only the revision may have changed.
@@ -4276,6 +4293,55 @@ internal sealed class CaptureWorkspace : IDisposable
         RequireLocalHead(revision, token);
         RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
         return bytes;
+    }
+
+    internal CoreHlsProjectPinV1 ReconcileLocalAdmission(CoreHlsAdvanceUncertainException pending, CancellationToken token)
+    {
+        return ReconcileLocalAdmission(pending.LocalAdmissionRecovery ??
+            throw new InvalidDataException("Expected an unconfirmed Local admission."), token);
+    }
+
+    internal CoreHlsProjectPinV1 ReconcileLocalAdmission(CoreHlsLocalAdmissionRecoveryPin recovery, CancellationToken token)
+    {
+        if (recovery.WorkspaceAnchor != Path.GetFileName(anchor) || recovery.AuthoritySlot != (remote?.Slot ?? "") ||
+            !IsSha256(recovery.LedgerSha256) || (remote is null ? recovery.LedgerGeneration is not null : recovery.LedgerGeneration is not > 0) ||
+            recovery.Attempt is not { Predecessor: not null } admission || admission.InvocationId == Guid.Empty ||
+            admission.AttemptId == Guid.Empty || admission.ClaimId == Guid.Empty || admission.LeaseId == Guid.Empty ||
+            admission.HostGeneration < 0 || !IsSha256(admission.IntentSha256) || !IsSha256(admission.CaptureSha256) ||
+            !IsSha256(admission.SnapshotSha256) || !IsSha256(admission.Predecessor.LedgerSha256))
+            throw new InvalidDataException("Expected the original Local admission pins from this workspace.");
+        ValidateProjectId(admission.Predecessor.ProjectId);
+        using AuthorityLock gate = Lock();
+        State state = Load(token: token, expectedRecovery: new(recovery.LedgerGeneration ?? 0, recovery.LedgerSha256));
+        var revision = CurrentProjectPin(state, admission.Predecessor.ProjectId);
+        if (revision.Retention != admission.Predecessor.Retention ||
+            revision.LedgerSha256 != recovery.LedgerSha256 || revision.Generation != recovery.LedgerGeneration ||
+            !state.Active.TryGetValue(LocalRunKey(admission.AttemptId), out var lease) ||
+            lease != new Lease(admission.LeaseId, admission.CaptureSha256, admission.DeadlineUtc.UtcTicks) ||
+            !state.Blobs.TryGetValue(admission.CaptureSha256, out var blob) || blob.Snapshot != admission.SnapshotSha256)
+            throw new InvalidDataException("Authority does not report the original Local admission.");
+
+        // The authenticated ledger pins these bytes, which include the original
+        // invocation, claim and predecessor. Hold the file until head readback.
+        using var capture = OpenVerifiedBlob(blob, token);
+        byte[] header = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "hardwarebridge/local-store-capture/v2",
+            admission.InvocationId, admission.AttemptId, RequestSha256 = admission.IntentSha256,
+            Generation = admission.HostGeneration, claimId = admission.ClaimId, predecessor = admission.Predecessor,
+            leaseId = admission.LeaseId, leaseDeadlineUtcTicks = admission.DeadlineUtc.UtcTicks
+        });
+        if (header.Length > 8192 || header.Length >= blob.Length)
+            throw new InvalidDataException("Local admission recovery identity exceeds bounds.");
+        capture.Position = 0;
+        byte[] prefix = new byte[header.Length];
+        capture.ReadExactly(prefix);
+        if (!prefix.AsSpan(0, prefix.Length - 1).SequenceEqual(header.AsSpan(0, header.Length - 1)) ||
+            prefix[^1] != (byte)',')
+            throw new InvalidDataException("Local capture differs from the original recovery identity.");
+        RequireLocalHead(revision, token);
+        token.ThrowIfCancellationRequested();
+        return revision;
     }
 
     internal void ReleaseLocal(Guid attempt, Guid leaseId)

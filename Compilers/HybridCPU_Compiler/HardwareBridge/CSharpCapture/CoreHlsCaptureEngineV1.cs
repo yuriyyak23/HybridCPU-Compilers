@@ -39,6 +39,14 @@ public enum CoreHlsReuseRefusalV1 { Stale, Missing, Untrusted, Incompatible, Fre
 public sealed record CoreHlsProjectPinV1(string Schema, string ProjectId, string LedgerSha256,
     long? Generation, CoreHlsProjectRetentionV1? Retention);
 
+public sealed record CoreHlsLocalAdmissionAttempt(Guid InvocationId, Guid AttemptId, Guid ClaimId, Guid LeaseId,
+    string CaptureSha256, string SnapshotSha256, CoreHlsProjectPinV1 Predecessor, DateTimeOffset DeadlineUtc,
+    string IntentSha256, long HostGeneration);
+
+/// <summary>Original workspace and proposal pins retained by the trusted Host before restart.</summary>
+public sealed record CoreHlsLocalAdmissionRecoveryPin(CoreHlsLocalAdmissionAttempt Attempt,
+    string WorkspaceAnchor, string AuthoritySlot, string LedgerSha256, long? LedgerGeneration);
+
 public sealed class CoreHlsPinConflictException : IOException
 {
     public CoreHlsProjectPinV1 Current { get; }
@@ -58,6 +66,10 @@ public sealed class CoreHlsAdvanceUncertainException : IOException
     public string ProposedLedgerSha256 { get; }
     public long? PreviousGeneration { get; }
     public string? PreviousLedgerSha256 { get; }
+    public CoreHlsLocalAdmissionAttempt? LocalAdmission { get; internal set; }
+    public CoreHlsLocalAdmissionRecoveryPin? LocalAdmissionRecovery => LocalAdmission is { } admission
+        ? new(admission, Workspace, Slot, ProposedLedgerSha256, ProposedGeneration == 0 ? null : ProposedGeneration)
+        : null;
     internal string Workspace { get; }
     internal string Slot { get; }
     private CoreHlsPhysicalVariantProposalV1? _physicalVariant;
@@ -305,11 +317,44 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
 
     internal void ReleaseLocal(Guid attempt, Guid lease) => _snapshots.ReleaseLocal(attempt, lease);
 
+    /// <summary>Confirms the original Local retention revision. Returns a historical observation without an active lease.</summary>
+    public CoreHlsProjectPinV1 ReconcileLocalAdmission(CoreHlsAdvanceUncertainException pending,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(pending);
+        return _snapshots.ReconcileLocalAdmission(pending, token);
+    }
+
     internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadLocal(scope, token, copyBytes: true);
 
     internal void VerifyLocalCapture(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadLocal(scope, token, copyBytes: false);
+
+    /// <summary>Open an existing store solely to confirm a retained uncertain outcome.
+    /// Checking the exact proposed revision precedes ordinary workspace maintenance.</summary>
+    public static CoreHlsProjectPinV1 ReconcileLocalAdmission(string directory, ReadOnlySpan<byte> authorityKey,
+        CoreHlsAdvanceUncertainException pending, int maxPinnedSnapshots = 8,
+        long maxRetainedBytes = 512L * 1024 * 1024, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(pending);
+        token.ThrowIfCancellationRequested();
+        return ReconcileLocalAdmission(directory, authorityKey,
+            pending.LocalAdmissionRecovery ?? throw new InvalidDataException("Expected an unconfirmed Local admission."),
+            maxPinnedSnapshots, maxRetainedBytes, token);
+    }
+
+    /// <summary>Reconcile from the original trusted Host pins after restart. Never renews the lease.</summary>
+    public static CoreHlsProjectPinV1 ReconcileLocalAdmission(string directory, ReadOnlySpan<byte> authorityKey,
+        CoreHlsLocalAdmissionRecoveryPin recovery, int maxPinnedSnapshots = 8,
+        long maxRetainedBytes = 512L * 1024 * 1024, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(recovery);
+        token.ThrowIfCancellationRequested();
+        using var workspace = new CaptureWorkspace(directory, authorityKey, maxPinnedSnapshots, maxRetainedBytes,
+            create: false, localAdmissionRecoveryOnly: true);
+        return workspace.ReconcileLocalAdmission(recovery, token);
+    }
 
     /// <summary>Reconcile a lost acknowledgement against authenticated workspace
     /// state. Never retry Advance or infer success from matching project contents

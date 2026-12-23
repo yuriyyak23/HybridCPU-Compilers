@@ -135,24 +135,22 @@ internal static class Program
                 }
                 catch (OperationCanceledException) { return 130; }
                 catch (CoreHlsAdvanceUncertainException pending)
-                    when (pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"] is Guid &&
-                          pending.Data["CircuitWeave.HardwareBridge.LocalLease"] is Guid &&
-                          pending.Data["CircuitWeave.HardwareBridge.LocalPredecessor"] is CoreHlsProjectPinV1 predecessor)
+                    when (pending.LocalAdmission is { } admission && admission.ClaimId == localClaim)
                 {
                     Console.Error.WriteLine(JsonSerializer.Serialize(new
                     {
                         status = "LocalAdmissionUnknown",
-                        attemptId = pending.Data["CircuitWeave.HardwareBridge.LocalAttempt"],
-                        invocationId = pending.Data["CircuitWeave.HardwareBridge.LocalInvocation"],
-                        claimId = localClaim,
-                        leaseId = pending.Data["CircuitWeave.HardwareBridge.LocalLease"],
-                        deadlineUtc = pending.Data["CircuitWeave.HardwareBridge.LocalDeadlineUtc"],
-                        captureSha256 = pending.Data["CircuitWeave.HardwareBridge.LocalCapture"],
+                        attemptId = admission.AttemptId,
+                        invocationId = admission.InvocationId,
+                        claimId = admission.ClaimId,
+                        leaseId = admission.LeaseId,
+                        deadlineUtc = admission.DeadlineUtc,
+                        captureSha256 = admission.CaptureSha256,
                         predecessor = new
                         {
-                            projectId = predecessor.ProjectId,
-                            ledgerSha256 = predecessor.LedgerSha256,
-                            generation = predecessor.Generation
+                            projectId = admission.Predecessor.ProjectId,
+                            ledgerSha256 = admission.Predecessor.LedgerSha256,
+                            generation = admission.Predecessor.Generation
                         },
                         proposedLedgerSha256 = pending.ProposedLedgerSha256,
                         proposedGeneration = pending.ProposedGeneration > 0 ? (long?)pending.ProposedGeneration : null,

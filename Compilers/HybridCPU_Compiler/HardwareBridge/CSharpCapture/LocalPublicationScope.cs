@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 
@@ -29,7 +30,14 @@ public sealed class LocalPublicationScope : IDisposable
         lock (_leaseGate)
         {
             CheckLive();
-            return commit();
+            try { return commit(); }
+            catch (CoreHlsAdvanceUncertainException)
+            {
+                // Preserve the proposed revision for exact readback. The store
+                // can expire the lease at its original deadline.
+                _cleanupLease = null;
+                throw;
+            }
         }
     }
 
@@ -81,35 +89,154 @@ public sealed class LocalPublicationScope : IDisposable
                 HostExecution = RetainedRun.HostExecution };
     }
 
-    public sealed record PublicationAuthorizationRequest(LocalAdmissionContext Admission,
-        string AppliedRunManifestSha256, string WorkspaceManifestSha256,
-        ImmutableArray<byte> AppliedRunManifest, ImmutableArray<byte> WorkspaceManifest);
+    public sealed record StagedPublicationDocuments(ReadOnlyMemory<byte> Policy, ReadOnlyMemory<byte> Session,
+        ReadOnlyMemory<byte> Execution, ReadOnlyMemory<byte> Result, ReadOnlyMemory<byte> AppliedRunManifest,
+        ReadOnlyMemory<byte> WorkspaceManifest);
 
-    /// <summary>Records a one-shot decision for exact staged manifest pins under the live Host scope.</summary>
+    public sealed record PublicationDocument(ImmutableArray<byte> Bytes, string Sha256);
+
+    public sealed record PublicationAuthorizationRequest(LocalAdmissionContext Admission, PublicationDocument Policy,
+        PublicationDocument Session, PublicationDocument Execution, PublicationDocument Result,
+        PublicationDocument AppliedRunManifest, PublicationDocument WorkspaceManifest);
+
+    /// <summary>Records a one-shot decision for exact staged documents under the live Host scope.</summary>
     public async Task<PublicationAuthorizationRequest> AuthorizePublicationClaimAsync(
-        ReadOnlyMemory<byte> appliedRunManifest, ReadOnlyMemory<byte> workspaceManifest,
-        CancellationToken token)
+        StagedPublicationDocuments documents, CancellationToken token)
     {
         var authorize = _authorize ?? throw new InvalidOperationException("Local Host publication authority is unavailable.");
         token.ThrowIfCancellationRequested();
         CheckLive();
-        if (appliedRunManifest.Length is < 2 or > 65_536 ||
-            workspaceManifest.Length is < 2 or > 4 * 1024 * 1024)
-            throw new InvalidDataException("Local publication manifest exceeds bounds.");
-        var appliedBytes = ImmutableArray.Create(appliedRunManifest.Span);
-        var workspaceBytes = ImmutableArray.Create(workspaceManifest.Span);
+        ArgumentNullException.ThrowIfNull(documents);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         var live = lifetime.Token;
+        PublicationDocument Own(ReadOnlyMemory<byte> source, int maximum = 65_536)
+        {
+            live.ThrowIfCancellationRequested();
+            if (source.Length < 2 || source.Length > maximum)
+                throw new InvalidDataException("Local publication document exceeds bounds.");
+            var bytes = ImmutableArray.Create(source.Span);
+            if (bytes[^1] != (byte)'}')
+                throw new InvalidDataException("Local publication document has trailing bytes.");
+            return new(bytes, Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan())));
+        }
+
+        var policy = Own(documents.Policy);
+        var session = Own(documents.Session);
+        var execution = Own(documents.Execution);
+        var result = Own(documents.Result);
+        var applied = Own(documents.AppliedRunManifest);
+        var workspace = Own(documents.WorkspaceManifest, 4 * 1024 * 1024);
         var request = new PublicationAuthorizationRequest(ReadAdmissionContext(live),
-            Convert.ToHexStringLower(SHA256.HashData(appliedBytes.AsSpan())),
-            Convert.ToHexStringLower(SHA256.HashData(workspaceBytes.AsSpan())),
-            appliedBytes, workspaceBytes);
+            policy, session, execution, result, applied, workspace);
+        ValidateManifestBinding(request, live);
+        CheckBinding(ClaimId, Origin, live);
         if (Interlocked.Exchange(ref _authorizationStarted, 1) != 0)
             throw new InvalidOperationException("Local publication claim authorization is single-use.");
         if (!await authorize(request, live).ConfigureAwait(false))
             throw new InvalidOperationException("Host refused the Local publication claim.");
         _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, confirmAuthorization: true);
         return request;
+    }
+
+    private static void ValidateManifestBinding(PublicationAuthorizationRequest request, CancellationToken token)
+    {
+        const string prefix = "csharp-hls-applied-run-";
+        const string manifestId = prefix + "manifest-v2";
+        const string designId = "csharp-hls-design-index";
+        var options = new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false };
+
+        try
+        {
+            using var inner = JsonDocument.Parse(request.AppliedRunManifest.Bytes.AsMemory(), options);
+            using var outer = JsonDocument.Parse(request.WorkspaceManifest.Bytes.AsMemory(), options);
+            var manifest = inner.RootElement;
+            var workspace = outer.RootElement;
+            if (manifest.GetProperty("schema").GetString() != "circuitweave.csharp-hls-applied-run-manifest/v2" ||
+                manifest.EnumerateObject().Count() != 7 ||
+                workspace.GetProperty("schemaVersion").GetString() != "cwstudio.project/v1" ||
+                workspace.GetProperty("projectId").GetString() != request.Admission.Predecessor.ProjectId)
+                throw new InvalidDataException("Local publication manifest or project differs from the issued scope.");
+
+            string Pin(string name)
+            {
+                string? pin = manifest.GetProperty(name).GetString();
+                if (pin is not { Length: 64 } || !pin.All(char.IsAsciiHexDigitLower))
+                    throw new InvalidDataException("Local applied-run manifest has an invalid pin.");
+                return pin;
+            }
+
+            string design = Pin("designSetSha256");
+            if (Pin("sessionSha256") != request.Session.Sha256 || Pin("policySha256") != request.Policy.Sha256 ||
+                Pin("executionSha256") != request.Execution.Sha256 || Pin("resultSha256") != request.Result.Sha256)
+                throw new InvalidDataException("Local applied-run document differs from its manifest pin.");
+            string inventory = Pin("runtimeInventorySha256");
+            using var session = JsonDocument.Parse(request.Session.Bytes.AsMemory(), options);
+            using var execution = JsonDocument.Parse(request.Execution.Bytes.AsMemory(), options);
+            using var result = JsonDocument.Parse(request.Result.Bytes.AsMemory(), options);
+            var admission = request.Admission;
+            string deadline = admission.DeadlineUtc.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'",
+                System.Globalization.CultureInfo.InvariantCulture);
+            static bool Matches(JsonElement document, string name, string? expected) =>
+                expected is not null && document.GetProperty(name).GetString() == expected;
+
+            if (!Matches(session.RootElement, "schema", "circuitweave.csharp-hls-applied-run-session/v2") ||
+                !Matches(session.RootElement, "invocationId", admission.InvocationId.ToString("N")) ||
+                !Matches(session.RootElement, "attemptId", admission.AttemptId.ToString("N")) ||
+                !Matches(session.RootElement, "snapshotSha256", admission.Compilation.SemanticSnapshotSha256) ||
+                !Matches(session.RootElement, "semanticProfile", admission.Compilation.SemanticProfile) ||
+                !Matches(session.RootElement, "producerImageSha256", admission.HostExecution?.CoreCliSha256) ||
+                !Matches(session.RootElement, "producerSourceSnapshotSha256", admission.HostExecution?.ProducerSourceSnapshotSha256) ||
+                !Matches(session.RootElement, "runtimeInventorySha256", inventory) ||
+                !Matches(session.RootElement, "deadlineUtc", deadline) ||
+                !Matches(session.RootElement, "policySha256", request.Policy.Sha256) ||
+                !Matches(execution.RootElement, "schema", "circuitweave.csharp-hls-applied-run-execution/v2") ||
+                !Matches(execution.RootElement, "sessionSha256", request.Session.Sha256) ||
+                !Matches(execution.RootElement, "runtimeInventorySha256", inventory) ||
+                !Matches(result.RootElement, "schema", "circuitweave.csharp-hls-applied-run-result/v2") ||
+                !Matches(result.RootElement, "executionSha256", request.Execution.Sha256) ||
+                !Matches(result.RootElement, "authority", "Local") ||
+                !Matches(result.RootElement, "publication", "PendingCommit"))
+                throw new InvalidDataException("Local applied-run documents differ from the live admission.");
+
+            if (request.Policy.Sha256 != request.Admission.PolicySha256 ||
+                design != request.Admission.Compilation.DesignIndexSha256)
+                throw new InvalidDataException("Local publication policy or design set differs from admission.");
+
+            var pins = new Dictionary<string, (string Sha256, int? Length)>(StringComparer.Ordinal)
+            {
+                [prefix + "session-v2"] = (request.Session.Sha256, request.Session.Bytes.Length),
+                [prefix + "policy-v2"] = (request.Policy.Sha256, request.Policy.Bytes.Length),
+                [prefix + "execution-v2"] = (request.Execution.Sha256, request.Execution.Bytes.Length),
+                [prefix + "result-v2"] = (request.Result.Sha256, request.Result.Bytes.Length),
+                [manifestId] = (request.AppliedRunManifest.Sha256, request.AppliedRunManifest.Bytes.Length),
+                [designId] = (design, null)
+            };
+            var artifacts = workspace.GetProperty("artifacts");
+            if (artifacts.GetArrayLength() > 152)
+                throw new InvalidDataException("Local workspace manifest exceeds its artifact bound.");
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var artifact in artifacts.EnumerateArray())
+            {
+                token.ThrowIfCancellationRequested();
+                string? id = artifact.GetProperty("id").GetString();
+                if (id is null || !ids.Add(id))
+                    throw new InvalidDataException("Ambiguous Local workspace artifact identity.");
+                if (!pins.Remove(id, out var expected))
+                    continue;
+                long length = artifact.GetProperty("byteLength").GetInt64();
+                if (artifact.GetProperty("sha256").GetString() != expected.Sha256 ||
+                    artifact.GetProperty("kind").GetString() != "candidateRunProvenance" ||
+                    length < 2 || length > (id == designId ? 2 * 1024 * 1024 : 65_536) ||
+                    expected.Length is { } exact && length != exact)
+                    throw new InvalidDataException("Local workspace artifact differs from its manifest pin.");
+            }
+            if (pins.Count != 0)
+                throw new InvalidDataException("Local workspace manifest is missing draft 1 artifacts.");
+        }
+        catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            throw new InvalidDataException("Invalid Local publication manifest.", error);
+        }
     }
 
     // Called under AuthorityLock after validating the exact admitted capture and revision.

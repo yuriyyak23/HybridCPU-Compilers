@@ -32,6 +32,7 @@ public static class LocalMsBuildCompiler
     }
 
     public sealed record ImportLog(string Path, long Bytes, string Sha256);
+    public sealed record ProcessImageObservation(string Path, string Sha256, long Bytes);
 
     public sealed record DiagnosticTools(LocalCompilerHost.ImagePin GraphTool,
         LocalCompilerHost.ImagePin CoreCli, ImmutableArray<LocalCompilerHost.ImagePin> Dependencies);
@@ -43,6 +44,7 @@ public static class LocalMsBuildCompiler
         int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc)
     {
         public ImportLog? PrivateImportLog { get; internal init; }
+        public ProcessImageObservation? MSBuildHostImage { get; internal init; }
     }
 
     /// <summary>Run Windows capture and the pinned diagnostic readers under one Host deadline.
@@ -295,6 +297,7 @@ public static class LocalMsBuildCompiler
                     },
                     trace = run.Capture?.Trace, traceProjection, generatorReport,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
+                    msBuildHostImage = attempt.MSBuildHostImage ?? throw new InvalidDataException("Missing MSBuild process image."),
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
                     projectionSha256 = projectionSha, build.AssetsFile, build.LockFile,
                     loads.ReportedLoads, loads.PinnedLoads, unmatchedLoads = loads.UnpinnedLoads, closure = loads.Status
@@ -799,8 +802,18 @@ public static class LocalMsBuildCompiler
             using var process = new Process { StartInfo = start };
             lease.CheckLive(live);
             if (!process.Start()) throw new IOException("MSBuild did not start.");
+            ProcessImageObservation? msBuildHostImage = null;
             CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, () =>
             {
+                lease.CheckLive(live);
+                var image = new StringBuilder(32_768);
+                int capacity = image.Capacity;
+                if (!QueryFullProcessImageName(process.SafeHandle, 0, image, ref capacity))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                string observedPath = CanonicalPath(image.ToString());
+                if (!StringComparer.OrdinalIgnoreCase.Equals(observedPath, compiler.Dotnet.Path))
+                    throw new InvalidDataException("MSBuild process image differs from the pinned dotnet Host.");
+                msBuildHostImage = new(observedPath, compiler.Dotnet.Sha256, dotnet.Length);
                 lease.CheckLive(live);
                 process.SafeHandle.Resume();
             });
@@ -869,7 +882,8 @@ public static class LocalMsBuildCompiler
                 lease.CheckLive(live);
                 return new Completion(compilation, build, process.Id, msbuildCreatedUtc, probeProcessId, probeCreatedUtc)
                 {
-                    PrivateImportLog = capturedLog
+                    PrivateImportLog = capturedLog,
+                    MSBuildHostImage = msBuildHostImage
                 };
             }
             catch
@@ -997,6 +1011,10 @@ public static class LocalMsBuildCompiler
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool IsProcessInJob(SafeProcessHandle process, SafeFileHandle job, [MarshalAs(UnmanagedType.Bool)] out bool result);
+
+    [DllImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageName(SafeProcessHandle process, int flags, StringBuilder image, ref int length);
 
     [DllImport("ntdll.dll")]
     private static extern int NtQueryInformationProcess(SafeProcessHandle process, int kind,
