@@ -7,6 +7,7 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 /// <summary>Host-owned Local retention. This capability never authorizes a workspace write.</summary>
 public sealed class LocalPublicationScope : IDisposable
 {
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
     private readonly CoreHlsCaptureEngineV1 _engine;
     private readonly Action _checkLive;
     internal string? StagedWorkspace { get; }
@@ -44,6 +45,9 @@ public sealed class LocalPublicationScope : IDisposable
             try
             {
                 var receipt = commit();
+                // Teardown must not advance the exact head needed for receipt recovery.
+                // Revocation is in-process; the durable lease expires at its original deadline.
+                _cleanupLease = null;
                 Volatile.Write(ref _confirmedPublication, receipt);
                 return receipt.Proposal;
             }
@@ -114,11 +118,11 @@ public sealed class LocalPublicationScope : IDisposable
     public LocalAdmissionContext ReadAdmissionContext(CancellationToken token = default)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
-        CheckLive();
+        CheckBinding(ClaimId, Origin, lifetime.Token);
         if (Admission is not { } admission)
             throw new InvalidOperationException("Admission has not been confirmed.");
         _engine.VerifyLocalCapture(this, lifetime.Token);
-        CheckLive();
+        CheckBinding(ClaimId, Origin, lifetime.Token);
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
             Predecessor, admission.Revision, admission.CaptureSha256, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
                 HostExecution = RetainedRun.HostExecution,
@@ -135,7 +139,10 @@ public sealed class LocalPublicationScope : IDisposable
         PublicationDocument Session, PublicationDocument Execution, PublicationDocument Result,
         PublicationDocument AppliedRunManifest, PublicationDocument WorkspaceManifest,
         PublicationDocument RuntimeInventory, PublicationDocument IsolationReceipt, PublicationDocument Compilation,
-        PublicationDocument ProducerProvenance);
+        PublicationDocument ProducerProvenance)
+    {
+        internal ExpectedLocalSelection? HostRequested { get; init; }
+    }
 
     /// <summary>Records a one-shot decision for exact staged documents under the live Host scope.</summary>
     public async Task<PublicationAuthorizationRequest> AuthorizePublicationClaimAsync(
@@ -158,6 +165,11 @@ public sealed class LocalPublicationScope : IDisposable
             var bytes = ImmutableArray.Create(source.Span);
             if (bytes[0] != (byte)'{' || bytes[^1] != (byte)'}')
                 throw new InvalidDataException("Local publication document has bytes outside its JSON object.");
+            try { _ = StrictUtf8.GetCharCount(bytes.AsSpan()); }
+            catch (System.Text.DecoderFallbackException error)
+            {
+                throw new InvalidDataException("Local publication document is not valid UTF-8.", error);
+            }
             return new(bytes, Convert.ToHexStringLower(SHA256.HashData(bytes.AsSpan())));
         }
 
@@ -199,8 +211,20 @@ public sealed class LocalPublicationScope : IDisposable
         var isolation = ReadEvidence(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192);
         var compilation = ReadEvidence("scalar-stage.json", host.CandidateResultSha256, 65_536);
         var provenance = ReadEvidence(null, host.ProducerProvenanceSha256, 65_536);
+        // Read selection from the Host-pinned policy retained before compilation.
+        // The staged policy bytes are verified separately against that pin.
+        var hostPolicy = ReadEvidence(null, admission.PolicySha256, 65_536);
+        using var frozenPolicy = JsonDocument.Parse(hostPolicy.Bytes.AsMemory(),
+            new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
+        var selection = frozenPolicy.RootElement;
+        string ReadSelection(string field) => selection.GetProperty(field).GetString() ??
+            throw new InvalidDataException("Missing frozen Host policy selection.");
         var request = new PublicationAuthorizationRequest(admission, policy, session, execution,
-            result, applied, workspace, inventory, isolation, compilation, provenance);
+            result, applied, workspace, inventory, isolation, compilation, provenance)
+        {
+            HostRequested = new(ReadSelection("mode"), ReadSelection("profile"),
+                ReadSelection("requirementsVersion"), [])
+        };
         ValidateManifestBinding(request, live);
         CheckBinding(ClaimId, Origin, live);
         if (Interlocked.Exchange(ref _authorizationStarted, 1) != 0)
@@ -418,17 +442,24 @@ public sealed class LocalPublicationScope : IDisposable
 
     // The trusted Host provides its admission consumer before enabling the mutation path.
     internal async Task<CoreHlsLocalPublicationReceipt> CommitAndDeliverAuthorizedPublicationAsync(
-        PublicationAuthorizationRequest authorization,
-
-        CancellationToken token)
+        PublicationAuthorizationRequest authorization, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(authorization);
         if (_consumer is null) throw new InvalidOperationException("The Host has no bound publication consumer.");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         var live = lifetime.Token;
         var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: true, live);
-        await DeliverConfirmedCommitAsync(live).ConfigureAwait(false);
-        return receipt;
+        try
+        {
+            await DeliverConfirmedCommitAsync(live).ConfigureAwait(false);
+            return receipt;
+        }
+        catch (Exception failure)
+        {
+            // Cancellation can arrive after CAS but before delivery enters its callback.
+            PreserveConfirmedPublication(failure);
+            throw;
+        }
     }
 
     public sealed record ExpectedDocumentPins(string Policy, string Session, string Execution, string Result,
@@ -474,15 +505,13 @@ public sealed class LocalPublicationScope : IDisposable
             Convert.ToHexStringLower(SHA256.HashData(raw)));
         var admission = authorization.Admission;
         var execution = admission.HostExecution ?? throw new InvalidDataException("Missing Local Host execution facts.");
-        using var frozenPolicy = JsonDocument.Parse(authorization.Policy.Bytes.AsMemory());
-        var policy = frozenPolicy.RootElement;
+        var requested = authorization.HostRequested ??
+            throw new InvalidDataException("Missing frozen Host policy selection.");
         static string Required(string? pin) => pin ?? throw new InvalidDataException("Missing confirmed Local context value.");
         var expected = new ExpectedPublicationContext(
             new(Required(admission.PolicySha256), authorization.Session.Sha256, authorization.Execution.Sha256,
                 authorization.Result.Sha256, publication.AppliedRunManifestSha256, commit.Sha256),
-            admission.InvocationId, admission.AttemptId, admission.ClaimId,
-            new(Required(policy.GetProperty("mode").GetString()), Required(policy.GetProperty("profile").GetString()),
-                Required(policy.GetProperty("requirementsVersion").GetString()), []),
+            admission.InvocationId, admission.AttemptId, admission.ClaimId, requested,
             admission.IntentSha256, admission.Compilation.SemanticSnapshotSha256, Required(admission.Compilation.SemanticProfile),
             execution.CoreCliSha256, Required(execution.ProducerSourceSnapshotSha256), Required(execution.RuntimeInventorySha256),
             execution.CandidateResultSha256, Required(execution.IsolationReceiptSha256), Required(admission.Compilation.DesignIndexSha256),
@@ -547,7 +576,6 @@ public sealed class LocalPublicationScope : IDisposable
         lock (_leaseGate)
         {
             if (_confirmedPublication is not { } committed) return;
-            _cleanupLease = null;
             failure.Data["CircuitWeave.HardwareBridge.ConfirmedLocalPublication"] = committed;
         }
     }
@@ -556,21 +584,23 @@ public sealed class LocalPublicationScope : IDisposable
     public byte[] ReadAdmittedCapture(CancellationToken token = default)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
-        CheckLive();
+        CheckBinding(ClaimId, Origin, lifetime.Token);
         if (Admission is null) throw new InvalidOperationException("Local capture has not been admitted.");
-        return _engine.ReadLocal(this, lifetime.Token);
+        var bytes = _engine.ReadLocal(this, lifetime.Token);
+        CheckBinding(ClaimId, Origin, lifetime.Token);
+        return bytes;
     }
 
     /// <summary>Register Local snapshot bytes with the persistent store. This does not publish a project pin.</summary>
     public Guid AdmitToStore(CancellationToken token = default)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
-        CheckLive();
+        CheckBinding(ClaimId, Origin, lifetime.Token);
         if (Interlocked.CompareExchange(ref _admissionStarted, 1, 0) != 0)
             throw new InvalidOperationException("Local admission is single-use, including an unconfirmed outcome.");
         var admission = _engine.AdmitLocal(this, lifetime.Token);
         Volatile.Write(ref _admission, admission);
-        CheckLive();
+        CheckBinding(ClaimId, Origin, lifetime.Token);
         return admission.LeaseId;
     }
 
@@ -635,16 +665,7 @@ public sealed class LocalPublicationScope : IDisposable
         }
         // Revoke the in-process capability before attempting durable cleanup.
         // Cleanup is permitted after expiry and does not inherit the canceled execution token.
-        if (cleanup is not { } lease) return;
-        try
-        {
-            _engine.ReleaseLocal(Origin.AttemptId, lease);
-        }
-        catch (Exception failure)
-        {
-            PreserveConfirmedPublication(failure);
-            throw;
-        }
+        if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
     }
 
     /// <summary>Persist immutable Local evidence under an exclusive retention lock.

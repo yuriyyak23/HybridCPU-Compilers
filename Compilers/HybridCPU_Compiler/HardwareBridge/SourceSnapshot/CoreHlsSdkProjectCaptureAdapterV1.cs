@@ -4308,7 +4308,8 @@ internal sealed class CaptureWorkspace : IDisposable
         if (expected.Id == Guid.Empty || expected.Until != scope.DeadlineUtc.UtcTicks ||
             !state.Active.TryGetValue(id, out var active) || active != expected ||
             !state.Blobs.TryGetValue(expected.Capture, out var blob) || blob.Capture != expected.Capture ||
-            blob.Snapshot != scope.RetainedRun.Compilation.LocalSnapshotSha256)
+            blob.Snapshot != scope.RetainedRun.Compilation.LocalSnapshotSha256 ||
+            !IsConsumed(state, id, token))
             throw new InvalidDataException("Local attempt, lease or snapshot binding changed.");
         RequireLiveLease(state, active);
         scope.CheckBinding(claim, origin, token);
@@ -4428,8 +4429,10 @@ internal sealed class CaptureWorkspace : IDisposable
         State state = Load(token: token);
         string id = RunKey(run.RunId);
         if (!state.Active.TryGetValue(id, out Lease? lease) || lease.Id != run.LeaseId ||
-            lease.Capture != run.CaptureSha256 || state.Blobs[lease.Capture].Snapshot != run.SnapshotSha256)
+            lease.Capture != run.CaptureSha256 || !state.Blobs.TryGetValue(lease.Capture, out var capture) ||
+            capture.Snapshot != run.SnapshotSha256)
             throw new InvalidDataException("Cannot renew an expired or foreign workspace lease.");
+        using var verifiedCapture = OpenVerifiedBlob(capture, token);
         // Use the same validated instant for the ledger clock and deadline.
         long now = RequireLiveLease(state, lease);
         long until = checked(now + TimeSpan.TicksPerHour);
@@ -4437,8 +4440,9 @@ internal sealed class CaptureWorkspace : IDisposable
         Lease renewed = lease with { Until = until };
         state.Active[id] = renewed;
         token.ThrowIfCancellationRequested();
-        CommitLiveLease(state, id, renewed, run.SnapshotSha256);
+        CommitLiveLease(state, id, renewed, run.SnapshotSha256, token: token);
         Interlocked.Increment(ref renewals);
+        token.ThrowIfCancellationRequested();
         return new DateTimeOffset(until, TimeSpan.Zero);
     }
 
@@ -5206,16 +5210,23 @@ internal sealed class CaptureWorkspace : IDisposable
             (remote is null ? proposal.AuthorityGeneration is not null : proposal.AuthorityGeneration is not > 0))
             throw new InvalidDataException("Expected the original publication recovery pins from this workspace.");
         ValidateProjectId(proposal.ProjectId);
+        byte[]? owned = null;
+        if (stagedWorkspace is not null)
+        {
+            if (!Path.IsPathFullyQualified(stagedWorkspace) || workspaceManifest.Length is < 2 or > 4 * 1024 * 1024)
+                throw new InvalidDataException("Invalid Local recovery workspace or manifest bounds.");
+            token.ThrowIfCancellationRequested();
+            owned = workspaceManifest.ToArray();
+            if (Convert.ToHexStringLower(SHA256.HashData(owned)) != proposal.Publication.WorkspaceManifestSha256)
+                throw new InvalidDataException("Local recovery manifest differs from the original publication.");
+        }
+
+        token.ThrowIfCancellationRequested();
         using AuthorityLock gate = Lock();
         State state = Load(token: token, expectedRecovery: new(proposal.AuthorityGeneration ?? 0, proposal.LedgerSha256));
-        if (stagedWorkspace is null)
+        if (owned is null)
             return VerifyLocalPublicationReceipt(state, proposal, token);
 
-        if (workspaceManifest.Length is < 2 or > 4 * 1024 * 1024)
-            throw new InvalidDataException("Local recovery manifest exceeds bounds.");
-        byte[] owned = workspaceManifest.ToArray();
-        if (Convert.ToHexStringLower(SHA256.HashData(owned)) != proposal.Publication.WorkspaceManifestSha256)
-            throw new InvalidDataException("Local recovery manifest differs from the original publication.");
         using var snapshot = PinLocalSnapshot(owned, stagedWorkspace, token, out var address, out var verifyInventory);
         if (address != proposal.Publication.SnapshotAddress)
             throw new InvalidDataException("Local recovery snapshot address differs from the original publication.");
