@@ -109,10 +109,11 @@ public sealed class LocalPublicationScope : IDisposable
     /// <summary>Host-owned admission facts. This is not an applied-run or project commit confirmation.</summary>
     public LocalAdmissionContext ReadAdmissionContext(CancellationToken token = default)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         CheckLive();
         if (Admission is not { } admission)
             throw new InvalidOperationException("Admission has not been confirmed.");
-        _engine.VerifyLocalCapture(this, token);
+        _engine.VerifyLocalCapture(this, lifetime.Token);
         CheckLive();
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
             Predecessor, admission.Revision, admission.CaptureSha256, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
@@ -128,7 +129,9 @@ public sealed class LocalPublicationScope : IDisposable
 
     public sealed record PublicationAuthorizationRequest(LocalAdmissionContext Admission, PublicationDocument Policy,
         PublicationDocument Session, PublicationDocument Execution, PublicationDocument Result,
-        PublicationDocument AppliedRunManifest, PublicationDocument WorkspaceManifest);
+        PublicationDocument AppliedRunManifest, PublicationDocument WorkspaceManifest,
+        PublicationDocument RuntimeInventory, PublicationDocument IsolationReceipt, PublicationDocument Compilation,
+        PublicationDocument ProducerProvenance);
 
     /// <summary>Records a one-shot decision for exact staged documents under the live Host scope.</summary>
     public async Task<PublicationAuthorizationRequest> AuthorizePublicationClaimAsync(
@@ -160,12 +163,40 @@ public sealed class LocalPublicationScope : IDisposable
         var result = Own(documents.Result);
         var applied = Own(documents.AppliedRunManifest);
         var workspace = Own(documents.WorkspaceManifest, 4 * 1024 * 1024);
-        var request = new PublicationAuthorizationRequest(ReadAdmissionContext(live),
-            policy, session, execution, result, applied, workspace);
-        if (request.Admission.HostExecution is not { } host ||
-            request.Admission.Compilation.VerifiedSnapshotRequestSha256 != host.SnapshotRequestSha256 ||
-            request.Admission.Compilation.CompilationTrace is null)
+        var admission = ReadAdmissionContext(live);
+        if (admission.HostExecution is not { } host ||
+            admission.Compilation.VerifiedSnapshotRequestSha256 != host.SnapshotRequestSha256 ||
+            admission.Compilation.CompilationTrace is null)
             throw new InvalidDataException("Local publication requires exact Core compilation input and stage bindings.");
+
+        PublicationDocument ReadEvidence(string? fileName, string? expectedSha, int maximum)
+        {
+            CheckBinding(ClaimId, Origin, live);
+
+            var pins = RetainedRun.Documents.Where(pin => pin.Sha256 == expectedSha &&
+                (fileName is null || Path.GetFileName(pin.Path) == fileName)).Take(2).ToArray();
+            if (pins is not [var pin] || expectedSha is null)
+                throw new InvalidDataException("Local publication evidence does not belong to the admitted Host attempt.");
+            using var file = global::GeneratedOutputCapture.OpenPinnedRead(pin.Path);
+            if (file.Length < 2 || file.Length > maximum)
+                throw new InvalidDataException("Local publication evidence exceeds bounds.");
+            byte[] raw = new byte[(int)file.Length];
+            file.ReadExactly(raw);
+            var document = new PublicationDocument(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(raw),
+                Convert.ToHexStringLower(SHA256.HashData(raw)));
+            if (document.Sha256 != expectedSha)
+                throw new InvalidDataException("Local publication evidence changed during readback.");
+            CheckBinding(ClaimId, Origin, live);
+            return document;
+        }
+
+        string attemptName = Origin.AttemptId.ToString("N");
+        var inventory = ReadEvidence(attemptName + ".runtime-inventory.json", host.RuntimeInventorySha256, 4 * 1024 * 1024);
+        var isolation = ReadEvidence(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192);
+        var compilation = ReadEvidence("scalar-stage.json", host.CandidateResultSha256, 65_536);
+        var provenance = ReadEvidence(null, host.ProducerProvenanceSha256, 65_536);
+        var request = new PublicationAuthorizationRequest(admission, policy, session, execution,
+            result, applied, workspace, inventory, isolation, compilation, provenance);
         ValidateManifestBinding(request, live);
         CheckBinding(ClaimId, Origin, live);
         if (Interlocked.Exchange(ref _authorizationStarted, 1) != 0)
@@ -379,8 +410,11 @@ public sealed class LocalPublicationScope : IDisposable
 
     // Only the trusted in-process Host path may advance the ledger.
     internal CoreHlsLocalPublicationReceipt CommitAuthorizedPublication(PublicationAuthorizationRequest authorization,
-        CancellationToken token) =>
-        _engine.LocalPublicationOutcome(this, authorization, advance: true, token, StagedWorkspace);
+        CancellationToken token)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        return _engine.LocalPublicationOutcome(this, authorization, advance: true, lifetime.Token, StagedWorkspace);
+    }
 
     public sealed record ExpectedDocumentPins(string Policy, string Session, string Execution, string Result,
         string Manifest, string Commit);
@@ -405,10 +439,11 @@ public sealed class LocalPublicationScope : IDisposable
     /// <summary>Read the draft 1 commit document without advancing the workspace or minting a lease.</summary>
     public ConfirmedPublicationContext ReadConfirmedCommit(CancellationToken token = default)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         CheckLive();
         var authorization = AuthorizedPublication ??
             throw new InvalidOperationException("The live Host has no confirmed Local publication decision.");
-        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, token, StagedWorkspace);
+        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: false, lifetime.Token, StagedWorkspace);
         var publication = receipt.Publication;
         byte[] raw = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -474,18 +509,20 @@ public sealed class LocalPublicationScope : IDisposable
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
     public byte[] ReadAdmittedCapture(CancellationToken token = default)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         CheckLive();
         if (Admission is null) throw new InvalidOperationException("Local capture has not been admitted.");
-        return _engine.ReadLocal(this, token);
+        return _engine.ReadLocal(this, lifetime.Token);
     }
 
     /// <summary>Register Local snapshot bytes with the persistent store. This does not publish a project pin.</summary>
     public Guid AdmitToStore(CancellationToken token = default)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         CheckLive();
         if (Interlocked.CompareExchange(ref _admissionStarted, 1, 0) != 0)
             throw new InvalidOperationException("Local admission is single-use, including an unconfirmed outcome.");
-        var admission = _engine.AdmitLocal(this, token);
+        var admission = _engine.AdmitLocal(this, lifetime.Token);
         Volatile.Write(ref _admission, admission);
         CheckLive();
         return admission.LeaseId;
@@ -517,7 +554,8 @@ public sealed class LocalPublicationScope : IDisposable
     /// <summary>Detect a stale ledger. A successful read does not grant commit authority.</summary>
     public void VerifyPredecessor(CancellationToken token = default)
     {
-        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, token);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, lifetime.Token);
     }
 
     /// <summary>Revalidates the original Host decision against the live admission.</summary>
@@ -525,7 +563,8 @@ public sealed class LocalPublicationScope : IDisposable
         CancellationToken token = default)
     {
         ArgumentNullException.ThrowIfNull(authorization);
-        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, token, authorization);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, lifetime.Token, authorization);
     }
 
     internal void CheckBinding(Guid claimId, LocalCompilerHost.Scope origin, CancellationToken token)

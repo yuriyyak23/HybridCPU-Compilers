@@ -3622,7 +3622,9 @@ internal sealed class CaptureWorkspace : IDisposable
         if (state.LocalPublications is { } local &&
             (local.Count is < 1 or > 4096 ||
              local.Values.Any(entry => entry is null || entry.InvocationId == Guid.Empty || entry.AttemptId == Guid.Empty ||
-                 entry.ClaimId == Guid.Empty || entry.Generation <= 0 ||
+                 entry.ClaimId == Guid.Empty || entry.Generation <= 0 || entry.LeaseId == Guid.Empty ||
+                 !IsSha256(entry.IntentSha256) || entry.LeaseDeadlineUtcTicks <= 0 ||
+                 entry.LeaseDeadlineUtcTicks > DateTime.MaxValue.Ticks ||
                  !IsSha256(entry.AppliedRunManifestSha256) || !IsSha256(entry.WorkspaceManifestSha256) || !IsSha256(entry.SnapshotAddress) ||
                  entry.PredecessorManifestSha256 is { } predecessor && !IsSha256(predecessor) ||
                  !IsSha256(entry.CaptureSha256) || !state.Blobs.ContainsKey(entry.CaptureSha256)) ||
@@ -4222,6 +4224,13 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
         string id = LocalRunKey(origin.AttemptId);
         ValidateUnusedRun(state, id, token);
+        var lease = new Lease(leaseId, pin.Sha256, leaseDeadline);
+        long now = RequireLiveLease(state, lease);
+        // Retire expired slots in the same proposal, without an unrelated
+        // advance that would invalidate the Host-pinned predecessor.
+        string[] expired = state.Active.Where(row => row.Value.Until <= now).Select(row => row.Key).ToArray();
+        foreach (string expiredId in expired)
+            state.Active.Remove(expiredId);
         if (state.Active.Count >= capacity)
             throw new InvalidOperationException("Local store active lease capacity exhausted.");
         if (state.Blobs.Count >= 4096)
@@ -4242,11 +4251,7 @@ internal sealed class CaptureWorkspace : IDisposable
         }
         using var verifiedCapture = OpenVerifiedBlob(state.Blobs[pin.Sha256], token);
         scope.RegisterLeaseCleanup(leaseId);
-        // Admission occurs after compilation. Limit the persisted lease to the
-        // original attempt deadline, including when the Host cannot dispose it.
-        var lease = new Lease(leaseId, pin.Sha256, leaseDeadline);
-        // Local admission skips unrelated maintenance. Advance the clock only
-        // in this proposal so an old idle ledger can validate the new lease.
+        // Advance the clock in the same proposal as the new lease.
         state = state with { Clock = RequireLiveLease(state, lease) };
         state.Active.Add(id, lease);
         void BeforeAdvance() => RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
@@ -4259,6 +4264,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw;
         }
         // The admission itself advanced the ledger. Only the revision may have changed.
+        Interlocked.Add(ref expirations, expired.Length);
         var admitted = CurrentProjectPin(state, predecessor.ProjectId);
         RequireLocalBindingLocked(state, scope, origin, claim, admitted, lease, token);
         return new(leaseId, admitted, pin.Sha256,
@@ -4978,8 +4984,13 @@ internal sealed class CaptureWorkspace : IDisposable
             var revision = CurrentProjectPin(state, projectId);
             RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
             using var snapshot = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), stagedWorkspace, token, out var confirmedAddress, out var verifyReadbackInventory);
-            if (confirmedAddress != confirmed.Publication.SnapshotAddress)
-                throw new InvalidDataException("Staged snapshot location differs from the original publication.");
+            if (confirmedAddress != confirmed.Publication.SnapshotAddress ||
+                confirmed.Publication.InvocationId != origin.InvocationId ||
+                confirmed.Publication.AttemptId != origin.AttemptId || confirmed.Publication.ClaimId != claim ||
+                confirmed.Publication.LeaseId != lease.Id || confirmed.Publication.LeaseDeadlineUtcTicks != lease.Until ||
+                confirmed.Publication.IntentSha256 != origin.RequestSha256 ||
+                confirmed.Publication.CaptureSha256 != admission.CaptureSha256)
+                throw new InvalidDataException("Live scope or staged snapshot differs from the original publication.");
             var receipt = VerifyLocalPublicationReceipt(state, confirmed, token);
             verifyReadbackInventory();
             RequireLocalBindingLocked(state, scope, origin, claim, revision, lease, token);
@@ -4999,7 +5010,8 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Local publication predecessor or original claim differs from the ledger.");
         long generation = checked((state.LocalPublications?.Values.Max(entry => entry.Generation) ?? 0) + 1);
         using var staged = PinLocalSnapshot(authorization.WorkspaceManifest.Bytes.AsMemory(), stagedWorkspace, token, out var snapshotAddress, out var verifyStagedInventory);
-        var publication = new CoreHlsLocalPublishedProject(origin.InvocationId, origin.AttemptId, claim, admission.CaptureSha256,
+        var publication = new CoreHlsLocalPublishedProject(origin.InvocationId, origin.AttemptId, claim,
+            lease.Id, origin.RequestSha256, lease.Until, admission.CaptureSha256,
             authorization.AppliedRunManifest.Sha256, authorization.WorkspaceManifest.Sha256, predecessor, generation, snapshotAddress);
         Dictionary<string, CoreHlsLocalPublishedProject> updates = state.LocalPublications is { } publications
             ? new(publications, StringComparer.Ordinal) : new(StringComparer.Ordinal);

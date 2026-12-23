@@ -48,7 +48,8 @@ public sealed record CoreHlsLocalAdmissionRecoveryPin(CoreHlsLocalAdmissionAttem
     string WorkspaceAnchor, string AuthoritySlot, string LedgerSha256, long? LedgerGeneration);
 
 /// <summary>Original authenticated Local project pointer and its durable publication generation.</summary>
-public sealed record CoreHlsLocalPublishedProject(Guid InvocationId, Guid AttemptId, Guid ClaimId, string CaptureSha256,
+public sealed record CoreHlsLocalPublishedProject(Guid InvocationId, Guid AttemptId, Guid ClaimId,
+    Guid LeaseId, string IntentSha256, long LeaseDeadlineUtcTicks, string CaptureSha256,
     string AppliedRunManifestSha256, string WorkspaceManifestSha256, string? PredecessorManifestSha256, long Generation, string SnapshotAddress);
 
 public sealed record CoreHlsLocalPublicationReceipt(string ProjectId, CoreHlsLocalPublishedProject Publication,
