@@ -503,6 +503,90 @@ public static class LocalMsBuildCompiler
                                 semanticProfile != pinnedContext.RootElement.GetProperty("profileId").GetString())
                                 throw new InvalidDataException("Local semantic profile differs from Host context.");
                         }
+                        string? validatorDigest = result.TryGetProperty("validatorDigest", out _)
+                            ? Digest(result, "validatorDigest") : null;
+                        bool verifiedHwirTypesAndWidths = false;
+                        bool verifiedHwirInterface = false;
+                        if (result.TryGetProperty("hwirAssessment", out var assessment))
+                        {
+                            if (assessment.ValueKind != JsonValueKind.Object ||
+                                assessment.EnumerateObject().Count() != (assessment.TryGetProperty("interfaces", out var interfaces) ? 5 : 4) ||
+                                assessment.GetProperty("schema").GetString() != "circuitweave.local-hwir-assessment/v1" ||
+                                Digest(assessment, "hwirArtifactSha256") != hwirArtifactSha256 ||
+                                Digest(assessment, "validatorDigest") != validatorDigest ||
+                                assessment.GetProperty("typesAndWidths").GetString() != "Passed")
+                                throw new InvalidDataException("Local HWIR assessment differs from the pinned candidate validation.");
+                            verifiedHwirTypesAndWidths = true;
+                            if (interfaces.ValueKind != JsonValueKind.Undefined)
+                            {
+                                string? outcome = interfaces.GetString();
+                                if (outcome is not ("Passed" or "NotRun"))
+                                    throw new InvalidDataException("Invalid Local HWIR interface assessment.");
+                                verifiedHwirInterface = outcome == "Passed";
+                            }
+                        }
+                        bool verifiedSemanticAdmission = false;
+                        bool verifiedPureScalarEffects = false;
+                        if (result.TryGetProperty("semanticAdmission", out var semanticAdmission))
+                        {
+                            if (semanticAdmission.ValueKind != JsonValueKind.Object || semanticAdmission.EnumerateObject().Count() !=
+                                (semanticAdmission.TryGetProperty("effectOrder", out var effectOrder) ? 6 : 5) ||
+                                semanticAdmission.GetProperty("schema").GetString() != "circuitweave.local-semantic-admission/v1" ||
+                                semanticAdmission.GetProperty("verdict").GetString() != "Admitted" ||
+                                Digest(semanticAdmission, "sourceSha256") != Digest(input.GetProperty("symbol"), "sourceSha256") ||
+                                Digest(semanticAdmission, "symbolDigest") != Digest(result, "symbolDigest") ||
+                                semanticAdmission.GetProperty("semanticProfile").GetString() != semanticProfile)
+                                throw new InvalidDataException("Local semantic admission differs from the pinned source or symbol.");
+                            verifiedSemanticAdmission = true;
+                            if (effectOrder.ValueKind != JsonValueKind.Undefined)
+                            {
+                                string? outcome = effectOrder.GetString();
+                                if (outcome is not ("ProvenPure" or "NotRun"))
+                                    throw new InvalidDataException("Invalid Local scalar effect assessment.");
+                                verifiedPureScalarEffects = outcome == "ProvenPure";
+                            }
+                        }
+                        string? behavioralBoundarySha256 = null;
+                        string? behavioralReplayHwirSha256 = null;
+                        bool verifiedAliasFreeScalarBoundary = false;
+                        if (result.TryGetProperty("behavioralBoundarySha256", out var boundary) && boundary.ValueKind != JsonValueKind.Null)
+                        {
+                            if (!verifiedPureScalarEffects)
+                                throw new InvalidDataException("Local scalar BIR requires admitted pure effects.");
+                            behavioralBoundarySha256 = Digest(result, "behavioralBoundarySha256");
+                            var bir = new LocalCompilerHost.ImagePin(resultPin.Path + ".scalar-bir.json", behavioralBoundarySha256);
+                            var birFile = Open(bir, live, 16 * 1024 * 1024);
+                            held.Push(birFile);
+                            birFile.Position = 0;
+                            verifiedAliasFreeScalarBoundary = await ReadAliasFreeScalarBoundaryAsync(birFile, live).ConfigureAwait(false);
+                            retainedDocuments.Add(bir);
+                        }
+                        if (result.TryGetProperty("behavioralReplayHwirSha256", out var replay) && replay.ValueKind != JsonValueKind.Null)
+                        {
+                            behavioralReplayHwirSha256 = Digest(result, "behavioralReplayHwirSha256");
+                            if (behavioralBoundarySha256 is null || behavioralReplayHwirSha256 != hwirArtifactSha256)
+                                throw new InvalidDataException("Local scalar BIR replay differs from the retained canonical HWIR.");
+                        }
+                        bool verifiedStaticSchedule = false;
+                        if (result.TryGetProperty("staticSchedule", out var schedule) && schedule.ValueKind != JsonValueKind.Null)
+                        {
+                            if (behavioralBoundarySha256 is null || schedule.ValueKind != JsonValueKind.Object ||
+                                schedule.EnumerateObject().Count() != 6 ||
+                                schedule.GetProperty("schema").GetString() != "circuitweave.local-static-schedule/v1" ||
+                                schedule.GetProperty("model").GetString() != "SingleCombinationalStep" ||
+                                Digest(schedule, "hwirArtifactSha256") != hwirArtifactSha256 ||
+                                Digest(schedule, "validatorDigest") != validatorDigest)
+                                throw new InvalidDataException("Local static schedule differs from the retained scalar candidate.");
+                            var order = ReadScheduleIds(schedule.GetProperty("dependencyOrder"));
+                            var operators = ReadScheduleIds(schedule.GetProperty("dedicatedOperators"));
+                            if (order.Length == 0 || !operators.SequenceEqual(order.Where(operators.Contains)))
+                                throw new InvalidDataException("Local dedicated operators differ from the static schedule.");
+                            verifiedStaticSchedule = true;
+                        }
+                        var compilationTrace = ReadCompilationTrace(result);
+                        bool verifiedFreshCompile = fresh && verifiedSnapshotRequest == requestPin.Sha256 &&
+                            compilationTrace is not null && result.TryGetProperty("checkpointUse", out var checkpointUse) &&
+                            checkpointUse.GetString() == "FreshWithoutCheckpoint";
                         compilationPins = new(Digest(input, "snapshotSha256"), Digest(result, "semanticSnapshotSha256"),
                             Digest(input, "symbolSha256"), Digest(result, "symbolDigest"), Digest(result, "hwirSha256"))
                         {
@@ -512,10 +596,18 @@ public static class LocalMsBuildCompiler
                             HwirArtifactSha256 = hwirArtifactSha256,
                             CompanionArtifactSha256 = companionArtifactSha256,
                             SemanticProfile = semanticProfile,
-                            CompilationTrace = ReadCompilationTrace(result),
+                            CompilationTrace = compilationTrace,
                             VerifiedSnapshotRequestSha256 = verifiedSnapshotRequest,
-                            ValidatorDigest = result.TryGetProperty("validatorDigest", out _)
-                                ? Digest(result, "validatorDigest") : null
+                            ValidatorDigest = validatorDigest,
+                            VerifiedHwirTypesAndWidths = verifiedHwirTypesAndWidths,
+                            VerifiedHwirInterface = verifiedHwirInterface,
+                            VerifiedSemanticAdmission = verifiedSemanticAdmission,
+                            BehavioralBoundarySha256 = behavioralBoundarySha256,
+                            BehavioralReplayHwirSha256 = behavioralReplayHwirSha256,
+                            VerifiedAliasFreeScalarBoundary = verifiedAliasFreeScalarBoundary,
+                            VerifiedStaticSchedule = verifiedStaticSchedule,
+                            VerifiedFreshCompile = verifiedFreshCompile,
+                            VerifiedPureScalarEffects = verifiedPureScalarEffects
                         };
                         retainedDocuments.Add(new(Path.Combine(root, "snapshot-request.json.analyzers.json"),
                             Digest(result, "analyzerProvenanceSha256")));
@@ -531,6 +623,7 @@ public static class LocalMsBuildCompiler
                             {
                                 IsolationObservationSha256 = isolationSha,
                                 IsolationReceiptSha256 = isolationReceiptSha,
+                                CompilerAppContainerSid = host.AppContainerSid,
                                 RuntimeInventorySha256 = runtimeInventorySha,
                                 SemanticContextSha256 = context!.Sha256,
                                 CaptureEnvelopeSha256 = envelopeSha,
@@ -706,6 +799,32 @@ public static class LocalMsBuildCompiler
         return bytes;
     }
 
+    private static string[] ReadScheduleIds(JsonElement rows)
+    {
+        if (rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() > 128)
+            throw new InvalidDataException("Local static schedule exceeds its row bound.");
+        string[] ids = rows.EnumerateArray().Select(row => row.GetString() ?? "").ToArray();
+        if (ids.Any(id => id.Length is < 1 or > 120) || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
+            throw new InvalidDataException("Invalid or duplicate Local static schedule ID.");
+        return ids;
+    }
+
+    private static async Task<bool> ReadAliasFreeScalarBoundaryAsync(Stream stream, CancellationToken token)
+    {
+        using var document = await JsonDocument.ParseAsync(stream,
+            new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false }, token).ConfigureAwait(false);
+        JsonElement boundary = document.RootElement;
+        return boundary.GetProperty("schemaVersion").GetInt32() == 1 &&
+            boundary.GetProperty("stateCommits").GetArrayLength() == 0 &&
+            boundary.GetProperty("stateTargets").GetArrayLength() == 0 &&
+            boundary.GetProperty("memoryTargets").GetArrayLength() == 0 &&
+            boundary.GetProperty("memoryAliasProofs").GetArrayLength() == 0 &&
+            boundary.GetProperty("memoryPhis").GetArrayLength() == 0 &&
+            boundary.GetProperty("memoryOperations").GetArrayLength() == 0 &&
+            boundary.GetProperty("memoryBlockVersions").GetArrayLength() == 0 &&
+            boundary.GetProperty("memoryVersionIdentities").GetArrayLength() == 0;
+    }
+
     private static LocalCompilationTrace? ReadCompilationTrace(JsonElement result)
     {
         bool hasInvocation = result.TryGetProperty("compilationInvocationId", out var invocation);
@@ -721,15 +840,22 @@ public static class LocalMsBuildCompiler
             !invocation.TryGetGuid(out var id) || id == Guid.Empty || !hasStages ||
             stages.ValueKind != JsonValueKind.Array || stages.GetArrayLength() != expected.Length)
             throw new InvalidDataException("Invalid Local compiler stage trace.");
+        var observed = ImmutableArray.CreateBuilder<LocalCompilationStageObservation>(expected.Length);
         for (int i = 0; i < expected.Length; i++)
         {
             var row = stages[i];
-            if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Count() != 2 ||
-                row.GetProperty("stage").GetString() != expected[i].Stage ||
-                row.GetProperty("status").GetString() != expected[i].Status)
+            if (row.ValueKind != JsonValueKind.Object || row.EnumerateObject().Count() != 2)
+                throw new InvalidDataException("Invalid Local compiler stage row.");
+            string? stage = row.GetProperty("stage").GetString();
+            string? status = row.GetProperty("status").GetString();
+            if (stage != expected[i].Stage || status != expected[i].Status)
                 throw new InvalidDataException("Local scalar stage trace differs from the accepted candidate path.");
+            observed.Add(new(stage, status));
         }
-        return new(id, Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(stages.GetRawText()))));
+        return new(id, Convert.ToHexStringLower(SHA256.HashData(Wire.GetBytes(stages.GetRawText()))))
+        {
+            Stages = observed.MoveToImmutable()
+        };
     }
 
     private static LocalRuntimeObservationVerification.Assessment VerifyTaskInputs(Completion attempt, byte[] projection, CancellationToken token)

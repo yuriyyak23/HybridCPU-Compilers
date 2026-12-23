@@ -126,6 +126,9 @@ public sealed class LocalPublicationScope : IDisposable
         return new(Origin.InvocationId, Origin.AttemptId, ClaimId, admission.LeaseId, Origin.RequestSha256, DeadlineUtc,
             Predecessor, admission.Revision, admission.CaptureSha256, RetainedRun.Compilation) { PolicySha256 = RetainedRun.PolicySha256,
                 HostExecution = RetainedRun.HostExecution,
+                VerifiedAdmissionChecks = _hostLifetime.CanBeCanceled
+                    ? ["identity", "integrity", "freshness", "cancellation"]
+                    : ["identity", "integrity", "freshness"],
                 PredecessorManifestSha256 = admission.PredecessorManifestSha256 };
     }
 
@@ -186,30 +189,9 @@ public sealed class LocalPublicationScope : IDisposable
             admission.Compilation.CompilationTrace is null)
             throw new InvalidDataException("Local publication requires exact Core compilation input and stage bindings.");
 
-        async Task<PublicationDocument> ReadEvidenceAsync(string? fileName, string? expectedSha, int maximum)
-        {
-            CheckBinding(ClaimId, Origin, live);
-
-            var pins = RetainedRun.Documents.Where(pin => pin.Sha256 == expectedSha &&
-                (fileName is null || Path.GetFileName(pin.Path) == fileName)).Take(2).ToArray();
-            if (pins is not [var pin] || expectedSha is null)
-                throw new InvalidDataException("Local publication evidence does not belong to the admitted Host attempt.");
-            using var file = global::GeneratedOutputCapture.OpenPinnedRead(pin.Path);
-            if (file.Length < 2 || file.Length > maximum)
-                throw new InvalidDataException("Local publication evidence exceeds bounds.");
-            byte[] raw = new byte[(int)file.Length];
-            await file.ReadExactlyAsync(raw, live).ConfigureAwait(false);
-            var document = new PublicationDocument(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(raw),
-                Convert.ToHexStringLower(SHA256.HashData(raw)));
-            if (document.Sha256 != expectedSha)
-                throw new InvalidDataException("Local publication evidence changed during readback.");
-            CheckBinding(ClaimId, Origin, live);
-            return document;
-        }
-
         string attemptName = Origin.AttemptId.ToString("N");
-        var inventory = await ReadEvidenceAsync(attemptName + ".runtime-inventory.json", host.RuntimeInventorySha256, 4 * 1024 * 1024).ConfigureAwait(false);
-        var isolation = await ReadEvidenceAsync(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192).ConfigureAwait(false);
+        var inventory = await ReadEvidenceAsync(attemptName + ".runtime-inventory.json", host.RuntimeInventorySha256, 4 * 1024 * 1024, live).ConfigureAwait(false);
+        var isolation = await ReadEvidenceAsync(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192, live).ConfigureAwait(false);
         JsonDocument ParseHostObservation(PublicationDocument document, string schema, int maximumDepth)
         {
             live.ThrowIfCancellationRequested();
@@ -243,8 +225,8 @@ public sealed class LocalPublicationScope : IDisposable
                 observedDeadline.Offset != TimeSpan.Zero || observedDeadline != admission.DeadlineUtc)
                 throw new InvalidDataException("Local isolation deadline differs from the admitted Host attempt.");
         }
-        var compilation = await ReadEvidenceAsync("scalar-stage.json", host.CandidateResultSha256, 65_536).ConfigureAwait(false);
-        var provenance = await ReadEvidenceAsync(null, host.ProducerProvenanceSha256, 65_536).ConfigureAwait(false);
+        var compilation = await ReadEvidenceAsync("scalar-stage.json", host.CandidateResultSha256, 65_536, live).ConfigureAwait(false);
+        var provenance = await ReadEvidenceAsync(null, host.ProducerProvenanceSha256, 65_536, live).ConfigureAwait(false);
         using (var provenanceJson = JsonDocument.Parse(provenance.Bytes.AsMemory(),
             new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false }))
         {
@@ -258,7 +240,7 @@ public sealed class LocalPublicationScope : IDisposable
         }
         // Read selection from the Host-pinned policy retained before compilation.
         // The staged policy bytes are verified separately against that pin.
-        var hostPolicy = await ReadEvidenceAsync(null, admission.PolicySha256, 65_536).ConfigureAwait(false);
+        var hostPolicy = await ReadEvidenceAsync(null, admission.PolicySha256, 65_536, live).ConfigureAwait(false);
         using var frozenPolicy = JsonDocument.Parse(hostPolicy.Bytes.AsMemory(),
             new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
         var selection = frozenPolicy.RootElement;
@@ -625,6 +607,77 @@ public sealed class LocalPublicationScope : IDisposable
         }
     }
 
+    /// <summary>Read the pinned Core scalar stage under the original admitted Host lease.</summary>
+    public async Task<PublicationDocument> ReadAdmittedCompilationStageAsync(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        var admission = ReadAdmissionContext(live);
+        var result = await ReadEvidenceAsync("scalar-stage.json", admission.HostExecution?.CandidateResultSha256,
+            65_536, live).ConfigureAwait(false);
+        _engine.VerifyLocalCapture(this, live);
+        CheckBinding(ClaimId, Origin, live);
+        return result;
+    }
+
+    /// <summary>Verifies the ordinary Windows compiler token and job-drain observations of this live admission.</summary>
+    public async Task<PublicationDocument?> ReadVerifiedCompilerIsolationAsync(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        var admission = ReadAdmissionContext(live);
+        if (admission.HostExecution is not { CompilerAppContainerSid: { } sid, IsolationReceiptSha256: { } pin })
+            return null;
+
+        var receipt = await ReadEvidenceAsync(Origin.AttemptId.ToString("N") + ".isolation.json",
+            pin, 8192, live).ConfigureAwait(false);
+        using var json = JsonDocument.Parse(receipt.Bytes.AsMemory(),
+            new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
+        var root = json.RootElement;
+        var isolation = root.GetProperty("isolation");
+        if (root.GetProperty("schema").GetString() != "hardwarebridge/local-isolation-observation/v1" ||
+            root.GetProperty("invocationId").GetGuid() != admission.InvocationId ||
+            root.GetProperty("attemptId").GetGuid() != admission.AttemptId ||
+            root.GetProperty("intentSha256").GetString() != admission.IntentSha256 ||
+            !root.GetProperty("deadlineUtc").TryGetDateTimeOffset(out var deadline) || deadline.Offset != TimeSpan.Zero ||
+            deadline != admission.DeadlineUtc || isolation.GetProperty("compilerAppContainerSid").GetString() != sid ||
+            !isolation.GetProperty("compilerTokenVerified").GetBoolean() ||
+            !isolation.GetProperty("compilerJobDrained").GetBoolean() || !isolation.GetProperty("msBuildJobDrained").GetBoolean())
+            throw new InvalidDataException("Local compiler isolation observation differs from the original Host admission.");
+
+        _engine.VerifyLocalCapture(this, live);
+        CheckBinding(ClaimId, Origin, live);
+        return receipt;
+    }
+
+    private async Task<PublicationDocument> ReadEvidenceAsync(string? fileName, string? expectedSha, int maximum, CancellationToken live)
+    {
+        CheckBinding(ClaimId, Origin, live);
+
+        var pins = RetainedRun.Documents.Where(pin => pin.Sha256 == expectedSha &&
+            (fileName is null || Path.GetFileName(pin.Path) == fileName)).Take(2).ToArray();
+        if (pins is not [var pin] || expectedSha is null)
+            throw new InvalidDataException("Local publication evidence does not belong to the admitted Host attempt.");
+        using var file = global::GeneratedOutputCapture.OpenPinnedRead(pin.Path);
+        if (file.Length < 2 || file.Length > maximum)
+            throw new InvalidDataException("Local publication evidence exceeds bounds.");
+        byte[] raw = new byte[(int)file.Length];
+        await file.ReadExactlyAsync(raw, live).ConfigureAwait(false);
+        var document = new PublicationDocument(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(raw),
+            Convert.ToHexStringLower(SHA256.HashData(raw)));
+        if (document.Sha256 != expectedSha)
+            throw new InvalidDataException("Local publication evidence changed during readback.");
+        CheckBinding(ClaimId, Origin, live);
+        return document;
+    }
+
+    /// <summary>Read an exact matching predecessor BIR under this live Local admission.</summary>
+    public PublicationDocument ReadPredecessorBir(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        return _engine.ReadPredecessorBir(this, lifetime.Token);
+    }
+
     /// <summary>Read the issued Local bundle while its store lease and Host scope are live.</summary>
     public byte[] ReadAdmittedCapture(CancellationToken token = default)
     {
@@ -813,10 +866,31 @@ public sealed record LocalCompilationPins(string LocalSnapshotSha256, string Sem
     public string? SemanticProfile { get; init; }
     public LocalCompilationTrace? CompilationTrace { get; init; }
     public string? VerifiedSnapshotRequestSha256 { get; init; }
+    /// <summary>Structural type and width validation of the pinned canonical HWIR.</summary>
+    public bool VerifiedHwirTypesAndWidths { get; internal init; }
+    /// <summary>Scalar interface conformance to the pinned source signature and intent.</summary>
+    public bool VerifiedHwirInterface { get; internal init; }
+    /// <summary>Bounded Roslyn source admission for the pinned symbol and semantic profile.</summary>
+    public bool VerifiedSemanticAdmission { get; internal init; }
+    /// <summary>The pinned Core result was materialized from a verified pure scalar boundary.</summary>
+    public bool VerifiedPureScalarEffects { get; internal init; }
+    public string? BehavioralBoundarySha256 { get; internal init; }
+    public string? BehavioralReplayHwirSha256 { get; internal init; }
+    /// <summary>The pinned pure scalar BIR has no state or memory alias domain.</summary>
+    public bool VerifiedAliasFreeScalarBoundary { get; internal init; }
+    /// <summary>Pinned single-step combinational schedule with a dedicated logical operator per operation.</summary>
+    public bool VerifiedStaticSchedule { get; internal init; }
+    /// <summary>The pinned compile invocation was fresh and did not open a checkpoint.</summary>
+    public bool VerifiedFreshCompile { get; internal init; }
 }
 
 /// <summary>Observed domain invocation and exact ordered stage bytes, without policy assessment.</summary>
-public sealed record LocalCompilationTrace(Guid DomainInvocationId, string StagesSha256);
+public sealed record LocalCompilationTrace(Guid DomainInvocationId, string StagesSha256)
+{
+    public ImmutableArray<LocalCompilationStageObservation> Stages { get; internal init; } = [];
+}
+
+public sealed record LocalCompilationStageObservation(string Stage, string Status);
 
 /// <summary>Host observations only. CompilerImages hashes the ordered execution.json images array,
 /// not a full runtime closure or an isolation receipt.</summary>
@@ -825,6 +899,7 @@ public sealed record LocalHostExecutionPins(string CoreCliSha256, string MSBuild
 {
     public string? IsolationObservationSha256 { get; init; }
     public string? IsolationReceiptSha256 { get; init; }
+    public string? CompilerAppContainerSid { get; internal init; }
     public string? RuntimeInventorySha256 { get; init; }
     public string? SemanticContextSha256 { get; init; }
     public string? CaptureEnvelopeSha256 { get; init; }
@@ -848,5 +923,7 @@ public sealed record LocalAdmissionContext(Guid InvocationId, Guid AttemptId, Gu
     public LocalHostExecutionPins? HostExecution { get; init; }
     public string? PolicySha256 { get; init; }
     public string? PredecessorManifestSha256 { get; init; }
+    /// <summary>Checks performed by the live scope and store while issuing this observation.</summary>
+    public ImmutableArray<string> VerifiedAdmissionChecks { get; internal init; } = [];
     public string Publication => "NotRun";
 }

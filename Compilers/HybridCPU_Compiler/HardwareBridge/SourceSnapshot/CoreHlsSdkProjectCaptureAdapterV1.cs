@@ -2450,6 +2450,17 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace.")).ReadPredecessorBir(scope, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     private CoreHlsProjectPinV1 ProjectPin(string projectId, CoreHlsProjectPinV1? expected,
         CoreHlsCaptureRunV1? replacement, CancellationToken token, bool reconcile,
         Guid? correlationId, out CoreHlsProjectPinMeasurementV1? measurement, bool localRead = false)
@@ -3339,7 +3350,18 @@ internal sealed class CaptureWorkspace : IDisposable
     private AuthorityLock OpenAuthorityLock(string lockPath, ProjectPinMeasurement? measurement, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        FileStream machine = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        FileStream? machine = null;
+        long retryUntil = System.Diagnostics.Stopwatch.GetTimestamp() +
+            (long)(System.Diagnostics.Stopwatch.Frequency * 5.0);
+        while (machine is null)
+        {
+            token.ThrowIfCancellationRequested();
+            try { machine = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (System.Diagnostics.Stopwatch.GetTimestamp() < retryUntil)
+            {
+                Thread.Sleep(50);
+            }
+        }
         try
         {
             GeneratedOutputCapture.CheckSingleLink(machine);
@@ -4198,7 +4220,11 @@ internal sealed class CaptureWorkspace : IDisposable
     {
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         var retained = scope.RetainedRun;
-        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 22)
+        string? birPin = retained.Compilation.BehavioralBoundarySha256;
+        var birDocuments = retained.Documents.Where(document =>
+            Path.GetFileName(document.Path) == "scalar-stage.json.scalar-bir.json").Take(2).ToArray();
+        if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 22 + (birPin is null ? 0 : 1) ||
+            (birPin is null ? birDocuments.Length != 0 : birDocuments is not [var bir] || bir.Sha256 != birPin))
             throw new InvalidDataException("Local capture documents unavailable.");
         var rows = new List<object>();
         long total = 0;
@@ -4336,6 +4362,73 @@ internal sealed class CaptureWorkspace : IDisposable
         RequireLiveLease(state, active);
         scope.CheckBinding(claim, origin, token);
         return blob;
+    }
+
+    internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token)
+    {
+        var origin = scope.Origin;
+        var claim = scope.ClaimId;
+        scope.CheckBinding(claim, origin, token);
+        using AuthorityLock gate = Lock(token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        var admission = scope.Admission ?? throw new InvalidDataException("Missing Local admission.");
+        var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
+        RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
+        if (state.LocalPublications?.GetValueOrDefault(scope.Predecessor.ProjectId) is not { } predecessor ||
+            predecessor.WorkspaceManifestSha256 != admission.PredecessorManifestSha256 ||
+            !state.Blobs.TryGetValue(predecessor.CaptureSha256, out var capture))
+            throw new InvalidDataException("Missing the admitted Local predecessor capture.");
+
+        const int maximumBirBytes = 16 * 1024 * 1024;
+        if (capture.Length is < 2 or > CoreCSharpHlsRequestV2.MaxRequestBytes)
+            throw new InvalidDataException("Local predecessor capture exceeds read bounds.");
+        using var file = global::GeneratedOutputCapture.OpenPinnedRead(Local(capture.Capture + ".capture"));
+        if (file.Length != capture.Length)
+            throw new InvalidDataException("Local predecessor capture length differs from its pin.");
+        byte[] raw = new byte[capture.Length];
+        ReadLocalBytes(file, raw, scope, token);
+        if (Convert.ToHexStringLower(SHA256.HashData(raw)) != capture.Capture)
+            throw new InvalidDataException("Local predecessor capture bytes differ from their pin.");
+        Interlocked.Add(ref verifiedBytes, raw.Length);
+        using var document = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
+        var root = document.RootElement;
+        var old = root.GetProperty("Compilation");
+        var retained = scope.RetainedRun;
+        var current = retained.Compilation;
+        var oldExecution = root.GetProperty("HostExecution");
+        var currentExecution = retained.HostExecution;
+        if (root.GetProperty("schema").GetString() != "hardwarebridge/local-store-capture/v2" ||
+            root.GetProperty("InvocationId").GetGuid() != predecessor.InvocationId ||
+            root.GetProperty("AttemptId").GetGuid() != predecessor.AttemptId ||
+            root.GetProperty("claimId").GetGuid() != predecessor.ClaimId ||
+            root.GetProperty("RequestSha256").GetString() != predecessor.IntentSha256 ||
+            root.GetProperty("leaseId").GetGuid() != predecessor.LeaseId ||
+            root.GetProperty("leaseDeadlineUtcTicks").GetInt64() != predecessor.LeaseDeadlineUtcTicks ||
+            old.GetProperty("LocalSnapshotSha256").GetString() != capture.Snapshot ||
+            currentExecution.SemanticContextSha256 is null ||
+            oldExecution.GetProperty("SemanticContextSha256").GetString() != currentExecution.SemanticContextSha256 ||
+            oldExecution.GetProperty("CoreCliSha256").GetString() != currentExecution.CoreCliSha256 ||
+            oldExecution.GetProperty("CompilerSha256").GetString() != currentExecution.CompilerSha256 ||
+            oldExecution.GetProperty("MSBuildSha256").GetString() != currentExecution.MSBuildSha256 ||
+            oldExecution.GetProperty("ProducerSourceSnapshotSha256").GetString() != currentExecution.ProducerSourceSnapshotSha256 ||
+            current.BehavioralBoundarySha256 is not { } pin ||
+            old.GetProperty("BehavioralBoundarySha256").GetString() != pin ||
+            old.GetProperty("SemanticSnapshotSha256").GetString() != current.SemanticSnapshotSha256 ||
+            old.GetProperty("SemanticSymbolDigest").GetString() != current.SemanticSymbolDigest ||
+            old.GetProperty("SemanticProfile").GetString() != current.SemanticProfile)
+            throw new InvalidDataException("Local predecessor BIR differs from the admitted compilation.");
+
+        var rows = root.GetProperty("documents").EnumerateArray().Where(row =>
+            Path.GetFileName(row.GetProperty("Path").GetString()) == "scalar-stage.json.scalar-bir.json").Take(2).ToArray();
+        if (rows is not [var row] || row.GetProperty("Sha256").GetString() != pin ||
+            row.GetProperty("bytes").GetString() is not { Length: > 0 and <= ((maximumBirBytes + 2) / 3) * 4 } encoded)
+            throw new InvalidDataException("Missing a unique bounded Local predecessor BIR document.");
+        byte[] bytes = Convert.FromBase64String(encoded);
+        if (bytes.Length is < 2 or > maximumBirBytes || Convert.ToHexStringLower(SHA256.HashData(bytes)) != pin)
+            throw new InvalidDataException("Local predecessor BIR bytes differ from the pin.");
+        RequireLocalHead(admission.Revision, token);
+        RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, lease, token);
+        return new(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(bytes), pin);
     }
 
     internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token, bool copyBytes)

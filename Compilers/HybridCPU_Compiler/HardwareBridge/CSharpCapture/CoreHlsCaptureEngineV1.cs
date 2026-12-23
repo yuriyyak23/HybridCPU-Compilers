@@ -345,6 +345,9 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadLocal(scope, token, copyBytes: true);
 
+    internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token) =>
+        _snapshots.ReadPredecessorBir(scope, token);
+
     internal void VerifyLocalCapture(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadLocal(scope, token, copyBytes: false);
 
