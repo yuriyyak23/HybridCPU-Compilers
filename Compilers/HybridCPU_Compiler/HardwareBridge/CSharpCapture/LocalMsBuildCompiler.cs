@@ -373,11 +373,36 @@ public static class LocalMsBuildCompiler
             await using (var file = new FileStream(envelope, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 await file.WriteAsync(bytes, live).ConfigureAwait(false);
             using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
+            JsonElement? preparedScalar = null;
             if (fresh)
             {
                 string snapshotPath = Path.Combine(root, "snapshot-request.json");
                 await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "snapshot-local-capture", envelope,
                     envelopeSha, snapshotPath).ConfigureAwait(false);
+                if (publication is not null && context is not null &&
+                    Environment.GetEnvironmentVariable("CW_LOCAL_PREPARE_SCALAR") == "1")
+                {
+                    string preparedPath = Path.Combine(root, "scalar-input-pins.json");
+                    await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "prepare-local-scalar", envelope,
+                        envelopeSha, snapshotPath, context.Path, context.Sha256, preparedPath).ConfigureAwait(false);
+                    var preparedPin = RetainCoreFile(preparedPath, "circuitweave.local-scalar-input-pins/v1", out var preparedJson);
+                    using (preparedJson)
+                    {
+                        var input = preparedJson.RootElement;
+                        if (input.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                            input.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                            Digest(input, "manifestSha256") != envelopeSha ||
+                            Digest(input, "contextSha256") != context.Sha256 ||
+                            input.GetProperty("verifiedPolicySha256").GetString() != hostPolicy?.Sha256 ||
+                            input.GetProperty("status").GetString() != "InputsResolved" ||
+                            input.GetProperty("compilation").GetString() != "NotRun" ||
+                            input.GetProperty("publication").GetString() != "NotRun")
+                            throw new InvalidDataException("Prepared scalar inputs differ from the live Host attempt.");
+                        preparedScalar = input.Clone();
+                    }
+                    retainedDocuments.Add(preparedPin);
+                    CheckLive();
+                }
                 if (context is not null)
                     await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "compile-local-scalar", envelope,
                         envelopeSha, snapshotPath, context.Path, context.Sha256,
@@ -421,6 +446,11 @@ public static class LocalMsBuildCompiler
                             result.GetProperty("status").GetString() != "CandidateOnly" ||
                             result.GetProperty("publication").GetString() != "NotRun")
                             throw new InvalidDataException("Local retention differs from this Host execution.");
+                        if (preparedScalar is { } prepared &&
+                            new[] { "localSnapshotSha256", "snapshotRequestSha256", "semanticSnapshotSha256",
+                                "symbolDigest", "semanticProfile", "companionSha256" }.Any(name =>
+                                prepared.GetProperty(name).GetString() != result.GetProperty(name).GetString()))
+                            throw new InvalidDataException("Scalar compilation differs from the prepared input pins.");
                         string? hwirArtifactSha256 = null;
                         if (result.TryGetProperty("hwirArtifactSha256", out _))
                         {
