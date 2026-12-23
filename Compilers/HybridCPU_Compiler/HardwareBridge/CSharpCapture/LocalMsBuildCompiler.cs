@@ -406,7 +406,11 @@ public static class LocalMsBuildCompiler
                             ? verifiedPolicy.GetString() : null;
                         string? verifiedSnapshotRequest = result.TryGetProperty("snapshotRequestSha256", out _)
                             ? Digest(result, "snapshotRequestSha256") : null;
-                        if (result.GetProperty("manifestSha256").GetString() != envelopeSha ||
+                        if (result.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                            result.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                            input.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                            input.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                            result.GetProperty("manifestSha256").GetString() != envelopeSha ||
                             input.GetProperty("intentSha256").GetString() != scope.RequestSha256 ||
                             input.GetProperty("projectionSha256").GetString() != projectionSha ||
                             input.GetProperty("executionSha256").GetString() != executionSha ||

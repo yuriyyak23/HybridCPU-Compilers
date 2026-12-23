@@ -149,6 +149,7 @@ public sealed class LocalPublicationScope : IDisposable
         StagedPublicationDocuments documents, CancellationToken token)
     {
         var authorize = _authorize ?? throw new InvalidOperationException("Local Host publication authority is unavailable.");
+        if (_consumer is null) throw new InvalidOperationException("The Host has no bound publication consumer.");
         if (StagedWorkspace is null || !Path.IsPathFullyQualified(StagedWorkspace) ||
             Path.GetFullPath(StagedWorkspace) != StagedWorkspace)
             throw new InvalidOperationException("Local Host has no canonical staging workspace.");
@@ -185,7 +186,7 @@ public sealed class LocalPublicationScope : IDisposable
             admission.Compilation.CompilationTrace is null)
             throw new InvalidDataException("Local publication requires exact Core compilation input and stage bindings.");
 
-        PublicationDocument ReadEvidence(string? fileName, string? expectedSha, int maximum)
+        async Task<PublicationDocument> ReadEvidenceAsync(string? fileName, string? expectedSha, int maximum)
         {
             CheckBinding(ClaimId, Origin, live);
 
@@ -197,7 +198,7 @@ public sealed class LocalPublicationScope : IDisposable
             if (file.Length < 2 || file.Length > maximum)
                 throw new InvalidDataException("Local publication evidence exceeds bounds.");
             byte[] raw = new byte[(int)file.Length];
-            file.ReadExactly(raw);
+            await file.ReadExactlyAsync(raw, live).ConfigureAwait(false);
             var document = new PublicationDocument(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(raw),
                 Convert.ToHexStringLower(SHA256.HashData(raw)));
             if (document.Sha256 != expectedSha)
@@ -207,13 +208,57 @@ public sealed class LocalPublicationScope : IDisposable
         }
 
         string attemptName = Origin.AttemptId.ToString("N");
-        var inventory = ReadEvidence(attemptName + ".runtime-inventory.json", host.RuntimeInventorySha256, 4 * 1024 * 1024);
-        var isolation = ReadEvidence(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192);
-        var compilation = ReadEvidence("scalar-stage.json", host.CandidateResultSha256, 65_536);
-        var provenance = ReadEvidence(null, host.ProducerProvenanceSha256, 65_536);
+        var inventory = await ReadEvidenceAsync(attemptName + ".runtime-inventory.json", host.RuntimeInventorySha256, 4 * 1024 * 1024).ConfigureAwait(false);
+        var isolation = await ReadEvidenceAsync(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192).ConfigureAwait(false);
+        JsonDocument ParseHostObservation(PublicationDocument document, string schema, int maximumDepth)
+        {
+            live.ThrowIfCancellationRequested();
+            var parsed = JsonDocument.Parse(document.Bytes.AsMemory(),
+                new JsonDocumentOptions { MaxDepth = maximumDepth, AllowDuplicateProperties = false });
+            try
+            {
+                var observation = parsed.RootElement;
+                if (observation.GetProperty("schema").GetString() != schema ||
+                    observation.GetProperty("attemptId").GetGuid() != admission.AttemptId ||
+                    observation.GetProperty("invocationId").GetGuid() != admission.InvocationId ||
+                    observation.GetProperty("intentSha256").GetString() != admission.IntentSha256)
+                    throw new InvalidDataException("Local observation differs from the admitted Host attempt.");
+                return parsed;
+            }
+            catch
+            {
+                parsed.Dispose();
+                throw;
+            }
+        }
+
+        using (var runtimeJson = ParseHostObservation(inventory, "hardwarebridge/local-runtime-inventory/v1", 16))
+        {
+            if (runtimeJson.RootElement.GetProperty("closure").GetString() != "Incomplete")
+                throw new InvalidDataException("Unsupported Local runtime inventory closure.");
+        }
+        using (var isolationJson = ParseHostObservation(isolation, "hardwarebridge/local-isolation-observation/v1", 8))
+        {
+            if (!isolationJson.RootElement.GetProperty("deadlineUtc").TryGetDateTimeOffset(out var observedDeadline) ||
+                observedDeadline.Offset != TimeSpan.Zero || observedDeadline != admission.DeadlineUtc)
+                throw new InvalidDataException("Local isolation deadline differs from the admitted Host attempt.");
+        }
+        var compilation = await ReadEvidenceAsync("scalar-stage.json", host.CandidateResultSha256, 65_536).ConfigureAwait(false);
+        var provenance = await ReadEvidenceAsync(null, host.ProducerProvenanceSha256, 65_536).ConfigureAwait(false);
+        using (var provenanceJson = JsonDocument.Parse(provenance.Bytes.AsMemory(),
+            new JsonDocumentOptions { MaxDepth = 4, AllowDuplicateProperties = false }))
+        {
+            var producer = provenanceJson.RootElement;
+            if (producer.ValueKind != JsonValueKind.Object || producer.EnumerateObject().Count() != 3 ||
+                producer.GetProperty("schema").GetString() != "hardwarebridge/local-producer-provenance/v1" ||
+                producer.GetProperty("producerImageSha256").GetString() != host.CoreCliSha256 ||
+                host.ProducerSourceSnapshotSha256 is null ||
+                producer.GetProperty("producerSourceSnapshotSha256").GetString() != host.ProducerSourceSnapshotSha256)
+                throw new InvalidDataException("Local producer provenance differs from the admitted Host execution.");
+        }
         // Read selection from the Host-pinned policy retained before compilation.
         // The staged policy bytes are verified separately against that pin.
-        var hostPolicy = ReadEvidence(null, admission.PolicySha256, 65_536);
+        var hostPolicy = await ReadEvidenceAsync(null, admission.PolicySha256, 65_536).ConfigureAwait(false);
         using var frozenPolicy = JsonDocument.Parse(hostPolicy.Bytes.AsMemory(),
             new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
         var selection = frozenPolicy.RootElement;
