@@ -5253,6 +5253,7 @@ internal sealed class CaptureWorkspace : IDisposable
         if (current.LedgerSha256 != receipt.LedgerSha256 || current.Generation != receipt.AuthorityGeneration ||
             state.LocalPublications?.GetValueOrDefault(receipt.ProjectId) != receipt.Publication ||
             !IsConsumed(state, LocalClaimKey(receipt.Publication.ClaimId), token) ||
+            !IsConsumed(state, LocalRunKey(receipt.Publication.AttemptId), token) ||
             !state.Blobs.TryGetValue(receipt.Publication.CaptureSha256, out var capture))
             throw new InvalidDataException("Authority does not report the original Local publication.");
         using var pinned = OpenVerifiedBlob(capture, token);
