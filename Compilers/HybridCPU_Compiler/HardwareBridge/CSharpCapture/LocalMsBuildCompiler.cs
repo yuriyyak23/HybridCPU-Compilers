@@ -42,13 +42,135 @@ public static class LocalMsBuildCompiler
         string ProjectionSha256, string EnvelopePath, string EnvelopeSha256)
     {
         public LocalPackedTransitionPreparation? PackedTransitionPreparation { get; internal init; }
+        public LocalPackedTransitionCandidateObservation? PackedCandidate { get; internal init; }
+        public bool PackedCandidateReaderAccepted { get; internal init; }
     }
 
     public sealed record LocalPackedTransitionPreparation(Guid InvocationId, Guid AttemptId,
         string ReceiptPath, string ReceiptSha256,
         string BindingPath, string BindingSha256, string CaptureSha256, string SnapshotRequestSha256,
         string LocalSnapshotSha256, string ContextSha256, string CompanionSha256,
-        string SemanticSnapshotSha256, string SelectedMethodDocumentationId);
+        string SemanticSnapshotSha256, string SelectedMethodDocumentationId)
+    {
+        // These pins are copied only from Host inputs held and checked in this attempt.
+        // A null policy or producer pin means that this non-publication candidate route
+        // did not receive that authority input; it is not inferred from candidate bytes.
+        public string RequestSha256 { get; internal init; } = "";
+        public string? PolicySha256 { get; internal init; }
+        public string? ProducerProvenanceSha256 { get; internal init; }
+        public string ProfileId { get; internal init; } = "";
+        public string SourceSha256 { get; internal init; } = "";
+        public string CaptureManifestPath { get; internal init; } = "";
+        public string SnapshotRequestPath { get; internal init; } = "";
+        public string ContextPath { get; internal init; } = "";
+        public string CompanionPath { get; internal init; } = "";
+        public LocalPackedTransitionCompilation? Compilation { get; internal init; }
+    }
+
+    public sealed record LocalPackedTransitionCompilation(string ReceiptPath, string ReceiptSha256,
+        string Status, string? HwirSha256, long? HwirBytes, string? RtlSha256, long? RtlBytes)
+    {
+        // Preserve the exact validated CandidateOnly binding for a downstream reader.
+        // These values do not grant admission, lease, CAS, or applied-run authority.
+        public string ManifestSha256 { get; internal init; } = "";
+        public string RequestSha256 { get; internal init; } = "";
+        public string SnapshotRequestSha256 { get; internal init; } = "";
+        public string LocalSnapshotSha256 { get; internal init; } = "";
+        public string SemanticSnapshotSha256 { get; internal init; } = "";
+        public string ContextSha256 { get; internal init; } = "";
+        public string? PolicySha256 { get; internal init; }
+        public string? ProducerProvenanceSha256 { get; internal init; }
+        public string CompanionSha256 { get; internal init; } = "";
+        public string PreparedReceiptSha256 { get; internal init; } = "";
+        public string PreparedBindingSha256 { get; internal init; } = "";
+        public string ProfileId { get; internal init; } = "";
+        public string SelectedMethodDocumentationId { get; internal init; } = "";
+        public string SourceSha256 { get; internal init; } = "";
+        public string HwirPath { get; internal init; } = "";
+        public string RtlPath { get; internal init; } = "";
+    }
+
+    internal sealed class CandidateReadLifetime(CancellationToken token, Action checkLive)
+    {
+        private int _active = 1;
+        public void Check()
+        {
+            token.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _active) == 0, this);
+            checkLive();
+            token.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _active) == 0, this);
+        }
+        public void Revoke() => Interlocked.Exchange(ref _active, 0);
+    }
+
+    /// <summary>A raw file input whose bytes are re-opened and hashed by the consuming reader.</summary>
+    public sealed record LocalPackedTransitionCandidateFile(string Path, long Bytes, string Sha256, long MaximumBytes)
+    {
+        internal CandidateReadLifetime? HostLifetime { get; init; }
+
+        public byte[] ReadVerified(long maximumBytes)
+        {
+            CandidateReadLifetime? lifetime = HostLifetime;
+            lifetime?.Check();
+            if (MaximumBytes is < 1 or > int.MaxValue || maximumBytes is < 1 || maximumBytes > MaximumBytes ||
+                Bytes is < 1 || Bytes > maximumBytes ||
+                !System.IO.Path.IsPathFullyQualified(Path) || Path != System.IO.Path.GetFullPath(Path) || !IsSha256(Sha256))
+                throw new InvalidDataException("Packed candidate input path or length is outside its Host bound.");
+            using FileStream stream = GeneratedOutputCapture.OpenPinnedRead(Path);
+            if (stream.Length != Bytes)
+                throw new InvalidDataException("Packed candidate input length changed after Host verification.");
+            byte[] raw = new byte[checked((int)Bytes)];
+            using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            int offset = 0;
+            while (offset < raw.Length)
+            {
+                lifetime?.Check();
+                int count = Math.Min(64 * 1024, raw.Length - offset);
+                stream.ReadExactly(raw.AsSpan(offset, count));
+                hash.AppendData(raw, offset, count);
+                offset += count;
+            }
+            lifetime?.Check();
+            string observed = Convert.ToHexStringLower(hash.GetHashAndReset());
+            if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(observed), Convert.FromHexString(Sha256)))
+                throw new InvalidDataException("Packed candidate input SHA changed after Host verification.");
+            lifetime?.Check();
+            return raw;
+        }
+    }
+
+    /// <summary>
+    /// Host-verified raw inputs for the Studio CandidateOnly reader. It contains no claim,
+    /// admission lease, ledger revision, CAS receipt, or applied-run grant.
+    /// </summary>
+    public sealed record LocalPackedTransitionCandidateObservation(
+        Guid InvocationId, Guid AttemptId,
+        LocalPackedTransitionCandidateFile HostIntent,
+        LocalPackedTransitionCandidateFile CaptureManifest,
+        LocalPackedTransitionCandidateFile SnapshotRequest,
+        LocalPackedTransitionCandidateFile Context,
+        LocalPackedTransitionCandidateFile Companion,
+        LocalPackedTransitionCandidateFile? Policy,
+        LocalPackedTransitionCandidateFile PreparedReceipt,
+        LocalPackedTransitionCandidateFile PreparedBinding,
+        LocalPackedTransitionCandidateFile StageReceipt,
+        LocalPackedTransitionCandidateFile Hwir,
+        LocalPackedTransitionCandidateFile Rtl,
+        LocalPackedTransitionCandidateFile? ProducerProvenance,
+        string AttemptRoot, string RequestSha256, string CoreImageSha256, string ProjectPath, string ProjectSha256,
+        string SourcePath, string SourceSha256, string LocalSnapshotSha256,
+        long SourceBytes, string? VerifiedPolicySha256, string? ProducerSourceSnapshotSha256,
+        string SemanticSnapshotSha256, string ProfileId, string SelectedMethodDocumentationId,
+        DateTimeOffset DeadlineUtc)
+    {
+        public string Status => "CandidateOnly";
+        public string Admission => "NotRun";
+        public string Publication => "NotRun";
+    }
+
+    public delegate Task<bool> PackedCandidateReader(LocalPackedTransitionCandidateObservation candidate,
+        Action revalidateHost, CancellationToken token);
 
     public sealed record Completion(LocalCompilerHost.Completion Compiler, BuildSelection Build,
         int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc)
@@ -76,9 +198,11 @@ public static class LocalMsBuildCompiler
     internal static Task<VerifiedObservation> RunFreshPackedTransitionPreparationAsync(LocalCompilerHost host,
         LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
         DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
-        LocalCompilerHost.ImagePin companion, CancellationToken token) =>
+        LocalCompilerHost.ImagePin companion, CancellationToken token, bool compilePackedTransition = false,
+        PackedCandidateReader? candidateReader = null) =>
         RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
-            new Dictionary<string, string>(), true, context, token, packedCompanionPin: companion);
+            new Dictionary<string, string>(), true, context, token, packedCompanionPin: companion,
+            compilePackedTransition: compilePackedTransition, packedCandidateReader: candidateReader);
 
     /// <summary>Retain one fresh Local result inside the live Host attempt. The callback
     /// receives no CAS authority. Handles expire when it returns.</summary>
@@ -108,7 +232,8 @@ public static class LocalMsBuildCompiler
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null,
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
         LocalPublicationScope.PublicationConsumer? consumer = null,
-        LocalCompilerHost.ImagePin? packedCompanionPin = null)
+        LocalCompilerHost.ImagePin? packedCompanionPin = null, bool compilePackedTransition = false,
+        PackedCandidateReader? packedCandidateReader = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -116,6 +241,8 @@ public static class LocalMsBuildCompiler
         if (packedCompanionPin is not null && (!fresh || context is null || workspace is not null ||
             !Path.IsPathFullyQualified(packedCompanionPin.Path) || !IsSha256(packedCompanionPin.Sha256)))
             throw new InvalidDataException("Packed preparation requires a fresh non-publication Host capture and independent companion pin.");
+        if (packedCandidateReader is not null && (!compilePackedTransition || packedCompanionPin is null || workspace is not null))
+            throw new InvalidDataException("Packed candidate reader requires one fresh non-publication CandidateOnly Host stage.");
         long startTime = Stopwatch.GetTimestamp();
         DateTimeOffset deadlineUtc = DateTimeOffset.UtcNow.Add(scope.Timeout);
         lifetime.CancelAfter(scope.Timeout);
@@ -141,8 +268,11 @@ public static class LocalMsBuildCompiler
         Exception? executionFailure = null;
         var retainedDocuments = new List<LocalCompilerHost.ImagePin>();
         LocalCompilerHost.ImagePin? hostPolicy = null;
+        long? hostPolicyBytes = null;
         string? producerSourceSnapshotSha256 = null;
         string? producerProvenanceSha256 = null;
+        string? producerProvenancePath = null;
+        long? producerProvenanceBytes = null;
         try
         {
             if (fresh)
@@ -211,6 +341,8 @@ public static class LocalMsBuildCompiler
                             throw new InvalidDataException("Local producer provenance differs from the selected Core image.");
                         producerSourceSnapshotSha256 = Digest(producer, "producerSourceSnapshotSha256");
                         producerProvenanceSha256 = pin.Sha256;
+                        producerProvenancePath = pin.Path;
+                        producerProvenanceBytes = provenanceFile.Length;
                         retainedDocuments.Add(pin);
                     }
                 }
@@ -218,7 +350,9 @@ public static class LocalMsBuildCompiler
                 {
                     var pin = new LocalCompilerHost.ImagePin(policy.GetProperty("path").GetString()!,
                         policy.GetProperty("sha256").GetString()!);
-                    held.Push(Open(pin, live, 65_536));
+                        FileStream heldPolicy = Open(pin, live, 65_536);
+                        hostPolicyBytes = heldPolicy.Length;
+                        held.Push(heldPolicy);
                     retainedDocuments.Add(pin);
                     hostPolicy = pin;
                 }
@@ -399,6 +533,15 @@ public static class LocalMsBuildCompiler
             using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
             JsonElement? preparedScalar = null;
             LocalPackedTransitionPreparation? packedPreparation = null;
+            string? packedSourcePath = null;
+            string? packedSourceSha256 = null;
+            long? packedSourceBytes = null;
+            long? packedSnapshotRequestBytes = null;
+            long? packedPreparedReceiptBytes = null;
+            long? packedBindingBytes = null;
+            long? packedStageReceiptBytes = null;
+            LocalPackedTransitionCandidateObservation? packedCandidate = null;
+            bool packedCandidateReaderAccepted = false;
             LocalPublicationScope.PublicationDocument? resumedBir = null;
             CoreHlsLocalPublishedProject? resumedOrigin = null;
             string? expectedResumedHwirSha256 = null;
@@ -434,6 +577,7 @@ public static class LocalMsBuildCompiler
                             Digest(receipt, "captureSha256") != envelopeSha ||
                             Digest(receipt, "contextSha256") != context!.Sha256 ||
                             Digest(receipt, "companionSha256") != packedCompanionPin.Sha256 ||
+                            receipt.GetProperty("verifiedPolicySha256").GetString() != hostPolicy?.Sha256 ||
                             receipt.GetProperty("profileId").GetString() != "hwp-packed-transition-v1" ||
                             receipt.GetProperty("compilation").GetString() != "NotRun" ||
                             receipt.GetProperty("publication").GetString() != "NotRun" ||
@@ -456,7 +600,7 @@ public static class LocalMsBuildCompiler
                                    new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false }))
                         {
                             JsonElement value = binding.RootElement;
-                            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != 13 ||
+                            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != 14 ||
                                 value.GetProperty("schema").GetString() != "circuitweave.local-packed-transition-binding/v1" ||
                                 value.GetProperty("status").GetString() != "Bound" ||
                                 value.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
@@ -464,15 +608,34 @@ public static class LocalMsBuildCompiler
                                 Digest(value, "manifestSha256") != envelopeSha ||
                                 Digest(value, "contextSha256") != context.Sha256 ||
                                 Digest(value, "companionSha256") != packedCompanionPin.Sha256 ||
+                                value.GetProperty("verifiedPolicySha256").GetString() != hostPolicy?.Sha256 ||
                                 Digest(value, "semanticSnapshotSha256") != Digest(receipt, "semanticSnapshotSha256") ||
                                 value.GetProperty("profileId").GetString() != "hwp-packed-transition-v1" ||
-                                value.GetProperty("selectedMethodDocumentationId").GetString() != method ||
-                                value.GetProperty("transition").ValueKind != JsonValueKind.Object)
+                                value.GetProperty("selectedMethodDocumentationId").GetString() != method)
                                 throw new InvalidDataException("Packed Local binding sidecar differs from the active Host receipt.");
+                            JsonElement transition = value.GetProperty("transition");
+                            JsonElement selected = transition.ValueKind == JsonValueKind.Object &&
+                                transition.TryGetProperty("selection", out var selection) ? selection : default;
+                            if (transition.ValueKind != JsonValueKind.Object ||
+                                transition.GetProperty("schema").GetString() != "circuitweave.packed-transition/v2" ||
+                                selected.ValueKind != JsonValueKind.Object || selected.EnumerateObject().Count() != 8 ||
+                                selected.GetProperty("methodDocumentationId").GetString() != method)
+                                throw new InvalidDataException("Packed transition selection schema differs from the Host receipt.");
+                            string selectedSourcePath = selected.GetProperty("sourcePath").GetString() ?? "";
+                            if (selectedSourcePath.Length is < 1 or > 512 || Path.GetFileName(selectedSourcePath) != selectedSourcePath ||
+                                selectedSourcePath.Contains(':') || selectedSourcePath is "." or "..")
+                                throw new InvalidDataException("Packed transition source path is not a captured flat source name.");
+                            string sourceSha = Digest(selected, "sourceSha256");
+                            long sourceBytes = VerifyCapturedSource(envelopeFile, scope, selectedSourcePath, sourceSha, live, held);
+                            packedSourcePath = selectedSourcePath;
+                            packedSourceSha256 = sourceSha;
+                            packedSourceBytes = sourceBytes;
                             string snapshotRequestSha = Digest(value, "snapshotRequestSha256");
                             string localSnapshotSha = Digest(value, "localSnapshotSha256");
-                            using var snapshotRequest = Open(new LocalCompilerHost.ImagePin(snapshotPath, snapshotRequestSha), live,
+                            var snapshotRequest = Open(new LocalCompilerHost.ImagePin(snapshotPath, snapshotRequestSha), live,
                                 CoreCSharpHlsRequestV2.MaxRequestBytes);
+                            held.Push(snapshotRequest);
+                            packedSnapshotRequestBytes = snapshotRequest.Length;
                             snapshotRequest.Position = 0;
                             using var snapshotJson = JsonDocument.Parse(snapshotRequest,
                                 new JsonDocumentOptions { MaxDepth = 12, AllowDuplicateProperties = false });
@@ -483,11 +646,212 @@ public static class LocalMsBuildCompiler
                             packedPreparation = new(scope.InvocationId, scope.AttemptId, receiptPin.Path, receiptPin.Sha256,
                                 packedRequestPath, requestSha, envelopeSha, snapshotRequestSha, localSnapshotSha,
                                 context.Sha256, packedCompanionPin.Sha256,
-                                Digest(receipt, "semanticSnapshotSha256"), method);
+                                Digest(receipt, "semanticSnapshotSha256"), method)
+                            {
+                                RequestSha256 = scope.RequestSha256,
+                                PolicySha256 = hostPolicy?.Sha256,
+                                ProducerProvenanceSha256 = producerProvenanceSha256,
+                                ProfileId = receipt.GetProperty("profileId").GetString() ?? "",
+                                SourceSha256 = sourceSha,
+                                CaptureManifestPath = envelope,
+                                SnapshotRequestPath = snapshotPath,
+                                ContextPath = context.Path,
+                                CompanionPath = packedCompanionPin.Path
+                            };
                         }
-                        held.Push(Open(receiptPin, live, 65_536));
+                        FileStream heldReceipt = Open(receiptPin, live, 65_536);
+                        packedPreparedReceiptBytes = heldReceipt.Length;
+                        held.Push(heldReceipt);
+                        packedBindingBytes = requestFile.Length;
                     }
                     CheckLive();
+                    if (compilePackedTransition)
+                    {
+                        LocalPackedTransitionPreparation verifiedPreparation = packedPreparation ??
+                            throw new InvalidDataException("Missing verified packed preparation receipt.");
+                        string stagePath = Path.Combine(root, "packed-transition-stage.json");
+                        bool compileRefused = false;
+                        try
+                        {
+                            await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "compile-local-packed-transition-v1",
+                                envelope, envelopeSha, snapshotPath, context!.Path, context.Sha256,
+                                packedCompanionPin.Path, packedCompanionPin.Sha256,
+                                verifiedPreparation.ReceiptPath, verifiedPreparation.ReceiptSha256, stagePath).ConfigureAwait(false);
+                        }
+                        catch (InvalidDataException) when (File.Exists(stagePath))
+                        {
+                            // Core returns exit 2 only with its bounded refusal receipt. Validate it below.
+                            compileRefused = true;
+                        }
+                        CheckLive();
+                        var stageReceiptPin = ReadPackedCompilationReceipt(stagePath, out var stageDocument);
+                        FileStream heldStage = Open(stageReceiptPin, live, 65_536);
+                        packedStageReceiptBytes = heldStage.Length;
+                        held.Push(heldStage);
+                        using (stageDocument)
+                        {
+                            JsonElement stage = stageDocument.RootElement;
+                            string status = stage.GetProperty("status").GetString() ?? "";
+                            bool refused = status == "Refused";
+                            if (refused != compileRefused || status is not ("CandidateOnly" or "Refused") ||
+                                stage.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                                stage.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                                Digest(stage, "manifestSha256") != envelopeSha ||
+                                Digest(stage, "snapshotRequestSha256") != verifiedPreparation.SnapshotRequestSha256 ||
+                                Digest(stage, "localSnapshotSha256") != verifiedPreparation.LocalSnapshotSha256 ||
+                                Digest(stage, "contextSha256") != context.Sha256 ||
+                                Digest(stage, "companionSha256") != packedCompanionPin.Sha256 ||
+                                Digest(stage, "preparedReceiptSha256") != verifiedPreparation.ReceiptSha256 ||
+                                Digest(stage, "preparedBindingSha256") != verifiedPreparation.BindingSha256 ||
+                                stage.GetProperty("verifiedPolicySha256").GetString() != hostPolicy?.Sha256 ||
+                                Digest(stage, "semanticSnapshotSha256") != verifiedPreparation.SemanticSnapshotSha256 ||
+                                stage.GetProperty("profileId").GetString() != "hwp-packed-transition-v1" ||
+                                stage.GetProperty("selectedMethodDocumentationId").GetString() != verifiedPreparation.SelectedMethodDocumentationId ||
+                                stage.GetProperty("admission").GetString() != "NotRun" ||
+                                stage.GetProperty("publication").GetString() != "NotRun" ||
+                                stage.GetProperty("compilation").GetString() != (refused ? "Refused" : "CandidateOnly"))
+                                throw new InvalidDataException("Packed CompilePipeline stage differs from the active Host attempt.");
+                            string? hwirSha = null;
+                            string? rtlSha = null;
+                            long? hwirBytes = null;
+                            long? rtlBytes = null;
+                            string hwirPath = stagePath + ".hwir.json";
+                            string rtlPath = stagePath + ".sv";
+                            if (refused)
+                            {
+                                if (stage.EnumerateObject().Count() != 21 || stage.TryGetProperty("artifacts", out _) ||
+                                    File.Exists(hwirPath) || File.Exists(rtlPath))
+                                    throw new InvalidDataException("Refused packed compile left candidate artifacts or an invalid inventory.");
+                                JsonElement diagnostics = stage.GetProperty("diagnosticCodes");
+                                if (diagnostics.ValueKind != JsonValueKind.Array || diagnostics.GetArrayLength() > 8 ||
+                                    diagnostics.EnumerateArray().Any(item => item.ValueKind != JsonValueKind.String ||
+                                        item.GetString() is not { Length: > 0 and <= 128 }))
+                                    throw new InvalidDataException("Packed compile refusal diagnostics exceed their bound.");
+                            }
+                            else
+                            {
+                                if (stage.EnumerateObject().Count() != 23 ||
+                                    stage.GetProperty("outcome").GetString() != "CandidateOnly")
+                                    throw new InvalidDataException("Invalid CandidateOnly packed stage receipt.");
+                                JsonElement artifacts = stage.GetProperty("artifacts");
+                                if (artifacts.ValueKind != JsonValueKind.Object || artifacts.EnumerateObject().Count() != 2)
+                                    throw new InvalidDataException("Packed stage artifact inventory is not exact.");
+                                JsonElement hwir = artifacts.GetProperty("hwir");
+                                JsonElement rtl = artifacts.GetProperty("rtl");
+                                if (hwir.ValueKind != JsonValueKind.Object || hwir.EnumerateObject().Count() != 3 ||
+                                    rtl.ValueKind != JsonValueKind.Object || rtl.EnumerateObject().Count() != 3 ||
+                                    hwir.GetProperty("path").GetString() != Path.GetFileName(hwirPath) ||
+                                    rtl.GetProperty("path").GetString() != Path.GetFileName(rtlPath))
+                                    throw new InvalidDataException("Packed stage artifact names or schemas differ.");
+                                hwirSha = Digest(stage, "hwirSha256");
+                                rtlSha = Digest(stage, "rtlSha256");
+                                hwirBytes = hwir.GetProperty("bytes").GetInt64();
+                                rtlBytes = rtl.GetProperty("bytes").GetInt64();
+                                if (Digest(hwir, "sha256") != hwirSha || Digest(rtl, "sha256") != rtlSha ||
+                                    hwirBytes is < 1 or > 8 * 1024 * 1024 || rtlBytes is < 1 or > 16 * 1024 * 1024)
+                                    throw new InvalidDataException("Packed stage artifact pins exceed their bounds.");
+                                foreach (var artifact in new[]
+                                         {
+                                             (Path: hwirPath, Sha256: hwirSha, Bytes: hwirBytes.Value, Maximum: 8 * 1024 * 1024L),
+                                             (Path: rtlPath, Sha256: rtlSha, Bytes: rtlBytes.Value, Maximum: 16 * 1024 * 1024L)
+                                         })
+                                {
+                                    var pin = new LocalCompilerHost.ImagePin(artifact.Path, artifact.Sha256);
+                                    var file = Open(pin, live, artifact.Maximum);
+                                    held.Push(file);
+                                    if (file.Length != artifact.Bytes)
+                                        throw new InvalidDataException("Packed stage artifact length differs from its receipt.");
+                                }
+                            }
+                            packedPreparation = verifiedPreparation with
+                            {
+                                Compilation = new LocalPackedTransitionCompilation(stageReceiptPin.Path,
+                                    stageReceiptPin.Sha256, status, hwirSha, hwirBytes, rtlSha, rtlBytes)
+                                {
+                                    ManifestSha256 = Digest(stage, "manifestSha256"),
+                                    RequestSha256 = scope.RequestSha256,
+                                    SnapshotRequestSha256 = Digest(stage, "snapshotRequestSha256"),
+                                    LocalSnapshotSha256 = Digest(stage, "localSnapshotSha256"),
+                                    SemanticSnapshotSha256 = Digest(stage, "semanticSnapshotSha256"),
+                                    ContextSha256 = Digest(stage, "contextSha256"),
+                                    PolicySha256 = stage.GetProperty("verifiedPolicySha256").GetString(),
+                                    ProducerProvenanceSha256 = producerProvenanceSha256,
+                                    CompanionSha256 = Digest(stage, "companionSha256"),
+                                    PreparedReceiptSha256 = Digest(stage, "preparedReceiptSha256"),
+                                    PreparedBindingSha256 = Digest(stage, "preparedBindingSha256"),
+                                    ProfileId = stage.GetProperty("profileId").GetString() ?? "",
+                                    SelectedMethodDocumentationId = stage.GetProperty("selectedMethodDocumentationId").GetString() ?? "",
+                                    SourceSha256 = verifiedPreparation.SourceSha256,
+                                    HwirPath = hwirPath,
+                                    RtlPath = rtlPath
+                                }
+                            };
+                        }
+                    }
+                }
+                if (packedCandidateReader is not null)
+                {
+                    LocalPackedTransitionPreparation preparation = packedPreparation ??
+                        throw new InvalidDataException("Missing Host-verified packed preparation for the reader callback.");
+                    LocalPackedTransitionCompilation compilation = preparation.Compilation ??
+                        throw new InvalidDataException("Missing Host-verified packed compilation for the reader callback.");
+                    if (compilation.Status == "CandidateOnly")
+                    {
+                        if (packedSourcePath is null ||
+                        packedSourceSha256 is null || packedSourceBytes is null ||
+                        packedSnapshotRequestBytes is null || packedPreparedReceiptBytes is null ||
+                        packedBindingBytes is null || packedStageReceiptBytes is null ||
+                        compilation.HwirSha256 is null || compilation.HwirBytes is null ||
+                        compilation.RtlSha256 is null || compilation.RtlBytes is null ||
+                            contextFile is null || packedCompanionFile is null ||
+                            packedCompanionFile.Length > 65_536)
+                            throw new InvalidDataException("Packed reader callback requires a complete CandidateOnly raw inventory.");
+                        if ((hostPolicy is null) != (hostPolicyBytes is null) ||
+                        (producerProvenancePath is null) != (producerProvenanceBytes is null) ||
+                        (producerProvenancePath is null) != (producerProvenanceSha256 is null))
+                            throw new InvalidDataException("Packed reader callback policy or provenance pins are incomplete.");
+
+                        var candidateReadLifetime = new CandidateReadLifetime(live, CheckLive);
+                        LocalPackedTransitionCandidateFile BoundFile(string path, long bytes, string sha, long limit) =>
+                            CandidateFile(path, bytes, sha, limit) with { HostLifetime = candidateReadLifetime };
+                        var candidate = new LocalPackedTransitionCandidateObservation(
+                        scope.InvocationId, scope.AttemptId,
+                        BoundFile(requestPath, request.Length, scope.RequestSha256, 4 * 1024 * 1024),
+                        BoundFile(envelope, envelopeFile.Length, envelopeSha, 256 * 1024),
+                        BoundFile(Path.Combine(root, "snapshot-request.json"), packedSnapshotRequestBytes.Value,
+                            preparation.SnapshotRequestSha256, CoreCSharpHlsRequestV2.MaxRequestBytes),
+                        BoundFile(context!.Path, contextFile!.Length, context.Sha256, 12 * 1024 * 1024),
+                        BoundFile(packedCompanionPin!.Path, packedCompanionFile.Length, packedCompanionPin.Sha256, 65_536),
+                        hostPolicy is null ? null : BoundFile(hostPolicy.Path, hostPolicyBytes!.Value, hostPolicy.Sha256, 65_536),
+                        BoundFile(preparation.ReceiptPath, packedPreparedReceiptBytes.Value, preparation.ReceiptSha256, 65_536),
+                        BoundFile(preparation.BindingPath, packedBindingBytes.Value, preparation.BindingSha256, LocalPackedBindingLimit),
+                        BoundFile(compilation.ReceiptPath, packedStageReceiptBytes.Value, compilation.ReceiptSha256, 65_536),
+                        BoundFile(compilation.HwirPath, compilation.HwirBytes.Value, compilation.HwirSha256, 8 * 1024 * 1024),
+                        BoundFile(compilation.RtlPath, compilation.RtlBytes.Value, compilation.RtlSha256, 16 * 1024 * 1024),
+                        producerProvenancePath is null ? null : BoundFile(producerProvenancePath,
+                            producerProvenanceBytes!.Value, producerProvenanceSha256!, 65_536),
+                            scope.Root, scope.RequestSha256, tools.CoreCli.Sha256, build.Project.Path, build.Project.Sha256,
+                            packedSourcePath, packedSourceSha256, preparation.LocalSnapshotSha256, packedSourceBytes.Value,
+                        preparation.PolicySha256, producerSourceSnapshotSha256,
+                        preparation.SemanticSnapshotSha256, preparation.ProfileId,
+                        preparation.SelectedMethodDocumentationId, deadlineUtc);
+                        try
+                        {
+                            CheckLive();
+                            packedCandidateReaderAccepted = await packedCandidateReader(candidate, CheckLive, live)
+                                .ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            candidateReadLifetime.Revoke();
+                        }
+                        CheckLive();
+                        if (!packedCandidateReaderAccepted)
+                            throw new InvalidDataException("Studio rejected the Host-bound CandidateOnly packed material.");
+                        packedCandidate = candidate;
+                    }
+                    else if (compilation.Status != "Refused")
+                        throw new InvalidDataException("Packed reader callback received an unknown compilation outcome.");
                 }
                 if (publication is not null && context is not null &&
                     (resumeScalar || Environment.GetEnvironmentVariable("CW_LOCAL_PREPARE_SCALAR") == "1"))
@@ -857,7 +1221,11 @@ public static class LocalMsBuildCompiler
             }
             CheckLive();
             return new(attempt, projection, projectionSha, envelope, envelopeSha)
-            { PackedTransitionPreparation = packedPreparation };
+            {
+                PackedTransitionPreparation = packedPreparation,
+                PackedCandidate = packedCandidate,
+                PackedCandidateReaderAccepted = packedCandidateReaderAccepted
+            };
         }
         catch (Exception failure)
         {
@@ -1020,12 +1388,102 @@ public static class LocalMsBuildCompiler
         try
         {
             JsonElement value = parsed.RootElement;
-            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != 15 ||
+            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != 16 ||
                 value.GetProperty("schema").GetString() != "circuitweave.local-packed-transition-prepared/v1" ||
                 value.GetProperty("status").GetString() != "Prepared")
                 throw new InvalidDataException("Invalid packed preparation receipt schema or status.");
             foreach (string field in new[] { "captureSha256", "contextSha256", "companionSha256", "requestSha256", "semanticSnapshotSha256" })
                 if (!IsSha256(value.GetProperty(field).GetString())) throw new InvalidDataException("Invalid packed preparation SHA field.");
+            JsonElement policy = value.GetProperty("verifiedPolicySha256");
+            if (policy.ValueKind is not (JsonValueKind.Null or JsonValueKind.String) ||
+                policy.ValueKind == JsonValueKind.String && !IsSha256(policy.GetString()))
+                throw new InvalidDataException("Invalid packed preparation policy pin.");
+            document = parsed;
+            return new(path, sha);
+        }
+        catch
+        {
+            parsed.Dispose();
+            throw;
+        }
+    }
+
+    private static long VerifyCapturedSource(FileStream envelopeFile, LocalCompilerHost.Scope scope,
+        string sourcePath, string sourceSha256, CancellationToken token, Stack<IDisposable> held)
+    {
+        if (envelopeFile.Length is < 2 or > 256 * 1024 || !IsSha256(sourceSha256))
+            throw new InvalidDataException("Packed source pin exceeds the Host capture envelope bound.");
+        envelopeFile.Position = 0;
+        using JsonDocument envelope = JsonDocument.Parse(envelopeFile,
+            new JsonDocumentOptions { MaxDepth = 24, AllowDuplicateProperties = false });
+        envelopeFile.Position = 0;
+        JsonElement root = envelope.RootElement;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("inputs", out var inputs) ||
+            inputs.ValueKind != JsonValueKind.Array || inputs.GetArrayLength() > 4096)
+            throw new InvalidDataException("Packed source cannot be joined to the Host capture inventory.");
+        JsonElement selected = default;
+        int matches = 0;
+        foreach (JsonElement row in inputs.EnumerateArray())
+        {
+            token.ThrowIfCancellationRequested();
+            if (row.ValueKind != JsonValueKind.Object ||
+                !row.TryGetProperty("kind", out var kind) || kind.GetString() != "source" ||
+                !row.TryGetProperty("path", out var path) || path.GetString() != sourcePath)
+                continue;
+            selected = row;
+            matches++;
+        }
+        if (matches != 1 || selected.EnumerateObject().Count() != 5 ||
+            selected.GetProperty("sha256").GetString() != sourceSha256)
+            throw new InvalidDataException("Packed source selection differs from the unique Host capture input.");
+        long bytes = selected.GetProperty("bytes").GetInt64();
+        string physicalPath = selected.GetProperty("physicalPath").GetString() ?? "";
+        string expectedPath = Path.GetFullPath(Path.Combine(scope.Root, "src", sourcePath));
+        if (bytes is < 1 or > 128 * 1024 * 1024 || !Path.IsPathFullyQualified(physicalPath) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(physicalPath), expectedPath))
+            throw new InvalidDataException("Packed source capture path or byte length differs from the Host attempt.");
+        FileStream source = Open(new LocalCompilerHost.ImagePin(expectedPath, sourceSha256), token, 128L * 1024 * 1024);
+        try
+        {
+            if (source.Length != bytes)
+                throw new InvalidDataException("Packed source bytes differ from the Host capture inventory.");
+            held.Push(source);
+            return bytes;
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    private static LocalPackedTransitionCandidateFile CandidateFile(string path, long bytes, string sha256, long maximumBytes)
+    {
+        string fullPath = Path.GetFullPath(path);
+        if (!Path.IsPathFullyQualified(path) || !StringComparer.OrdinalIgnoreCase.Equals(fullPath, path) ||
+            bytes is < 1 || bytes > maximumBytes || maximumBytes is < 1 or > CoreCSharpHlsRequestV2.MaxRequestBytes ||
+            !IsSha256(sha256))
+            throw new InvalidDataException("Invalid Host-packed CandidateOnly file pin.");
+        return new(fullPath, bytes, sha256, maximumBytes);
+    }
+
+    private static LocalCompilerHost.ImagePin ReadPackedCompilationReceipt(string path, out JsonDocument document)
+    {
+        using FileStream file = GeneratedOutputCapture.OpenPinnedRead(path);
+        if (file.Length is < 2 or > 65_536) throw new InvalidDataException("Packed compilation receipt exceeds its byte bound.");
+        byte[] raw = new byte[checked((int)file.Length)];
+        file.ReadExactly(raw);
+        string sha = Convert.ToHexStringLower(SHA256.HashData(raw));
+        JsonDocument parsed = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 12, AllowDuplicateProperties = false });
+        try
+        {
+            JsonElement value = parsed.RootElement;
+            string status = value.ValueKind == JsonValueKind.Object && value.TryGetProperty("status", out var statusElement)
+                ? statusElement.GetString() ?? "" : "";
+            int expectedProperties = status switch { "CandidateOnly" => 23, "Refused" => 21, _ => 0 };
+            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != expectedProperties ||
+                value.GetProperty("schema").GetString() != "circuitweave.local-packed-transition-stage/v1")
+                throw new InvalidDataException("Invalid packed compilation receipt schema, status, or property set.");
             document = parsed;
             return new(path, sha);
         }

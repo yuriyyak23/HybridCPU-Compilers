@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Pin = HybridCPU.Compiler.HardwareBridge.CSharpCapture.LocalCompilerHost.ImagePin;
 
@@ -27,6 +28,39 @@ public static class LocalProjectHost
             throw new ArgumentException("Expected an absolute Host companion path and independent SHA-256 pin.", nameof(companionPin));
         return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
             packedCompanionPin: companionPin);
+    }
+
+    /// <summary>Prepare and compile one Host-bound packed transition under the same Local attempt.
+    /// The result is CandidateOnly and stops before admission, CAS, and publication.</summary>
+    public static Task<int> CompilePackedTransitionAsync(
+        string project, string sdk, string graph, string core, string outputParent,
+        CancellationToken token, string contextPath, string contextSha, Pin companionPin)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
+        ArgumentNullException.ThrowIfNull(companionPin);
+        if (!Path.IsPathFullyQualified(companionPin.Path) || !IsSha256(companionPin.Sha256))
+            throw new ArgumentException("Expected an absolute Host companion path and independent SHA-256 pin.", nameof(companionPin));
+        return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
+            packedCompanionPin: companionPin, compilePackedTransition: true);
+    }
+
+    /// <summary>Compile one packed CandidateOnly stage and deliver its raw, Host-pinned inputs
+    /// to a reader callback under the same attempt deadline. This route has no Local workspace,
+    /// admission lease, CAS, or applied-run publication authority.</summary>
+    public static Task<int> CompilePackedTransitionForReaderAsync(
+        string project, string sdk, string graph, string core, string outputParent,
+        CancellationToken token, string contextPath, string contextSha, Pin companionPin,
+        LocalMsBuildCompiler.PackedCandidateReader reader)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
+        ArgumentNullException.ThrowIfNull(companionPin);
+        ArgumentNullException.ThrowIfNull(reader);
+        if (!Path.IsPathFullyQualified(companionPin.Path) || !IsSha256(companionPin.Sha256))
+            throw new ArgumentException("Expected an absolute Host companion path and independent SHA-256 pin.", nameof(companionPin));
+        return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
+            packedCompanionPin: companionPin, compilePackedTransition: true, packedCandidateReader: reader);
     }
 
     /// <summary>Host opt-in retention callback under the same sandbox and Local deadline.
@@ -61,7 +95,8 @@ public static class LocalProjectHost
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null, Pin? policyPin = null,
         Pin? producerProvenancePin = null,
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
-        LocalPublicationScope.PublicationConsumer? consumer = null, Pin? packedCompanionPin = null)
+        LocalPublicationScope.PublicationConsumer? consumer = null, Pin? packedCompanionPin = null,
+        bool compilePackedTransition = false, LocalMsBuildCompiler.PackedCandidateReader? packedCandidateReader = null)
     {
         if (packedCompanionPin is not null)
         {
@@ -69,6 +104,10 @@ public static class LocalProjectHost
                 throw new InvalidOperationException("Packed request preparation is a separate, non-publication Host entry.");
             packedCompanionPin = packedCompanionPin with { Path = Path.GetFullPath(packedCompanionPin.Path) };
         }
+        else if (compilePackedTransition)
+            throw new InvalidOperationException("Packed compilation requires an independently pinned Host companion.");
+        if (packedCandidateReader is not null && (!compilePackedTransition || workspace is not null))
+            throw new InvalidOperationException("Packed reader delivery requires a CandidateOnly non-publication Host attempt.");
         if (stagedWorkspace is not null)
         {
             if (authorize is null || consumer is null ||
@@ -218,19 +257,46 @@ public static class LocalProjectHost
         if (hostPackedCompanionPin is not null)
         {
             var prepared = await LocalMsBuildCompiler.RunFreshPackedTransitionPreparationAsync(host, scope, selection,
-                build, tools, intent, semanticContext!, hostPackedCompanionPin, token).ConfigureAwait(false);
+                build, tools, intent, semanticContext!, hostPackedCompanionPin, token,
+                compilePackedTransition, packedCandidateReader).ConfigureAwait(false);
             var evidence = prepared.PackedTransitionPreparation ??
                 throw new InvalidDataException("Missing Host-bound packed preparation receipt.");
-            Console.WriteLine(JsonSerializer.Serialize(new
+            if (packedCandidateReader is null)
             {
-                schema = "hardwarebridge/local-packed-transition-preparation-observation/v1",
-                status = "Prepared", evidence.InvocationId, evidence.AttemptId,
-                evidence.CaptureSha256, evidence.ContextSha256, evidence.CompanionSha256,
-                evidence.SnapshotRequestSha256, evidence.LocalSnapshotSha256,
-                bindingSha256 = evidence.BindingSha256,
-                evidence.SemanticSnapshotSha256, evidence.SelectedMethodDocumentationId,
-                receiptSha256 = evidence.ReceiptSha256, compilation = "NotRun", admission = "NotRun", publication = "NotRun"
-            }, JsonSerializerOptions.Web));
+                Console.WriteLine(JsonSerializer.Serialize(new
+                {
+                    schema = "hardwarebridge/local-packed-transition-preparation-observation/v1",
+                    status = evidence.Compilation?.Status ?? "Prepared", preparation = "Prepared",
+                    evidence.InvocationId, evidence.AttemptId,
+                    evidence.CaptureSha256, evidence.ContextSha256, evidence.CompanionSha256,
+                    evidence.SnapshotRequestSha256, evidence.LocalSnapshotSha256,
+                    bindingSha256 = evidence.BindingSha256,
+                    evidence.SemanticSnapshotSha256, evidence.SelectedMethodDocumentationId,
+                    receiptSha256 = evidence.ReceiptSha256,
+                    stageReceiptSha256 = evidence.Compilation?.ReceiptSha256,
+                    hwirSha256 = evidence.Compilation?.HwirSha256,
+                    hwirBytes = evidence.Compilation?.HwirBytes,
+                    rtlSha256 = evidence.Compilation?.RtlSha256,
+                    rtlBytes = evidence.Compilation?.RtlBytes,
+                    compilation = evidence.Compilation?.Status ?? "NotRun", admission = "NotRun", publication = "NotRun"
+                }, JsonSerializerOptions.Web));
+            }
+            else
+            {
+                var readerObservation = new
+                {
+                    schema = "hardwarebridge/local-packed-transition-candidate-observation/v1",
+                    status = prepared.PackedCandidateReaderAccepted ? "CandidateOnlyVerified" : "Refused",
+                    candidate = prepared.PackedCandidate,
+                    compilation = evidence.Compilation?.Status ?? "NotRun",
+                    admission = "NotRun", publication = "NotRun"
+                };
+                byte[] rawObservation = JsonSerializer.SerializeToUtf8Bytes(readerObservation, JsonSerializerOptions.Web);
+                if (rawObservation.Length > 65_536)
+                    throw new InvalidDataException("Packed candidate observation exceeds its Host byte bound.");
+                Console.WriteLine(Encoding.UTF8.GetString(rawObservation));
+            }
+            if (evidence.Compilation?.Status == "Refused") return 2;
         }
         else if (workspace is null)
             await LocalMsBuildCompiler.RunFreshAsync(host, scope, selection,

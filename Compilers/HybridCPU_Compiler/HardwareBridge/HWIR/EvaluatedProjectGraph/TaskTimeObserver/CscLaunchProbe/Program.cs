@@ -64,6 +64,30 @@ internal static class Program
                 return 2;
             }
         }
+        if (OperatingSystem.IsWindows() && args is ["--local-compile-packed-transition-v1",
+                var compileProject, var compileSdk, var compileGraph, var compileCore, var compileOutput,
+                var compileContext, var compileContextSha, var compileCompanion, var compileCompanionSha] &&
+            Path.IsPathFullyQualified(compileProject) && Path.IsPathFullyQualified(compileSdk) &&
+            Path.IsPathFullyQualified(compileGraph) && Path.IsPathFullyQualified(compileCore) &&
+            Path.IsPathFullyQualified(compileOutput) && Path.IsPathFullyQualified(compileContext) &&
+            Path.IsPathFullyQualified(compileCompanion) && compileContextSha.Length == 64 &&
+            compileContextSha.All(char.IsAsciiHexDigitLower) && compileCompanionSha.Length == 64 &&
+            compileCompanionSha.All(char.IsAsciiHexDigitLower))
+        {
+            try
+            {
+                return LocalProjectHost.CompilePackedTransitionAsync(compileProject, compileSdk, compileGraph,
+                    compileCore, compileOutput, CancellationToken.None, compileContext, compileContextSha,
+                    new LocalCompilerHost.ImagePin(compileCompanion, compileCompanionSha)).GetAwaiter().GetResult();
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or
+                ArgumentException or UnauthorizedAccessException or NotSupportedException or
+                System.ComponentModel.Win32Exception or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"Local packed CompilePipeline invocation refused: {error.GetType().Name}");
+                return 2;
+            }
+        }
         if (args is ["--telemetry-capabilities-v1", ..])
         {
             if (args.Length != 1) return 2;
