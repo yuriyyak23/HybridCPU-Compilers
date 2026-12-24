@@ -14,6 +14,21 @@ public static class LocalProjectHost
         string outputParent, CancellationToken token, string? contextPath = null, string? contextSha = null) =>
         RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha);
 
+    /// <summary>Prepare a capture-bound packed-transition request from an explicitly pinned
+    /// Host context and companion. This entry stops before compilation and publication.</summary>
+    public static Task<int> PreparePackedTransitionAsync(
+        string project, string sdk, string graph, string core, string outputParent,
+        CancellationToken token, string contextPath, string contextSha, Pin companionPin)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
+        ArgumentNullException.ThrowIfNull(companionPin);
+        if (!Path.IsPathFullyQualified(companionPin.Path) || !IsSha256(companionPin.Sha256))
+            throw new ArgumentException("Expected an absolute Host companion path and independent SHA-256 pin.", nameof(companionPin));
+        return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
+            packedCompanionPin: companionPin);
+    }
+
     /// <summary>Host opt-in retention callback under the same sandbox and Local deadline.
     /// This entry does not publish or issue an applied-run ExpectedContext.</summary>
     public static Task<int> RunForPublicationAsync(string project, string sdk, string graph, string core,
@@ -46,8 +61,14 @@ public static class LocalProjectHost
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null, Pin? policyPin = null,
         Pin? producerProvenancePin = null,
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
-        LocalPublicationScope.PublicationConsumer? consumer = null)
+        LocalPublicationScope.PublicationConsumer? consumer = null, Pin? packedCompanionPin = null)
     {
+        if (packedCompanionPin is not null)
+        {
+            if (workspace is not null || !Path.IsPathFullyQualified(packedCompanionPin.Path) || !IsSha256(packedCompanionPin.Sha256))
+                throw new InvalidOperationException("Packed request preparation is a separate, non-publication Host entry.");
+            packedCompanionPin = packedCompanionPin with { Path = Path.GetFullPath(packedCompanionPin.Path) };
+        }
         if (stagedWorkspace is not null)
         {
             if (authorize is null || consumer is null ||
@@ -86,6 +107,28 @@ public static class LocalProjectHost
         Console.WriteLine($"Local attempt {root} SID {sandbox.AppContainerSid}");
         Directory.CreateDirectory(At("response"));
         Directory.CreateDirectory(At("capture"));
+        Pin? hostPackedCompanionPin = null;
+        if (packedCompanionPin is not null)
+        {
+            token.ThrowIfCancellationRequested();
+            using var input = GeneratedOutputCapture.OpenPinnedRead(packedCompanionPin.Path);
+            if (input.Length is < 1 or > 8 * 1024 * 1024)
+                throw new InvalidDataException("Packed companion exceeds its Host byte bound.");
+            byte[] companion = new byte[checked((int)input.Length)];
+            input.ReadExactly(companion);
+            string observedSha = Convert.ToHexStringLower(SHA256.HashData(companion));
+            if (!CryptographicOperations.FixedTimeEquals(Convert.FromHexString(observedSha),
+                    Convert.FromHexString(packedCompanionPin.Sha256)))
+                throw new InvalidDataException("Packed companion SHA differs from the independent Host pin.");
+            string copiedPath = At(Path.Combine("capture", "packed-transition-companion.json"));
+            await using (var copied = new FileStream(copiedPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                await copied.WriteAsync(companion, token).ConfigureAwait(false);
+                await copied.FlushAsync(token).ConfigureAwait(false);
+                copied.Flush(true);
+            }
+            hostPackedCompanionPin = new(copiedPath, observedSha);
+        }
         if (stagedWorkspace is not null)
             Directory.CreateDirectory(stagedWorkspace);
         string stagedProject = Path.Combine(staged, Path.GetFileName(project));
@@ -166,12 +209,30 @@ public static class LocalProjectHost
         string intent = At("intent.json");
         File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, invocationId, projectPin, restorePin, assetsPin,
             selection, build, tools, semanticContext, policyPin, producerProvenancePin, sandbox.AppContainerSid,
+            packedTransitionCompanionPin = hostPackedCompanionPin,
             root, generation, timeoutTicks = timeout.Ticks,
             stagedWorkspace, retention = workspace is null ? null : new { projectId, claimId, predecessor }
         }, JsonSerializerOptions.Web));
         var scope = new LocalCompilerHost.Scope(invocationId, id, PinFile(intent).Sha256, root, generation, timeout);
         var host = new LocalCompilerHost(sandbox.AppContainerSid);
-        if (workspace is null)
+        if (hostPackedCompanionPin is not null)
+        {
+            var prepared = await LocalMsBuildCompiler.RunFreshPackedTransitionPreparationAsync(host, scope, selection,
+                build, tools, intent, semanticContext!, hostPackedCompanionPin, token).ConfigureAwait(false);
+            var evidence = prepared.PackedTransitionPreparation ??
+                throw new InvalidDataException("Missing Host-bound packed preparation receipt.");
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                schema = "hardwarebridge/local-packed-transition-preparation-observation/v1",
+                status = "Prepared", evidence.InvocationId, evidence.AttemptId,
+                evidence.CaptureSha256, evidence.ContextSha256, evidence.CompanionSha256,
+                evidence.SnapshotRequestSha256, evidence.LocalSnapshotSha256,
+                bindingSha256 = evidence.BindingSha256,
+                evidence.SemanticSnapshotSha256, evidence.SelectedMethodDocumentationId,
+                receiptSha256 = evidence.ReceiptSha256, compilation = "NotRun", admission = "NotRun", publication = "NotRun"
+            }, JsonSerializerOptions.Web));
+        }
+        else if (workspace is null)
             await LocalMsBuildCompiler.RunFreshAsync(host, scope, selection,
                 build, tools, intent, semanticContext, token).ConfigureAwait(false);
         else
@@ -187,4 +248,6 @@ public static class LocalProjectHost
             return new(Path.GetFullPath(file), Convert.ToHexStringLower(SHA256.HashData(stream)));
         }
     }
+
+    private static bool IsSha256(string? value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigitLower);
 }

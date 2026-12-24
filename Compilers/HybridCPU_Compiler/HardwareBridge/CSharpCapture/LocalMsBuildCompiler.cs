@@ -19,6 +19,7 @@ public static class LocalMsBuildCompiler
     public const string PipeEnvironment = "CW_LOCAL_CSC_PIPE_V1";
     private const string HostEnvironment = "CW_LOCAL_CSC_HOST_PID_V1";
     private const int FrameLimit = 128 * 1024;
+    private const int LocalPackedBindingLimit = 256 * 1024;
     private static readonly UTF8Encoding Wire = new(false, true);
 
     public sealed record BuildSelection(LocalCompilerHost.ImagePin Project, LocalCompilerHost.ImagePin MSBuild,
@@ -38,7 +39,16 @@ public static class LocalMsBuildCompiler
         LocalCompilerHost.ImagePin CoreCli, ImmutableArray<LocalCompilerHost.ImagePin> Dependencies);
 
     public sealed record VerifiedObservation(Completion Attempt, string ProjectionPath,
-        string ProjectionSha256, string EnvelopePath, string EnvelopeSha256);
+        string ProjectionSha256, string EnvelopePath, string EnvelopeSha256)
+    {
+        public LocalPackedTransitionPreparation? PackedTransitionPreparation { get; internal init; }
+    }
+
+    public sealed record LocalPackedTransitionPreparation(Guid InvocationId, Guid AttemptId,
+        string ReceiptPath, string ReceiptSha256,
+        string BindingPath, string BindingSha256, string CaptureSha256, string SnapshotRequestSha256,
+        string LocalSnapshotSha256, string ContextSha256, string CompanionSha256,
+        string SemanticSnapshotSha256, string SelectedMethodDocumentationId);
 
     public sealed record Completion(LocalCompilerHost.Completion Compiler, BuildSelection Build,
         int MSBuildProcessId, long MSBuildCreatedUtc, int ProbeProcessId, long ProbeCreatedUtc)
@@ -61,6 +71,14 @@ public static class LocalMsBuildCompiler
     internal static Task<VerifiedObservation> RunFreshAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
         LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin? context, CancellationToken token) =>
         RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(), true, context, token);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static Task<VerifiedObservation> RunFreshPackedTransitionPreparationAsync(LocalCompilerHost host,
+        LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
+        DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
+        LocalCompilerHost.ImagePin companion, CancellationToken token) =>
+        RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
+            new Dictionary<string, string>(), true, context, token, packedCompanionPin: companion);
 
     /// <summary>Retain one fresh Local result inside the live Host attempt. The callback
     /// receives no CAS authority. Handles expire when it returns.</summary>
@@ -89,11 +107,15 @@ public static class LocalMsBuildCompiler
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
         Func<LocalPublicationScope, CancellationToken, Task>? retain = null,
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
-        LocalPublicationScope.PublicationConsumer? consumer = null)
+        LocalPublicationScope.PublicationConsumer? consumer = null,
+        LocalCompilerHost.ImagePin? packedCompanionPin = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
             throw new ArgumentOutOfRangeException(nameof(scope));
+        if (packedCompanionPin is not null && (!fresh || context is null || workspace is not null ||
+            !Path.IsPathFullyQualified(packedCompanionPin.Path) || !IsSha256(packedCompanionPin.Sha256)))
+            throw new InvalidDataException("Packed preparation requires a fresh non-publication Host capture and independent companion pin.");
         long startTime = Stopwatch.GetTimestamp();
         DateTimeOffset deadlineUtc = DateTimeOffset.UtcNow.Add(scope.Timeout);
         lifetime.CancelAfter(scope.Timeout);
@@ -105,6 +127,7 @@ public static class LocalMsBuildCompiler
         string root = UnderRoot(build.CaptureDirectory, scope.Root);
         using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(root);
         using var contextFile = context is null ? null : Open(context, live, 12 * 1024 * 1024);
+        using var packedCompanionFile = packedCompanionPin is null ? null : Open(packedCompanionPin, live, 8 * 1024 * 1024);
         using var request = Open(new LocalCompilerHost.ImagePin(requestPath, scope.RequestSha256),
             live, fresh ? 4 * 1024 * 1024 : 128L * 1024 * 1024);
         using var dotnet = Open(compiler.Dotnet, live);
@@ -149,6 +172,7 @@ public static class LocalMsBuildCompiler
                     Match("tools", tools);
                     Match("semanticContext", context);
                     Match("appContainerSid", host.AppContainerSid);
+                    Match("packedTransitionCompanionPin", packedCompanionPin);
                     Match("retention", new { projectId, claimId, predecessor = publication.Predecessor });
                     if (stagedWorkspace is not null || intent.TryGetProperty("stagedWorkspace", out _))
                         Match("stagedWorkspace", stagedWorkspace);
@@ -374,6 +398,7 @@ public static class LocalMsBuildCompiler
                 await file.WriteAsync(bytes, live).ConfigureAwait(false);
             using var envelopeFile = Open(new LocalCompilerHost.ImagePin(envelope, envelopeSha), live);
             JsonElement? preparedScalar = null;
+            LocalPackedTransitionPreparation? packedPreparation = null;
             LocalPublicationScope.PublicationDocument? resumedBir = null;
             CoreHlsLocalPublishedProject? resumedOrigin = null;
             string? expectedResumedHwirSha256 = null;
@@ -388,6 +413,82 @@ public static class LocalMsBuildCompiler
                     snapshotArguments = [.. snapshotArguments, "--semantic-context", context.Path,
                         "--semantic-context-sha256", context.Sha256];
                 await RunReaderAsync(tools.CoreCli.Path, snapshotArguments).ConfigureAwait(false);
+                if (packedCompanionPin is not null)
+                {
+                    string packedResultPath = Path.Combine(root, "packed-transition-prepared.json");
+                    await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "prepare-local-packed-transition-v1",
+                        envelope, envelopeSha, snapshotPath, context!.Path, context.Sha256,
+                        packedCompanionPin.Path, packedCompanionPin.Sha256, packedResultPath).ConfigureAwait(false);
+                    CheckLive();
+                    var receiptPin = ReadPackedPreparationReceipt(packedResultPath, out var receiptJson);
+                    using (receiptJson)
+                    {
+                        JsonElement receipt = receiptJson.RootElement;
+                        string requestSha = Digest(receipt, "requestSha256");
+                        string packedRequestPath = packedResultPath + ".request.json";
+                        string expectedRequestFile = Path.GetFileName(packedRequestPath);
+                        if (receipt.GetProperty("schema").GetString() != "circuitweave.local-packed-transition-prepared/v1" ||
+                            receipt.GetProperty("status").GetString() != "Prepared" ||
+                            receipt.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                            receipt.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                            Digest(receipt, "captureSha256") != envelopeSha ||
+                            Digest(receipt, "contextSha256") != context!.Sha256 ||
+                            Digest(receipt, "companionSha256") != packedCompanionPin.Sha256 ||
+                            receipt.GetProperty("profileId").GetString() != "hwp-packed-transition-v1" ||
+                            receipt.GetProperty("compilation").GetString() != "NotRun" ||
+                            receipt.GetProperty("publication").GetString() != "NotRun" ||
+                            receipt.GetProperty("requestFile").GetString() != expectedRequestFile)
+                            throw new InvalidDataException("Packed preparation receipt differs from the live Host pins.");
+                        string method = receipt.GetProperty("selectedMethodDocumentationId").GetString() ?? "";
+                        long requestBytes = receipt.GetProperty("requestBytes").GetInt64();
+                        if (method.Length is < 1 or > 4096 || requestBytes is < 1 or > LocalPackedBindingLimit)
+                            throw new InvalidDataException("Packed preparation receipt exceeds its field bounds.");
+                        var requestPin = new LocalCompilerHost.ImagePin(packedRequestPath, requestSha);
+                        var requestFile = Open(requestPin, live, LocalPackedBindingLimit);
+                        held.Push(requestFile);
+                        if (requestFile.Length != requestBytes)
+                            throw new InvalidDataException("Packed prepared request length differs from its receipt.");
+                        requestFile.Position = 0;
+                        if (Convert.ToHexStringLower(await SHA256.HashDataAsync(requestFile, live).ConfigureAwait(false)) != requestSha)
+                            throw new InvalidDataException("Packed prepared request bytes differ from their receipt SHA.");
+                        requestFile.Position = 0;
+                        using (var binding = JsonDocument.Parse(requestFile,
+                                   new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false }))
+                        {
+                            JsonElement value = binding.RootElement;
+                            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != 13 ||
+                                value.GetProperty("schema").GetString() != "circuitweave.local-packed-transition-binding/v1" ||
+                                value.GetProperty("status").GetString() != "Bound" ||
+                                value.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                                value.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                                Digest(value, "manifestSha256") != envelopeSha ||
+                                Digest(value, "contextSha256") != context.Sha256 ||
+                                Digest(value, "companionSha256") != packedCompanionPin.Sha256 ||
+                                Digest(value, "semanticSnapshotSha256") != Digest(receipt, "semanticSnapshotSha256") ||
+                                value.GetProperty("profileId").GetString() != "hwp-packed-transition-v1" ||
+                                value.GetProperty("selectedMethodDocumentationId").GetString() != method ||
+                                value.GetProperty("transition").ValueKind != JsonValueKind.Object)
+                                throw new InvalidDataException("Packed Local binding sidecar differs from the active Host receipt.");
+                            string snapshotRequestSha = Digest(value, "snapshotRequestSha256");
+                            string localSnapshotSha = Digest(value, "localSnapshotSha256");
+                            using var snapshotRequest = Open(new LocalCompilerHost.ImagePin(snapshotPath, snapshotRequestSha), live,
+                                CoreCSharpHlsRequestV2.MaxRequestBytes);
+                            snapshotRequest.Position = 0;
+                            using var snapshotJson = JsonDocument.Parse(snapshotRequest,
+                                new JsonDocumentOptions { MaxDepth = 12, AllowDuplicateProperties = false });
+                            if (snapshotJson.RootElement.GetProperty("invocationId").GetGuid() != scope.InvocationId ||
+                                snapshotJson.RootElement.GetProperty("attemptId").GetGuid() != scope.AttemptId ||
+                                Digest(snapshotJson.RootElement, "snapshotSha256") != localSnapshotSha)
+                                throw new InvalidDataException("Packed binding differs from the exact Host snapshot request.");
+                            packedPreparation = new(scope.InvocationId, scope.AttemptId, receiptPin.Path, receiptPin.Sha256,
+                                packedRequestPath, requestSha, envelopeSha, snapshotRequestSha, localSnapshotSha,
+                                context.Sha256, packedCompanionPin.Sha256,
+                                Digest(receipt, "semanticSnapshotSha256"), method);
+                        }
+                        held.Push(Open(receiptPin, live, 65_536));
+                    }
+                    CheckLive();
+                }
                 if (publication is not null && context is not null &&
                     (resumeScalar || Environment.GetEnvironmentVariable("CW_LOCAL_PREPARE_SCALAR") == "1"))
                 {
@@ -471,7 +572,7 @@ public static class LocalMsBuildCompiler
                             _ = publication!.ReleasePredecessorReadLease(live);
                     }
                 }
-                if (context is not null && resumedBir is null)
+                if (context is not null && resumedBir is null && packedCompanionPin is null)
                     await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "compile-local-scalar", envelope,
                         envelopeSha, snapshotPath, context.Path, context.Sha256,
                         Path.Combine(root, "scalar-stage.json")).ConfigureAwait(false);
@@ -755,7 +856,8 @@ public static class LocalMsBuildCompiler
                 }
             }
             CheckLive();
-            return new(attempt, projection, projectionSha, envelope, envelopeSha);
+            return new(attempt, projection, projectionSha, envelope, envelopeSha)
+            { PackedTransitionPreparation = packedPreparation };
         }
         catch (Exception failure)
         {
@@ -906,6 +1008,36 @@ public static class LocalMsBuildCompiler
     }
 
     private enum GeneratorOutputStatus { NoAnalyzerInputs, ObservedEmpty, ObservedOutputs }
+
+    private static LocalCompilerHost.ImagePin ReadPackedPreparationReceipt(string path, out JsonDocument document)
+    {
+        using FileStream file = GeneratedOutputCapture.OpenPinnedRead(path);
+        if (file.Length is < 2 or > 65_536) throw new InvalidDataException("Packed preparation receipt exceeds its byte bound.");
+        byte[] raw = new byte[checked((int)file.Length)];
+        file.ReadExactly(raw);
+        string sha = Convert.ToHexStringLower(SHA256.HashData(raw));
+        JsonDocument parsed = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
+        try
+        {
+            JsonElement value = parsed.RootElement;
+            if (value.ValueKind != JsonValueKind.Object || value.EnumerateObject().Count() != 15 ||
+                value.GetProperty("schema").GetString() != "circuitweave.local-packed-transition-prepared/v1" ||
+                value.GetProperty("status").GetString() != "Prepared")
+                throw new InvalidDataException("Invalid packed preparation receipt schema or status.");
+            foreach (string field in new[] { "captureSha256", "contextSha256", "companionSha256", "requestSha256", "semanticSnapshotSha256" })
+                if (!IsSha256(value.GetProperty(field).GetString())) throw new InvalidDataException("Invalid packed preparation SHA field.");
+            document = parsed;
+            return new(path, sha);
+        }
+        catch
+        {
+            parsed.Dispose();
+            throw;
+        }
+    }
+
+    private static bool IsSha256(string? value) => value is { Length: 64 } &&
+        value.All(character => char.IsAsciiHexDigitLower(character));
 
     private static byte[] FreshInputs(Completion attempt, string projectionSha256, string executionSha256, LocalCompilerHost.ImagePin receipt)
     {

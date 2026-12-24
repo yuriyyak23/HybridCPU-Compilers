@@ -40,6 +40,30 @@ internal static class Program
         if (args is ["--project-local-csc-trace-v1", var trace, var traceSha, var tracePid, var traceResult] &&
             int.TryParse(tracePid, out int pid) && pid > 0)
             return LocalCompilerTraceReader.Project(trace, traceSha, pid, traceResult);
+        if (OperatingSystem.IsWindows() && args is ["--local-prepare-packed-transition-v1",
+                var packedProject, var packedSdk, var packedGraph, var packedCore, var packedOutput,
+                var packedContext, var packedContextSha, var packedCompanion, var packedCompanionSha] &&
+            Path.IsPathFullyQualified(packedProject) && Path.IsPathFullyQualified(packedSdk) &&
+            Path.IsPathFullyQualified(packedGraph) && Path.IsPathFullyQualified(packedCore) &&
+            Path.IsPathFullyQualified(packedOutput) && Path.IsPathFullyQualified(packedContext) &&
+            Path.IsPathFullyQualified(packedCompanion) && packedContextSha.Length == 64 &&
+            packedContextSha.All(char.IsAsciiHexDigitLower) && packedCompanionSha.Length == 64 &&
+            packedCompanionSha.All(char.IsAsciiHexDigitLower))
+        {
+            try
+            {
+                return LocalProjectHost.PreparePackedTransitionAsync(packedProject, packedSdk, packedGraph,
+                    packedCore, packedOutput, CancellationToken.None, packedContext, packedContextSha,
+                    new LocalCompilerHost.ImagePin(packedCompanion, packedCompanionSha)).GetAwaiter().GetResult();
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or InvalidOperationException or
+                ArgumentException or UnauthorizedAccessException or NotSupportedException or
+                System.ComponentModel.Win32Exception or OperationCanceledException)
+            {
+                Console.Error.WriteLine($"Local packed request preparation refused: {error.GetType().Name}");
+                return 2;
+            }
+        }
         if (args is ["--telemetry-capabilities-v1", ..])
         {
             if (args.Length != 1) return 2;
