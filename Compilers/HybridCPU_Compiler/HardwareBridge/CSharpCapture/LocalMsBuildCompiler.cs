@@ -378,6 +378,8 @@ public static class LocalMsBuildCompiler
             CoreHlsLocalPublishedProject? resumedOrigin = null;
             string? expectedResumedHwirSha256 = null;
             bool resumeScalar = publication is not null && Environment.GetEnvironmentVariable("CW_LOCAL_RESUME_SCALAR") == "1";
+            bool usePredecessorReadLease = resumeScalar &&
+                Environment.GetEnvironmentVariable("CW_LOCAL_PREDECESSOR_READ_LEASE_V1") == "1";
             if (fresh)
             {
                 string snapshotPath = Path.Combine(root, "snapshot-request.json");
@@ -418,11 +420,22 @@ public static class LocalMsBuildCompiler
                         producerSourceSnapshotSha256, hostPolicy?.Sha256, Digest(prepared, "companionSha256"));
                     try
                     {
-                        var selected = publication!.ReadPreflightPredecessorBir(checkpointInputs, live);
-                        selectedCapture = selected.CaptureHandle;
-                        held.Push(selectedCapture);
-                        (resumedBir, resumedOrigin, expectedResumedHwirSha256) =
-                            (selected.Checkpoint, selected.Origin, selected.HwirSha256);
+                        if (usePredecessorReadLease)
+                        {
+                            var selected = publication!.ReadPreflightPredecessorBirAndLease(checkpointInputs, live);
+                            selectedCapture = selected.CaptureHandle;
+                            held.Push(selectedCapture);
+                            (resumedBir, resumedOrigin, expectedResumedHwirSha256) =
+                                (selected.Checkpoint, selected.Origin, selected.HwirSha256);
+                        }
+                        else
+                        {
+                            var selected = publication!.ReadPreflightPredecessorBir(checkpointInputs, live);
+                            selectedCapture = selected.CaptureHandle;
+                            held.Push(selectedCapture);
+                            (resumedBir, resumedOrigin, expectedResumedHwirSha256) =
+                                (selected.Checkpoint, selected.Origin, selected.HwirSha256);
+                        }
                     }
                     catch (LocalScalarResumePolicyMismatchException) when (
                         Environment.GetEnvironmentVariable("CW_LOCAL_RECOMPILE_ON_POLICY_MISMATCH") == "1")
@@ -436,6 +449,8 @@ public static class LocalMsBuildCompiler
                         await using (var file = new FileStream(birPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                             await file.WriteAsync(resumedBir.Bytes.AsMemory(), live).ConfigureAwait(false);
                         held.Push(Open(new LocalCompilerHost.ImagePin(birPath, resumedBir.Sha256), live, 16 * 1024 * 1024));
+                        if (usePredecessorReadLease)
+                            _ = publication!.RenewPredecessorReadLease(live);
                         await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "resume-local-scalar", envelope,
                             envelopeSha, snapshotPath, context.Path, context.Sha256, Path.Combine(root, "scalar-stage.json"),
                             birPath, resumedBir.Sha256, checkpointInputs.SemanticSnapshotSha256!).ConfigureAwait(false);
@@ -452,6 +467,8 @@ public static class LocalMsBuildCompiler
                         if (confirmedOrigin != resumedOrigin || confirmedBir.Sha256 != resumedBir.Sha256 ||
                             confirmedHwirSha256 != expectedResumedHwirSha256)
                             throw new InvalidDataException("Local predecessor changed during scalar resume.");
+                        if (usePredecessorReadLease)
+                            _ = publication!.ReleasePredecessorReadLease(live);
                     }
                 }
                 if (context is not null && resumedBir is null)

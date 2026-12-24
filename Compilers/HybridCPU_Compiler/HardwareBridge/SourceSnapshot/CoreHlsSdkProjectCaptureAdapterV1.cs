@@ -2439,6 +2439,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal CoreHlsProjectPinV1 RevokeAuthorizedLocalLease(LocalPublicationScope scope,
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .RevokeAuthorizedLocalLease(scope, authorization, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal void ReleaseLocal(Guid attempt, Guid lease)
     {
         EnterSnapshotGate(default);
@@ -2470,6 +2483,59 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
                 .ReadPreflightPredecessorBir(scope, inputs, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
+    internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin,
+        string HwirSha256, FileStream CaptureHandle, LocalPublicationScope.PredecessorReadLease Lease)
+        ReadPreflightPredecessorBirAndLease(LocalPublicationScope scope, LocalScalarCheckpointInputs inputs,
+            CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReadPreflightPredecessorBirAndLease(scope, inputs, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
+    internal DateTimeOffset RenewPredecessorReadLease(LocalPublicationScope scope,
+        LocalPublicationScope.PredecessorReadLease lease, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .RenewPredecessorReadLease(scope, lease, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
+    internal CoreHlsProjectPinV1 ReleasePredecessorReadLease(LocalPublicationScope scope,
+        LocalPublicationScope.PredecessorReadLease lease, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReleasePredecessorReadLease(scope, lease, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
+    internal void ReleasePredecessorReadLeaseForCleanup(Guid attempt, Guid claim, Guid lease)
+    {
+        EnterSnapshotGate(default);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReleasePredecessorReadLeaseForCleanup(attempt, claim, lease);
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -4287,6 +4353,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var origin = scope.Origin;
         Guid claim = scope.ClaimId;
         var predecessor = scope.Predecessor;
+        CoreHlsProjectPinV1 effectivePredecessor = scope.EffectivePredecessor;
         Guid leaseId = Guid.NewGuid();
         long leaseDeadline = scope.DeadlineUtc.UtcTicks;
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new
@@ -4302,7 +4369,7 @@ internal sealed class CaptureWorkspace : IDisposable
         using AuthorityLock gate = Lock(token);
         scope.CheckBinding(claim, origin, token);
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
-        if (CurrentProjectPin(state, scope.Predecessor.ProjectId) != scope.Predecessor)
+        if (CurrentProjectPin(state, scope.Predecessor.ProjectId) != effectivePredecessor)
             throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
         if (retained.Compilation.VerifiedResumedCompile &&
             (retained.Compilation.ScalarCheckpointOrigin is not { } checkpointOrigin ||
@@ -4335,7 +4402,7 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Local store snapshot conflict.");
         void BeforeInstall()
         {
-            RequireLocalHead(predecessor, token);
+            RequireLocalHead(effectivePredecessor, token);
             scope.CheckBinding(claim, origin, token);
         }
         BeforeInstall();
@@ -4352,8 +4419,8 @@ internal sealed class CaptureWorkspace : IDisposable
         state.Active.Add(id, lease);
         void BeforeAdvance()
         {
-            RequireLocalHead(predecessor, token);
-            RequireLocalBindingLocked(state, scope, origin, claim, predecessor, lease, token);
+            RequireLocalHead(effectivePredecessor, token);
+            RequireLocalBindingLocked(state, scope, origin, claim, effectivePredecessor, lease, token);
         }
         BeforeAdvance();
         try { state = scope.CommitWhileLive(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
@@ -4452,16 +4519,51 @@ internal sealed class CaptureWorkspace : IDisposable
     internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalPublicationScope scope,
         LocalScalarCheckpointInputs inputs, CancellationToken token)
     {
+        var result = ReadPreflightPredecessorBirCore(scope, inputs, token, issueReadLease: false);
+        return (result.Checkpoint, result.Origin, result.HwirSha256, result.CaptureHandle);
+    }
+
+    internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin,
+        string HwirSha256, FileStream CaptureHandle, LocalPublicationScope.PredecessorReadLease Lease)
+        ReadPreflightPredecessorBirAndLease(LocalPublicationScope scope, LocalScalarCheckpointInputs inputs,
+            CancellationToken token)
+    {
+        var result = ReadPreflightPredecessorBirCore(scope, inputs, token, issueReadLease: true);
+        return (result.Checkpoint, result.Origin, result.HwirSha256, result.CaptureHandle,
+            result.Lease ?? throw new InvalidDataException("The predecessor read lease was not issued."));
+    }
+
+    private (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin,
+        string HwirSha256, FileStream CaptureHandle, LocalPublicationScope.PredecessorReadLease? Lease)
+        ReadPreflightPredecessorBirCore(LocalPublicationScope scope, LocalScalarCheckpointInputs inputs,
+            CancellationToken token, bool issueReadLease)
+    {
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         using AuthorityLock gate = Lock(token);
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
-        RequireLocalHead(scope.Predecessor, token);
+        CoreHlsProjectPinV1 expectedRevision = scope.EffectivePredecessor;
+        if (CurrentProjectPin(state, expectedRevision.ProjectId) != expectedRevision)
+            throw new CoreHlsPinConflictException(CurrentProjectPin(state, expectedRevision.ProjectId));
+        RequireLocalHead(expectedRevision, token);
+        LocalPublicationScope.PredecessorReadLease? activeReadLease = scope.ActivePredecessorReadLease;
+        if (issueReadLease && activeReadLease is not null)
+            throw new InvalidDataException("The active predecessor read lease changed.");
+        if (activeReadLease is { } activeLease)
+        {
+            if (!state.Active.TryGetValue(PredecessorReadLeaseKey(scope.Origin.AttemptId, scope.ClaimId), out Lease? active) ||
+                active.Id != activeLease.LeaseId || active.Capture != activeLease.Publication.CaptureSha256 ||
+                active.Until != activeLease.UntilUtc.UtcTicks)
+                throw new InvalidDataException("The active predecessor read lease changed.");
+            RequireLiveLease(state, active);
+        }
         if (state.LocalPublications?.GetValueOrDefault(scope.Predecessor.ProjectId) is not { } predecessor ||
             !state.Blobs.TryGetValue(predecessor.CaptureSha256, out var capture))
             throw new InvalidDataException("Missing the committed Local predecessor capture.");
+        if (activeReadLease is { } heldLease && predecessor != heldLease.Publication)
+            throw new CoreHlsPinConflictException(CurrentProjectPin(state, scope.Predecessor.ProjectId));
         using var pathPin = global::GeneratedOutputCapture.OpenPinnedRead(Local(capture.Capture + ".capture"));
         var checkpoint = ReadLocalPredecessorBirBytes(scope, predecessor, capture, inputs, token, out var hwirSha256);
-        RequireLocalHead(scope.Predecessor, token);
+        RequireLocalHead(expectedRevision, token);
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         // Take a second handle while the verified path is pinned by AuthorityLock.
         // Delete sharing lets a concurrent collector unlink an obsolete capture.
@@ -4473,12 +4575,221 @@ internal sealed class CaptureWorkspace : IDisposable
                 Convert.ToHexStringLower(SHA256.HashData(captureHandle)) != capture.Capture)
                 throw new InvalidDataException("Local predecessor capture changed before it could be held.");
             scope.CheckBinding(scope.ClaimId, scope.Origin, token);
-            return (checkpoint, predecessor, hwirSha256, captureHandle);
+            // Reading and hashing may outlive the lease even while the
+            // authority lock is held. Do not return an expired predecessor.
+            if (activeReadLease is { } heldReadLease)
+            {
+                if (!ReferenceEquals(scope.ActivePredecessorReadLease, heldReadLease) ||
+                    !state.Active.TryGetValue(PredecessorReadLeaseKey(scope.Origin.AttemptId, scope.ClaimId), out Lease? active) ||
+                    active.Id != heldReadLease.LeaseId || active.Capture != heldReadLease.Publication.CaptureSha256 ||
+                    active.Until != heldReadLease.UntilUtc.UtcTicks)
+                    throw new InvalidDataException("The active predecessor read lease changed.");
+                RequireLiveLease(state, active);
+            }
+            LocalPublicationScope.PredecessorReadLease? readLease = issueReadLease
+                ? IssuePredecessorReadLeaseLocked(scope, state, expectedRevision, predecessor, capture,
+                    checkpoint.Sha256, hwirSha256, token)
+                : activeReadLease;
+            return (checkpoint, predecessor, hwirSha256, captureHandle, readLease);
         }
         catch
         {
             captureHandle.Dispose();
             throw;
+        }
+    }
+
+    private static string PredecessorReadLeaseKey(Guid attempt, Guid claim) =>
+        IdentityKey(LocalRunPrefix + "predecessor-read/v1/" + attempt.ToString("N") + "/" + claim.ToString("N"));
+
+    private LocalPublicationScope.PredecessorReadLease IssuePredecessorReadLeaseLocked(
+        LocalPublicationScope scope, State originalState, CoreHlsProjectPinV1 expectedRevision,
+        CoreHlsLocalPublishedProject publication, Blob capture, string birSha256, string hwirSha256,
+        CancellationToken token)
+    {
+        if (scope.ActivePredecessorReadLease is not null ||
+            originalState.LocalPublications?.GetValueOrDefault(expectedRevision.ProjectId) != publication ||
+            publication.CaptureSha256 != capture.Capture || !IsSha256(birSha256) || !IsSha256(hwirSha256))
+            throw new InvalidDataException("The predecessor read lease does not match the authenticated Local publication.");
+
+        long now = DateTime.UtcNow.Ticks;
+        if (now < originalState.Clock || now >= scope.DeadlineUtc.UtcTicks)
+            throw new OperationCanceledException("Local Host scope expired before predecessor read lease issuance.", token);
+        long provisionalUntil = Math.Min(checked(now + TimeSpan.FromSeconds(30).Ticks), scope.DeadlineUtc.UtcTicks);
+        if (provisionalUntil <= now)
+            throw new OperationCanceledException("Local Host deadline leaves no predecessor read lease interval.", token);
+
+        State state = originalState;
+        string[] expired = state.Active.Where(row => row.Value.Until <= now).Select(row => row.Key).ToArray();
+        foreach (string expiredId in expired) state.Active.Remove(expiredId);
+        if (state.Active.Count >= capacity)
+            throw new InvalidOperationException("Local predecessor read lease capacity is exhausted.");
+        string id = PredecessorReadLeaseKey(scope.Origin.AttemptId, scope.ClaimId);
+        if (state.Active.ContainsKey(id))
+            throw new InvalidDataException("A predecessor read lease already exists for this Host scope.");
+
+        var row = new Lease(Guid.NewGuid(), capture.Capture, provisionalUntil);
+        state = state with { Clock = now };
+        state.Active.Add(id, row);
+        void BeforeAdvance()
+        {
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            RequireLocalHead(expectedRevision, token);
+            if (CurrentProjectPin(state, expectedRevision.ProjectId) != expectedRevision ||
+                state.LocalPublications?.GetValueOrDefault(expectedRevision.ProjectId) != publication)
+                throw new CoreHlsPinConflictException(CurrentProjectPin(state, expectedRevision.ProjectId));
+            RequireLiveLease(state, row);
+        }
+        BeforeAdvance();
+        var lease = scope.CommitWhileLive(() =>
+        {
+            State confirmed = CommitLiveLease(state, id, row, capture.Snapshot,
+                BeforeAdvance, token, requireConsumed: false);
+            var revision = CurrentProjectPin(confirmed, expectedRevision.ProjectId);
+            if (!SamePredecessorAuthority(expectedRevision, revision) ||
+                confirmed.LocalPublications?.GetValueOrDefault(expectedRevision.ProjectId) != publication ||
+                !confirmed.Active.TryGetValue(id, out Lease? active) || active != row)
+                throw new CoreHlsPinConflictException(revision);
+            var recorded = new LocalPublicationScope.PredecessorReadLease(row.Id, expectedRevision.ProjectId, publication, birSha256,
+                hwirSha256, new DateTimeOffset(provisionalUntil, TimeSpan.Zero),
+                new DateTimeOffset(provisionalUntil, TimeSpan.Zero), revision);
+            // Register before releasing the scope gate so Dispose cannot miss a
+            // successfully issued lease while preparing durable cleanup.
+            scope.RecordPredecessorReadLease(recorded, expectedRevision);
+            return recorded;
+        });
+        Interlocked.Add(ref expirations, expired.Length);
+        return lease;
+    }
+
+    private static bool SamePredecessorAuthority(CoreHlsProjectPinV1 original, CoreHlsProjectPinV1 current) =>
+        original.Schema == current.Schema && original.ProjectId == current.ProjectId &&
+        original.Generation == current.Generation && original.Retention == current.Retention;
+
+    internal DateTimeOffset RenewPredecessorReadLease(LocalPublicationScope scope,
+        LocalPublicationScope.PredecessorReadLease expected, CancellationToken token)
+    {
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        if (!ReferenceEquals(scope.ActivePredecessorReadLease, expected))
+            throw new InvalidDataException("The Host predecessor read lease changed before renewal.");
+        using AuthorityLock gate = Lock(token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        CoreHlsProjectPinV1 expectedRevision = scope.EffectivePredecessor;
+        CoreHlsProjectPinV1 current = CurrentProjectPin(state, expected.ProjectId);
+        if (current != expectedRevision || !SamePredecessorAuthority(scope.Predecessor, current) ||
+            state.LocalPublications?.GetValueOrDefault(expected.ProjectId) != expected.Publication)
+            throw new CoreHlsPinConflictException(current);
+        string id = PredecessorReadLeaseKey(scope.Origin.AttemptId, scope.ClaimId);
+        if (!state.Active.TryGetValue(id, out Lease? row) || row.Id != expected.LeaseId ||
+            row.Capture != expected.Publication.CaptureSha256 ||
+            row.Until != expected.UntilUtc.UtcTicks || !state.Blobs.TryGetValue(row.Capture, out Blob? capture))
+            throw new InvalidDataException("The exact predecessor read lease is missing or changed.");
+        using var verifiedCapture = OpenVerifiedBlob(capture, token);
+        long now = RequireLiveLease(state, row);
+        long until = Math.Min(checked(now + TimeSpan.FromMinutes(3).Ticks), scope.DeadlineUtc.UtcTicks);
+        if (until <= row.Until)
+            throw new InvalidOperationException("The Host deadline leaves no bounded predecessor lease renewal interval.");
+        var renewed = row with { Until = until };
+        state = state with { Clock = now };
+        state.Active[id] = renewed;
+        void BeforeAdvance()
+        {
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            RequireLocalHead(expectedRevision, token);
+            if (CurrentProjectPin(state, expected.ProjectId) != expectedRevision ||
+                state.LocalPublications?.GetValueOrDefault(expected.ProjectId) != expected.Publication ||
+                !state.Active.TryGetValue(id, out Lease? active) || active != renewed)
+                throw new CoreHlsPinConflictException(CurrentProjectPin(state, expected.ProjectId));
+            RequireLiveLease(state, renewed);
+        }
+        BeforeAdvance();
+        State confirmed = scope.CommitWhileLive(() => CommitLiveLease(state, id, renewed, capture.Snapshot,
+            BeforeAdvance, token, requireConsumed: false));
+        CoreHlsProjectPinV1 revision = CurrentProjectPin(confirmed, expected.ProjectId);
+        if (!SamePredecessorAuthority(scope.Predecessor, revision) ||
+            confirmed.LocalPublications?.GetValueOrDefault(expected.ProjectId) != expected.Publication ||
+            !confirmed.Active.TryGetValue(id, out Lease? activeLease) || activeLease != renewed)
+            throw new CoreHlsPinConflictException(revision);
+        DateTimeOffset renewedUntil = new(until, TimeSpan.Zero);
+        scope.RefreshPredecessorReadLease(expected, renewedUntil, revision);
+        return renewedUntil;
+    }
+
+    internal CoreHlsProjectPinV1 ReleasePredecessorReadLease(LocalPublicationScope scope,
+        LocalPublicationScope.PredecessorReadLease expected, CancellationToken token)
+    {
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        if (!ReferenceEquals(scope.ActivePredecessorReadLease, expected))
+            throw new InvalidDataException("The Host predecessor read lease changed before release.");
+        using AuthorityLock gate = Lock(token);
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        CoreHlsProjectPinV1 expectedRevision = scope.EffectivePredecessor;
+        CoreHlsProjectPinV1 current = CurrentProjectPin(state, expected.ProjectId);
+        if (current != expectedRevision || !SamePredecessorAuthority(scope.Predecessor, current))
+            throw new CoreHlsPinConflictException(current);
+        string id = PredecessorReadLeaseKey(scope.Origin.AttemptId, scope.ClaimId);
+        if (!state.Active.TryGetValue(id, out Lease? row) || row.Id != expected.LeaseId ||
+            row.Capture != expected.Publication.CaptureSha256 || row.Until != expected.UntilUtc.UtcTicks)
+            throw new InvalidDataException("The exact predecessor read lease is missing or changed.");
+        RequireLiveLease(state, row);
+        long now = DateTime.UtcNow.Ticks;
+        if (now < state.Clock) throw new InvalidDataException("Workspace authority clock moved backwards.");
+        state.Active.Remove(id);
+        state = state with { Clock = now };
+        void BeforeAdvance()
+        {
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            RequireLocalHead(expectedRevision, token);
+            RequireLiveLease(state, row);
+            if (CurrentProjectPin(state, expected.ProjectId) != expectedRevision || state.Active.ContainsKey(id))
+                throw new CoreHlsPinConflictException(CurrentProjectPin(state, expected.ProjectId));
+        }
+        BeforeAdvance();
+        State confirmed;
+        try { scope.CommitWhileLive(() => { Commit(state, BeforeAdvance, token); return true; }); confirmed = state; }
+        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending) || OwnsMachineAdvance(pending))
+        {
+            try
+            {
+                confirmed = ReadLeaseAdvance(pending);
+                if (confirmed.Clock != state.Clock || confirmed.Active.ContainsKey(id))
+                    throw new InvalidDataException("Recovered predecessor lease release differs from the original proposal.");
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException)
+            {
+                pending.Data["CircuitWeave.HardwareBridge.PredecessorLeaseReleaseRecoveryFailure"] = failure;
+                throw;
+            }
+        }
+        CoreHlsProjectPinV1 revision = CurrentProjectPin(confirmed, expected.ProjectId);
+        scope.CompletePredecessorReadLease(expected, revision);
+        return revision;
+    }
+
+    internal void ReleasePredecessorReadLeaseForCleanup(Guid attempt, Guid claim, Guid leaseId)
+    {
+        if (attempt == Guid.Empty || claim == Guid.Empty || leaseId == Guid.Empty) return;
+        using AuthorityLock gate = Lock();
+        State state = Load(requireResolvedPreparation: true, skipMaintenance: true);
+        string id = PredecessorReadLeaseKey(attempt, claim);
+        if (!state.Active.TryGetValue(id, out Lease? lease)) return;
+        if (lease.Id != leaseId) throw new InvalidDataException("Predecessor read lease cleanup identity changed.");
+        state.Active.Remove(id);
+        state = state with { Clock = Math.Max(DateTime.UtcNow.Ticks, state.Clock) };
+        try { Commit(state); }
+        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending) || OwnsMachineAdvance(pending))
+        {
+            try
+            {
+                State confirmed = ReadLeaseAdvance(pending);
+                if (confirmed.Clock != state.Clock || confirmed.Active.ContainsKey(id))
+                    throw new InvalidDataException("Released predecessor lease remains active after recovery.");
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException)
+            {
+                pending.Data["CircuitWeave.HardwareBridge.PredecessorLeaseCleanupRecoveryFailure"] = failure;
+                throw;
+            }
         }
     }
 
@@ -4762,7 +5073,8 @@ internal sealed class CaptureWorkspace : IDisposable
         return confirmed;
     }
 
-    private State CommitLiveLease(State state, string id, Lease expected, string snapshot, Action? validateScope = null, CancellationToken token = default)
+    private State CommitLiveLease(State state, string id, Lease expected, string snapshot, Action? validateScope = null,
+        CancellationToken token = default, bool requireConsumed = true)
     {
         try { Commit(state, validateScope, token); }
         catch (CoreHlsAdvanceUncertainException pending)
@@ -4772,7 +5084,7 @@ internal sealed class CaptureWorkspace : IDisposable
             {
                 State confirmed = ReadLeaseAdvance(pending);
                 if (confirmed.Clock != state.Clock || !confirmed.Active.TryGetValue(id, out Lease? actual) ||
-                    validateScope is not null && !IsConsumed(confirmed, id, token) ||
+                    validateScope is not null && requireConsumed && !IsConsumed(confirmed, id, token) ||
                     actual != expected || !confirmed.Blobs.TryGetValue(expected.Capture, out Blob? blob) ||
                     blob.Snapshot != snapshot)
                     throw new InvalidDataException("Recovered lease differs from the original proposal.");
@@ -5235,7 +5547,7 @@ internal sealed class CaptureWorkspace : IDisposable
              authorization.Admission.AdmittedRevision != admission.Revision ||
              authorization.Admission.CaptureSha256 != admission.CaptureSha256))
             throw new InvalidDataException("Local authorization does not match the live admitted attempt.");
-        if (current != (admission?.Revision ?? scope.Predecessor)) throw new CoreHlsPinConflictException(current);
+        if (current != (admission?.Revision ?? scope.EffectivePredecessor)) throw new CoreHlsPinConflictException(current);
         if (admission is not null)
         {
             var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
@@ -5346,6 +5658,57 @@ internal sealed class CaptureWorkspace : IDisposable
             var committed = CurrentProjectPin(state, projectId);
             return new(Path.GetFileName(anchor), remote?.Slot ?? "",
                 new(projectId, publication, committed.LedgerSha256, committed.Generation));
+        });
+    }
+
+    /// <summary>Revokes the exact admitted lease after Host authorization and before publication CAS.</summary>
+    internal CoreHlsProjectPinV1 RevokeAuthorizedLocalLease(LocalPublicationScope scope,
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(authorization);
+        var origin = scope.Origin;
+        Guid claim = scope.ClaimId;
+        string projectId = scope.Predecessor.ProjectId;
+        using AuthorityLock gate = Lock(token);
+        scope.CheckBinding(claim, origin, token);
+        scope.RequireKnownPublicationOutcome();
+        State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+        if (scope.Admission is not { } admission || !ReferenceEquals(scope.AuthorizedPublication, authorization) ||
+            scope.ConfirmedPublication is not null || authorization.Admission.InvocationId != origin.InvocationId ||
+            authorization.Admission.AttemptId != origin.AttemptId || authorization.Admission.ClaimId != claim ||
+            authorization.Admission.LeaseId != admission.LeaseId || authorization.Admission.IntentSha256 != origin.RequestSha256 ||
+            authorization.Admission.AdmittedRevision != admission.Revision ||
+            authorization.Admission.CaptureSha256 != admission.CaptureSha256 ||
+            authorization.Admission.DeadlineUtc != scope.DeadlineUtc)
+            throw new InvalidDataException("Lease revocation does not match the original Host authorization and admission.");
+
+        CoreHlsProjectPinV1 current = CurrentProjectPin(state, projectId);
+        if (current != admission.Revision)
+            throw new CoreHlsPinConflictException(current, "The admitted authority revision changed before lease revocation.");
+        if (state.LocalPublications?.Values.Any(publication =>
+                publication.AttemptId == origin.AttemptId || publication.ClaimId == claim) == true)
+            throw new InvalidOperationException("The original Local attempt or claim already has a committed publication.");
+        ValidateUnusedRun(state, LocalClaimKey(claim), token);
+
+        return scope.CommitAuthorizedLeaseRevocation(authorization, () =>
+        {
+            // Lock order is AuthorityLock -> scope gate, matching CAS. Dispose marks
+            // the scope first and releases its gate before attempting store cleanup.
+            scope.CheckBinding(claim, origin, token);
+            var exactLease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
+            _ = RequireLocalBindingLocked(state, scope, origin, claim, admission.Revision, exactLease, token);
+            string id = LocalRunKey(origin.AttemptId);
+            if (!state.Active.Remove(id))
+                throw new InvalidDataException("The original Host Local lease is no longer active.");
+            // This removal is serialized with LocalPublicationOutcome/CAS by AuthorityLock.
+            CommitLeaseRemoval(state, [id], expiry: false);
+            State after = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
+            CoreHlsProjectPinV1 final = CurrentProjectPin(after, projectId);
+            if (after.Active.ContainsKey(id) || after.LocalPublications?.Values.Any(publication =>
+                    publication.AttemptId == origin.AttemptId || publication.ClaimId == claim) == true)
+                throw new InvalidDataException("Local lease revocation did not leave the original attempt unpublished.");
+            return final;
         });
     }
 

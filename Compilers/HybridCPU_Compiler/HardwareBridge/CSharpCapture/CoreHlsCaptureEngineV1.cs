@@ -342,6 +342,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token) =>
         _snapshots.LocalPublicationOutcome(scope, authorization, advance, token);
 
+    internal CoreHlsProjectPinV1 RevokeAuthorizedLocalLease(LocalPublicationScope scope,
+        LocalPublicationScope.PublicationAuthorizationRequest authorization, CancellationToken token) =>
+        _snapshots.RevokeAuthorizedLocalLease(scope, authorization, token);
+
     internal void ReleaseLocal(Guid attempt, Guid lease) => _snapshots.ReleaseLocal(attempt, lease);
 
     /// <summary>Confirms the original Local retention revision. Returns a historical observation without an active lease.</summary>
@@ -358,6 +362,22 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
     internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalPublicationScope scope,
         LocalScalarCheckpointInputs inputs, CancellationToken token) =>
         _snapshots.ReadPreflightPredecessorBir(scope, inputs, token);
+
+    internal (LocalPublicationScope.PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin,
+        string HwirSha256, FileStream CaptureHandle, LocalPublicationScope.PredecessorReadLease Lease)
+        ReadPreflightPredecessorBirAndLease(LocalPublicationScope scope, LocalScalarCheckpointInputs inputs,
+            CancellationToken token) => _snapshots.ReadPreflightPredecessorBirAndLease(scope, inputs, token);
+
+    internal DateTimeOffset RenewPredecessorReadLease(LocalPublicationScope scope,
+        LocalPublicationScope.PredecessorReadLease lease, CancellationToken token) =>
+        _snapshots.RenewPredecessorReadLease(scope, lease, token);
+
+    internal CoreHlsProjectPinV1 ReleasePredecessorReadLease(LocalPublicationScope scope,
+        LocalPublicationScope.PredecessorReadLease lease, CancellationToken token) =>
+        _snapshots.ReleasePredecessorReadLease(scope, lease, token);
+
+    internal void ReleasePredecessorReadLeaseForCleanup(Guid attempt, Guid claim, Guid lease) =>
+        _snapshots.ReleasePredecessorReadLeaseForCleanup(attempt, claim, lease);
 
     internal LocalPublicationScope.PublicationDocument ReadPredecessorBir(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadPredecessorBir(scope, token);

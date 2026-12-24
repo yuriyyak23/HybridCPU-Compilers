@@ -49,12 +49,20 @@ public sealed class LocalPublicationScope : IDisposable
     private int _disposed;
     private LocalRetainedRun? _run;
     internal sealed record StoreAdmission(Guid LeaseId, CoreHlsProjectPinV1 Revision, string CaptureSha256, string? PredecessorManifestSha256);
+    internal sealed record PredecessorReadLease(Guid LeaseId, string ProjectId, CoreHlsLocalPublishedProject Publication,
+        string BirSha256, string HwirSha256, DateTimeOffset InitialUntilUtc, DateTimeOffset UntilUtc,
+        CoreHlsProjectPinV1 Revision);
     private StoreAdmission? _admission;
     private readonly object _leaseGate = new();
     private Guid? _cleanupLease;
+    private PredecessorReadLease? _predecessorReadLease;
+    private bool _predecessorReadLeaseStarted;
+    private CoreHlsProjectPinV1? _effectivePredecessor;
     private int _admissionStarted;
     private int _authorizationStarted;
     private int _deliveryInProgress;
+    private CoreHlsProjectPinV1? _explicitlyRevokedAtRevision;
+    private System.Runtime.ExceptionServices.ExceptionDispatchInfo? _uncertainLeaseRevocation;
     private readonly CancellationToken _hostLifetime;
     private readonly Func<PublicationAuthorizationRequest, CancellationToken, Task<bool>>? _authorize;
     private PublicationAuthorizationRequest? _authorizedPublication;
@@ -156,6 +164,7 @@ public sealed class LocalPublicationScope : IDisposable
         ClaimId = claimId;
         checkLive();
         Predecessor = engine.ReadLocalPredecessor(projectId, token);
+        _effectivePredecessor = Predecessor;
         checkLive();
     }
 
@@ -163,6 +172,68 @@ public sealed class LocalPublicationScope : IDisposable
     public DateTimeOffset DeadlineUtc { get; }
     public Guid ClaimId { get; }
     public CoreHlsProjectPinV1 Predecessor { get; }
+    /// <summary>The authenticated ledger revision after this scope's read-lease operations.</summary>
+    internal CoreHlsProjectPinV1 EffectivePredecessor
+    {
+        get { lock (_leaseGate) return _effectivePredecessor ?? Predecessor; }
+    }
+    internal PredecessorReadLease? ActivePredecessorReadLease
+    {
+        get { lock (_leaseGate) return _predecessorReadLease; }
+    }
+
+    internal void RecordPredecessorReadLease(PredecessorReadLease lease, CoreHlsProjectPinV1 expectedRevision)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        lock (_leaseGate)
+        {
+            CheckLive();
+            if (_predecessorReadLease is not null || EffectiveRevisionUnsafe() != expectedRevision ||
+                lease.LeaseId == Guid.Empty || lease.ProjectId != Predecessor.ProjectId ||
+                lease.Publication.Generation <= 0 || !IsSha256Pin(lease.Publication.CaptureSha256) ||
+                !IsSha256Pin(lease.BirSha256) || !IsSha256Pin(lease.HwirSha256) ||
+                lease.InitialUntilUtc.Offset != TimeSpan.Zero || lease.UntilUtc.Offset != TimeSpan.Zero ||
+                lease.InitialUntilUtc > lease.UntilUtc || lease.UntilUtc > DeadlineUtc ||
+                !SamePredecessorIdentity(expectedRevision, lease.Revision))
+                throw new InvalidDataException("Invalid or changed Host predecessor read lease.");
+            _predecessorReadLease = lease;
+            Volatile.Write(ref _effectivePredecessor, lease.Revision);
+        }
+    }
+
+    internal void RefreshPredecessorReadLease(PredecessorReadLease expected, DateTimeOffset renewedUntilUtc,
+        CoreHlsProjectPinV1 revision)
+    {
+        lock (_leaseGate)
+        {
+            CheckLive();
+            if (!ReferenceEquals(_predecessorReadLease, expected) || renewedUntilUtc.Offset != TimeSpan.Zero ||
+                renewedUntilUtc <= expected.UntilUtc || renewedUntilUtc > DeadlineUtc ||
+                !SamePredecessorIdentity(expected.Revision, revision))
+                throw new CoreHlsPinConflictException(revision);
+            _predecessorReadLease = expected with { UntilUtc = renewedUntilUtc, Revision = revision };
+            Volatile.Write(ref _effectivePredecessor, revision);
+        }
+    }
+
+    internal void CompletePredecessorReadLease(PredecessorReadLease expected, CoreHlsProjectPinV1 revision)
+    {
+        lock (_leaseGate)
+        {
+            CheckLive();
+            if (!ReferenceEquals(_predecessorReadLease, expected) ||
+                !SamePredecessorIdentity(expected.Revision, revision))
+                throw new CoreHlsPinConflictException(revision);
+            _predecessorReadLease = null;
+            Volatile.Write(ref _effectivePredecessor, revision);
+        }
+    }
+
+    private CoreHlsProjectPinV1 EffectiveRevisionUnsafe() => _effectivePredecessor ?? Predecessor;
+    private static bool IsSha256Pin(string value) => value.Length == 64 && value.All(char.IsAsciiHexDigitLower);
+    private static bool SamePredecessorIdentity(CoreHlsProjectPinV1 left, CoreHlsProjectPinV1 right) =>
+        left.Schema == right.Schema && left.ProjectId == right.ProjectId && left.Generation == right.Generation &&
+        left.Retention == right.Retention;
 
     /// <summary>Host-owned admission facts. This is not an applied-run or project commit confirmation.</summary>
     public LocalAdmissionContext ReadAdmissionContext(CancellationToken token = default)
@@ -197,6 +268,64 @@ public sealed class LocalPublicationScope : IDisposable
         PublicationDocument ProducerProvenance)
     {
         internal ExpectedLocalSelection? HostRequested { get; init; }
+    }
+
+    /// <summary>The original Host explicitly revoked this admitted Local lease before CAS.</summary>
+    public sealed class LocalPublicationLeaseRevokedException(Guid attemptId, Guid claimId, Guid leaseId,
+        CoreHlsProjectPinV1 authorityRevision)
+        : IOException("The original Host revoked the Local admission lease before publication commit.")
+    {
+        public Guid AttemptId { get; } = attemptId;
+        public Guid ClaimId { get; } = claimId;
+        public Guid LeaseId { get; } = leaseId;
+        public CoreHlsProjectPinV1 AuthorityRevision { get; } = authorityRevision;
+    }
+
+    /// <summary>Atomically revokes this exact authorized Local lease under the Host authority lock.
+    /// It refuses if the original attempt already committed or its outcome is uncertain.</summary>
+    public CoreHlsProjectPinV1 RevokeAuthorizedLocalLease(PublicationAuthorizationRequest authorization,
+        CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(authorization);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        CheckBinding(ClaimId, Origin, lifetime.Token);
+        if (!ReferenceEquals(AuthorizedPublication, authorization))
+            throw new InvalidDataException("Lease revocation requires the original confirmed Host authorization.");
+        return _engine.RevokeAuthorizedLocalLease(this, authorization, lifetime.Token);
+    }
+
+    internal CoreHlsProjectPinV1 CommitAuthorizedLeaseRevocation(PublicationAuthorizationRequest authorization,
+        Func<CoreHlsProjectPinV1> commit)
+    {
+        lock (_leaseGate)
+        {
+            CheckLive();
+            _uncertainLeaseRevocation?.Throw();
+            if (!ReferenceEquals(AuthorizedPublication, authorization) || ConfirmedPublication is not null)
+                throw new InvalidOperationException("Lease revocation requires the original uncommitted Host authorization.");
+            try
+            {
+                CoreHlsProjectPinV1 revision = commit();
+                Volatile.Write(ref _explicitlyRevokedAtRevision, revision);
+                return revision;
+            }
+            catch (CoreHlsAdvanceUncertainException pending)
+            {
+                // Do not let Dispose turn an ambiguous explicit revoke into a
+                // second mutation attempt. Leave recovery or bounded expiry in charge.
+                _cleanupLease = null;
+                _uncertainLeaseRevocation = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending);
+                throw;
+            }
+        }
+    }
+
+    internal void RequireNotExplicitlyRevoked()
+    {
+        Volatile.Read(ref _uncertainLeaseRevocation)?.Throw();
+        if (Volatile.Read(ref _explicitlyRevokedAtRevision) is { } revision)
+            throw new LocalPublicationLeaseRevokedException(Origin.AttemptId, ClaimId,
+                Admission?.LeaseId ?? Guid.Empty, revision);
     }
 
     /// <summary>Records a one-shot decision for exact staged documents under the live Host scope.</summary>
@@ -739,6 +868,45 @@ public sealed class LocalPublicationScope : IDisposable
     internal (PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256, FileStream CaptureHandle) ReadPreflightPredecessorBir(LocalScalarCheckpointInputs inputs, CancellationToken token) =>
         _engine.ReadPreflightPredecessorBir(this, inputs, token);
 
+    /// <summary>Atomically verifies and opens the predecessor BIR while adding a bounded GC root for its capture.</summary>
+    internal (PublicationDocument Checkpoint, CoreHlsLocalPublishedProject Origin, string HwirSha256,
+        FileStream CaptureHandle, PredecessorReadLease Lease) ReadPreflightPredecessorBirAndLease(
+        LocalScalarCheckpointInputs inputs, CancellationToken token)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        CheckBinding(ClaimId, Origin, lifetime.Token);
+        lock (_leaseGate)
+        {
+            if (_predecessorReadLeaseStarted || _predecessorReadLease is not null || Admission is not null)
+                throw new InvalidOperationException("Predecessor read lease is single-use and pre-admission only.");
+            // Consume the in-process one-shot before any authority operation. A
+            // failed or ambiguous issue must not permit this scope to retry with
+            // a second durable row after an outcome that could not be observed.
+            _predecessorReadLeaseStarted = true;
+        }
+        // Authority operations acquire the workspace lock before this scope's
+        // gate. Do not retain the gate while waiting for the workspace lock.
+        return _engine.ReadPreflightPredecessorBirAndLease(this, inputs, lifetime.Token);
+    }
+
+    /// <summary>Renews the exact predecessor capture root immediately before resumed Core execution.</summary>
+    internal DateTimeOffset RenewPredecessorReadLease(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        CheckBinding(ClaimId, Origin, lifetime.Token);
+        var lease = ActivePredecessorReadLease ?? throw new InvalidOperationException("No predecessor read lease is active.");
+        return _engine.RenewPredecessorReadLease(this, lease, lifetime.Token);
+    }
+
+    /// <summary>Releases only this claim's predecessor root after postcompile pin revalidation and before admission.</summary>
+    internal CoreHlsProjectPinV1 ReleasePredecessorReadLease(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        CheckBinding(ClaimId, Origin, lifetime.Token);
+        var lease = ActivePredecessorReadLease ?? throw new InvalidOperationException("No predecessor read lease is active.");
+        return _engine.ReleasePredecessorReadLease(this, lease, lifetime.Token);
+    }
+
     /// <summary>Read an exact matching predecessor BIR under this live Local admission.</summary>
     public PublicationDocument ReadPredecessorBir(CancellationToken token = default)
     {
@@ -824,6 +992,7 @@ public sealed class LocalPublicationScope : IDisposable
     internal void CheckBinding(Guid claimId, LocalCompilerHost.Scope origin, CancellationToken token)
     {
         CheckLive();
+        RequireNotExplicitlyRevoked();
         token.ThrowIfCancellationRequested();
         if (claimId == Guid.Empty || claimId != ClaimId || origin != Origin)
             throw new InvalidDataException("Local publication claim or Host origin differs.");
@@ -836,14 +1005,24 @@ public sealed class LocalPublicationScope : IDisposable
     public void Dispose()
     {
         Guid? cleanup;
+        PredecessorReadLease? predecessorCleanup;
         lock (_leaseGate)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
             cleanup = _cleanupLease;
+            predecessorCleanup = _predecessorReadLease;
         }
         // Revoke the in-process capability before attempting durable cleanup.
         // Cleanup is permitted after expiry and does not inherit the canceled execution token.
-        if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+        try
+        {
+            if (predecessorCleanup is { } predecessor)
+                _engine.ReleasePredecessorReadLeaseForCleanup(Origin.AttemptId, ClaimId, predecessor.LeaseId);
+        }
+        finally
+        {
+            if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+        }
     }
 
     /// <summary>Persist immutable Local evidence under an exclusive retention lock.
