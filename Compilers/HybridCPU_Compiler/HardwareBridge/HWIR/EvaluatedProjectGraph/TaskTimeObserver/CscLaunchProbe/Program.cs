@@ -105,6 +105,8 @@ internal static class Program
                     return 2;
                 }
 
+                bool observeAuthority = Environment.GetEnvironmentVariable("CW_LIVE_OBSERVE_AUTHORITY") == "1";
+                string? openedAuthoritySha = null;
                 byte[] authorityKey = [];
                 try
                 {
@@ -113,6 +115,7 @@ internal static class Program
                     authorityKey = new byte[32];
                     keyFile.ReadExactly(authorityKey);
                     using var workspace = new CoreHlsCaptureEngineV1(Path.GetFullPath(workspacePath), authorityKey, false);
+                    if (observeAuthority) openedAuthoritySha = ReadAuthoritySha(workspacePath);
                     string? retainedDiagnostic = null;
                     int exitCode = LocalProjectHost.RunForPublicationAsync(localProject, localSdk, localGraph, localCore,
                         localOutput, cancellation.Token, localContext, localContextSha, workspace, localProjectId,
@@ -155,6 +158,19 @@ internal static class Program
                         proposedLedgerSha256 = pending.ProposedLedgerSha256,
                         proposedGeneration = pending.ProposedGeneration > 0 ? (long?)pending.ProposedGeneration : null,
                         publication = "NotRun"
+                    }));
+                    return 2;
+                }
+                catch (LocalScalarResumeRefusedException refusal)
+                {
+                    Console.Error.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        schema = "circuitweave.project-reuse-refusal/v1",
+                        status = "Refused", code = "CWHLS3001", reasonCode = "Incompatible",
+                        detailCode = refusal.Reason.ToString(), attemptId = refusal.AttemptId,
+                        hasFreshCscEvidence = false,
+                        compilation = refusal.Reason == LocalScalarResumeRefusalReason.ResultPinMismatch ? "Refused" : "NotRun",
+                        verification = "NotRun", publication = "NotRun",                         openedAuthoritySha,                         refusedAuthoritySha = observeAuthority ? ReadAuthoritySha(workspacePath) : null
                     }));
                     return 2;
                 }
@@ -456,6 +472,18 @@ internal static class Program
             ? JsonSerializer.Deserialize<CoreHlsTransitionV1>(ReadBounded(path, 256 * 1024, token), json)
                 ?? throw new InvalidDataException("Transition contract is empty.")
             : null;
+
+    private static string? ReadAuthoritySha(string workspacePath)
+    {
+        try
+        {
+            using var ledger = File.Open(Path.Combine(workspacePath, "authority.v1"),
+                FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return Convert.ToHexStringLower(SHA256.HashData(ledger));
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
 
     private static CoreHlsCaptureEngineV1 OpenWorkspace(Dictionary<string, string> options, CancellationToken token)
     {

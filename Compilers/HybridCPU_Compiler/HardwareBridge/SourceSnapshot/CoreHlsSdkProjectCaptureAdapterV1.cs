@@ -4547,12 +4547,14 @@ internal sealed class CaptureWorkspace : IDisposable
             oldExecution.GetProperty("CompilerSha256").GetString() != inputs.CompilerSha256 ||
             oldExecution.GetProperty("MSBuildSha256").GetString() != inputs.MSBuildSha256 ||
             oldExecution.GetProperty("ProducerSourceSnapshotSha256").GetString() != inputs.ProducerSourceSnapshotSha256 ||
-            old.GetProperty("SemanticSnapshotSha256").GetString() != inputs.SemanticSnapshotSha256 ||
-            !IsSha256(inputs.CompanionSha256) ||
-            old.GetProperty("CompanionArtifactSha256").GetString() != inputs.CompanionSha256 ||
             old.GetProperty("SemanticSymbolDigest").GetString() != inputs.SymbolDigest ||
             old.GetProperty("SemanticProfile").GetString() != inputs.Profile)
             throw new InvalidDataException("Local predecessor BIR differs from the admitted compilation.");
+        if (old.GetProperty("SemanticSnapshotSha256").GetString() != inputs.SemanticSnapshotSha256 ||
+            !IsSha256(inputs.CompanionSha256) ||
+            old.GetProperty("CompanionArtifactSha256").GetString() != inputs.CompanionSha256)
+            throw new LocalScalarResumeRefusedException(scope.Origin.AttemptId,
+                LocalScalarResumeRefusalReason.InputPinMismatch, "Local predecessor semantic inputs differ from the current pins.");
         if (root.GetProperty("PolicySha256").GetString() != inputs.PolicySha256)
             throw new LocalScalarResumePolicyMismatchException(scope.Origin.AttemptId);
 

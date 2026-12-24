@@ -6,7 +6,8 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 public enum LocalScalarResumeRefusalReason
 {
     PolicyPinMismatch,
-    ResultPinMismatch
+    ResultPinMismatch,
+    InputPinMismatch
 }
 
 /// <summary>The Local scalar checkpoint or resumed output failed a pinned comparison.</summary>
