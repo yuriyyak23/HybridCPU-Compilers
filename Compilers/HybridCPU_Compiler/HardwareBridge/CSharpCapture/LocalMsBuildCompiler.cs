@@ -387,7 +387,8 @@ public static class LocalMsBuildCompiler
             var remaining = scope.Timeout - Stopwatch.GetElapsedTime(startTime);
             if (remaining < TimeSpan.FromMilliseconds(1))
                 throw new OperationCanceledException("Local attempt expired before MSBuild.", live);
-            Completion attempt = await RunAsync(host, scope with { Timeout = remaining }, compiler,
+            Completion attempt = await RunAsync(host, scope with { Timeout = remaining },
+                compiler with { AllowPackedSourceLink = packedCompanionPin is not null && packedCandidateReader is null },
                 build with { CapturePrivateImportLog = true }, live).ConfigureAwait(false);
             if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)
                 throw new InvalidDataException("MSBuild did not supply a successful Local capture.");
@@ -1513,7 +1514,8 @@ public static class LocalMsBuildCompiler
         string cwd = Path.GetDirectoryName(build.Project.Path)!;
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            schema = "hardwarebridge/local-snapshot-input/v2",
+            schema = capture.DeclaredInputs.Any(row => row.Kind == "sourceLink")
+                ? "hardwarebridge/local-snapshot-input/v3" : "hardwarebridge/local-snapshot-input/v2",
             generatorEvidence = new { status = status.ToString(), analyzerCount,
                 receiptPath = receipt.Path, receiptSha256 = receipt.Sha256 },
             intentSha256 = scope.RequestSha256,

@@ -16,7 +16,10 @@ public sealed class LocalCompilerHost
     public sealed record ImagePin(string Path, string Sha256);
 
     public sealed record Selection(ImagePin Dotnet, ImagePin Compiler, string WorkingDirectory,
-        string TempDirectory, ImmutableArray<ImagePin> RuntimeFiles, ImmutableArray<string> Arguments);
+        string TempDirectory, ImmutableArray<ImagePin> RuntimeFiles, ImmutableArray<string> Arguments)
+    {
+        internal bool AllowPackedSourceLink { get; init; }
+    }
 
     public sealed record RuntimeImage(string Path, long Bytes, string Sha256, Guid? Mvid, Version? AssemblyVersion);
 
@@ -148,7 +151,8 @@ public sealed class LocalCompilerHost
                 var standardResult = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
                     tempDirectory, _appContainerSid, forwardedArguments, responseRoot!, generatedRoot!, captureDirectory!,
                     () => lease.CheckLive(token), token, runtimeFiles.SingleOrDefault(pin =>
-                        pin.Path == Path.Combine(lease.RequestScope.Root, "observer", "HardwareBridge.CSharpCapture.dll"))?.Path);
+                        pin.Path == Path.Combine(lease.RequestScope.Root, "observer", "HardwareBridge.CSharpCapture.dll"))?.Path,
+                    lease.Compiler.AllowPackedSourceLink);
                 exitCode = standardResult.ExitCode;
                 pid = standardResult.ProcessId;
                 created = standardResult.CreationFileTimeUtc;

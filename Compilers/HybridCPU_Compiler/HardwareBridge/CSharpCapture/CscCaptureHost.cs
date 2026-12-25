@@ -43,7 +43,8 @@ public static class CscCaptureHost
         RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
             string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
             string responseRoot, string generatedRoot, string captureDirectory,
-            Action checkLive, CancellationToken token, string? observer = null)
+            Action checkLive, CancellationToken token, string? observer = null,
+            bool allowPackedSourceLink = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(responseRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(generatedRoot);
@@ -115,7 +116,12 @@ public static class CscCaptureHost
         {
             var inputs = ImmutableArray.CreateBuilder<LocalCompilerHost.DeclaredInput>();
             long inputBytes = 0;
-            foreach (var (kind, relative) in CompilerInputPaths(workingDirectory, expanded, token, allowAbsolute: true))
+            // Only the packed Host entry with a v3 reader can opt into this closure.
+            bool sourceLink = allowPackedSourceLink && expanded.Any(a => a.Length > 1 &&
+                a[0] is '/' or '-' && a.AsSpan(1).StartsWith("sourcelink:", StringComparison.OrdinalIgnoreCase));
+            var paths = CompilerInputPaths(workingDirectory, expanded, token, allowAbsolute: true,
+                sourceLinkResponse: sourceLink ? System.Text.Encoding.UTF8.GetString(responseBytes) : null).ToArray();
+            foreach (var (kind, relative) in paths)
             {
                 checkLive();
                 string path = Path.GetFullPath(relative, workingDirectory);
@@ -138,6 +144,21 @@ public static class CscCaptureHost
             (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
                 privateResponsePath, tracePath, observer);
+            if (sourceLink)
+            {
+                // All leases are still live. Recheck the same handles after Csc, before
+                // returning any observation, including the private response actually run.
+                pinnedCopy.Position = 0;
+                if (HashPinnedLength(pinnedCopy, responseLength, token) != responseSha)
+                    throw new InvalidDataException("Packed compiler response changed during execution.");
+                for (int i = 0; i < declared.Length; i++)
+                {
+                    checkLive();
+                    inputLeases[i].Position = 0;
+                    if (HashPinnedLength(inputLeases[i], declared[i].Bytes.Length, token) != declared[i].Sha256)
+                        throw new InvalidDataException("Packed compiler input changed during execution.");
+                }
+            }
             ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
             if (exitCode != 0)
                 return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
@@ -1365,13 +1386,49 @@ public static class CscCaptureHost
     }
 
     internal static IEnumerable<(string Kind, string RelativePath)> CompilerInputPaths(
-        string cwd, string[] arguments, CancellationToken token, bool allowAbsolute = false)
+        string cwd, string[] arguments, CancellationToken token, bool allowAbsolute = false,
+        string? sourceLinkResponse = null)
     {
+        // CommandLineToArgvW removes quotes. For comma-bearing /embed paths
+        // require the whole original operand to be quoted at that exact argv index.
+        static bool QuotedOperand(string response, int index, string argument, string value)
+        {
+            int position = response.StartsWith('\uFEFF') ? 1 : 0;
+            for (int current = 0; current <= index; current++)
+            {
+                while (position < response.Length && response[position] is ' ' or '\t' or '\r' or '\n')
+                    position++;
+                int start = position;
+                bool quoted = false;
+                while (position < response.Length)
+                {
+                    char ch = response[position];
+                    if (!quoted && ch is ' ' or '\t' or '\r' or '\n') break;
+                    if (ch == '"')
+                    {
+                        if (position > start && response[position - 1] == '\\') return false;
+                        quoted = !quoted;
+                    }
+                    position++;
+                }
+                if (quoted || position == start) return false;
+                if (current == index)
+                    return response.AsSpan(start, position - start).SequenceEqual(
+                        argument[..(argument.IndexOf(':') + 1)] + "\"" + value + "\"");
+            }
+            return false;
+        }
+
+        bool packed = allowAbsolute && sourceLinkResponse is not null;
+        HashSet<string> embedded = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> logicalNames = new(StringComparer.OrdinalIgnoreCase);
+        int links = 0;
         Dictionary<string, string> paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int inputCount = 0;
-        foreach (string argument in arguments)
+        for (int index = 0; index < arguments.Length; index++)
         {
             token.ThrowIfCancellationRequested();
+            string argument = arguments[index];
             string value = argument;
             string kind = "source";
             if (argument.StartsWith('/') || argument.StartsWith('-'))
@@ -1385,6 +1442,7 @@ public static class CscCaptureHost
                     "additionalfile" => "additionalFile",
                     "analyzerconfig" => "analyzerConfig",
                     "embed" => "embeddedFile",
+                    "sourcelink" when packed => "sourceLink",
                     "link" or "addmodule" or "recurse" or "lib" or "resource" or "res" or "linkresource" or
                     "linkres" or "keyfile" or "keycontainer" or "ruleset" or "win32icon" or "win32manifest" or
                     "win32res" or "sourcelink" or "appconfig" or "vbruntime" =>
@@ -1414,19 +1472,36 @@ public static class CscCaptureHost
             else if (!argument.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Unsupported positional Csc input.");
             if (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', '*', '?', '"', '\0']) >= 0 ||
-                value.Contains(',') && !(allowAbsolute && kind == "source"))
+                value.Contains(',') && !(allowAbsolute && kind == "source") &&
+                !(packed && kind == "embeddedFile" &&
+                    QuotedOperand(sourceLinkResponse!, index, argument, value)))
                 throw new InvalidDataException("Expected one unambiguous compiler input per argument.");
             string path = Path.GetFullPath(value, cwd);
             string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
-            if (relative.Any(char.IsControl) || !allowAbsolute &&
+            bool localRole = packed && kind is "source" or "sourceLink" or "embeddedFile";
+            if (relative.Any(char.IsControl) || (!allowAbsolute || localRole) &&
                 (Path.IsPathRooted(relative) || relative is "." or ".." || relative.StartsWith("../", StringComparison.Ordinal) ||
                  relative.Contains(':')))
                 throw new InvalidDataException("Csc input is outside the staged inventory.");
+            if (kind == "sourceLink" && ++links != 1)
+                throw new InvalidDataException("Packed capture requires a single SourceLink input.");
+            // /embed is a second role for an existing source, not a second source.
+            // MSBuild normally places these switches before the positional sources.
+            if (packed && kind == "embeddedFile")
+            {
+                if (!embedded.Add(path) || !logicalNames.Add(Path.GetFileName(path)) || ++inputCount > 512)
+                    throw new InvalidDataException("Duplicate, ambiguous or excessive embedded input.");
+                yield return (kind, path);
+                continue;
+            }
             bool first = paths.TryAdd(path, kind);
             if ((!first && (kind != "analyzer" || paths[path] != kind)) || ++inputCount > 512)
                 throw new InvalidDataException("Duplicate, conflicting or excessive Csc input paths.");
             yield return (kind, allowAbsolute ? path : relative);
         }
+        if (packed && (links != 1 || embedded.Any(path =>
+                !paths.TryGetValue(path, out string? role) || role != "source")))
+            throw new InvalidDataException("Packed embedded inputs must be explicit captured sources.");
     }
 
     private static string RequiredEnvironment(string name)
