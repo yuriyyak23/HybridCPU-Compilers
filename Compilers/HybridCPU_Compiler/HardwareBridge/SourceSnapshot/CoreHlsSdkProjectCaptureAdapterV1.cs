@@ -4715,7 +4715,17 @@ internal sealed class CaptureWorkspace : IDisposable
         using var verifiedCapture = OpenVerifiedBlob(capture, token);
         long now = RequireLiveLease(state, row);
         long until = Math.Min(checked(now + TimeSpan.FromMinutes(3).Ticks), scope.DeadlineUtc.UtcTicks);
-        if (until <= row.Until)
+        if (until == row.Until)
+        {
+            // The existing lease already covers the remaining Host lifetime.
+            RequireLocalHead(expectedRevision, token);
+            scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+            if (!ReferenceEquals(scope.ActivePredecessorReadLease, expected))
+                throw new InvalidDataException("The Host predecessor read lease changed during validation.");
+            RequireLiveLease(state, row);
+            return expected.UntilUtc;
+        }
+        if (until < row.Until)
             throw new InvalidOperationException("The Host deadline leaves no bounded predecessor lease renewal interval.");
         var renewed = row with { Until = until };
         state = state with { Clock = now };

@@ -992,16 +992,26 @@ public static class LocalMsBuildCompiler
                                 throw new InvalidDataException("Scalar resume selection exceeds its byte bound.");
                             if (approveScalarSelection is not null)
                             {
+                                DateTimeOffset approvalDeadline = publication!.ActivePredecessorReadLease?.UntilUtc ??
+                                    throw new InvalidOperationException("Approval requires the original predecessor lease.");
+                                TimeSpan approvalBudget = approvalDeadline - DateTimeOffset.UtcNow;
+                                if (approvalBudget <= TimeSpan.Zero)
+                                    throw new OperationCanceledException("Predecessor lease expired before selection approval.");
+                                using var approvalLifetime = CancellationTokenSource.CreateLinkedTokenSource(live);
+                                approvalLifetime.CancelAfter(approvalBudget);
+                                var approvalToken = approvalLifetime.Token;
                                 approvedScalarSelection = await approveScalarSelection(
-                                    ImmutableArray.Create(expected.AsSpan()), deadlineUtc, live).WaitAsync(live).ConfigureAwait(false);
+                                    ImmutableArray.Create(expected.AsSpan()), approvalDeadline, approvalToken).WaitAsync(approvalToken).ConfigureAwait(false);
                                 CheckLive();
                                 if (approvedScalarSelection is null)
                                     throw new LocalScalarResumeRefusedException(scope.AttemptId,
                                         LocalScalarResumeRefusalReason.InputPinMismatch, "Scalar resume selection approval was refused.");
-                                using var approved = Open(approvedScalarSelection, live, 4096);
+                                using var approved = Open(approvedScalarSelection, approvalToken, 4096);
                                 approved.Position = 0;
                                 selectionBytes = new byte[checked((int)approved.Length)];
-                                await approved.ReadExactlyAsync(selectionBytes, live).ConfigureAwait(false);
+                                await approved.ReadExactlyAsync(selectionBytes, approvalToken).ConfigureAwait(false);
+                                if (DateTimeOffset.UtcNow >= approvalDeadline)
+                                    throw new OperationCanceledException("Predecessor lease expired during selection approval.");
                             }
                             if (!selectionBytes.AsSpan().SequenceEqual(expected) ||
                                 Convert.ToHexStringLower(SHA256.HashData(expected)) != approvedScalarSelection!.Sha256)
@@ -1019,11 +1029,22 @@ public static class LocalMsBuildCompiler
                         await using (var file = new FileStream(birPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                             await file.WriteAsync(resumedBir.Bytes.AsMemory(), live).ConfigureAwait(false);
                         held.Push(Open(new LocalCompilerHost.ImagePin(birPath, resumedBir.Sha256), live, 16 * 1024 * 1024));
-                        if (usePredecessorReadLease)
-                            _ = publication!.RenewPredecessorReadLease(live);
-                        await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "resume-local-scalar", envelope,
-                            envelopeSha, snapshotPath, context.Path, context.Sha256, Path.Combine(root, "scalar-stage.json"),
-                            birPath, resumedBir.Sha256, checkpointInputs.SemanticSnapshotSha256!).ConfigureAwait(false);
+                        TimeSpan? resumeBudget = usePredecessorReadLease
+                            ? publication!.RenewPredecessorReadLease(live) - DateTimeOffset.UtcNow
+                            : null;
+                        using (var resumeLifetime = CancellationTokenSource.CreateLinkedTokenSource(live))
+                        {
+                            if (resumeBudget is { } remainingLease)
+                            {
+                                if (remainingLease <= TimeSpan.Zero)
+                                    throw new OperationCanceledException("Predecessor read lease expired before scalar resume.");
+                                resumeLifetime.CancelAfter(remainingLease);
+                            }
+                            await RunReaderWithLifetimeAsync(tools.CoreCli.Path, resumeLifetime.Token,
+                                "csharp-hls", "resume-local-scalar", envelope, envelopeSha, snapshotPath,
+                                context.Path, context.Sha256, Path.Combine(root, "scalar-stage.json"),
+                                birPath, resumedBir.Sha256, checkpointInputs.SemanticSnapshotSha256!).ConfigureAwait(false);
+                        }
                         selectedCapture!.Position = 0;
                         string heldCaptureSha256 = Convert.ToHexStringLower(
                             await SHA256.HashDataAsync(selectedCapture, live).ConfigureAwait(false));
@@ -1387,10 +1408,19 @@ public static class LocalMsBuildCompiler
             var file = GeneratedOutputCapture.OpenPinnedRead(path);
             held.Push(file);
             long maximum = schema is "circuitweave.local-scalar-stage/v2" or "circuitweave.local-scalar-input-pins/v1" ? 65_536 : CoreCSharpHlsRequestV2.MaxRequestBytes;
-            if (file.Length < 2 || file.Length > maximum)
+            long length = file.Length;
+            if (length < 2 || length > maximum)
                 throw new InvalidDataException("Local retained document exceeds bounds.");
-            byte[] raw = new byte[(int)file.Length];
-            file.ReadExactly(raw);
+            byte[] raw = new byte[checked((int)length)];
+            for (int offset = 0; offset < raw.Length;)
+            {
+                CheckLive();
+                int count = Math.Min(64 * 1024, raw.Length - offset);
+                file.ReadExactly(raw.AsSpan(offset, count));
+                offset += count;
+            }
+            if (file.ReadByte() != -1 || file.Length != length)
+                throw new InvalidDataException("Local retained document length changed while reading.");
             CheckLive();
             var parsed = JsonDocument.Parse(raw, new JsonDocumentOptions { MaxDepth = 32, AllowDuplicateProperties = false });
             try
@@ -1425,7 +1455,10 @@ public static class LocalMsBuildCompiler
             return retained.ToArray();
         }
 
-        async Task RunReaderAsync(string assembly, params string[] arguments)
+        Task RunReaderAsync(string assembly, params string[] arguments) =>
+            RunReaderWithLifetimeAsync(assembly, live, arguments);
+
+        async Task RunReaderWithLifetimeAsync(string assembly, CancellationToken readerLifetime, params string[] arguments)
         {
             CheckLive();
             var start = new ProcessStartInfo(compiler.Dotnet.Path)
@@ -1443,19 +1476,20 @@ public static class LocalMsBuildCompiler
             foreach (string argument in arguments) start.ArgumentList.Add(argument);
             using var job = CscCaptureHost.CompilerJob.Create(null);
             using var process = new Process { StartInfo = start };
+            readerLifetime.ThrowIfCancellationRequested();
             if (!process.Start()) throw new IOException("Local diagnostic reader did not start.");
-            CscCaptureHost.CompilerJob.AttachAndResume(job, process, live, null);
-            Task stdout = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, live);
+            CscCaptureHost.CompilerJob.AttachAndResume(job, process, readerLifetime, null);
+            Task stdout = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, readerLifetime);
             Task<byte[]> stderr = ReadReaderErrorAsync(process.StandardError.BaseStream);
             try
             {
-                await process.WaitForExitAsync(live).ConfigureAwait(false);
+                await process.WaitForExitAsync(readerLifetime).ConfigureAwait(false);
                 CheckLive();
                 if (process.ExitCode != 0)
                 {
                     if (CscCaptureHost.CompilerJob.Empty(job))
                     {
-                        byte[] diagnostic = await stderr.ConfigureAwait(false);
+                        byte[] diagnostic = await stderr.WaitAsync(readerLifetime).ConfigureAwait(false);
                         if (diagnostic.Length != 0)
                             await using (var file = new FileStream(Path.Combine(root, "diagnostic-reader-error.log"),
                                 FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -1470,10 +1504,10 @@ public static class LocalMsBuildCompiler
                 {
                     if (Stopwatch.GetElapsedTime(drainStarted) >= TimeSpan.FromMilliseconds(500))
                         throw new InvalidDataException($"Local diagnostic reader {Path.GetFileName(assembly)} left processes running.");
-                    await Task.Delay(20, live).ConfigureAwait(false);
+                    await Task.Delay(20, readerLifetime).ConfigureAwait(false);
                 }
                 CheckLive();
-                await Task.WhenAll(stdout, stderr).ConfigureAwait(false);
+                await Task.WhenAll(stdout, stderr).WaitAsync(readerLifetime).ConfigureAwait(false);
             }
             catch
             {
