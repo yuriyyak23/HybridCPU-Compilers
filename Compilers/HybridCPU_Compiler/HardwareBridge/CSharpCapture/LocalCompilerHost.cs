@@ -11,7 +11,11 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 public sealed class LocalCompilerHost
 {
     public sealed record Scope(Guid InvocationId, Guid AttemptId, string RequestSha256,
-        string Root, long Generation, TimeSpan Timeout);
+        string Root, long Generation, TimeSpan Timeout)
+    {
+        /// <summary>The absolute deadline assigned by the enclosing Host attempt, when available.</summary>
+        internal DateTimeOffset? DeadlineUtc { get; init; }
+    }
 
     public sealed record ImagePin(string Path, string Sha256);
 
@@ -23,7 +27,10 @@ public sealed class LocalCompilerHost
 
     public sealed record RuntimeImage(string Path, long Bytes, string Sha256, Guid? Mvid, Version? AssemblyVersion);
 
-    public sealed record DeclaredInput(string Kind, string Path, string Sha256, ImmutableArray<byte> Bytes);
+    public sealed record DeclaredInput(string Kind, string Path, string Sha256, ImmutableArray<byte> Bytes)
+    {
+        public int ArgumentIndex { get; init; }
+    }
 
     public sealed record CaptureObservation(ImmutableArray<byte> ResponseBytes, string ResponseSha256,
         string? GeneratedOutputReceiptSha256,
@@ -32,6 +39,8 @@ public sealed class LocalCompilerHost
     {
         internal ImagePin? Trace { get; init; }
         public ImmutableArray<DeclaredInput> DeclaredInputs { get; internal init; }
+        public ImmutableArray<byte> ExternalEditorConfigCaptureBytes { get; init; } = [];
+        public string? ExternalEditorConfigCaptureSha256 { get; init; }
     }
 
     public sealed record Completion(Scope RequestScope, int ExitCode, int ProcessId, long CreationFileTimeUtc,
@@ -157,10 +166,24 @@ public sealed class LocalCompilerHost
                 pid = standardResult.ProcessId;
                 created = standardResult.CreationFileTimeUtc;
                 var facts = standardResult.Capture;
+                ImmutableArray<byte> editorConfigBytes = facts.ExternalEditorConfigCaptureBytes;
+                string? editorConfigSha256 = facts.ExternalEditorConfigCaptureSha256;
+                if (editorConfigBytes.IsDefaultOrEmpty)
+                {
+                    if (editorConfigSha256 is not null)
+                        throw new InvalidDataException("External EditorConfig sidecar pin has no raw bytes.");
+                    editorConfigBytes = [];
+                }
+                else if (editorConfigSha256 is null || !IsDigest(editorConfigSha256) ||
+                         Convert.ToHexStringLower(SHA256.HashData(editorConfigBytes.AsSpan())) != editorConfigSha256)
+                    throw new InvalidDataException("External EditorConfig sidecar bytes differ from their raw SHA-256 pin.");
                 capture = new CaptureObservation(facts.ResponseBytes, facts.ResponseSha256,
                     facts.GeneratedOutputReceiptSha256, facts.CaptureDirectory, facts.Files)
                 {
-                    Trace = facts.Trace, DeclaredInputs = facts.DeclaredInputs
+                    Trace = facts.Trace,
+                    DeclaredInputs = facts.DeclaredInputs,
+                    ExternalEditorConfigCaptureBytes = editorConfigBytes,
+                    ExternalEditorConfigCaptureSha256 = editorConfigSha256
                 };
             }
             else

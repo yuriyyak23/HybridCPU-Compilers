@@ -37,7 +37,9 @@ public static class CscCaptureHost
     internal sealed record StandardRoslynCapture(string ResponseSha256, ImmutableArray<byte> ResponseBytes,
         string? GeneratedOutputReceiptSha256, string? CaptureDirectory,
         ImmutableArray<(string Path, long Bytes, string Sha256)> Files,
-        ImmutableArray<LocalCompilerHost.DeclaredInput> DeclaredInputs, LocalCompilerHost.ImagePin? Trace = null);
+        ImmutableArray<LocalCompilerHost.DeclaredInput> DeclaredInputs, LocalCompilerHost.ImagePin? Trace = null,
+        ImmutableArray<byte> ExternalEditorConfigCaptureBytes = default,
+        string? ExternalEditorConfigCaptureSha256 = null);
 
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, StandardRoslynCapture Capture)
         RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
@@ -120,12 +122,14 @@ public static class CscCaptureHost
             int externalConfigCount = 0;
             long externalConfigBytes = 0;
             var externalConfigs = new List<object>();
+            ImmutableArray<byte> externalEditorConfigCaptureBytes = [];
+            string? externalEditorConfigCaptureSha256 = null;
             // Only the packed Host entry with a v3 reader can opt into this closure.
             bool sourceLink = allowPackedSourceLink && expanded.Any(a => a.Length > 1 &&
                 a[0] is '/' or '-' && a.AsSpan(1).StartsWith("sourcelink:", StringComparison.OrdinalIgnoreCase));
-            var paths = CompilerInputPaths(workingDirectory, expanded, token, allowAbsolute: true,
+            var paths = CompilerInputPathsWithIndices(workingDirectory, expanded, token, allowAbsolute: true,
                 sourceLinkResponse: sourceLink ? System.Text.Encoding.UTF8.GetString(responseBytes) : null).ToArray();
-            foreach (var (kind, relative) in paths)
+            foreach (var (kind, relative, argumentIndex) in paths)
             {
                 checkLive();
                 string path = Path.GetFullPath(relative, workingDirectory);
@@ -161,7 +165,10 @@ public static class CscCaptureHost
                         sha256 = digest,
                         base64 = Convert.ToBase64String(bytes)
                     });
-                inputs.Add(new(kind, path, digest, ImmutableCollectionsMarshal.AsImmutableArray(bytes)));
+                inputs.Add(new(kind, path, digest, ImmutableCollectionsMarshal.AsImmutableArray(bytes))
+                {
+                    ArgumentIndex = argumentIndex
+                });
             }
             if (externalConfigs.Count > 0)
             {
@@ -173,11 +180,22 @@ public static class CscCaptureHost
                     responseSha256 = responseSha,
                     configs = externalConfigs
                 });
-                using var capturedConfigs = new FileStream(
-                    Path.Combine(selectedCaptureDirectory, captureLeaf + ".external-editorconfig.json"),
-                    FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                capturedConfigs.Write(receipt);
-                capturedConfigs.Flush(flushToDisk: true);
+                string capturedConfigPath = Path.Combine(selectedCaptureDirectory, captureLeaf + ".external-editorconfig.json");
+                using (var capturedConfigs = new FileStream(capturedConfigPath,
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    capturedConfigs.Write(receipt);
+                    capturedConfigs.Flush(flushToDisk: true);
+                }
+                using (FileStream captured = GeneratedOutputCapture.OpenPinnedRead(capturedConfigPath))
+                {
+                    string captureSha = Convert.ToHexStringLower(
+                        SHA256.HashDataAsync(captured, token).GetAwaiter().GetResult());
+                    if (captured.Length != receipt.LongLength || captureSha != Convert.ToHexStringLower(SHA256.HashData(receipt)))
+                        throw new InvalidDataException("External EditorConfig sidecar differs from its serialized capture bytes.");
+                    externalEditorConfigCaptureBytes = ImmutableCollectionsMarshal.AsImmutableArray(receipt);
+                    externalEditorConfigCaptureSha256 = captureSha;
+                }
             }
             var declared = inputs.ToImmutable();
             string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
@@ -202,7 +220,8 @@ public static class CscCaptureHost
             ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
             if (exitCode != 0)
                 return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
-                    null, null, default, declared));
+                    null, null, default, declared, ExternalEditorConfigCaptureBytes: externalEditorConfigCaptureBytes,
+                    ExternalEditorConfigCaptureSha256: externalEditorConfigCaptureSha256));
 
             GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(selectedGeneratedRoot,
                 selectedCaptureDirectory, Environment.ProcessId, processId, exitCode, compilerPath,
@@ -225,7 +244,8 @@ public static class CscCaptureHost
             checkLive();
             return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
                 published.ReceiptSha256, published.CaptureDirectory,
-                published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray(), declared, trace));
+                published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray(), declared, trace,
+                externalEditorConfigCaptureBytes, externalEditorConfigCaptureSha256));
         }
         finally
         {
@@ -1367,7 +1387,7 @@ public static class CscCaptureHost
         List<CompilerInput> inputs, CancellationToken token)
     {
         long total = 0;
-        foreach ((string? kind, string? relative) in CompilerInputPaths(cwd, arguments, token))
+        foreach (var (kind, relative) in CompilerInputPaths(cwd, arguments, token))
         {
             string path = Path.GetFullPath(relative, cwd);
 
@@ -1426,6 +1446,12 @@ public static class CscCaptureHost
     }
 
     internal static IEnumerable<(string Kind, string RelativePath)> CompilerInputPaths(
+        string cwd, string[] arguments, CancellationToken token, bool allowAbsolute = false,
+        string? sourceLinkResponse = null) =>
+        CompilerInputPathsWithIndices(cwd, arguments, token, allowAbsolute, sourceLinkResponse)
+            .Select(input => (input.Kind, input.RelativePath));
+
+    internal static IEnumerable<(string Kind, string RelativePath, int ArgumentIndex)> CompilerInputPathsWithIndices(
         string cwd, string[] arguments, CancellationToken token, bool allowAbsolute = false,
         string? sourceLinkResponse = null)
     {
@@ -1531,13 +1557,13 @@ public static class CscCaptureHost
             {
                 if (!embedded.Add(path) || !logicalNames.Add(Path.GetFileName(path)) || ++inputCount > 512)
                     throw new InvalidDataException("Duplicate, ambiguous or excessive embedded input.");
-                yield return (kind, path);
+                yield return (kind, path, index);
                 continue;
             }
             bool first = paths.TryAdd(path, kind);
             if ((!first && (kind != "analyzer" || paths[path] != kind)) || ++inputCount > 512)
                 throw new InvalidDataException("Duplicate, conflicting or excessive Csc input paths.");
-            yield return (kind, allowAbsolute ? path : relative);
+            yield return (kind, allowAbsolute ? path : relative, index);
         }
         if (packed && (links != 1 || embedded.Any(path =>
                 !paths.TryGetValue(path, out string? role) || role != "source")))

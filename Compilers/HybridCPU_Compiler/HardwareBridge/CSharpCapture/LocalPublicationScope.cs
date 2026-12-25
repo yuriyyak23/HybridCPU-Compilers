@@ -1083,10 +1083,42 @@ public sealed class LocalPublicationScope : IDisposable
         CheckBinding(ClaimId, Origin, lifetime.Token);
         if (Interlocked.CompareExchange(ref _admissionStarted, 1, 0) != 0)
             throw new InvalidOperationException("Local admission is single-use, including an unconfirmed outcome.");
-        var admission = _engine.AdmitLocal(this, lifetime.Token);
-        Volatile.Write(ref _admission, admission);
-        CheckBinding(ClaimId, Origin, lifetime.Token);
-        return admission.LeaseId;
+        try
+        {
+            var admission = _engine.AdmitLocal(this, lifetime.Token);
+            Volatile.Write(ref _admission, admission);
+            CheckBinding(ClaimId, Origin, lifetime.Token);
+            return admission.LeaseId;
+        }
+        catch (CoreHlsAdvanceUncertainException pending) when (pending.LocalAdmission is not null)
+        {
+            bool restored = false;
+            try
+            {
+                StoreAdmission admission = _engine.ReconcileLocalAdmission(this, pending, lifetime.Token);
+                lock (_leaseGate)
+                {
+                    CheckBinding(ClaimId, Origin, lifetime.Token);
+                    if (Admission is not null || _admissionStarted != 1 || _cleanupLease is not null ||
+                        admission.LeaseId == Guid.Empty || admission.LeaseId != pending.LocalAdmission!.LeaseId ||
+                        admission.CaptureSha256 != pending.LocalAdmission.CaptureSha256 ||
+                        admission.Revision.ProjectId != Predecessor.ProjectId ||
+                        admission.PredecessorManifestSha256 is { } manifest && !IsSha256Pin(manifest))
+                        throw new InvalidDataException("Reconciled Local admission differs from its original one-shot scope.");
+                    _cleanupLease = admission.LeaseId;
+                    Volatile.Write(ref _admission, admission);
+                    restored = true;
+                }
+                CheckBinding(ClaimId, Origin, lifetime.Token);
+                return admission.LeaseId;
+            }
+            catch (Exception recoveryFailure) when (!restored && recoveryFailure is not OutOfMemoryException)
+            {
+                pending.Data["CircuitWeave.HardwareBridge.LocalAdmissionRecoveryFailure"] = recoveryFailure;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending).Throw();
+                throw;
+            }
+        }
     }
 
     /// <summary>Extends the Host-owned Local store admission after rechecking its exact capture and snapshot.</summary>

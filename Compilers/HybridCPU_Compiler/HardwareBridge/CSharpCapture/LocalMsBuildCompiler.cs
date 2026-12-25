@@ -298,6 +298,7 @@ public static class LocalMsBuildCompiler
             throw new InvalidDataException("Packed candidate reader requires one fresh non-publication CandidateOnly Host stage.");
         long startTime = Stopwatch.GetTimestamp();
         DateTimeOffset deadlineUtc = DateTimeOffset.UtcNow.Add(scope.Timeout);
+        scope = scope with { DeadlineUtc = deadlineUtc };
         lifetime.CancelAfter(scope.Timeout);
         var live = lifetime.Token;
         using var publication = workspace is null ? null : new LocalPublicationScope(workspace,

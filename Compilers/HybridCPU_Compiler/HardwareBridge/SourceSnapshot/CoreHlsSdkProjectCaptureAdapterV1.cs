@@ -2426,6 +2426,19 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal LocalPublicationScope.StoreAdmission ReconcileLocalAdmission(LocalPublicationScope scope,
+        CoreHlsAdvanceUncertainException pending, CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReconcileLocalAdmission(scope, pending, token);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal CoreHlsLocalPublicationReceipt ReconcileLiveLocalPublication(
         CoreHlsLocalPublicationRecoveryPin recovery, string stagedWorkspace, ReadOnlyMemory<byte> workspaceManifest,
         Action verifyLiveRecovery, CancellationToken token)
@@ -4991,6 +5004,33 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal CoreHlsProjectPinV1 ReconcileLocalAdmission(CoreHlsLocalAdmissionRecoveryPin recovery, CancellationToken token)
+        => ReconcileLocalAdmissionCore(recovery, token).Revision;
+
+    internal LocalPublicationScope.StoreAdmission ReconcileLocalAdmission(LocalPublicationScope scope,
+        CoreHlsAdvanceUncertainException pending, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        ArgumentNullException.ThrowIfNull(pending);
+        CoreHlsLocalAdmissionRecoveryPin recovery = pending.LocalAdmissionRecovery ??
+            throw new InvalidDataException("Expected the original uncertain Local admission.");
+        CoreHlsLocalAdmissionAttempt attempt = recovery.Attempt;
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        LocalRetainedRun retained = scope.RetainedRun;
+        if (attempt.InvocationId != scope.Origin.InvocationId || attempt.AttemptId != scope.Origin.AttemptId ||
+            attempt.ClaimId != scope.ClaimId || attempt.IntentSha256 != scope.Origin.RequestSha256 ||
+            attempt.HostGeneration != scope.Origin.Generation || attempt.Predecessor != scope.EffectivePredecessor ||
+            attempt.DeadlineUtc != scope.DeadlineUtc || attempt.SnapshotSha256 != retained.Compilation.LocalSnapshotSha256)
+            throw new InvalidDataException("Uncertain Local admission differs from the original live Host scope.");
+        (CoreHlsProjectPinV1 revision, string? predecessorManifestSha256) =
+            ReconcileLocalAdmissionCore(recovery, token);
+        scope.CheckBinding(scope.ClaimId, scope.Origin, token);
+        if (predecessorManifestSha256 is { } predecessorManifest && !IsSha256(predecessorManifest))
+            throw new InvalidDataException("Reconciled Local predecessor manifest pin is invalid.");
+        return new(attempt.LeaseId, revision, attempt.CaptureSha256, predecessorManifestSha256);
+    }
+
+    private (CoreHlsProjectPinV1 Revision, string? PredecessorManifestSha256) ReconcileLocalAdmissionCore(
+        CoreHlsLocalAdmissionRecoveryPin recovery, CancellationToken token)
     {
         if (recovery.WorkspaceAnchor != Path.GetFileName(anchor) || recovery.AuthoritySlot != (remote?.Slot ?? "") ||
             !IsSha256(recovery.LedgerSha256) || (remote is null ? recovery.LedgerGeneration is not null : recovery.LedgerGeneration is not > 0) ||
@@ -5038,7 +5078,7 @@ internal sealed class CaptureWorkspace : IDisposable
         var revision = CurrentProjectPin(state, admission.Predecessor.ProjectId);
         RequireLocalHead(revision, token);
         token.ThrowIfCancellationRequested();
-        return revision;
+        return (revision, state.LocalPublications?.GetValueOrDefault(admission.Predecessor.ProjectId)?.WorkspaceManifestSha256);
     }
 
     internal void ReleaseLocal(Guid attempt, Guid leaseId)

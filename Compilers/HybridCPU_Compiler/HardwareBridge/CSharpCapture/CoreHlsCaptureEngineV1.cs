@@ -356,6 +356,10 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return _snapshots.ReconcileLocalAdmission(pending, token);
     }
 
+    internal LocalPublicationScope.StoreAdmission ReconcileLocalAdmission(LocalPublicationScope scope,
+        CoreHlsAdvanceUncertainException pending, CancellationToken token) =>
+        _snapshots.ReconcileLocalAdmission(scope, pending, token);
+
     internal byte[] ReadLocal(LocalPublicationScope scope, CancellationToken token) =>
         _snapshots.ReadLocal(scope, token, copyBytes: true);
 
