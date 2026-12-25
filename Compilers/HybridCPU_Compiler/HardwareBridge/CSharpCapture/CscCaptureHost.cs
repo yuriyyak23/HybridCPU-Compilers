@@ -116,6 +116,10 @@ public static class CscCaptureHost
         {
             var inputs = ImmutableArray.CreateBuilder<LocalCompilerHost.DeclaredInput>();
             long inputBytes = 0;
+            const int externalConfigBudget = 4 * 1024 * 1024;
+            int externalConfigCount = 0;
+            long externalConfigBytes = 0;
+            var externalConfigs = new List<object>();
             // Only the packed Host entry with a v3 reader can opt into this closure.
             bool sourceLink = allowPackedSourceLink && expanded.Any(a => a.Length > 1 &&
                 a[0] is '/' or '-' && a.AsSpan(1).StartsWith("sourcelink:", StringComparison.OrdinalIgnoreCase));
@@ -133,18 +137,54 @@ public static class CscCaptureHost
                 long length = input.Length;
                 if (length < 0 || length > 64L * 1024 * 1024 || (inputBytes += length) > 256L * 1024 * 1024)
                     throw new InvalidDataException("Local Csc input observations exceed the byte budget.");
+                bool externalConfig = kind == "analyzerConfig" &&
+                    Path.GetFileName(path).Equals(".editorconfig", StringComparison.OrdinalIgnoreCase) &&
+                    !IsWithin(workingDirectory, path);
+                string? configRoot = externalConfig ? Path.GetDirectoryName(path) : null;
+                if (externalConfig && (configRoot is null || !IsWithin(configRoot, workingDirectory) ||
+                    ++externalConfigCount > 256 || length > externalConfigBudget - externalConfigBytes))
+                    throw new InvalidDataException("External editorconfig is outside the ancestor or byte bounds.");
+                if (externalConfig) externalConfigBytes += length;
                 byte[] bytes = new byte[(int)length];
                 input.ReadExactlyAsync(bytes, token).AsTask().GetAwaiter().GetResult();
-                if (input.ReadByte() != -1) throw new IOException("Csc input changed length.");
-                inputs.Add(new(kind, path, Convert.ToHexStringLower(SHA256.HashData(bytes)),
-                    ImmutableCollectionsMarshal.AsImmutableArray(bytes)));
+                if (input.ReadByte() != -1 || input.Length != length)
+                    throw new IOException("Csc input changed length.");
+                string digest = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                if (externalConfig)
+                    externalConfigs.Add(new
+                    {
+                        inputOrdinal = inputs.Count,
+                        path,
+                        scopeDirectory = configRoot,
+                        workingDirectoryRelativeToScope = Path.GetRelativePath(configRoot!, workingDirectory).Replace('\\', '/'),
+                        bytes = length,
+                        sha256 = digest,
+                        base64 = Convert.ToBase64String(bytes)
+                    });
+                inputs.Add(new(kind, path, digest, ImmutableCollectionsMarshal.AsImmutableArray(bytes)));
+            }
+            if (externalConfigs.Count > 0)
+            {
+                checkLive();
+                byte[] receipt = JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    schema = "hardwarebridge/external-editorconfig-capture/v1",
+                    workingDirectory,
+                    responseSha256 = responseSha,
+                    configs = externalConfigs
+                });
+                using var capturedConfigs = new FileStream(
+                    Path.Combine(selectedCaptureDirectory, captureLeaf + ".external-editorconfig.json"),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                capturedConfigs.Write(receipt);
+                capturedConfigs.Flush(flushToDisk: true);
             }
             var declared = inputs.ToImmutable();
             string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
             (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
                 privateResponsePath, tracePath, observer);
-            if (sourceLink)
+            if (sourceLink || externalConfigs.Count != 0)
             {
                 // All leases are still live. Recheck the same handles after Csc, before
                 // returning any observation, including the private response actually run.
