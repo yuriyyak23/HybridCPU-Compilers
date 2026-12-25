@@ -2,7 +2,10 @@ using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
 using HardwareBridge.CscLaunchProbe;
 
 namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
@@ -80,12 +83,16 @@ public sealed class LocalCompilerHost
         public bool ReaderAccepted { get; }
         public Guid InvocationId { get; }
         public Guid AttemptId { get; }
+        public string? StageRoot { get; }
+        public bool StageLeaseDisposed { get; }
+        public bool StageQuarantined { get; }
 
         internal CscInputProjectionReaderOnlyException(string outcome, bool readerAccepted,
-            Guid invocationId, Guid attemptId, string message, Exception? inner = null)
+            Guid invocationId, Guid attemptId, string message, Exception? inner = null,
+            string? stageRoot = null, bool stageLeaseDisposed = false, bool stageQuarantined = false)
             : base(message, inner) =>
-            (Outcome, ReaderAccepted, InvocationId, AttemptId) =
-            (outcome, readerAccepted, invocationId, attemptId);
+            (Outcome, ReaderAccepted, InvocationId, AttemptId, StageRoot, StageLeaseDisposed, StageQuarantined) =
+            (outcome, readerAccepted, invocationId, attemptId, stageRoot, stageLeaseDisposed, stageQuarantined);
     }
 
     public sealed record Scope(Guid InvocationId, Guid AttemptId, string RequestSha256,
@@ -159,13 +166,15 @@ public sealed class LocalCompilerHost
     }
 
     internal Completion RunStandardRoslyn(LaunchLease lease, ImmutableArray<string> msbuildArguments,
-        string responseRoot, string generatedRoot, string captureDirectory)
+        string responseRoot, string generatedRoot, string captureDirectory,
+        CscInputProjectionBridgeV1? cscInputProjectionBridge = null, string? cscInputProjectionStageRoot = null)
     {
         ArgumentNullException.ThrowIfNull(lease);
         CancellationToken token = lease.Consume(this);
         try
         {
-            return Run(lease, token, msbuildArguments, responseRoot, generatedRoot, captureDirectory);
+            return Run(lease, token, msbuildArguments, responseRoot, generatedRoot, captureDirectory,
+                cscInputProjectionBridge, cscInputProjectionStageRoot);
         }
         finally
         {
@@ -179,7 +188,7 @@ public sealed class LocalCompilerHost
         CancellationToken token = lease.Consume(this);
         try
         {
-            return Run(lease, token, null, null, null, null);
+            return Run(lease, token, null, null, null, null, null, null);
         }
         finally
         {
@@ -188,9 +197,17 @@ public sealed class LocalCompilerHost
     }
 
     private Completion Run(LaunchLease lease, CancellationToken token, ImmutableArray<string>? msbuildArguments,
-        string? responseRoot, string? generatedRoot, string? captureDirectory)
+        string? responseRoot, string? generatedRoot, string? captureDirectory,
+        CscInputProjectionBridgeV1? cscInputProjectionBridge, string? cscInputProjectionStageRoot)
     {
         var (dotnet, compiler, workingDirectory, tempDirectory, runtimeFiles, arguments) = lease.Compiler;
+        if ((cscInputProjectionBridge is null) != (cscInputProjectionStageRoot is null) ||
+            cscInputProjectionBridge is not null &&
+                (msbuildArguments is null || cscInputProjectionBridge.ExpectedContextProvider is null ||
+                 cscInputProjectionBridge.Reader is null))
+            throw new CscInputProjectionReaderOnlyException("BridgeUnavailable", false,
+                lease.RequestScope.InvocationId, lease.RequestScope.AttemptId,
+                "Opt-in projection requires a complete prelaunch reader bridge; compiler execution was not run.");
         lease.CheckLive(token);
         ValidatePath(workingDirectory);
         ValidatePath(tempDirectory);
@@ -237,11 +254,15 @@ public sealed class LocalCompilerHost
             CaptureObservation? capture = null;
             if (msbuildArguments is { } forwardedArguments)
             {
+                Action<CscCaptureHost.StandardRoslynCapture>? projectionReaderOnly =
+                    cscInputProjectionBridge is null ? null : facts =>
+                    ReadProjectionOnlyAndStop(lease, token, facts, cscInputProjectionBridge,
+                        cscInputProjectionStageRoot!, workingDirectory, dotnet, compiler, runtimeFiles, held);
                 var standardResult = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
                     tempDirectory, _appContainerSid, forwardedArguments, responseRoot!, generatedRoot!, captureDirectory!,
                     () => lease.CheckLive(token), token, runtimeFiles.SingleOrDefault(pin =>
                         pin.Path == Path.Combine(lease.RequestScope.Root, "observer", "HardwareBridge.CSharpCapture.dll"))?.Path,
-                    lease.Compiler.AllowPackedSourceLink);
+                    lease.Compiler.AllowPackedSourceLink, projectionReaderOnly);
                 exitCode = standardResult.ExitCode;
                 pid = standardResult.ProcessId;
                 created = standardResult.CreationFileTimeUtc;
@@ -336,6 +357,277 @@ public sealed class LocalCompilerHost
                 throw new InvalidDataException("Expected a managed SDK csc.dll.");
             held.Add((stream, new RuntimeImage(pin.Path, length, sha, mvid, assemblyVersion)));
         }
+    }
+
+    private static void ReadProjectionOnlyAndStop(LaunchLease lease, CancellationToken token,
+        CscCaptureHost.StandardRoslynCapture capture, CscInputProjectionBridgeV1 bridge,
+        string stageRoot, string workingDirectory, ImagePin dotnet, ImagePin compiler,
+        ImmutableArray<ImagePin> runtimePins, List<(FileStream Stream, RuntimeImage Image)> held)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        Scope scope = lease.RequestScope;
+        string fullStageRoot = Path.GetFullPath(stageRoot);
+        string? stageParent = Path.GetDirectoryName(fullStageRoot);
+        string fullAttemptRoot = Path.GetFullPath(scope.Root);
+        if (scope.DeadlineUtc is not { } deadlineUtc || deadlineUtc <= DateTimeOffset.UtcNow ||
+            !Path.IsPathFullyQualified(stageRoot) ||
+            !SameOrBelow(fullAttemptRoot, fullStageRoot) || stageParent is null ||
+            !SameOrBelow(fullAttemptRoot, stageParent) ||
+            StringComparer.OrdinalIgnoreCase.Equals(fullAttemptRoot, stageParent) ||
+            !Directory.Exists(stageParent) || Directory.Exists(fullStageRoot) || File.Exists(fullStageRoot) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(workingDirectory),
+                Path.GetFullPath(lease.Compiler.WorkingDirectory)))
+            throw new CscInputProjectionReaderOnlyException("HostContextUnavailable", false,
+                scope.InvocationId, scope.AttemptId,
+                "Host projection context is expired, outside the attempt, or the reserved fresh root already exists; compiler execution was not run.");
+
+        using var stageParentLease = GeneratedOutputCapture.PinDirectoryIdentity(stageParent);
+        lease.CheckLive(token);
+        var toolPins = runtimePins.Select(pin =>
+        {
+            RuntimeImage image = held.Single(item =>
+                StringComparer.OrdinalIgnoreCase.Equals(item.Image.Path, pin.Path)).Image;
+            return new CscInputProjectionToolPinV1(image.Path, image.Bytes, image.Sha256);
+        }).ToImmutableArray();
+        RuntimeImage pinnedDotnet = held.Single(item =>
+            StringComparer.OrdinalIgnoreCase.Equals(item.Image.Path, dotnet.Path)).Image;
+        RuntimeImage pinnedCompiler = held.Single(item =>
+            StringComparer.OrdinalIgnoreCase.Equals(item.Image.Path, compiler.Path)).Image;
+        var request = new CscInputProjectionRequestV1("csc-input-projection/v1",
+            scope.InvocationId, scope.AttemptId, scope.RequestSha256, deadlineUtc, workingDirectory,
+            capture.ResponseBytes, capture.ResponseSha256, capture.ExternalEditorConfigCaptureBytes,
+            capture.ExternalEditorConfigCaptureSha256,
+            capture.DeclaredInputs.Select((row, ordinal) => new CscInputProjectionInputV1(
+                ordinal, row.ArgumentIndex, row.Kind, row.Path, row.Bytes.Length, row.Sha256, row.Bytes))
+                .ToImmutableArray(),
+            new CscInputProjectionToolPinV1(pinnedDotnet.Path, pinnedDotnet.Bytes, pinnedDotnet.Sha256),
+            new CscInputProjectionToolPinV1(pinnedCompiler.Path, pinnedCompiler.Bytes, pinnedCompiler.Sha256),
+            toolPins);
+        var providerContext = new CscInputProjectionProviderContextV1(scope.InvocationId, scope.AttemptId,
+            scope.RequestSha256, deadlineUtc, workingDirectory, fullStageRoot);
+
+        Exception? readerFailure = null;
+        bool readerAccepted = false;
+        bool stageLeaseDisposed = false;
+        try
+        {
+            CscInputProjectionExpectedContextV1 expected = bridge.ExpectedContextProvider(providerContext, token) ??
+                throw new InvalidDataException("Independent projection ExpectedContext is unavailable.");
+            if (expected.InvocationId != scope.InvocationId || expected.AttemptId != scope.AttemptId ||
+                expected.RequestSha256 != scope.RequestSha256 || expected.DeadlineUtc != deadlineUtc ||
+                !StringComparer.OrdinalIgnoreCase.Equals(expected.WorkingDirectory, workingDirectory) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(expected.EditorConfigCapture?.ScopePlan?.StagingRoot, fullStageRoot) ||
+                expected.ResponseSha256 != capture.ResponseSha256 ||
+                expected.SidecarSha256 != capture.ExternalEditorConfigCaptureSha256)
+                throw new InvalidDataException("Independent ExpectedContext differs from the original Host attempt pins.");
+
+            lease.CheckLive(token);
+            if (DateTimeOffset.UtcNow >= deadlineUtc)
+                throw new OperationCanceledException("Host projection deadline expired before reader invocation.", token);
+            if (Directory.Exists(fullStageRoot) || File.Exists(fullStageRoot))
+                throw new InvalidDataException("Projection provider created the reserved stage root before the Studio reader.");
+            CscInputProjectionResultV1 result = bridge.Reader(request, expected, token) ??
+                throw new InvalidDataException("Projection reader returned no stage result.");
+            IDisposable stageLease = result.StageLease ??
+                throw new InvalidDataException("Projection reader returned no stage lease.");
+            try
+            {
+                ValidateProjectionResult(result, capture.DeclaredInputs, capture.ResponseBytes,
+                    workingDirectory, lease.Compiler.AllowPackedSourceLink, dotnet.Path, compiler.Path,
+                    fullStageRoot, token);
+                lease.CheckLive(token);
+                if (DateTimeOffset.UtcNow >= deadlineUtc)
+                    throw new OperationCanceledException("Host projection deadline expired during reader invocation.", token);
+            }
+            finally
+            {
+                stageLease.Dispose();
+                stageLeaseDisposed = true;
+            }
+            readerAccepted = true;
+        }
+        catch (Exception ex)
+        {
+            readerFailure = ex;
+        }
+
+        bool hasStageRoot;
+        bool protectedStageRoot = InspectProjectionStageQuarantine(fullAttemptRoot, stageParent,
+            fullStageRoot, out hasStageRoot);
+        string? retainedStageRoot = hasStageRoot ? fullStageRoot : null;
+        bool cancelled = readerFailure is OperationCanceledException;
+        if (readerFailure is not null)
+        {
+            string outcome = hasStageRoot
+                ? protectedStageRoot ? cancelled ? "ReaderCancelledStageQuarantined" : "ReaderRefusedStageQuarantined"
+                    : cancelled ? "ReaderCancelledArtifactsUnverified" : "ReaderRefusedArtifactsUnverified"
+                : cancelled ? "ReaderCancelled" : "ReaderRefused";
+            throw new CscInputProjectionReaderOnlyException(outcome, false,
+                scope.InvocationId, scope.AttemptId,
+                "Projection reader did not complete; compiler execution was not run. Any retained stage remains inside this unique Host attempt.",
+                readerFailure, retainedStageRoot, stageLeaseDisposed, protectedStageRoot);
+        }
+
+        string acceptedOutcome = protectedStageRoot
+            ? "ReaderAcceptedCompilerNotRunStageQuarantined"
+            : "ReaderAcceptedCompilerNotRunArtifactsUnverified";
+        throw new CscInputProjectionReaderOnlyException(acceptedOutcome, readerAccepted,
+            scope.InvocationId, scope.AttemptId,
+            "Projection reader accepted the Host-pinned inputs; compiler execution was not run. The fresh stage remains inside this unique Host attempt.",
+            stageRoot: retainedStageRoot, stageLeaseDisposed: stageLeaseDisposed,
+            stageQuarantined: protectedStageRoot);
+    }
+
+    private static bool InspectProjectionStageQuarantine(string attemptRoot, string stageParent,
+        string stageRoot, out bool exists)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        exists = false;
+        try
+        {
+            string fullParent = Path.GetFullPath(stageParent);
+            string fullRoot = Path.GetFullPath(stageRoot);
+            string fullAttemptRoot = Path.GetFullPath(attemptRoot);
+            if (!SameOrBelow(fullAttemptRoot, fullParent) ||
+                StringComparer.OrdinalIgnoreCase.Equals(fullAttemptRoot, fullParent) ||
+                !StringComparer.OrdinalIgnoreCase.Equals(Path.GetDirectoryName(fullRoot), fullParent))
+                return false;
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(fullRoot); }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            exists = true;
+            if ((attributes & FileAttributes.Directory) == 0 ||
+                (attributes & FileAttributes.ReparsePoint) != 0)
+                return false;
+
+            using var rootLease = GeneratedOutputCapture.PinDirectoryIdentity(fullRoot);
+            DirectorySecurity security = new DirectoryInfo(fullRoot)
+                .GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access);
+            SecurityIdentifier? currentUser = WindowsIdentity.GetCurrent().User;
+            if (currentUser is null) return false;
+            if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner)
+                return false;
+            if (!owner.Equals(currentUser) || !security.AreAccessRulesProtected)
+                return false;
+
+            SecurityIdentifier system = new(WellKnownSidType.LocalSystemSid, null);
+            var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().ToArray();
+            if (rules.Length != 2) return false;
+            bool sawUser = false;
+            bool sawSystem = false;
+            foreach (FileSystemAccessRule rule in rules)
+            {
+                if (rule.AccessControlType != AccessControlType.Allow || rule.IsInherited ||
+                    rule.InheritanceFlags != (InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit) ||
+                    rule.PropagationFlags != PropagationFlags.None ||
+                    rule.FileSystemRights != (FileSystemRights.FullControl | FileSystemRights.Synchronize) ||
+                    rule.IdentityReference is not SecurityIdentifier sid)
+                    return false;
+                if (sid.Equals(currentUser) && !sawUser) sawUser = true;
+                else if (sid.Equals(system) && !sawSystem) sawSystem = true;
+                else return false;
+            }
+            return sawUser && sawSystem;
+        }
+        catch
+        {
+            exists = true;
+            return false;
+        }
+    }
+
+    private static void ValidateProjectionResult(CscInputProjectionResultV1 result,
+        ImmutableArray<DeclaredInput> inputs, ImmutableArray<byte> responseBytes,
+        string workingDirectory, bool allowPackedSourceLink, string dotnetPath, string compilerPath,
+        string stageRoot, CancellationToken token)
+    {
+        if (result.Arguments.IsDefault || result.Arguments.Length is < 1 or > 8192 ||
+            result.Arguments.Any(argument => argument is null || argument.Length > 32767 ||
+                argument != argument.Trim() || argument.Any(char.IsControl)) || result.Joins.IsDefault ||
+            result.Joins.Length != inputs.Length || responseBytes.IsDefaultOrEmpty)
+            throw new InvalidDataException("Projection reader returned malformed bounded arguments or ordered joins.");
+
+        string[] originalArguments = TargetInputCapture.ResponseArguments(responseBytes.ToArray());
+        if (originalArguments.Length != result.Arguments.Length || originalArguments.Length > 8192)
+            throw new InvalidDataException("Projected argv count differs from the original response-expanded argv.");
+        bool sourceLink = allowPackedSourceLink && originalArguments.Any(argument => argument.Length > 1 &&
+            argument[0] is '/' or '-' && argument.AsSpan(1).StartsWith("sourcelink:", StringComparison.OrdinalIgnoreCase));
+        string? sourceLinkResponse = sourceLink ? Encoding.UTF8.GetString(responseBytes.AsSpan()) : null;
+        var parsedInputs = CscCaptureHost.CompilerInputPathsWithIndices(workingDirectory, originalArguments,
+            token, allowAbsolute: true, sourceLinkResponse: sourceLinkResponse).ToArray();
+        if (parsedInputs.Length != inputs.Length)
+            throw new InvalidDataException("Indexed Csc input rows differ from the pinned response parser.");
+
+        string fullStageRoot = Path.GetFullPath(stageRoot);
+        if (!Directory.Exists(fullStageRoot) || File.Exists(fullStageRoot))
+            throw new InvalidDataException("Projection reader did not create its reserved fresh stage root.");
+        var joinByArgumentIndex = new Dictionary<int, CscInputProjectionJoinV1>();
+        for (int i = 0; i < inputs.Length; i++)
+        {
+            DeclaredInput input = inputs[i];
+            CscInputProjectionJoinV1 join = result.Joins[i];
+            var parsed = parsedInputs[i];
+            string originalPath = Path.GetFullPath(parsed.RelativePath, workingDirectory);
+            if (string.IsNullOrWhiteSpace(join.StagedPath) || !Path.IsPathFullyQualified(join.StagedPath))
+                throw new InvalidDataException("Projection reader returned a non-absolute staged path.");
+            string stagedPath = Path.GetFullPath(join.StagedPath);
+            if (parsed.ArgumentIndex != input.ArgumentIndex || parsed.Kind != input.Kind ||
+                !StringComparer.OrdinalIgnoreCase.Equals(originalPath, input.Path) ||
+                join.Ordinal != i ||
+                join.ArgumentIndex != input.ArgumentIndex || join.Kind != input.Kind ||
+                !StringComparer.Ordinal.Equals(join.OriginalPath, input.Path) ||
+                join.OriginalSha256 != input.Sha256 || join.StagedLength != input.Bytes.Length ||
+                join.StagedSha256 != input.Sha256 || !Path.IsPathFullyQualified(join.StagedPath) ||
+                !StringComparer.Ordinal.Equals(join.StagedPath, stagedPath) ||
+                !SameOrBelow(fullStageRoot, stagedPath) || !joinByArgumentIndex.TryAdd(join.ArgumentIndex, join))
+                throw new InvalidDataException("Projection reader returned a join outside the original ordered input pins.");
+
+            using FileStream staged = GeneratedOutputCapture.OpenPinnedRead(stagedPath);
+            if (staged.Length != input.Bytes.Length || Hash(staged, input.Bytes.Length, token) != input.Sha256)
+                throw new InvalidDataException("Projection stage bytes differ from the original Host-pinned input.");
+        }
+
+        for (int index = 0; index < originalArguments.Length; index++)
+        {
+            string expectedArgument = originalArguments[index];
+            if (joinByArgumentIndex.TryGetValue(index, out CscInputProjectionJoinV1? join))
+            {
+                if (join.Kind == "source") expectedArgument = join.StagedPath;
+                else
+                {
+                    int colon = expectedArgument.IndexOf(':');
+                    if (colon < 1 || colon == expectedArgument.Length - 1)
+                        throw new InvalidDataException("File-bearing option token is ambiguous at its declared response index.");
+                    expectedArgument = expectedArgument[..(colon + 1)] + join.StagedPath;
+                }
+            }
+            if (!StringComparer.Ordinal.Equals(result.Arguments[index], expectedArgument))
+                throw new InvalidDataException("Projected argv changed a non-input token or did not use its exact staged input path.");
+        }
+
+        long commandLineLength = 2L + dotnetPath.Length + 1;
+        foreach (string argument in new[] { "exec", compilerPath, "/noconfig" }.Concat(result.Arguments))
+            commandLineLength += 1 + QuotedCommandArgumentLength(argument);
+        // CreateProcess's 32767-character limit includes the terminating NUL.
+        if (commandLineLength > 32766)
+            throw new InvalidDataException("Projected Csc command line exceeds the existing Windows bound.");
+    }
+
+    private static long QuotedCommandArgumentLength(string argument)
+    {
+        if (argument.Length != 0 && !argument.Any(character => char.IsWhiteSpace(character) || character == '"'))
+            return argument.Length;
+        long length = 2;
+        int slashes = 0;
+        foreach (char character in argument)
+        {
+            if (character == '\\') { slashes++; continue; }
+            length += character == '"' ? 2L * slashes + 2 : slashes + 1L;
+            slashes = 0;
+        }
+        return length + 2L * slashes;
     }
 
     private static string Hash(FileStream stream, long length, CancellationToken token)

@@ -303,12 +303,13 @@ public static class LocalMsBuildCompiler
             throw new InvalidDataException("Packed preparation requires a fresh non-publication Host capture and independent companion pin.");
         if (packedCandidateReader is not null && (!compilePackedTransition || packedCompanionPin is null || workspace is not null))
             throw new InvalidDataException("Packed candidate reader requires one fresh non-publication CandidateOnly Host stage.");
-        if ((cscInputProjectionBridge is null) != (cscInputProjectionStageRoot is null) ||
-            cscInputProjectionBridge is not null && (!fresh || context is not null || workspace is not null ||
-                stagedWorkspace is not null || packedCompanionPin is not null || packedCandidateReader is not null ||
-                !Path.IsPathFullyQualified(cscInputProjectionStageRoot) ||
-                !IsWithin(scope.Root, Path.GetFullPath(cscInputProjectionStageRoot))))
+        if ((cscInputProjectionBridge is null) != (cscInputProjectionStageRoot is null))
             throw new InvalidDataException("Csc input projection reader-only requires one isolated fresh Host stage.");
+        if (cscInputProjectionBridge is not null && (!fresh || context is not null || workspace is not null ||
+            stagedWorkspace is not null || packedCompanionPin is not null || packedCandidateReader is not null))
+            throw new InvalidDataException("Csc input projection reader-only is unavailable on publication or packed stages.");
+        if (cscInputProjectionStageRoot is not null)
+            cscInputProjectionStageRoot = UnderRoot(cscInputProjectionStageRoot, scope.Root);
         if (scope.DeadlineUtc.HasValue != scope.DeadlineStartTimestamp.HasValue)
             throw new InvalidDataException("The original Host attempt deadline requires paired UTC and monotonic pins.");
         long startTime = scope.DeadlineStartTimestamp ?? Stopwatch.GetTimestamp();
@@ -1890,10 +1891,6 @@ public static class LocalMsBuildCompiler
         CancellationToken token, LocalCompilerHost.CscInputProjectionBridgeV1? cscInputProjectionBridge,
         string? cscInputProjectionStageRoot)
     {
-        if (cscInputProjectionBridge is not null)
-            throw new LocalCompilerHost.CscInputProjectionReaderOnlyException("ReaderPathNotIntegrated",
-                false, scope.InvocationId, scope.AttemptId,
-                "Csc input projection reader path is not yet integrated; compiler execution was not run.");
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var lease = host.Issue(scope, compiler, lifetime.Token);
@@ -2023,7 +2020,8 @@ public static class LocalMsBuildCompiler
                 try
                 {
                     compilation = host.RunStandardRoslyn(lease, argv.Skip(1).ToImmutableArray(),
-                        responseRoot, generatedRoot, captureDirectory);
+                        responseRoot, generatedRoot, captureDirectory,
+                        cscInputProjectionBridge, cscInputProjectionStageRoot);
                 }
                 finally
                 {

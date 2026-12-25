@@ -189,12 +189,14 @@ public static class LocalProjectHost
             throw new InvalidDataException("Expected a standalone project with unlocked restore.");
         string At(string leaf) => Path.Combine(root, leaf);
         string staged = At("src"), obj = At(@"src\obj"), packages = At("packages");
-        string? cscInputProjectionStageRoot = cscInputProjectionBridge is null ? null : At("csc-input-stage");
+        string? cscInputProjectionStageParent = cscInputProjectionBridge is null ? null : At("csc-input-stage-parent");
+        string? cscInputProjectionStageRoot = cscInputProjectionStageParent is null ? null :
+            Path.Combine(cscInputProjectionStageParent, "stage");
         if (stagedWorkspace == HostGeneratedStagedWorkspace)
             stagedWorkspace = Path.Combine(root, "capture", "scalar-stage.json.design-workspace");
         using var sandbox = LocalAttemptIsolation.Create(root,
-            cscInputProjectionStageRoot is null ? [staged, packages, At("observer")] :
-                [staged, packages, At("observer"), cscInputProjectionStageRoot],
+            cscInputProjectionStageParent is null ? [staged, packages, At("observer")] :
+                [staged, packages, At("observer"), cscInputProjectionStageParent],
             [At("temp"), At("generated"), Path.Combine(obj, "Release")]);
         Console.WriteLine($"Local attempt {root} SID {sandbox.AppContainerSid}");
         Directory.CreateDirectory(At("response"));
