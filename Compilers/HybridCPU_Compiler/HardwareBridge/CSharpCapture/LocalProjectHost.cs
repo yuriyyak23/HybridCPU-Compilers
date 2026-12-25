@@ -89,6 +89,32 @@ public static class LocalProjectHost
             workspace, projectId, claimId, retain, policyPin, producerProvenancePin, authorize, stagedWorkspace, consumer);
     }
 
+    /// <summary>Run Local publication with independent approval of the selected scalar checkpoint.</summary>
+    public static Task<int> RunApprovedScalarResumeForPublicationAsync(string project, string sdk, string graph, string core,
+        string outputParent, CancellationToken token, string contextPath, string contextSha,
+        CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
+        Func<LocalPublicationScope, CancellationToken, Task> retain, Pin policyPin, Pin producerProvenancePin,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>> authorize,
+        string stagedWorkspace, LocalPublicationScope.PublicationConsumer consumer,
+        LocalMsBuildCompiler.ScalarResumeSelectionApprover approveSelection)
+    {
+        ArgumentNullException.ThrowIfNull(workspace);
+        ArgumentNullException.ThrowIfNull(retain);
+        ArgumentNullException.ThrowIfNull(policyPin);
+        ArgumentNullException.ThrowIfNull(producerProvenancePin);
+        ArgumentNullException.ThrowIfNull(authorize);
+        ArgumentNullException.ThrowIfNull(consumer);
+        ArgumentNullException.ThrowIfNull(approveSelection);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
+        ArgumentException.ThrowIfNullOrWhiteSpace(projectId);
+        if (claimId == Guid.Empty || !Path.IsPathFullyQualified(stagedWorkspace))
+            throw new ArgumentException("Expected the original publication claim and staged workspace.");
+        return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
+            workspace, projectId, claimId, retain, policyPin, producerProvenancePin, authorize, stagedWorkspace,
+            consumer, approveScalarSelection: approveSelection);
+    }
+
     private static async Task<int> RunCoreAsync(string project, string sdk, string graph, string core,
         string outputParent, CancellationToken token, string? contextPath, string? contextSha,
         CoreHlsCaptureEngineV1? workspace = null, string? projectId = null, Guid claimId = default,
@@ -96,7 +122,8 @@ public static class LocalProjectHost
         Pin? producerProvenancePin = null,
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
         LocalPublicationScope.PublicationConsumer? consumer = null, Pin? packedCompanionPin = null,
-        bool compilePackedTransition = false, LocalMsBuildCompiler.PackedCandidateReader? packedCandidateReader = null)
+        bool compilePackedTransition = false, LocalMsBuildCompiler.PackedCandidateReader? packedCandidateReader = null,
+        LocalMsBuildCompiler.ScalarResumeSelectionApprover? approveScalarSelection = null)
     {
         if (packedCompanionPin is not null)
         {
@@ -301,6 +328,10 @@ public static class LocalProjectHost
         else if (workspace is null)
             await LocalMsBuildCompiler.RunFreshAsync(host, scope, selection,
                 build, tools, intent, semanticContext, token).ConfigureAwait(false);
+        else if (approveScalarSelection is not null)
+            await LocalMsBuildCompiler.PrepareScalarResumeApproval(host, scope, selection, build, tools, intent,
+                semanticContext!, workspace, projectId!, claimId, approveScalarSelection, retain!, authorize!,
+                stagedWorkspace!, consumer!, token).RunAsync().ConfigureAwait(false);
         else
             await LocalMsBuildCompiler.RunFreshForPublicationAsync(host, scope, selection,
                 build, tools, intent, semanticContext!, workspace, projectId!, claimId, retain!, token, authorize, stagedWorkspace, consumer).ConfigureAwait(false);

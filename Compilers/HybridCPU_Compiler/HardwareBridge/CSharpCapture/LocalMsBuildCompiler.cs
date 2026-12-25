@@ -258,6 +258,22 @@ public static class LocalMsBuildCompiler
             retain, authorize, stagedWorkspace, consumer, approvedScalarSelection: approvedSelection));
     }
 
+    /// <summary>Return an independently pinned approval for the exact candidate.</summary>
+    public delegate Task<LocalCompilerHost.ImagePin?> ScalarResumeSelectionApprover(
+        ImmutableArray<byte> candidate, DateTimeOffset deadlineUtc, CancellationToken token);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static ApprovedScalarResume PrepareScalarResumeApproval(
+        LocalCompilerHost host, LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler,
+        BuildSelection build, DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
+        CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
+        ScalarResumeSelectionApprover approveSelection, Func<LocalPublicationScope, CancellationToken, Task> retain,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>> authorize,
+        string stagedWorkspace, LocalPublicationScope.PublicationConsumer consumer, CancellationToken token) =>
+        new(() => RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
+            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId,
+            retain, authorize, stagedWorkspace, consumer, approveScalarSelection: approveSelection));
+
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static async Task<VerifiedObservation> RunVerifiedAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
         LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string requestPath,
@@ -269,7 +285,8 @@ public static class LocalMsBuildCompiler
         LocalPublicationScope.PublicationConsumer? consumer = null,
         LocalCompilerHost.ImagePin? packedCompanionPin = null, bool compilePackedTransition = false,
         PackedCandidateReader? packedCandidateReader = null,
-        LocalCompilerHost.ImagePin? approvedScalarSelection = null)
+        LocalCompilerHost.ImagePin? approvedScalarSelection = null,
+        ScalarResumeSelectionApprover? approveScalarSelection = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -592,9 +609,10 @@ public static class LocalMsBuildCompiler
             LocalPublicationScope.PublicationDocument? resumedBir = null;
             CoreHlsLocalPublishedProject? resumedOrigin = null;
             string? expectedResumedHwirSha256 = null;
-            bool resumeScalar = selectionBytes is not null ||
+            bool requiresApprovedSelection = selectionBytes is not null || approveScalarSelection is not null;
+            bool resumeScalar = requiresApprovedSelection ||
                 publication is not null && Environment.GetEnvironmentVariable("CW_LOCAL_RESUME_SCALAR") == "1";
-            bool usePredecessorReadLease = resumeScalar && (selectionBytes is not null ||
+            bool usePredecessorReadLease = resumeScalar && (requiresApprovedSelection ||
                 Environment.GetEnvironmentVariable("CW_LOCAL_PREDECESSOR_READ_LEASE_V1") == "1");
             if (fresh)
             {
@@ -950,7 +968,7 @@ public static class LocalMsBuildCompiler
                                 (selected.Checkpoint, selected.Origin, selected.HwirSha256);
                         }
                     }
-                    catch (LocalScalarResumePolicyMismatchException) when (selectionBytes is null &&
+                    catch (LocalScalarResumePolicyMismatchException) when (!requiresApprovedSelection &&
                         Environment.GetEnvironmentVariable("CW_LOCAL_RECOMPILE_ON_POLICY_MISMATCH") == "1")
                     {
                         CheckLive();
@@ -958,7 +976,7 @@ public static class LocalMsBuildCompiler
                     }
                     if (resumedBir is not null)
                     {
-                        if (selectionBytes is not null)
+                        if (requiresApprovedSelection)
                         {
                             byte[] expected = JsonSerializer.SerializeToUtf8Bytes(new
                             {
@@ -970,13 +988,29 @@ public static class LocalMsBuildCompiler
                                 birSha256 = resumedBir.Sha256, hwirSha256 = expectedResumedHwirSha256,
                                 inputs = checkpointInputs
                             }, JsonSerializerOptions.Web);
-                            if (!selectionBytes.AsSpan().SequenceEqual(expected))
+                            if (expected.Length > 4096)
+                                throw new InvalidDataException("Scalar resume selection exceeds its byte bound.");
+                            if (approveScalarSelection is not null)
+                            {
+                                approvedScalarSelection = await approveScalarSelection(
+                                    ImmutableArray.Create(expected.AsSpan()), deadlineUtc, live).WaitAsync(live).ConfigureAwait(false);
+                                CheckLive();
+                                if (approvedScalarSelection is null)
+                                    throw new LocalScalarResumeRefusedException(scope.AttemptId,
+                                        LocalScalarResumeRefusalReason.InputPinMismatch, "Scalar resume selection approval was refused.");
+                                using var approved = Open(approvedScalarSelection, live, 4096);
+                                approved.Position = 0;
+                                selectionBytes = new byte[checked((int)approved.Length)];
+                                await approved.ReadExactlyAsync(selectionBytes, live).ConfigureAwait(false);
+                            }
+                            if (!selectionBytes.AsSpan().SequenceEqual(expected) ||
+                                Convert.ToHexStringLower(SHA256.HashData(expected)) != approvedScalarSelection!.Sha256)
                                 throw new LocalScalarResumeRefusedException(scope.AttemptId,
                                     LocalScalarResumeRefusalReason.InputPinMismatch,
                                     "Approved scalar selection differs from the original Host and checkpoint pins.");
                             string retainedSelection = Path.Combine(root, "approved-scalar-resume.json");
                             await using (var file = new FileStream(retainedSelection, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                                await file.WriteAsync(selectionBytes, live).ConfigureAwait(false);
+                                await file.WriteAsync(expected, live).ConfigureAwait(false);
                             var pin = new LocalCompilerHost.ImagePin(retainedSelection, approvedScalarSelection!.Sha256);
                             held.Push(Open(pin, live, 4096));
                             retainedDocuments.Add(pin);
