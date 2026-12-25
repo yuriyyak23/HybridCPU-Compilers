@@ -4901,6 +4901,8 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Local predecessor capture length differs from its pin.");
         byte[] raw = new byte[capture.Length];
         ReadLocalBytes(file, raw, scope, token);
+        if (file.Length != capture.Length || file.ReadByte() != -1)
+            throw new InvalidDataException("Local predecessor capture length changed during readback.");
         if (Convert.ToHexStringLower(SHA256.HashData(raw)) != capture.Capture)
             throw new InvalidDataException("Local predecessor capture bytes differ from their pin.");
         Interlocked.Add(ref verifiedBytes, raw.Length);
@@ -4971,6 +4973,8 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("Local capture length differs from admission.");
             bytes = new byte[blob.Length];
             ReadLocalBytes(file, bytes, scope, token);
+            if (file.Length != blob.Length || file.ReadByte() != -1)
+                throw new InvalidDataException("Local capture length changed during readback.");
             if (Convert.ToHexStringLower(SHA256.HashData(bytes)) != admission.CaptureSha256)
                 throw new InvalidDataException("Local capture bytes changed during readback.");
             Interlocked.Add(ref verifiedBytes, blob.Length);
