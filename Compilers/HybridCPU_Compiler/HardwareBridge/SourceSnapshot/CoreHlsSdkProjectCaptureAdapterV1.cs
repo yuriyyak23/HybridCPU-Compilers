@@ -4350,16 +4350,28 @@ internal sealed class CaptureWorkspace : IDisposable
         if (retained.Documents.IsDefaultOrEmpty || retained.Documents.Length > 22 + (birPin is null ? 0 : 1) ||
             (birPin is null ? birDocuments.Length != 0 : birDocuments is not [var bir] || bir.Sha256 != birPin))
             throw new InvalidDataException("Local capture documents unavailable.");
+        string? approvalPin = retained.Compilation.ApprovedScalarSelectionSha256;
+        var approvalDocuments = retained.Documents.Where(document =>
+            Path.GetFileName(document.Path) == LocalCompilationPins.ApprovedScalarSelectionFileName).Take(2).ToArray();
+        if (approvalPin is null ? approvalDocuments.Length != 0 :
+            !retained.Compilation.VerifiedResumedCompile || !IsSha256(approvalPin) ||
+            approvalDocuments is not [var approval] || approval.Sha256 != approvalPin)
+            throw new InvalidDataException("Local approved scalar selection does not match the retained resume outcome.");
         var rows = new List<object>();
         long total = 0;
         foreach (var document in retained.Documents)
         {
             scope.CheckBinding(scope.ClaimId, scope.Origin, token);
             using var input = global::GeneratedOutputCapture.OpenPinnedRead(document.Path);
-            if (input.Length < 2 || input.Length > CoreCSharpHlsRequestV2.MaxRequestBytes || (total += 4 * ((input.Length + 2) / 3)) > CoreCSharpHlsRequestV2.MaxRequestBytes)
+            int limit = Path.GetFileName(document.Path) == LocalCompilationPins.ApprovedScalarSelectionFileName
+                ? 4096 : CoreCSharpHlsRequestV2.MaxRequestBytes;
+            long length = input.Length;
+            if (length < 2 || length > limit || (total += 4 * ((length + 2) / 3)) > CoreCSharpHlsRequestV2.MaxRequestBytes)
                 throw new InvalidDataException("Local capture exceeds store bounds.");
-            byte[] raw = new byte[(int)input.Length];
+            byte[] raw = new byte[checked((int)length)];
             ReadLocalBytes(input, raw, scope, token);
+            if (input.Length != length || input.ReadByte() != -1)
+                throw new InvalidDataException("Local capture document length changed while reading.");
             if (Convert.ToHexStringLower(SHA256.HashData(raw)) != document.Sha256)
                 throw new InvalidDataException("Local capture document pin changed.");
             rows.Add(new { document.Path, document.Sha256, bytes = Convert.ToBase64String(raw) });

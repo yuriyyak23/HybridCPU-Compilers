@@ -1008,7 +1008,7 @@ public static class LocalMsBuildCompiler
                                 throw new LocalScalarResumeRefusedException(scope.AttemptId,
                                     LocalScalarResumeRefusalReason.InputPinMismatch,
                                     "Approved scalar selection differs from the original Host and checkpoint pins.");
-                            string retainedSelection = Path.Combine(root, "approved-scalar-resume.json");
+                            string retainedSelection = Path.Combine(root, LocalCompilationPins.ApprovedScalarSelectionFileName);
                             await using (var file = new FileStream(retainedSelection, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                                 await file.WriteAsync(expected, live).ConfigureAwait(false);
                             var pin = new LocalCompilerHost.ImagePin(retainedSelection, approvedScalarSelection!.Sha256);
@@ -1283,6 +1283,7 @@ public static class LocalMsBuildCompiler
                             VerifiedStaticSchedule = verifiedStaticSchedule,
                             VerifiedFreshCompile = verifiedFreshCompile,
                             VerifiedResumedCompile = verifiedResumedCompile,
+                            ApprovedScalarSelectionSha256 = requiresApprovedSelection ? approvedScalarSelection?.Sha256 : null,
                             ScalarCheckpointOrigin = verifiedResumedCompile ? resumedOrigin : null,
                             VerifiedPureScalarEffects = verifiedPureScalarEffects
                         };

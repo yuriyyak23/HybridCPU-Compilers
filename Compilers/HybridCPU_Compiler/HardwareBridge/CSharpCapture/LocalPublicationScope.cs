@@ -1217,6 +1217,9 @@ public sealed record LocalCompilationPins(string LocalSnapshotSha256, string Sem
     /// <summary>The pinned compile invocation was fresh and did not open a checkpoint.</summary>
     public bool VerifiedFreshCompile { get; internal init; }
     public bool VerifiedResumedCompile { get; internal init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? ApprovedScalarSelectionSha256 { get; init; }
+    internal const string ApprovedScalarSelectionFileName = "approved-scalar-resume.json";
     public CoreHlsLocalPublishedProject? ScalarCheckpointOrigin { get; internal init; }
 }
 
