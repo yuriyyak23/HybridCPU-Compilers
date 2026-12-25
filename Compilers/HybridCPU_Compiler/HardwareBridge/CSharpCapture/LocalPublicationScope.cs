@@ -449,7 +449,7 @@ public sealed class LocalPublicationScope : IDisposable
             Volatile.Write(ref _authorizationStarted, 1);
         }
         _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, AuthorizationValidation.BeforeDecision);
-        if (!await authorize(request, live).ConfigureAwait(false))
+        if (!await authorize(request, live).WaitAsync(live).ConfigureAwait(false))
             throw new InvalidOperationException("Host refused the Local publication claim.");
         _engine.ValidateLocalPublicationScope(this, ClaimId, Origin, live, request, AuthorizationValidation.Confirm);
         return request;
