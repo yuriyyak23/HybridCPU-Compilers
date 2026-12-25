@@ -61,6 +61,9 @@ public sealed class LocalPublicationScope : IDisposable
     private int _admissionStarted;
     private int _authorizationStarted;
     private int _deliveryInProgress;
+    // Access only under the interlocked delivery gate. An admission consumer may
+    // have applied the view even when its acknowledgement failed.
+    private Task? _deliveryOutcome;
     private CoreHlsProjectPinV1? _explicitlyRevokedAtRevision;
     private System.Runtime.ExceptionServices.ExceptionDispatchInfo? _uncertainLeaseRevocation;
     private readonly CancellationToken _hostLifetime;
@@ -677,6 +680,41 @@ public sealed class LocalPublicationScope : IDisposable
         }
     }
 
+    /// <summary>Reconcile this scope's original uncertain commit and deliver the confirmed result.</summary>
+    public async Task<CoreHlsLocalPublicationReceipt> ReconcileAndDeliverAuthorizedPublicationAsync(
+        PublicationAuthorizationRequest authorization, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(authorization);
+        if (_consumer is null) throw new InvalidOperationException("The Host has no bound publication consumer.");
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        CheckBinding(ClaimId, Origin, live);
+        if (!ReferenceEquals(AuthorizedPublication, authorization) || StagedWorkspace is not { } workspace ||
+            Volatile.Read(ref _uncertainPublication)?.SourceException is not CoreHlsAdvanceUncertainException
+                { LocalPublicationRecovery: { } recovery })
+            throw new InvalidOperationException("The scope has no matching uncertain publication to reconcile.");
+
+        var receipt = _engine.ReconcileLiveLocalPublication(recovery, workspace,
+            authorization.WorkspaceManifest.Bytes.AsMemory(), live);
+        lock (_leaseGate)
+        {
+            if (receipt != recovery.Proposal || !ReferenceEquals(AuthorizedPublication, authorization))
+                throw new InvalidDataException("Reconciled receipt differs from the original publication.");
+            Volatile.Write(ref _confirmedPublication, recovery);
+            Volatile.Write(ref _uncertainPublication, null);
+        }
+        try
+        {
+            await DeliverConfirmedCommitAsync(live).ConfigureAwait(false);
+            return receipt;
+        }
+        catch (Exception failure)
+        {
+            PreserveConfirmedPublication(failure);
+            throw;
+        }
+    }
+
     public sealed record ExpectedDocumentPins(string Policy, string Session, string Execution, string Result,
         string Manifest, string Commit);
 
@@ -737,7 +775,9 @@ public sealed class LocalPublicationScope : IDisposable
     }
 
     /// <summary>Deliver the confirmed document set under the original Host lifetime.
-    /// The consumer revalidates the original ticket immediately before admission.</summary>
+    /// The consumer revalidates the original ticket immediately before admission.
+    /// Sequential callers revalidate the confirmed authority and observe the first
+    /// delivery outcome, including failure. Concurrent or recursive calls are refused.</summary>
     public async Task DeliverConfirmedCommitAsync(CancellationToken token = default)
     {
         var admit = _consumer ?? throw new InvalidOperationException("The Host has no bound publication consumer.");
@@ -746,10 +786,29 @@ public sealed class LocalPublicationScope : IDisposable
         CheckBinding(ClaimId, Origin, live);
         if (Interlocked.CompareExchange(ref _deliveryInProgress, 1, 0) != 0)
             throw new InvalidOperationException("Local publication delivery is already in progress.");
+        try
+        {
+            // Always check the current ledger, lease and staged bytes. A cached
+            // outcome grants no right to reopen a stale or revoked publication.
+            var context = ReadConfirmedCommit(live);
+            _deliveryOutcome ??= DeliverOnceAsync(context, admit, lifetime);
+            await _deliveryOutcome.ConfigureAwait(false);
+        }
+        catch (Exception failure)
+        {
+            PreserveConfirmedPublication(failure);
+            throw;
+        }
+        finally { Volatile.Write(ref _deliveryInProgress, 0); }
+    }
+
+    private async Task DeliverOnceAsync(ConfirmedPublicationContext context,
+        PublicationConsumer admit, CancellationTokenSource lifetime)
+    {
+        var live = lifetime.Token;
         Exception? deliveryFailure = null;
         try
         {
-            var context = ReadConfirmedCommit(live);
             void Revalidate()
             {
                 var current = _engine.LocalPublicationOutcome(this, context.Authorization,
@@ -763,7 +822,6 @@ public sealed class LocalPublicationScope : IDisposable
         catch (Exception failure)
         {
             deliveryFailure = failure;
-            PreserveConfirmedPublication(failure);
             throw;
         }
         finally
@@ -775,14 +833,9 @@ public sealed class LocalPublicationScope : IDisposable
             }
             catch (Exception revocationFailure) when (revocationFailure is not OutOfMemoryException)
             {
-                if (deliveryFailure is null)
-                {
-                    PreserveConfirmedPublication(revocationFailure);
-                    throw;
-                }
+                if (deliveryFailure is null) throw;
                 deliveryFailure.Data["CircuitWeave.HardwareBridge.LocalDeliveryRevocationFailure"] = revocationFailure;
             }
-            finally { Volatile.Write(ref _deliveryInProgress, 0); }
         }
     }
 

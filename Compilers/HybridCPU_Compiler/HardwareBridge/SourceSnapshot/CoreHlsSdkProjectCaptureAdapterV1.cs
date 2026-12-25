@@ -2426,6 +2426,20 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
         finally { Monitor.Exit(_gate); }
     }
 
+    internal CoreHlsLocalPublicationReceipt ReconcileLiveLocalPublication(
+        CoreHlsLocalPublicationRecoveryPin recovery, string stagedWorkspace, ReadOnlyMemory<byte> workspaceManifest,
+        CancellationToken token)
+    {
+        EnterSnapshotGate(token);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
+                .ReconcileLocalPublication(recovery, token, stagedWorkspace, workspaceManifest);
+        }
+        finally { Monitor.Exit(_gate); }
+    }
+
     internal CoreHlsLocalPublicationReceipt LocalPublicationOutcome(LocalPublicationScope scope,
         LocalPublicationScope.PublicationAuthorizationRequest authorization, bool advance, CancellationToken token)
     {
@@ -5862,6 +5876,8 @@ internal sealed class CaptureWorkspace : IDisposable
             (remote is null ? proposal.AuthorityGeneration is not null : proposal.AuthorityGeneration is not > 0))
             throw new InvalidDataException("Expected the original publication recovery pins from this workspace.");
         ValidateProjectId(proposal.ProjectId);
+        if (stagedWorkspace is null && !workspaceManifest.IsEmpty)
+            throw new InvalidDataException("Local recovery manifest requires its staged workspace.");
         byte[]? owned = null;
         if (stagedWorkspace is not null)
         {

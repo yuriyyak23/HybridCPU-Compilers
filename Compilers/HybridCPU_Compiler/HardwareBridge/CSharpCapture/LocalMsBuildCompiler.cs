@@ -933,8 +933,6 @@ public static class LocalMsBuildCompiler
                         if (confirmedOrigin != resumedOrigin || confirmedBir.Sha256 != resumedBir.Sha256 ||
                             confirmedHwirSha256 != expectedResumedHwirSha256)
                             throw new InvalidDataException("Local predecessor changed during scalar resume.");
-                        if (usePredecessorReadLease)
-                            _ = publication!.ReleasePredecessorReadLease(live);
                     }
                 }
                 if (context is not null && resumedBir is null && packedCompanionPin is null)
@@ -1187,6 +1185,8 @@ public static class LocalMsBuildCompiler
                         retainedDocuments.Add(new(Path.Combine(root, "snapshot-request.json.analyzers.json"),
                             Digest(result, "analyzerProvenanceSha256")));
                     }
+                    if (usePredecessorReadLease && compilationPins.VerifiedResumedCompile)
+                        _ = publication.ReleasePredecessorReadLease(live);
                     retainedDocuments.AddRange([requestPin, resultPin, new(envelope, envelopeSha),
                         new(projection, projectionSha),
                         new(Path.Combine(root, scope.AttemptId.ToString("N") + ".execution.json"), executionSha),

@@ -410,6 +410,11 @@ public sealed partial class CoreHlsCaptureEngineV1 : IDisposable
         return workspace.ReconcileLocalAdmission(recovery, token);
     }
 
+    internal CoreHlsLocalPublicationReceipt ReconcileLiveLocalPublication(
+        CoreHlsLocalPublicationRecoveryPin recovery, string stagedWorkspace, ReadOnlyMemory<byte> workspaceManifest,
+        CancellationToken token) =>
+        _snapshots.ReconcileLiveLocalPublication(recovery, stagedWorkspace, workspaceManifest, token);
+
     /// <summary>Read the exact original publication after a lost acknowledgment. No lease or publish capability is issued.</summary>
     public static CoreHlsLocalPublicationReceipt ReconcileLocalPublication(string directory, ReadOnlySpan<byte> authorityKey,
         CoreHlsLocalPublicationRecoveryPin recovery, int maxPinnedSnapshots = 8,
