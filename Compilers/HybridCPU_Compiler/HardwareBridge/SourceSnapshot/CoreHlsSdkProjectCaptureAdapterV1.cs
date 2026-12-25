@@ -2428,14 +2428,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     internal CoreHlsLocalPublicationReceipt ReconcileLiveLocalPublication(
         CoreHlsLocalPublicationRecoveryPin recovery, string stagedWorkspace, ReadOnlyMemory<byte> workspaceManifest,
-        CancellationToken token)
+        Action verifyLiveRecovery, CancellationToken token)
     {
         EnterSnapshotGate(token);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ReconcileLocalPublication(recovery, token, stagedWorkspace, workspaceManifest);
+                .ReconcileLocalPublication(recovery, token, stagedWorkspace, workspaceManifest, verifyLiveRecovery);
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -5894,7 +5894,8 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     internal CoreHlsLocalPublicationReceipt ReconcileLocalPublication(CoreHlsLocalPublicationRecoveryPin recovery,
-        CancellationToken token, string? stagedWorkspace = null, ReadOnlyMemory<byte> workspaceManifest = default)
+        CancellationToken token, string? stagedWorkspace = null, ReadOnlyMemory<byte> workspaceManifest = default,
+        Action? verifyLiveRecovery = null)
     {
         if (recovery.WorkspaceAnchor != Path.GetFileName(anchor) || recovery.AuthoritySlot != (remote?.Slot ?? "") ||
             recovery.Proposal is not { Publication: not null } proposal || !IsSha256(proposal.LedgerSha256) ||
@@ -5932,8 +5933,23 @@ internal sealed class CaptureWorkspace : IDisposable
                     is { } checkpoint)
                     recoveryInputs.Handles.Push(checkpoint);
                 verifyInventory?.Invoke();
+                if (verifyLiveRecovery is not null)
+                {
+                    var publication = proposal.Publication;
+                    var expectedLease = new Lease(publication.LeaseId, publication.CaptureSha256,
+                        publication.LeaseDeadlineUtcTicks);
+                    if (!recovered.Active.TryGetValue(LocalRunKey(publication.AttemptId), out var active) ||
+                        active != expectedLease)
+                        throw new InvalidDataException("Recovered Local publication has no matching active attempt lease.");
+                    RequireLiveLease(recovered, active);
+                    verifyLiveRecovery();
+                }
             });
-        return VerifyLocalPublicationReceipt(state, proposal, token, verifyInventory);
+        return VerifyLocalPublicationReceipt(state, proposal, token, () =>
+        {
+            verifyInventory?.Invoke();
+            verifyLiveRecovery?.Invoke();
+        });
     }
 
     private CoreHlsLocalPublicationReceipt VerifyLocalPublicationReceipt(State state,

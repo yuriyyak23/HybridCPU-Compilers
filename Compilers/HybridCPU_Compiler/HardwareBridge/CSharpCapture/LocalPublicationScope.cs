@@ -717,8 +717,30 @@ public sealed class LocalPublicationScope : IDisposable
                 { LocalPublicationRecovery: { } recovery })
             throw new InvalidOperationException("The scope has no matching uncertain publication to reconcile.");
 
+        // A recovery pin can drive prepared-ledger promotion. Bind it to
+        // this live admission before handing it to the store.
+        var admitted = Admission ?? throw new InvalidOperationException("Local admission has not been confirmed.");
+        var proposal = recovery.Proposal;
+        var publication = proposal.Publication;
+        if (proposal.ProjectId != Predecessor.ProjectId ||
+            publication.InvocationId != Origin.InvocationId || publication.AttemptId != Origin.AttemptId ||
+            publication.ClaimId != ClaimId || publication.IntentSha256 != Origin.RequestSha256 ||
+            publication.LeaseId != admitted.LeaseId || publication.LeaseDeadlineUtcTicks != DeadlineUtc.UtcTicks ||
+            publication.CaptureSha256 != admitted.CaptureSha256 ||
+            publication.PredecessorManifestSha256 != admitted.PredecessorManifestSha256 ||
+            publication.AppliedRunManifestSha256 != authorization.AppliedRunManifest.Sha256 ||
+            publication.WorkspaceManifestSha256 != authorization.WorkspaceManifest.Sha256)
+            throw new InvalidDataException("Local recovery pin differs from the original Host admission or authorization.");
+
+        void VerifyLiveRecovery()
+        {
+            CheckBinding(ClaimId, Origin, live);
+            if (!ReferenceEquals(Admission, admitted) || !ReferenceEquals(AuthorizedPublication, authorization))
+                throw new InvalidDataException("Local admission or authorization changed during recovery.");
+        }
+
         var receipt = _engine.ReconcileLiveLocalPublication(recovery, workspace,
-            authorization.WorkspaceManifest.Bytes.AsMemory(), live);
+            authorization.WorkspaceManifest.Bytes.AsMemory(), VerifyLiveRecovery, live);
         lock (_leaseGate)
         {
             if (receipt != recovery.Proposal || !ReferenceEquals(AuthorizedPublication, authorization))
@@ -894,6 +916,25 @@ public sealed class LocalPublicationScope : IDisposable
             throw new InvalidOperationException("The admission has no approved scalar resume selection.");
         VerifyEvidenceAdmission(admission, live);
         return selection;
+    }
+
+    /// <summary>Read the resumed stage and approved selection from one live admission revision.</summary>
+    public async Task<(LocalAdmissionContext Admission, PublicationDocument Stage, PublicationDocument Selection)>
+        ReadAdmittedScalarResumeAsync(string approvedSelectionSha256, CancellationToken token = default)
+    {
+        if (!IsSha256Pin(approvedSelectionSha256))
+            throw new ArgumentException("Expected the independent approval pin.", nameof(approvedSelectionSha256));
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        var admission = ReadAdmissionContext(live);
+        if (admission.Compilation.ApprovedScalarSelectionSha256 != approvedSelectionSha256)
+            throw new InvalidDataException("Independent approval pin differs from the admitted scalar resume selection.");
+        var selection = await VerifyApprovedScalarSelectionAsync(admission, live).ConfigureAwait(false) ??
+            throw new InvalidDataException("The admission has no approved scalar resume selection.");
+        var stage = await ReadEvidenceAsync("scalar-stage.json", admission.HostExecution?.CandidateResultSha256,
+            65_536, live).ConfigureAwait(false);
+        VerifyEvidenceAdmission(admission, live);
+        return (admission, stage, selection);
     }
 
     private async Task<PublicationDocument?> VerifyApprovedScalarSelectionAsync(
