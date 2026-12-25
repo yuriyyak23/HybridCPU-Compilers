@@ -191,8 +191,13 @@ public static class LocalMsBuildCompiler
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal static Task<VerifiedObservation> RunFreshAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
-        LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin? context, CancellationToken token) =>
-        RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(), true, context, token);
+        LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string intent,
+        LocalCompilerHost.ImagePin? context, CancellationToken token,
+        LocalCompilerHost.CscInputProjectionBridgeV1? cscInputProjectionBridge = null,
+        string? cscInputProjectionStageRoot = null) =>
+        RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "", new Dictionary<string, string>(),
+            true, context, token, cscInputProjectionBridge: cscInputProjectionBridge,
+            cscInputProjectionStageRoot: cscInputProjectionStageRoot);
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     internal static Task<VerifiedObservation> RunFreshPackedTransitionPreparationAsync(LocalCompilerHost host,
@@ -286,7 +291,9 @@ public static class LocalMsBuildCompiler
         LocalCompilerHost.ImagePin? packedCompanionPin = null, bool compilePackedTransition = false,
         PackedCandidateReader? packedCandidateReader = null,
         LocalCompilerHost.ImagePin? approvedScalarSelection = null,
-        ScalarResumeSelectionApprover? approveScalarSelection = null)
+        ScalarResumeSelectionApprover? approveScalarSelection = null,
+        LocalCompilerHost.CscInputProjectionBridgeV1? cscInputProjectionBridge = null,
+        string? cscInputProjectionStageRoot = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -296,6 +303,12 @@ public static class LocalMsBuildCompiler
             throw new InvalidDataException("Packed preparation requires a fresh non-publication Host capture and independent companion pin.");
         if (packedCandidateReader is not null && (!compilePackedTransition || packedCompanionPin is null || workspace is not null))
             throw new InvalidDataException("Packed candidate reader requires one fresh non-publication CandidateOnly Host stage.");
+        if ((cscInputProjectionBridge is null) != (cscInputProjectionStageRoot is null) ||
+            cscInputProjectionBridge is not null && (!fresh || context is not null || workspace is not null ||
+                stagedWorkspace is not null || packedCompanionPin is not null || packedCandidateReader is not null ||
+                !Path.IsPathFullyQualified(cscInputProjectionStageRoot) ||
+                !IsWithin(scope.Root, Path.GetFullPath(cscInputProjectionStageRoot))))
+            throw new InvalidDataException("Csc input projection reader-only requires one isolated fresh Host stage.");
         if (scope.DeadlineUtc.HasValue != scope.DeadlineStartTimestamp.HasValue)
             throw new InvalidDataException("The original Host attempt deadline requires paired UTC and monotonic pins.");
         long startTime = scope.DeadlineStartTimestamp ?? Stopwatch.GetTimestamp();
@@ -459,9 +472,10 @@ public static class LocalMsBuildCompiler
             var remaining = scope.Timeout - Stopwatch.GetElapsedTime(startTime);
             if (remaining < TimeSpan.FromMilliseconds(1))
                 throw new OperationCanceledException("Local attempt expired before MSBuild.", live);
-            Completion attempt = await RunAsync(host, scope with { Timeout = remaining },
+            Completion attempt = await RunAsyncCore(host, scope with { Timeout = remaining },
                 compiler with { AllowPackedSourceLink = packedCompanionPin is not null && packedCandidateReader is null },
-                build with { CapturePrivateImportLog = true }, live).ConfigureAwait(false);
+                build with { CapturePrivateImportLog = true }, live,
+                cscInputProjectionBridge, cscInputProjectionStageRoot).ConfigureAwait(false);
             if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)
                 throw new InvalidDataException("MSBuild did not supply a successful Local capture.");
             if (publication is not null && !attempt.Compiler.Images
@@ -1867,10 +1881,19 @@ public static class LocalMsBuildCompiler
     /// <summary>The project and its MSBuild imports/tasks must be trusted by the host.
     /// The compiler itself runs in the LocalCompilerHost sandbox.</summary>
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
-    public static async Task<Completion> RunAsync(LocalCompilerHost host,
+    public static Task<Completion> RunAsync(LocalCompilerHost host,
         LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
-        CancellationToken token = default)
+        CancellationToken token = default) => RunAsyncCore(host, scope, compiler, build, token, null, null);
+
+    private static async Task<Completion> RunAsyncCore(LocalCompilerHost host,
+        LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler, BuildSelection build,
+        CancellationToken token, LocalCompilerHost.CscInputProjectionBridgeV1? cscInputProjectionBridge,
+        string? cscInputProjectionStageRoot)
     {
+        if (cscInputProjectionBridge is not null)
+            throw new LocalCompilerHost.CscInputProjectionReaderOnlyException("ReaderPathNotIntegrated",
+                false, scope.InvocationId, scope.AttemptId,
+                "Csc input projection reader path is not yet integrated; compiler execution was not run.");
         if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var lease = host.Issue(scope, compiler, lifetime.Token);

@@ -10,6 +10,84 @@ namespace HybridCPU.Compiler.HardwareBridge.CSharpCapture;
 /// <summary>In-process Windows launch authority held by the trusted compiler host.</summary>
 public sealed class LocalCompilerHost
 {
+    /// <summary>Host-owned attempt metadata supplied to an independent expected-context provider.</summary>
+    public sealed record CscInputProjectionProviderContextV1(Guid InvocationId, Guid AttemptId,
+        string RequestSha256, DateTimeOffset DeadlineUtc, string WorkingDirectory, string StagingRoot);
+
+    public sealed record CscInputProjectionInputV1(int Ordinal, int ArgumentIndex, string Kind,
+        string OriginalPath, long ByteLength, string Sha256, ImmutableArray<byte> RawBytes);
+
+    public sealed record CscInputProjectionToolPinV1(string Path, long ByteLength, string Sha256);
+
+    /// <summary>Logical in-process csc-input-projection/v1 request. No JSON wire is implied.</summary>
+    public sealed record CscInputProjectionRequestV1(string Schema, Guid InvocationId, Guid AttemptId,
+        string RequestSha256, DateTimeOffset DeadlineUtc, string WorkingDirectory,
+        ImmutableArray<byte> ResponseBytes, string ResponseSha256,
+        ImmutableArray<byte> SidecarBytes, string? SidecarSha256,
+        ImmutableArray<CscInputProjectionInputV1> Inputs,
+        CscInputProjectionToolPinV1 Dotnet, CscInputProjectionToolPinV1 Compiler,
+        ImmutableArray<CscInputProjectionToolPinV1> RuntimeFiles);
+
+    public sealed record CscInputProjectionInputExpectedV1(int Ordinal, int ArgumentIndex, string Kind,
+        string OriginalPath, long ByteLength, string Sha256);
+
+    public sealed record CscInputProjectionEditorConfigRowExpectedV1(int InputOrdinal, string Path,
+        string ScopeDirectory, string WorkingDirectoryRelativeToScope, long ByteLength, string Sha256);
+
+    public sealed record CscInputProjectionScopeSourcePinV1(int InputOrdinal, string Path,
+        long ByteLength, string Sha256);
+
+    public sealed record CscInputProjectionScopeAnalyzerConfigPinV1(int InputOrdinal, string Path,
+        long ByteLength, string Sha256, ImmutableArray<byte> Bytes);
+
+    public sealed record CscInputProjectionScopePlanExpectedV1(string StagingRoot,
+        ImmutableArray<CscInputProjectionScopeSourcePinV1> OrderedSources,
+        ImmutableArray<CscInputProjectionScopeAnalyzerConfigPinV1> OrderedAnalyzerConfigs);
+
+    public sealed record CscInputProjectionEditorConfigCaptureExpectedV1(string WorkingDirectory,
+        string ResponseSha256, ImmutableArray<CscInputProjectionEditorConfigRowExpectedV1> OrderedConfigs,
+        CscInputProjectionScopePlanExpectedV1 ScopePlan);
+
+    /// <summary>Independent caller-owned pins; this value is never built from a request.</summary>
+    public sealed record CscInputProjectionExpectedContextV1(Guid InvocationId, Guid AttemptId,
+        string RequestSha256, DateTimeOffset DeadlineUtc, string WorkingDirectory,
+        string ResponseSha256, string? SidecarSha256,
+        ImmutableArray<CscInputProjectionInputExpectedV1> OrderedInputs,
+        CscInputProjectionToolPinV1 Dotnet, CscInputProjectionToolPinV1 Compiler,
+        ImmutableArray<CscInputProjectionToolPinV1> RuntimeFiles,
+        CscInputProjectionEditorConfigCaptureExpectedV1 EditorConfigCapture);
+
+    public sealed record CscInputProjectionJoinV1(int Ordinal, int ArgumentIndex, string Kind,
+        string OriginalPath, string OriginalSha256, string StagedPath, long StagedLength, string StagedSha256);
+
+    /// <summary>Reader output owns its stage lease. Host disposes it before returning reader-only.</summary>
+    public sealed record CscInputProjectionResultV1(ImmutableArray<string> Arguments,
+        ImmutableArray<CscInputProjectionJoinV1> Joins, IDisposable StageLease);
+
+    public delegate CscInputProjectionExpectedContextV1 CscInputProjectionExpectedContextProviderV1(
+        CscInputProjectionProviderContextV1 context, CancellationToken token);
+    public delegate CscInputProjectionResultV1 CscInputProjectionReaderV1(
+        CscInputProjectionRequestV1 request, CscInputProjectionExpectedContextV1 expected, CancellationToken token);
+
+    public sealed record CscInputProjectionBridgeV1(
+        CscInputProjectionExpectedContextProviderV1 ExpectedContextProvider,
+        CscInputProjectionReaderV1 Reader);
+
+    /// <summary>Reader acceptance is recorded while compiler execution remains NotRun.</summary>
+    public sealed class CscInputProjectionReaderOnlyException : InvalidOperationException
+    {
+        public string Outcome { get; }
+        public bool ReaderAccepted { get; }
+        public Guid InvocationId { get; }
+        public Guid AttemptId { get; }
+
+        internal CscInputProjectionReaderOnlyException(string outcome, bool readerAccepted,
+            Guid invocationId, Guid attemptId, string message, Exception? inner = null)
+            : base(message, inner) =>
+            (Outcome, ReaderAccepted, InvocationId, AttemptId) =
+            (outcome, readerAccepted, invocationId, attemptId);
+    }
+
     public sealed record Scope(Guid InvocationId, Guid AttemptId, string RequestSha256,
         string Root, long Generation, TimeSpan Timeout)
     {

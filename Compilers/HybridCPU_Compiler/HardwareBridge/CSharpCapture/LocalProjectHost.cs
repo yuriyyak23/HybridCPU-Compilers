@@ -16,6 +16,19 @@ public static class LocalProjectHost
         string outputParent, CancellationToken token, string? contextPath = null, string? contextSha = null) =>
         RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha);
 
+    /// <summary>Run the Host prelaunch capture and strict projection reader, then stop before Csc.
+    /// Caller supplies an independent expected-context provider and the reader adapter.</summary>
+    public static Task<int> RunCscInputProjectionReaderOnlyAsync(string project, string sdk, string graph,
+        string core, string outputParent, CancellationToken token,
+        LocalCompilerHost.CscInputProjectionBridgeV1 bridge)
+    {
+        ArgumentNullException.ThrowIfNull(bridge);
+        ArgumentNullException.ThrowIfNull(bridge.ExpectedContextProvider);
+        ArgumentNullException.ThrowIfNull(bridge.Reader);
+        return RunCoreAsync(project, sdk, graph, core, outputParent, token, null, null,
+            cscInputProjectionBridge: bridge);
+    }
+
     /// <summary>Prepare a capture-bound packed-transition request from an explicitly pinned
     /// Host context and companion. This entry stops before compilation and publication.</summary>
     public static Task<int> PreparePackedTransitionAsync(
@@ -125,7 +138,8 @@ public static class LocalProjectHost
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
         LocalPublicationScope.PublicationConsumer? consumer = null, Pin? packedCompanionPin = null,
         bool compilePackedTransition = false, LocalMsBuildCompiler.PackedCandidateReader? packedCandidateReader = null,
-        LocalMsBuildCompiler.ScalarResumeSelectionApprover? approveScalarSelection = null)
+        LocalMsBuildCompiler.ScalarResumeSelectionApprover? approveScalarSelection = null,
+        LocalCompilerHost.CscInputProjectionBridgeV1? cscInputProjectionBridge = null)
     {
         if (packedCompanionPin is not null)
         {
@@ -137,6 +151,9 @@ public static class LocalProjectHost
             throw new InvalidOperationException("Packed compilation requires an independently pinned Host companion.");
         if (packedCandidateReader is not null && (!compilePackedTransition || workspace is not null))
             throw new InvalidOperationException("Packed reader delivery requires a CandidateOnly non-publication Host attempt.");
+        if (cscInputProjectionBridge is not null &&
+            (workspace is not null || packedCompanionPin is not null || compilePackedTransition || packedCandidateReader is not null || stagedWorkspace is not null))
+            throw new InvalidOperationException("Csc input projection reader-only is a separate fresh Host attempt.");
         if (stagedWorkspace is not null)
         {
             if (authorize is null || consumer is null ||
@@ -172,9 +189,12 @@ public static class LocalProjectHost
             throw new InvalidDataException("Expected a standalone project with unlocked restore.");
         string At(string leaf) => Path.Combine(root, leaf);
         string staged = At("src"), obj = At(@"src\obj"), packages = At("packages");
+        string? cscInputProjectionStageRoot = cscInputProjectionBridge is null ? null : At("csc-input-stage");
         if (stagedWorkspace == HostGeneratedStagedWorkspace)
             stagedWorkspace = Path.Combine(root, "capture", "scalar-stage.json.design-workspace");
-        using var sandbox = LocalAttemptIsolation.Create(root, [staged, packages, At("observer")],
+        using var sandbox = LocalAttemptIsolation.Create(root,
+            cscInputProjectionStageRoot is null ? [staged, packages, At("observer")] :
+                [staged, packages, At("observer"), cscInputProjectionStageRoot],
             [At("temp"), At("generated"), Path.Combine(obj, "Release")]);
         Console.WriteLine($"Local attempt {root} SID {sandbox.AppContainerSid}");
         Directory.CreateDirectory(At("response"));
@@ -336,7 +356,8 @@ public static class LocalProjectHost
         }
         else if (workspace is null)
             await LocalMsBuildCompiler.RunFreshAsync(host, scope, selection,
-                build, tools, intent, semanticContext, token).ConfigureAwait(false);
+                build, tools, intent, semanticContext, token, cscInputProjectionBridge,
+                cscInputProjectionStageRoot).ConfigureAwait(false);
         else if (approveScalarSelection is not null)
             await LocalMsBuildCompiler.PrepareScalarResumeApproval(host, scope, selection, build, tools, intent,
                 semanticContext!, workspace, projectId!, claimId, approveScalarSelection, retain!, authorize!,
