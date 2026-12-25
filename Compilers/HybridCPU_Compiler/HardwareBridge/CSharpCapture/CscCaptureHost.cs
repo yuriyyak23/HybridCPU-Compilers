@@ -46,7 +46,7 @@ public static class CscCaptureHost
             string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
             string responseRoot, string generatedRoot, string captureDirectory,
             Action checkLive, CancellationToken token, string? observer = null,
-            bool allowPackedSourceLink = false)
+            bool allowPackedSourceLink = false, Action<StandardRoslynCapture>? beforeLaunch = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(responseRoot);
         ArgumentException.ThrowIfNullOrWhiteSpace(generatedRoot);
@@ -198,6 +198,11 @@ public static class CscCaptureHost
                 }
             }
             var declared = inputs.ToImmutable();
+            ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
+            beforeLaunch?.Invoke(new StandardRoslynCapture(responseSha, capturedResponse,
+                null, null, default, declared,
+                ExternalEditorConfigCaptureBytes: externalEditorConfigCaptureBytes,
+                ExternalEditorConfigCaptureSha256: externalEditorConfigCaptureSha256));
             string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
             (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
@@ -217,7 +222,6 @@ public static class CscCaptureHost
                         throw new InvalidDataException("Packed compiler input changed during execution.");
                 }
             }
-            ImmutableArray<byte> capturedResponse = ImmutableArray.CreateRange(responseBytes);
             if (exitCode != 0)
                 return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
                     null, null, default, declared, ExternalEditorConfigCaptureBytes: externalEditorConfigCaptureBytes,
