@@ -296,10 +296,18 @@ public static class LocalMsBuildCompiler
             throw new InvalidDataException("Packed preparation requires a fresh non-publication Host capture and independent companion pin.");
         if (packedCandidateReader is not null && (!compilePackedTransition || packedCompanionPin is null || workspace is not null))
             throw new InvalidDataException("Packed candidate reader requires one fresh non-publication CandidateOnly Host stage.");
-        long startTime = Stopwatch.GetTimestamp();
-        DateTimeOffset deadlineUtc = DateTimeOffset.UtcNow.Add(scope.Timeout);
-        scope = scope with { DeadlineUtc = deadlineUtc };
-        lifetime.CancelAfter(scope.Timeout);
+        if (scope.DeadlineUtc.HasValue != scope.DeadlineStartTimestamp.HasValue)
+            throw new InvalidDataException("The original Host attempt deadline requires paired UTC and monotonic pins.");
+        long startTime = scope.DeadlineStartTimestamp ?? Stopwatch.GetTimestamp();
+        DateTimeOffset deadlineUtc = scope.DeadlineUtc ?? DateTimeOffset.UtcNow.Add(scope.Timeout);
+        TimeSpan initialBudgetRemaining = scope.Timeout - Stopwatch.GetElapsedTime(startTime);
+        if (initialBudgetRemaining <= TimeSpan.Zero)
+        {
+            lifetime.Cancel();
+            throw new OperationCanceledException("Local diagnostic attempt expired before compilation started.", lifetime.Token);
+        }
+        scope = scope with { DeadlineUtc = deadlineUtc, DeadlineStartTimestamp = startTime };
+        lifetime.CancelAfter(initialBudgetRemaining);
         var live = lifetime.Token;
         using var publication = workspace is null ? null : new LocalPublicationScope(workspace,
             projectId!, claimId, scope, deadlineUtc, CheckLive, live, authorize, stagedWorkspace, consumer);

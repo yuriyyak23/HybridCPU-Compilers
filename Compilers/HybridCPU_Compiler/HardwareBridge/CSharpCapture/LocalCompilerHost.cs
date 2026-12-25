@@ -13,8 +13,10 @@ public sealed class LocalCompilerHost
     public sealed record Scope(Guid InvocationId, Guid AttemptId, string RequestSha256,
         string Root, long Generation, TimeSpan Timeout)
     {
-        /// <summary>The absolute deadline assigned by the enclosing Host attempt, when available.</summary>
+        /// <summary>The absolute deadline assigned once at the beginning of the enclosing Host attempt.</summary>
         internal DateTimeOffset? DeadlineUtc { get; init; }
+        /// <summary>Monotonic timestamp captured at the same Host attempt boundary as <see cref="DeadlineUtc"/>.</summary>
+        internal long? DeadlineStartTimestamp { get; init; }
     }
 
     public sealed record ImagePin(string Path, string Sha256);

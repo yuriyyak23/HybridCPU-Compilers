@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -149,6 +150,10 @@ public static class LocalProjectHost
         if (producerProvenancePin is not null)
             producerProvenancePin = producerProvenancePin with { Path = Path.GetFullPath(producerProvenancePin.Path) };
         if (policyPin is not null) policyPin = policyPin with { Path = Path.GetFullPath(policyPin.Path) };
+        token.ThrowIfCancellationRequested();
+        var timeout = TimeSpan.FromMinutes(3);
+        long deadlineStartTimestamp = Stopwatch.GetTimestamp();
+        DateTimeOffset deadlineUtc = DateTimeOffset.UtcNow.Add(timeout);
         using var policyFile = policyPin is null ? null : GeneratedOutputCapture.OpenPinnedRead(Path.GetFullPath(policyPin.Path));
         if (policyFile is not null)
         {
@@ -272,7 +277,6 @@ public static class LocalProjectHost
         var predecessor = workspace?.ReadLocalPredecessor(projectId!, token);
         Guid invocationId = Guid.NewGuid();
         const long generation = 1;
-        var timeout = TimeSpan.FromMinutes(3);
         string intent = At("intent.json");
         File.WriteAllBytes(intent, JsonSerializer.SerializeToUtf8Bytes(new { id, invocationId, projectPin, restorePin, assetsPin,
             selection, build, tools, semanticContext, policyPin, producerProvenancePin, sandbox.AppContainerSid,
@@ -280,7 +284,11 @@ public static class LocalProjectHost
             root, generation, timeoutTicks = timeout.Ticks,
             stagedWorkspace, retention = workspace is null ? null : new { projectId, claimId, predecessor }
         }, JsonSerializerOptions.Web));
-        var scope = new LocalCompilerHost.Scope(invocationId, id, PinFile(intent).Sha256, root, generation, timeout);
+        var scope = new LocalCompilerHost.Scope(invocationId, id, PinFile(intent).Sha256, root, generation, timeout)
+        {
+            DeadlineUtc = deadlineUtc,
+            DeadlineStartTimestamp = deadlineStartTimestamp
+        };
         var host = new LocalCompilerHost(sandbox.AppContainerSid);
         if (hostPackedCompanionPin is not null)
         {
