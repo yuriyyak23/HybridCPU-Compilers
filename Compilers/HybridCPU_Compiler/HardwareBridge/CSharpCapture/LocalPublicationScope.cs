@@ -666,7 +666,29 @@ public sealed class LocalPublicationScope : IDisposable
         if (_consumer is null) throw new InvalidOperationException("The Host has no bound publication consumer.");
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
         var live = lifetime.Token;
-        var receipt = _engine.LocalPublicationOutcome(this, authorization, advance: true, live);
+        CoreHlsLocalPublicationReceipt receipt;
+        try
+        {
+            receipt = _engine.LocalPublicationOutcome(this, authorization, advance: true, live);
+        }
+        catch (CoreHlsAdvanceUncertainException pending) when (
+            pending.LocalPublicationRecovery is not null &&
+            ReferenceEquals(Volatile.Read(ref _uncertainPublication)?.SourceException, pending) &&
+            ReferenceEquals(AuthorizedPublication, authorization) && !live.IsCancellationRequested)
+        {
+            try
+            {
+                return await ReconcileAndDeliverAuthorizedPublicationAsync(authorization, live)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException && ConfirmedPublication is null)
+            {
+                if (!ReferenceEquals(failure, pending))
+                    pending.Data["CircuitWeave.HardwareBridge.LocalPublicationRecoveryFailure"] = failure;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(pending).Throw();
+                throw;
+            }
+        }
         try
         {
             await DeliverConfirmedCommitAsync(live).ConfigureAwait(false);

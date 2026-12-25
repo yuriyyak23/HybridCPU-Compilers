@@ -4389,6 +4389,8 @@ internal sealed class CaptureWorkspace : IDisposable
             (retained.Compilation.ScalarCheckpointOrigin is not { } checkpointOrigin ||
              state.LocalPublications?.GetValueOrDefault(predecessor.ProjectId) != checkpointOrigin))
             throw new InvalidDataException("The resumed scalar checkpoint origin differs from the committed predecessor.");
+        using var checkpointCapture = OpenLocalCheckpointCapture(state,
+            retained.Compilation.ScalarCheckpointOrigin?.CaptureSha256, token);
         string id = LocalRunKey(origin.AttemptId);
         ValidateUnusedRun(state, id, token);
         if (scope.StagedWorkspace is not null)
@@ -5648,6 +5650,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
 
         using var file = OpenVerifiedBlob(capture, token);
+        using var checkpointCapture = OpenLocalCheckpointCapture(state, publication.ScalarCheckpointCaptureSha256, token);
         RequireLocalHead(admission.Revision, token);
         return scope.CommitPublication(authorization, () =>
         {
@@ -5903,6 +5906,9 @@ internal sealed class CaptureWorkspace : IDisposable
             {
                 var capture = RequireLocalPublicationCapture(recovered, proposal, token);
                 recoveryInputs.Handles.Push(OpenVerifiedBlob(capture, token));
+                if (OpenLocalCheckpointCapture(recovered, proposal.Publication.ScalarCheckpointCaptureSha256, token)
+                    is { } checkpoint)
+                    recoveryInputs.Handles.Push(checkpoint);
                 verifyInventory?.Invoke();
             });
         return VerifyLocalPublicationReceipt(state, proposal, token, verifyInventory);
@@ -5916,10 +5922,19 @@ internal sealed class CaptureWorkspace : IDisposable
             throw new InvalidDataException("Authority does not report the original Local publication.");
         var capture = RequireLocalPublicationCapture(state, receipt, token);
         using var pinned = OpenVerifiedBlob(capture, token);
+        using var checkpoint = OpenLocalCheckpointCapture(state, receipt.Publication.ScalarCheckpointCaptureSha256, token);
         verifyPinnedInputs?.Invoke();
         RequireLocalHead(current, token);
         token.ThrowIfCancellationRequested();
         return receipt;
+    }
+
+    private FileStream? OpenLocalCheckpointCapture(State state, string? digest, CancellationToken token)
+    {
+        if (digest is null) return null;
+        if (!state.Blobs.TryGetValue(digest, out var checkpoint))
+            throw new InvalidDataException("Local publication checkpoint capture is missing.");
+        return OpenVerifiedBlob(checkpoint, token);
     }
 
     private Blob RequireLocalPublicationCapture(State state, CoreHlsLocalPublicationReceipt receipt, CancellationToken token)
