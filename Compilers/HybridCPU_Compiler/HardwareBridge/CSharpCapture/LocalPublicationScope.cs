@@ -1165,15 +1165,28 @@ public sealed class LocalPublicationScope : IDisposable
         }
         // Revoke the in-process capability before attempting durable cleanup.
         // Cleanup is permitted after expiry and does not inherit the canceled execution token.
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? predecessorFailure = null;
         try
         {
             if (predecessorCleanup is { } predecessor)
                 _engine.ReleasePredecessorReadLeaseForCleanup(Origin.AttemptId, ClaimId, predecessor.LeaseId);
         }
+        catch (Exception failure) when (failure is not OutOfMemoryException)
+        {
+            predecessorFailure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure);
+        }
         finally
         {
-            if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+            try
+            {
+                if (cleanup is { } lease) _engine.ReleaseLocal(Origin.AttemptId, lease);
+            }
+            catch (Exception failure) when (failure is not OutOfMemoryException && predecessorFailure is not null)
+            {
+                predecessorFailure.SourceException.Data["CircuitWeave.HardwareBridge.LocalLeaseCleanupFailure"] = failure;
+            }
         }
+        predecessorFailure?.Throw();
     }
 
     /// <summary>Persist immutable Local evidence under an exclusive retention lock.

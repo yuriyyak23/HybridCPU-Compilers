@@ -108,7 +108,8 @@ public static class LocalProjectHost
         ArgumentException.ThrowIfNullOrWhiteSpace(contextPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(contextSha);
         ArgumentException.ThrowIfNullOrWhiteSpace(projectId);
-        if (claimId == Guid.Empty || !Path.IsPathFullyQualified(stagedWorkspace))
+        if (claimId == Guid.Empty ||
+            (stagedWorkspace != HostGeneratedStagedWorkspace && !Path.IsPathFullyQualified(stagedWorkspace)))
             throw new ArgumentException("Expected the original publication claim and staged workspace.");
         return RunCoreAsync(project, sdk, graph, core, outputParent, token, contextPath, contextSha,
             workspace, projectId, claimId, retain, policyPin, producerProvenancePin, authorize, stagedWorkspace,

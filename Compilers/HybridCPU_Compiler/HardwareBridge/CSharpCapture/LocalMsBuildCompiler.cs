@@ -1345,7 +1345,7 @@ public static class LocalMsBuildCompiler
                     // Verify the store-owned bytes, not just the ledger reference,
                     // before exposing admission to the original Host callback.
                     _ = publication.ReadAdmissionContext(live);
-                    await retain!(publication, live).ConfigureAwait(false);
+                    await retain!(publication, live).WaitAsync(live).ConfigureAwait(false);
                     if (requiresApprovedSelection)
                     {
                         if (publication.ConfirmedPublication is null)
