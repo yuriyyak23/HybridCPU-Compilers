@@ -4411,6 +4411,9 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("The selected project is retained by the legacy publication route.");
             ValidateUnusedRun(state, LocalClaimKey(claim), token);
         }
+        // Sweep only the committed inventory, before ConsumeRun can create a
+        // new segment or this admission can stage its capture.
+        RemoveOrphans(state, afterCommit: false, token);
         // Approved resume transfers its original checkpoint lease into the
         // new capture admission in one ledger advance.
         LocalPublicationScope.PredecessorReadLease? predecessorRead = null;
@@ -4507,25 +4510,19 @@ internal sealed class CaptureWorkspace : IDisposable
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         LocalPublicationScope.StoreAdmission admission = scope.Admission ??
             throw new InvalidOperationException("Local capture has not been admitted.");
-        string id = LocalRunKey(scope.Origin.AttemptId);
         using AuthorityLock gate = Lock(token);
         State state = Load(token: token, requireResolvedPreparation: true, skipMaintenance: true);
         var lease = new Lease(admission.LeaseId, admission.CaptureSha256, scope.DeadlineUtc.UtcTicks);
         var capture = RequireLocalBindingLocked(state, scope, scope.Origin, scope.ClaimId, admission.Revision, lease, token);
         using var verifiedCapture = OpenVerifiedBlob(capture, token);
-        long now = RequireLiveLease(state, lease);
-        state = state with { Clock = now };
-        void BeforeAdvance()
+        // Admission already covers the immutable Host deadline. There is no
+        // later expiry to write, so advancing the ledger would invalidate
+        // other live revisions without extending this lease.
+        scope.CommitWhileLive(() =>
         {
             scope.CheckLeaseRenewalAllowed();
             RequireLocalHead(admission.Revision, token);
             RequireLocalBindingLocked(state, scope, scope.Origin, scope.ClaimId, admission.Revision, lease, token);
-        }
-        scope.CommitWhileLive(() =>
-        {
-            BeforeAdvance();
-            var confirmed = CommitLiveLease(state, id, lease, capture.Snapshot, BeforeAdvance, token);
-            scope.RefreshAdmissionRevision(CurrentProjectPin(confirmed, scope.Predecessor.ProjectId));
             return true;
         });
         token.ThrowIfCancellationRequested();
@@ -5177,7 +5174,7 @@ internal sealed class CaptureWorkspace : IDisposable
     private void CommitLeaseRemoval(State state, List<string> removed, bool expiry)
     {
         try { Commit(state); }
-        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending))
+        catch (CoreHlsAdvanceUncertainException pending) when (OwnsAdvance(pending) || OwnsMachineAdvance(pending))
         {
             try
             {

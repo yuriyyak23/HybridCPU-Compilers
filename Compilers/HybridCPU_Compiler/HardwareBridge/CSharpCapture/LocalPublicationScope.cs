@@ -861,7 +861,7 @@ public sealed class LocalPublicationScope : IDisposable
                 if (current != context.Receipt)
                     throw new InvalidDataException("Local publication changed during delivery.");
             }
-            await admit(context, Revalidate, live).ConfigureAwait(false);
+            await admit(context, Revalidate, live).WaitAsync(live).ConfigureAwait(false);
             Revalidate();
         }
         catch (Exception failure)
