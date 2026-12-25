@@ -298,6 +298,14 @@ public static class LocalMsBuildCompiler
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
             throw new ArgumentOutOfRangeException(nameof(scope));
+        bool requiresOriginalResumeDeadline = approvedScalarSelection is not null || approveScalarSelection is not null;
+        if (requiresOriginalResumeDeadline &&
+            (!scope.DeadlineUtc.HasValue || !scope.DeadlineStartTimestamp.HasValue ||
+             scope.DeadlineUtc.Value <= DateTimeOffset.UtcNow ||
+             Stopwatch.GetElapsedTime(scope.DeadlineStartTimestamp.Value) >= scope.Timeout))
+            throw new LocalScalarResumeRefusedException(scope.AttemptId,
+                LocalScalarResumeRefusalReason.HostDeadlineUnavailable,
+                "Scalar resume requires the unexpired original Host attempt deadline.");
         if (packedCompanionPin is not null && (!fresh || context is null || workspace is not null ||
             !Path.IsPathFullyQualified(packedCompanionPin.Path) || !IsSha256(packedCompanionPin.Sha256)))
             throw new InvalidDataException("Packed preparation requires a fresh non-publication Host capture and independent companion pin.");

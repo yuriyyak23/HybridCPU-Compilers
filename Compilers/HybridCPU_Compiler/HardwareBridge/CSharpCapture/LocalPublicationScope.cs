@@ -7,7 +7,8 @@ public enum LocalScalarResumeRefusalReason
 {
     PolicyPinMismatch,
     ResultPinMismatch,
-    InputPinMismatch
+    InputPinMismatch,
+    HostDeadlineUnavailable
 }
 
 /// <summary>The Local scalar checkpoint or resumed output failed a pinned comparison.</summary>
