@@ -223,6 +223,41 @@ public static class LocalMsBuildCompiler
             new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId, retain, authorize, stagedWorkspace, consumer);
     }
 
+    /// <summary>One live Host invocation and its single terminal resume outcome.</summary>
+    public sealed class ApprovedScalarResume
+    {
+        private readonly Lazy<Task<VerifiedObservation>> _outcome;
+
+        internal ApprovedScalarResume(Func<Task<VerifiedObservation>> run) =>
+            _outcome = new(run, LazyThreadSafetyMode.ExecutionAndPublication);
+
+        /// <summary>Start the original attempt once or observe its existing outcome.</summary>
+        public Task<VerifiedObservation> RunAsync() => _outcome.Value;
+    }
+
+    /// <summary>Bind the approved selection to one original Local Host invocation.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public static ApprovedScalarResume PrepareApprovedScalarResumeForPublication(
+        LocalCompilerHost host, LocalCompilerHost.Scope scope, LocalCompilerHost.Selection compiler,
+        BuildSelection build, DiagnosticTools tools, string intent, LocalCompilerHost.ImagePin context,
+        CoreHlsCaptureEngineV1 workspace, string projectId, Guid claimId,
+        LocalCompilerHost.ImagePin approvedSelection, Func<LocalPublicationScope, CancellationToken, Task> retain,
+        Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>> authorize,
+        string stagedWorkspace, LocalPublicationScope.PublicationConsumer consumer, CancellationToken token = default)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(workspace);
+        ArgumentNullException.ThrowIfNull(approvedSelection);
+        ArgumentNullException.ThrowIfNull(retain);
+        ArgumentNullException.ThrowIfNull(authorize);
+        ArgumentNullException.ThrowIfNull(consumer);
+        if (claimId == Guid.Empty || !Path.IsPathFullyQualified(stagedWorkspace))
+            throw new ArgumentException("Expected the original publication claim and staged workspace.");
+        return new ApprovedScalarResume(() => RunVerifiedAsync(host, scope, compiler, build, tools, intent, "", "",
+            new Dictionary<string, string>(), true, context, token, workspace, projectId, claimId,
+            retain, authorize, stagedWorkspace, consumer, approvedScalarSelection: approvedSelection));
+    }
+
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static async Task<VerifiedObservation> RunVerifiedAsync(LocalCompilerHost host, LocalCompilerHost.Scope scope,
         LocalCompilerHost.Selection compiler, BuildSelection build, DiagnosticTools tools, string requestPath,
@@ -233,7 +268,8 @@ public static class LocalMsBuildCompiler
         Func<LocalPublicationScope.PublicationAuthorizationRequest, CancellationToken, Task<bool>>? authorize = null, string? stagedWorkspace = null,
         LocalPublicationScope.PublicationConsumer? consumer = null,
         LocalCompilerHost.ImagePin? packedCompanionPin = null, bool compilePackedTransition = false,
-        PackedCandidateReader? packedCandidateReader = null)
+        PackedCandidateReader? packedCandidateReader = null,
+        LocalCompilerHost.ImagePin? approvedScalarSelection = null)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
         if (scope.Timeout < TimeSpan.FromMilliseconds(1) || scope.Timeout > TimeSpan.FromMinutes(10))
@@ -266,6 +302,16 @@ public static class LocalMsBuildCompiler
             throw new InvalidDataException("Expected pinned diagnostic tool dependencies.");
         var held = new Stack<IDisposable>();
         Exception? executionFailure = null;
+        using var selectionStream = approvedScalarSelection is null ? null : Open(approvedScalarSelection, live, 4096);
+        byte[]? selectionBytes = null;
+        if (selectionStream is not null)
+        {
+            selectionStream.Position = 0;
+            selectionBytes = new byte[checked((int)selectionStream.Length)];
+            await selectionStream.ReadExactlyAsync(selectionBytes, live).ConfigureAwait(false);
+            if (Convert.ToHexStringLower(SHA256.HashData(selectionBytes)) != approvedScalarSelection!.Sha256)
+                throw new InvalidDataException("Approved scalar selection changed while reading.");
+        }
         var retainedDocuments = new List<LocalCompilerHost.ImagePin>();
         LocalCompilerHost.ImagePin? hostPolicy = null;
         long? hostPolicyBytes = null;
@@ -546,9 +592,10 @@ public static class LocalMsBuildCompiler
             LocalPublicationScope.PublicationDocument? resumedBir = null;
             CoreHlsLocalPublishedProject? resumedOrigin = null;
             string? expectedResumedHwirSha256 = null;
-            bool resumeScalar = publication is not null && Environment.GetEnvironmentVariable("CW_LOCAL_RESUME_SCALAR") == "1";
-            bool usePredecessorReadLease = resumeScalar &&
-                Environment.GetEnvironmentVariable("CW_LOCAL_PREDECESSOR_READ_LEASE_V1") == "1";
+            bool resumeScalar = selectionBytes is not null ||
+                publication is not null && Environment.GetEnvironmentVariable("CW_LOCAL_RESUME_SCALAR") == "1";
+            bool usePredecessorReadLease = resumeScalar && (selectionBytes is not null ||
+                Environment.GetEnvironmentVariable("CW_LOCAL_PREDECESSOR_READ_LEASE_V1") == "1");
             if (fresh)
             {
                 string snapshotPath = Path.Combine(root, "snapshot-request.json");
@@ -903,7 +950,7 @@ public static class LocalMsBuildCompiler
                                 (selected.Checkpoint, selected.Origin, selected.HwirSha256);
                         }
                     }
-                    catch (LocalScalarResumePolicyMismatchException) when (
+                    catch (LocalScalarResumePolicyMismatchException) when (selectionBytes is null &&
                         Environment.GetEnvironmentVariable("CW_LOCAL_RECOMPILE_ON_POLICY_MISMATCH") == "1")
                     {
                         CheckLive();
@@ -911,6 +958,29 @@ public static class LocalMsBuildCompiler
                     }
                     if (resumedBir is not null)
                     {
+                        if (selectionBytes is not null)
+                        {
+                            byte[] expected = JsonSerializer.SerializeToUtf8Bytes(new
+                            {
+                                schema = "hardwarebridge/local-approved-scalar-resume/v1",
+                                scope.InvocationId, scope.AttemptId, scope.RequestSha256, claimId, projectId,
+                                predecessorLedgerSha256 = publication!.Predecessor.LedgerSha256,
+                                predecessorGeneration = publication.Predecessor.Generation,
+                                predecessorCaptureSha256 = resumedOrigin!.CaptureSha256,
+                                birSha256 = resumedBir.Sha256, hwirSha256 = expectedResumedHwirSha256,
+                                inputs = checkpointInputs
+                            }, JsonSerializerOptions.Web);
+                            if (!selectionBytes.AsSpan().SequenceEqual(expected))
+                                throw new LocalScalarResumeRefusedException(scope.AttemptId,
+                                    LocalScalarResumeRefusalReason.InputPinMismatch,
+                                    "Approved scalar selection differs from the original Host and checkpoint pins.");
+                            string retainedSelection = Path.Combine(root, "approved-scalar-resume.json");
+                            await using (var file = new FileStream(retainedSelection, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                                await file.WriteAsync(selectionBytes, live).ConfigureAwait(false);
+                            var pin = new LocalCompilerHost.ImagePin(retainedSelection, approvedScalarSelection!.Sha256);
+                            held.Push(Open(pin, live, 4096));
+                            retainedDocuments.Add(pin);
+                        }
                         string birPath = Path.Combine(root, "predecessor-scalar-bir.json");
                         await using (var file = new FileStream(birPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                             await file.WriteAsync(resumedBir.Bytes.AsMemory(), live).ConfigureAwait(false);
