@@ -1039,6 +1039,10 @@ public static class LocalMsBuildCompiler
                             throw new InvalidDataException("Local predecessor changed during scalar resume.");
                     }
                 }
+                if (requiresApprovedSelection && (resumedBir is null || approvedScalarSelection is null))
+                    throw new LocalScalarResumeRefusedException(scope.AttemptId,
+                        LocalScalarResumeRefusalReason.InputPinMismatch,
+                        "Approved scalar resume requires the prepared input and live predecessor checkpoint.");
                 if (context is not null && resumedBir is null && packedCompanionPin is null)
                     await RunReaderAsync(tools.CoreCli.Path, "csharp-hls", "compile-local-scalar", envelope,
                         envelopeSha, snapshotPath, context.Path, context.Sha256,

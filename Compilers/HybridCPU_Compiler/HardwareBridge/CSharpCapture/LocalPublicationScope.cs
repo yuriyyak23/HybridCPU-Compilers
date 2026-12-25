@@ -373,6 +373,7 @@ public sealed class LocalPublicationScope : IDisposable
             admission.Compilation.CompilationTrace is null)
             throw new InvalidDataException("Local publication requires exact Core compilation input and stage bindings.");
 
+        await VerifyApprovedScalarSelectionAsync(admission, live).ConfigureAwait(false);
         string attemptName = Origin.AttemptId.ToString("N");
         var inventory = await ReadEvidenceAsync(attemptName + ".runtime-inventory.json", host.RuntimeInventorySha256, 4 * 1024 * 1024, live).ConfigureAwait(false);
         var isolation = await ReadEvidenceAsync(attemptName + ".isolation.json", host.IsolationReceiptSha256, 8192, live).ConfigureAwait(false);
@@ -878,9 +879,40 @@ public sealed class LocalPublicationScope : IDisposable
         var admission = ReadAdmissionContext(live);
         var result = await ReadEvidenceAsync("scalar-stage.json", admission.HostExecution?.CandidateResultSha256,
             65_536, live).ConfigureAwait(false);
+        await VerifyApprovedScalarSelectionAsync(admission, live).ConfigureAwait(false);
+        VerifyEvidenceAdmission(admission, live);
+        return result;
+    }
+
+    /// <summary>Read the original approved selection while the resumed stage admission remains live.</summary>
+    public async Task<PublicationDocument> ReadAdmittedScalarResumeSelectionAsync(CancellationToken token = default)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(_hostLifetime, token);
+        var live = lifetime.Token;
+        var admission = ReadAdmissionContext(live);
+        var selection = await VerifyApprovedScalarSelectionAsync(admission, live).ConfigureAwait(false) ??
+            throw new InvalidOperationException("The admission has no approved scalar resume selection.");
+        VerifyEvidenceAdmission(admission, live);
+        return selection;
+    }
+
+    private async Task<PublicationDocument?> VerifyApprovedScalarSelectionAsync(
+        LocalAdmissionContext admission, CancellationToken live)
+    {
+        if (admission.Compilation.ApprovedScalarSelectionSha256 is not { } expected) return null;
+        if (!admission.Compilation.VerifiedResumedCompile)
+            throw new InvalidDataException("Approved scalar selection is not bound to a verified resumed stage.");
+        return await ReadEvidenceAsync(LocalCompilationPins.ApprovedScalarSelectionFileName, expected, 4096, live)
+            .ConfigureAwait(false);
+    }
+
+    private void VerifyEvidenceAdmission(LocalAdmissionContext admission, CancellationToken live)
+    {
         _engine.VerifyLocalCapture(this, live);
         CheckBinding(ClaimId, Origin, live);
-        return result;
+        if (Admission is not { } current || current.Revision != admission.AdmittedRevision ||
+            current.LeaseId != admission.LeaseId || current.CaptureSha256 != admission.CaptureSha256)
+            throw new InvalidDataException("Local evidence admission changed during delivery.");
     }
 
     /// <summary>Verifies the ordinary Windows compiler token and job-drain observations of this live admission.</summary>
@@ -928,10 +960,13 @@ public sealed class LocalPublicationScope : IDisposable
         if (pins is not [var pin] || expectedSha is null)
             throw new InvalidDataException("Local publication evidence does not belong to the admitted Host attempt.");
         using var file = global::GeneratedOutputCapture.OpenPinnedRead(pin.Path);
-        if (file.Length < 2 || file.Length > maximum)
+        long length = file.Length;
+        if (length < 2 || length > maximum)
             throw new InvalidDataException("Local publication evidence exceeds bounds.");
-        byte[] raw = new byte[(int)file.Length];
+        byte[] raw = new byte[checked((int)length)];
         await file.ReadExactlyAsync(raw, live).ConfigureAwait(false);
+        if (file.Length != length || file.ReadByte() != -1)
+            throw new InvalidDataException("Local publication evidence length changed during readback.");
         var document = new PublicationDocument(System.Runtime.InteropServices.ImmutableCollectionsMarshal.AsImmutableArray(raw),
             Convert.ToHexStringLower(SHA256.HashData(raw)));
         if (document.Sha256 != expectedSha)
