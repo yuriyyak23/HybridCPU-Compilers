@@ -1294,7 +1294,8 @@ public sealed record LocalCompilationPins(string LocalSnapshotSha256, string Sem
     public bool VerifiedFreshCompile { get; internal init; }
     public bool VerifiedResumedCompile { get; internal init; }
     [System.Text.Json.Serialization.JsonIgnore]
-    internal string? ApprovedScalarSelectionSha256 { get; init; }
+    /// <summary>The independent approval pin verified by the Host before scalar resume.</summary>
+    public string? ApprovedScalarSelectionSha256 { get; internal init; }
     internal const string ApprovedScalarSelectionFileName = "approved-scalar-resume.json";
     public CoreHlsLocalPublishedProject? ScalarCheckpointOrigin { get; internal init; }
 }

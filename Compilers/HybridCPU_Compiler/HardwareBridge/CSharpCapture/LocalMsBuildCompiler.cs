@@ -1029,13 +1029,14 @@ public static class LocalMsBuildCompiler
                         await using (var file = new FileStream(birPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                             await file.WriteAsync(resumedBir.Bytes.AsMemory(), live).ConfigureAwait(false);
                         held.Push(Open(new LocalCompilerHost.ImagePin(birPath, resumedBir.Sha256), live, 16 * 1024 * 1024));
-                        TimeSpan? resumeBudget = usePredecessorReadLease
-                            ? publication!.RenewPredecessorReadLease(live) - DateTimeOffset.UtcNow
+                        DateTimeOffset? resumeDeadline = usePredecessorReadLease
+                            ? publication!.RenewPredecessorReadLease(live)
                             : null;
                         using (var resumeLifetime = CancellationTokenSource.CreateLinkedTokenSource(live))
                         {
-                            if (resumeBudget is { } remainingLease)
+                            if (resumeDeadline is { } deadline)
                             {
+                                TimeSpan remainingLease = deadline - DateTimeOffset.UtcNow;
                                 if (remainingLease <= TimeSpan.Zero)
                                     throw new OperationCanceledException("Predecessor read lease expired before scalar resume.");
                                 resumeLifetime.CancelAfter(remainingLease);
@@ -1045,6 +1046,8 @@ public static class LocalMsBuildCompiler
                                 context.Path, context.Sha256, Path.Combine(root, "scalar-stage.json"),
                                 birPath, resumedBir.Sha256, checkpointInputs.SemanticSnapshotSha256!).ConfigureAwait(false);
                         }
+                        if (resumeDeadline is { } completedDeadline && DateTimeOffset.UtcNow >= completedDeadline)
+                            throw new OperationCanceledException("Predecessor read lease expired before scalar resume output was accepted.");
                         selectedCapture!.Position = 0;
                         string heldCaptureSha256 = Convert.ToHexStringLower(
                             await SHA256.HashDataAsync(selectedCapture, live).ConfigureAwait(false));
