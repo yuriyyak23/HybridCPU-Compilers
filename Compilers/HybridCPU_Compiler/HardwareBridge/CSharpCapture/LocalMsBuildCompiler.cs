@@ -992,8 +992,7 @@ public static class LocalMsBuildCompiler
                                 throw new InvalidDataException("Scalar resume selection exceeds its byte bound.");
                             if (approveScalarSelection is not null)
                             {
-                                DateTimeOffset approvalDeadline = publication!.ActivePredecessorReadLease?.UntilUtc ??
-                                    throw new InvalidOperationException("Approval requires the original predecessor lease.");
+                                DateTimeOffset approvalDeadline = publication!.RenewPredecessorReadLease(live);
                                 TimeSpan approvalBudget = approvalDeadline - DateTimeOffset.UtcNow;
                                 if (approvalBudget <= TimeSpan.Zero)
                                     throw new OperationCanceledException("Predecessor lease expired before selection approval.");
@@ -1318,7 +1317,7 @@ public static class LocalMsBuildCompiler
                         retainedDocuments.Add(new(Path.Combine(root, "snapshot-request.json.analyzers.json"),
                             Digest(result, "analyzerProvenanceSha256")));
                     }
-                    if (usePredecessorReadLease && compilationPins.VerifiedResumedCompile)
+                    if (usePredecessorReadLease && !requiresApprovedSelection && compilationPins.VerifiedResumedCompile)
                         _ = publication.ReleasePredecessorReadLease(live);
                     retainedDocuments.AddRange([requestPin, resultPin, new(envelope, envelopeSha),
                         new(projection, projectionSha),
@@ -1347,7 +1346,13 @@ public static class LocalMsBuildCompiler
                     // before exposing admission to the original Host callback.
                     _ = publication.ReadAdmissionContext(live);
                     await retain!(publication, live).ConfigureAwait(false);
-                    if (publication.ConfirmedPublication is null)
+                    if (requiresApprovedSelection)
+                    {
+                        if (publication.ConfirmedPublication is null)
+                            throw new InvalidDataException("Approved scalar resume did not confirm the original publication.");
+                        await publication.DeliverConfirmedCommitAsync(live).ConfigureAwait(false);
+                    }
+                    else if (publication.ConfirmedPublication is null)
                         publication.VerifyPredecessor(live);
                     else
                         _ = publication.ReadConfirmedCommit(live);

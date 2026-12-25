@@ -4411,6 +4411,25 @@ internal sealed class CaptureWorkspace : IDisposable
                 throw new InvalidDataException("The selected project is retained by the legacy publication route.");
             ValidateUnusedRun(state, LocalClaimKey(claim), token);
         }
+        // Approved resume transfers its original checkpoint lease into the
+        // new capture admission in one ledger advance.
+        LocalPublicationScope.PredecessorReadLease? predecessorRead = null;
+        Lease? predecessorRow = null;
+        string? predecessorKey = null;
+        if (approvalPin is not null)
+        {
+            predecessorRead = scope.ActivePredecessorReadLease ??
+                throw new InvalidDataException("Approved scalar resume has no live predecessor read lease.");
+            predecessorKey = PredecessorReadLeaseKey(origin.AttemptId, claim);
+            if (predecessorRead.Publication != retained.Compilation.ScalarCheckpointOrigin ||
+                predecessorRead.Revision != effectivePredecessor ||
+                !state.Active.TryGetValue(predecessorKey, out predecessorRow) ||
+                predecessorRow != new Lease(predecessorRead.LeaseId, predecessorRead.Publication.CaptureSha256,
+                    predecessorRead.UntilUtc.UtcTicks))
+                throw new InvalidDataException("Approved scalar resume predecessor lease differs from the original selection.");
+            RequireLiveLease(state, predecessorRow);
+            state.Active.Remove(predecessorKey);
+        }
         var lease = new Lease(leaseId, pin.Sha256, leaseDeadline);
         long now = RequireLiveLease(state, lease);
         // Retire expired slots in the same proposal, without an unrelated
@@ -4449,6 +4468,12 @@ internal sealed class CaptureWorkspace : IDisposable
         {
             RequireLocalHead(effectivePredecessor, token);
             RequireLocalBindingLocked(state, scope, origin, claim, effectivePredecessor, lease, token);
+            if (predecessorRow is not null)
+            {
+                if (!ReferenceEquals(scope.ActivePredecessorReadLease, predecessorRead))
+                    throw new InvalidDataException("Approved scalar resume predecessor lease changed during admission.");
+                RequireLiveLease(state, predecessorRow);
+            }
         }
         BeforeAdvance();
         try { state = scope.CommitWhileLive(() => CommitLiveLease(state, id, lease, snapshot, BeforeAdvance, token)); }
@@ -4467,6 +4492,12 @@ internal sealed class CaptureWorkspace : IDisposable
         var admitted = CurrentProjectPin(state, predecessor.ProjectId);
         RequireLocalHead(admitted, token);
         RequireLocalBindingLocked(state, scope, origin, claim, admitted, lease, token);
+        if (predecessorRead is not null)
+        {
+            if (state.Active.ContainsKey(predecessorKey!))
+                throw new InvalidDataException("Approved resume predecessor lease remains active after admission.");
+            scope.CompletePredecessorReadLease(predecessorRead, admitted);
+        }
         return new(leaseId, admitted, pin.Sha256,
             state.LocalPublications?.GetValueOrDefault(predecessor.ProjectId)?.WorkspaceManifestSha256);
     }
