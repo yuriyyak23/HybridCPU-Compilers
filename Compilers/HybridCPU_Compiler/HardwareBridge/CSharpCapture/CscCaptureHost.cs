@@ -1499,29 +1499,37 @@ public static class CscCaptureHost
     {
         // CommandLineToArgvW removes quotes. For comma-bearing /embed paths
         // require the whole original operand to be quoted at that exact argv index.
-        static bool QuotedOperand(string response, int index, string argument, string value)
+        int responsePosition = sourceLinkResponse is not null && sourceLinkResponse.StartsWith('\uFEFF') ? 1 : 0;
+        int responseIndex = 0;
+        bool responseInvalid = false;
+        bool QuotedOperand(string response, int index, string argument, string value, CancellationToken token)
         {
-            int position = response.StartsWith('\uFEFF') ? 1 : 0;
-            for (int current = 0; current <= index; current++)
+            if (responseInvalid) return false;
+            while (responseIndex <= index)
             {
-                while (position < response.Length && response[position] is ' ' or '\t' or '\r' or '\n')
-                    position++;
-                int start = position;
-                bool quoted = false;
-                while (position < response.Length)
+                token.ThrowIfCancellationRequested();
+                while (responsePosition < response.Length && response[responsePosition] is ' ' or '\t' or '\r' or '\n')
                 {
-                    char ch = response[position];
+                    if ((responsePosition & 0x3fff) == 0) token.ThrowIfCancellationRequested();
+                    responsePosition++;
+                }
+                int start = responsePosition;
+                bool quoted = false;
+                while (responsePosition < response.Length)
+                {
+                    if ((responsePosition & 0x3fff) == 0) token.ThrowIfCancellationRequested();
+                    char ch = response[responsePosition];
                     if (!quoted && ch is ' ' or '\t' or '\r' or '\n') break;
                     if (ch == '"')
                     {
-                        if (position > start && response[position - 1] == '\\') return false;
+                        if (responsePosition > start && response[responsePosition - 1] == '\\') return false;
                         quoted = !quoted;
                     }
-                    position++;
+                    responsePosition++;
                 }
-                if (quoted || position == start) return false;
-                if (current == index)
-                    return response.AsSpan(start, position - start).SequenceEqual(
+                if (quoted || responsePosition == start) { responseInvalid = true; return false; }
+                if (responseIndex++ == index)
+                    return response.AsSpan(start, responsePosition - start).SequenceEqual(
                         argument[..(argument.IndexOf(':') + 1)] + "\"" + value + "\"");
             }
             return false;
@@ -1583,7 +1591,7 @@ public static class CscCaptureHost
                 value.Contains(',') && !(allowAbsolute && kind == "source") &&
                 !(packed && kind == "sourceLink") &&
                 !(packed && kind == "embeddedFile" &&
-                    QuotedOperand(sourceLinkResponse!, index, argument, value)))
+                    QuotedOperand(sourceLinkResponse!, index, argument, value, token)))
                 throw new InvalidDataException("Expected one unambiguous compiler input per argument.");
             string path = Path.GetFullPath(value, cwd);
             string relative = Path.GetRelativePath(cwd, path).Replace('\\', '/');
