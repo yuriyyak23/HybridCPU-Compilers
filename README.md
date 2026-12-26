@@ -4,9 +4,9 @@
 
 > **Status:** research/development compiler with versioned, selectively qualified *components and profiles*. This repository does **not** claim general .NET/C# compatibility, standalone production publishing, or qualification of all code paths. Read [Whitebook: architecture and boundaries](Documentation/Compilers/Whitebook/README.md) and [build/evidence guidance](Documentation/Compilers/Whitebook/BUILD_TEST_AND_RELEASE.md) before relying on generated images.
 >
-> **Platform:** compiler projects target **.NET 11**. The Roslyn project declares Microsoft.CodeAnalysis **5.9.0** and, in package mode, Microsoft.CodeAnalysis.CSharp **5.12.0**. The default input lane is **C# 13**; an explicitly selected, matching SDK-Roslyn host is needed for the gated **C# 15** lane. The separately patched NativeAOT/ILCompiler toolchain has **its own .NET 10 source/SDK pins**. The host TFM does not imply supported guest .NET 11 APIs.
+> **Platform:** compiler projects target **.NET 11**. The Roslyn project declares Microsoft.CodeAnalysis **5.12.0** and, in package mode, Microsoft.CodeAnalysis.CSharp **5.12.0**. The default input lane is **C# 13**; an explicitly selected, matching SDK-Roslyn host is needed for the gated **C# 15** lane. The separately patched NativeAOT/ILCompiler toolchain has **its own .NET 10 source/SDK pins**. The host TFM does not imply supported guest .NET 11 APIs.
 
-[HardwareBridge status](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/current/STATUS.md) · [HardwareBridge roadmap](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/roadmap/README.md)
+[HardwareBridge status](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/current/STATUS.md) · [HardwareBridge roadmap](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/roadmap/README.md)
 
 ## What this project does
 
@@ -14,7 +14,7 @@ HybridCPU Compilers transforms **admitted** program inputs into deterministic co
 
 The target machine has **8 issue lanes** (ALU 0–3; LSU 4–5; shared DMA/MatrixTile 6; branch/system 7), with architectural **4-way SMT**. Target legality is encoded in versioned compiler contracts, not inferred from the host's CPU or runtime. [Machine description](Compilers/HybridCPU_Compiler/Core/IR/Resources/HybridCpuMachineDescriptionV1.cs) and [compiler contract v6](Compilers/HybridCPU_Compiler/Core/IR/Model/HybridCpuCompilerContracts.cs) are source owners.
 
-**This is primarily a software compiler for the HybridCPU ISA, not a C# → Verilog/RTL compiler.** The small, opt-in [HardwareBridge](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/README.md) exports read-only software provenance and trusted Golden observations for a *separate* hardware compiler, [CircuitWeave](https://github.com/yuriyyak23/CircuitWeave).
+**This is primarily a software compiler for the HybridCPU ISA, not a C# → Verilog/RTL compiler.** The separately scoped [HardwareBridge](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/README.md) captures compiler inputs, retains project snapshots and can export scoped Golden observations for a *separate* hardware compiler, [CircuitWeave](https://github.com/yuriyyak23/CircuitWeave).
 
 ## Architecture
 
@@ -34,8 +34,8 @@ flowchart TD
     F --> T["Lowering / relocation / serialization"]
     T --> O["Program / HCO / HCEXE artifacts (by profile)"]
     O -. "Runtime-owned legality and execution" .-> U["HybridCPU runtime / ISE"]
-    P -. "source and PE/PDB identities" .-> H["HardwareBridge (optional, read-only)"]
-    H -. "unqualified observations only" .-> W["CircuitWeave (separate repository)"]
+    P -. "source and PE/PDB identities" .-> H["HardwareBridge (capture / retention)"]
+    H -. "pinned compiler inputs / provenance" .-> W["CircuitWeave (separate repository)"]
 ```
 
 This is a **conceptual overview**: the frontend entry points, supported subsets, export formats and target profiles differ. An import or successful PE emit does **not** automatically authorize an image. Core has a [canonical compilation facade](Compilers/HybridCPU_Compiler/Core/Compilation/HybridCpuCanonicalCompiler.cs); language-specific code retains the responsibility for exact ABI, source closure and import policy.
@@ -50,7 +50,7 @@ This is a **conceptual overview**: the frontend entry points, supported subsets,
 | C# / Roslyn | [Roslyn](Compilers/HybridCPU_Compiler/Roslyn/README.md) | NoHeap, deterministic PE/PDB, owned-source graph and CLI | C# parsing != supported CIL/body/world |
 | Managed PE / CIL | [CIL](Compilers/HybridCPU_Compiler/Cil/RestrictedCilImporterV1.cs) | Bounded IL, CFG/SSA, method closure, selected managed semantics | No arbitrary BCL, runtime, generics or interop coverage |
 | NativeAOT / object-image | [NativeAOT](Compilers/HybridCPU_Compiler/NativeAot/PHASE23_TARGET_ENABLEMENT_MAP.md) | Restricted patched ILCompiler seam, HCO/link/HCEXE and explicit SDK-pack | Requires separately pinned toolchain; broad managed AOT unsupported |
-| HardwareBridge | [Bridge docs](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/sidecar-v1.md) | Read-only source snapshot, compiler facts, trusted scalar Golden observations | Not Hardware Bindings, HWIR, RTL or proof |
+| HardwareBridge | [Bridge docs](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/roadmap/protocols/sidecar-v1.md) | Source capture, compiler facts, retained snapshots and scoped Golden observations | Not Hardware Bindings, HWIR, RTL or proof |
 | Release manifests | [ReleaseQualification](Compilers/HybridCPU_Compiler/ReleaseQualification/PHASE27_RELEASE_V1.md) | Per-profile feature matrix, deterministic manifests, structural checks | Validation != two clean builds, execution, loader or publication authority |
 
 The solution also contains [Platform.Contracts](Compilers/HybridCPU_Platform.Contracts/), [RuntimeKernel](Compilers/HybridCPU_RuntimeKernel/), [ManagedRuntime](Compilers/HybridCPU_ManagedRuntime/), [CpuInterfaceBridge](Compilers/CpuInterfaceBridge/Diagnostics/README.md), [ConsoleNetCompiler](Compilers/ConsoleNetCompiler/), diagnostic applications, corpora and test harnesses. They do not all share a single release/qualification status.
@@ -107,18 +107,25 @@ The source must actually contain the named and supported method and a complete a
 
 The resulting file is a target artifact, **not a normal executable to run directly on the host OS**. Loader/execution and observable runtime correctness require separate checks.
 
-### HardwareBridge (read-only, opt-in)
+### HardwareBridge — integration with CircuitWeave
 
-Use the exact SDK and isolated artifacts root from the qualification workflow when recording build evidence. See the [HardwareBridge status](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/current/STATUS.md) for current capture and workspace scope, and the [evidence index](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/current/evidence-index.json) for revision-bound results.
+[HardwareBridge](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/README.md) is a separate compiler-input and workspace integration subsystem. It does not lower BIR, schedule CircuitWeave hardware or emit hardware RTL. HybridCPU ISA compilation remains independent.
 
-The bridge is intentionally small, independent of CircuitWeave and not loaded through an arbitrary JSON-specified assembly. It has a dedicated project because the upper compiler does not reference the Roslyn/CIL projects:
+- **Capture:** supported Roslyn/MSBuild/Csc routes record selected project/TFM/configuration, compiler/SDK identity, ordered sources and references, analyzer/config inputs and generated outputs. Exact closure and invalidation are mandatory for applicable reuse; compiler-reported or empty output does not establish independent generator callbacks.
+- **Retention:** content-addressed snapshots, project pins, active leases, retained-stage lookup, bounded Host execution, workspace admission and reconciliation. The original Local attempt and its live scope bind publication authority; an archived snapshot alone cannot authorize a new commit.
+- **Integration:** `CoreHlsCaptureEngineV1`, `LocalProjectHost` and the CSharpCapture library expose the applicable capture and Host APIs. Core owns C# semantics, architecture synthesis, HWIR and candidate RTL; Studio SDK/Host adapters and readers consume the versioned contracts. There is no separate consolidated CircuitWeave SDK distribution here.
+- **Trust:** ordinary Local Standard and ExtendedLocal have documented scoped integration; protected/independently qualified routes, broader retained-stage resume and packed CPU publication require their own inputs and live evidence. SourceLink/embed handling and same-attempt generator closure are profile-specific. Do not equate reader acceptance or candidate artifacts with independent verification.
+
+The bridge has its own [SDK pin](Compilers/HybridCPU_Compiler/HardwareBridge/global.json) (.NET 11.0.101). From the repository root, scoped bridge build entry points are:
 
 ```bash
-dotnet build Compilers/HybridCPU_Compiler/HardwareBridge/HardwareBridge.Companion.csproj -c Release
-dotnet run --project Compilers/HybridCPU_Compiler/HardwareBridge/Tests/HardwareBridge.SelfTests.csproj -c Release
+cd Compilers/HybridCPU_Compiler/HardwareBridge
+dotnet --version
+dotnet build CSharpCapture/HardwareBridge.CSharpCapture.csproj -c Release
+dotnet build HardwareBridge.Companion.csproj -c Release
 ```
 
-The [sidecar v1](Compilers/HybridCPU_Compiler/HardwareBridge/Docs/sidecar-v1.md) exports source snapshot identities, admissible compiler facts and optional **explicitly trusted** AddWord32 observations. `Candidate` and `Observed` are *not* hardware verification results. Downstream binding, HWIR, CIRCT, EDA execution and evidence authority belong to CircuitWeave. See [Whitebook: bridge boundary](Documentation/Compilers/Whitebook/HARDWAREBRIDGE_AND_CIRCUITWEAVE.md).
+These commands do not execute capture, admission or qualification. Some Host routes require separately approved assemblies, runtime identities and independent pins. See the [C# HLS contract](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/architecture/csharp-hls.md), [status and evidence](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/current/STATUS.md), [sidecar protocol](Compilers/HybridCPU_Compiler/HardwareBridge/Docs_HWBridge/roadmap/protocols/sidecar-v1.md) and [CircuitWeave RepairPlan](https://github.com/yuriyyak23/CircuitWeave/tree/master/docs/roadmap/RepairPlan). The [separate QualificationTrustPlan](https://github.com/yuriyyak23/CircuitWeave/tree/master/docs/roadmap/QualificationTrustPlan) tracks independent trust requirements.
 
 ## Verification, reproducibility and release
 
