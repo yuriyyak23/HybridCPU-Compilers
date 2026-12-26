@@ -205,7 +205,7 @@ public static class CscCaptureHost
                 ExternalEditorConfigCaptureBytes: externalEditorConfigCaptureBytes,
                 ExternalEditorConfigCaptureSha256: externalEditorConfigCaptureSha256));
             string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
-            (int exitCode, int processId, long creation, CompilerJob.Usage jobUsage) = RunStandardRoslyn(dotnetPath, compilerPath,
+            (int exitCode, int processId, long creation, CompilerJob.Usage? jobUsage) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
                 privateResponsePath, tracePath, observer);
             if (sourceLink || externalConfigs.Count != 0)
@@ -273,7 +273,7 @@ public static class CscCaptureHost
                 canonicalPath.StartsWith(canonicalRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
     }
-    internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, CompilerJob.Usage JobUsage) RunStandardRoslyn(
+    internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, CompilerJob.Usage? JobUsage) RunStandardRoslyn(
         string dotnetPath, string compilerPath, string workingDirectory,
         string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
         Action checkLive, CancellationToken token, string? pinnedResponsePath = null, string? tracePath = null, string? observer = null)
@@ -378,7 +378,7 @@ public static class CscCaptureHost
                     : "Standard Roslyn process tree drain could not be confirmed.");
             }
             checkLive();
-            CompilerJob.Usage usage = CompilerJob.ReadUsage(job);
+            CompilerJob.Usage? usage = CompilerJob.ReadUsage(job);
             return (child.ExitCode, child.Id, creationTime, usage);
         }
         catch
@@ -1300,18 +1300,19 @@ public static class CscCaptureHost
             return info.Active == 0;
         }
 
-        internal static Usage ReadUsage(SafeFileHandle job)
+        // Diagnostic only. The mandatory Empty check precedes this optional sample.
+        internal static Usage? ReadUsage(SafeFileHandle job)
         {
             // Read only after the caller confirmed the job is empty. Class 8 is
             // JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION; class 9 contains
             // the peak job memory watermark. These values cover this Job Object
             // (Csc and contained descendants), not the enclosing Host attempt.
             if (!QueryJobIoAccounting(job, 8, out IoAccounting io, Marshal.SizeOf<IoAccounting>(), 0))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                return null;
             if (io.Active != 0)
                 throw new InvalidDataException("Compiler job accounting requires a drained process tree.");
             if (!QueryJobLimits(job, 9, out Limits limits, Marshal.SizeOf<Limits>(), 0))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+                return null;
             return new Usage(io.User, io.Kernel, checked((ulong)limits.PeakJobMemory),
                 io.ReadOps, io.WriteOps, io.OtherOps, io.ReadBytes, io.WriteBytes, io.OtherBytes,
                 io.Total, io.Terminated);
