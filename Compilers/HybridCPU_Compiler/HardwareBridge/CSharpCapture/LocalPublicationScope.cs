@@ -817,7 +817,7 @@ public sealed class LocalPublicationScope : IDisposable
             execution.CandidateResultSha256, Required(execution.IsolationReceiptSha256), Required(admission.Compilation.DesignIndexSha256),
             publication.WorkspaceManifestSha256, admission.PredecessorManifestSha256, admission.DeadlineUtc,
             receipt.LedgerSha256, receipt.AuthorityGeneration ?? publication.Generation);
-        CheckBinding(ClaimId, Origin, token);
+        CheckBinding(ClaimId, Origin, lifetime.Token);
         return new(authorization, receipt, commit, expected);
     }
 
@@ -838,6 +838,7 @@ public sealed class LocalPublicationScope : IDisposable
             // Always check the current ledger, lease and staged bytes. A cached
             // outcome grants no right to reopen a stale or revoked publication.
             var context = ReadConfirmedCommit(live);
+            CheckBinding(ClaimId, Origin, live);
             _deliveryOutcome ??= DeliverOnceAsync(context, admit, lifetime);
             await _deliveryOutcome.ConfigureAwait(false);
         }

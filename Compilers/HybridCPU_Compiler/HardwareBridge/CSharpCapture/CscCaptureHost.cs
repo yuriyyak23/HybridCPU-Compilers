@@ -39,7 +39,8 @@ public static class CscCaptureHost
         ImmutableArray<(string Path, long Bytes, string Sha256)> Files,
         ImmutableArray<LocalCompilerHost.DeclaredInput> DeclaredInputs, LocalCompilerHost.ImagePin? Trace = null,
         ImmutableArray<byte> ExternalEditorConfigCaptureBytes = default,
-        string? ExternalEditorConfigCaptureSha256 = null);
+        string? ExternalEditorConfigCaptureSha256 = null,
+        CompilerJob.Usage? CompilerJobUsage = null);
 
     internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, StandardRoslynCapture Capture)
         RunStandardRoslyn(string dotnetPath, string compilerPath, string workingDirectory,
@@ -204,7 +205,7 @@ public static class CscCaptureHost
                 ExternalEditorConfigCaptureBytes: externalEditorConfigCaptureBytes,
                 ExternalEditorConfigCaptureSha256: externalEditorConfigCaptureSha256));
             string tracePath = Path.Combine(tempDirectory, captureLeaf + ".nettrace");
-            (int exitCode, int processId, long creation) = RunStandardRoslyn(dotnetPath, compilerPath,
+            (int exitCode, int processId, long creation, CompilerJob.Usage jobUsage) = RunStandardRoslyn(dotnetPath, compilerPath,
                 workingDirectory, tempDirectory, appContainerSid, ["@" + privateResponsePath], checkLive, token,
                 privateResponsePath, tracePath, observer);
             if (sourceLink || externalConfigs.Count != 0)
@@ -225,7 +226,7 @@ public static class CscCaptureHost
             if (exitCode != 0)
                 return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
                     null, null, default, declared, ExternalEditorConfigCaptureBytes: externalEditorConfigCaptureBytes,
-                    ExternalEditorConfigCaptureSha256: externalEditorConfigCaptureSha256));
+                    ExternalEditorConfigCaptureSha256: externalEditorConfigCaptureSha256, CompilerJobUsage: jobUsage));
 
             GeneratedOutputCapture.Published published = GeneratedOutputCapture.Capture(selectedGeneratedRoot,
                 selectedCaptureDirectory, Environment.ProcessId, processId, exitCode, compilerPath,
@@ -249,7 +250,7 @@ public static class CscCaptureHost
             return (exitCode, processId, creation, new StandardRoslynCapture(responseSha, capturedResponse,
                 published.ReceiptSha256, published.CaptureDirectory,
                 published.Files.Select(file => (file.Path, file.Bytes, file.Sha256)).ToImmutableArray(), declared, trace,
-                externalEditorConfigCaptureBytes, externalEditorConfigCaptureSha256));
+                externalEditorConfigCaptureBytes, externalEditorConfigCaptureSha256, jobUsage));
         }
         finally
         {
@@ -272,7 +273,7 @@ public static class CscCaptureHost
                 canonicalPath.StartsWith(canonicalRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
     }
-    internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc) RunStandardRoslyn(
+    internal static (int ExitCode, int ProcessId, long CreationFileTimeUtc, CompilerJob.Usage JobUsage) RunStandardRoslyn(
         string dotnetPath, string compilerPath, string workingDirectory,
         string tempDirectory, string appContainerSid, IReadOnlyList<string> arguments,
         Action checkLive, CancellationToken token, string? pinnedResponsePath = null, string? tracePath = null, string? observer = null)
@@ -377,7 +378,8 @@ public static class CscCaptureHost
                     : "Standard Roslyn process tree drain could not be confirmed.");
             }
             checkLive();
-            return (child.ExitCode, child.Id, creationTime);
+            CompilerJob.Usage usage = CompilerJob.ReadUsage(job);
+            return (child.ExitCode, child.Id, creationTime, usage);
         }
         catch
         {
@@ -1153,6 +1155,22 @@ public static class CscCaptureHost
             public uint Faults, Total, Active, Terminated;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoAccounting
+        {
+            public long User, Kernel, PeriodUser, PeriodKernel;
+            public uint Faults, Total, Active, Terminated;
+            public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        }
+
+        internal sealed record Usage(long UserCpu100ns, long KernelCpu100ns, ulong PeakJobMemoryBytes,
+            ulong ReadOperations, ulong WriteOperations, ulong OtherOperations,
+            ulong ReadBytes, ulong WriteBytes, ulong OtherBytes, uint TotalProcesses, uint TerminatedProcesses)
+        {
+            public string Schema => "hardwarebridge/csc-job-usage/v1";
+            public string Scope => "cscJobObjectTree";
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern SafeFileHandle CreateJobObjectW(nint attributes, nint name);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -1161,6 +1179,8 @@ public static class CscCaptureHost
         private static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting info, int size, nint returned);
         [DllImport("kernel32.dll", EntryPoint = "QueryInformationJobObject", SetLastError = true)]
         private static extern bool QueryJobLimits(SafeFileHandle job, int kind, out Limits info, int size, nint returned);
+        [DllImport("kernel32.dll", EntryPoint = "QueryInformationJobObject", SetLastError = true)]
+        private static extern bool QueryJobIoAccounting(SafeFileHandle job, int kind, out IoAccounting info, int size, nint returned);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool AssignProcessToJobObject(SafeFileHandle job, SafeProcessHandle process);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -1278,6 +1298,23 @@ public static class CscCaptureHost
             if (!QueryInformationJobObject(job, 1, out Accounting info, Marshal.SizeOf<Accounting>(), 0))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             return info.Active == 0;
+        }
+
+        internal static Usage ReadUsage(SafeFileHandle job)
+        {
+            // Read only after the caller confirmed the job is empty. Class 8 is
+            // JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION; class 9 contains
+            // the peak job memory watermark. These values cover this Job Object
+            // (Csc and contained descendants), not the enclosing Host attempt.
+            if (!QueryJobIoAccounting(job, 8, out IoAccounting io, Marshal.SizeOf<IoAccounting>(), 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (io.Active != 0)
+                throw new InvalidDataException("Compiler job accounting requires a drained process tree.");
+            if (!QueryJobLimits(job, 9, out Limits limits, Marshal.SizeOf<Limits>(), 0))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return new Usage(io.User, io.Kernel, checked((ulong)limits.PeakJobMemory),
+                io.ReadOps, io.WriteOps, io.OtherOps, io.ReadBytes, io.WriteBytes, io.OtherBytes,
+                io.Total, io.Terminated);
         }
 
         internal static bool WaitForEmpty(SafeFileHandle job)

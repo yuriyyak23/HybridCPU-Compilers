@@ -125,6 +125,7 @@ public sealed class LocalCompilerHost
         ImmutableArray<(string Path, long Bytes, string Sha256)> GeneratedFiles = default)
     {
         internal ImagePin? Trace { get; init; }
+        internal CscCaptureHost.CompilerJob.Usage? CompilerJobUsage { get; init; }
         public ImmutableArray<DeclaredInput> DeclaredInputs { get; internal init; }
         public ImmutableArray<byte> ExternalEditorConfigCaptureBytes { get; init; } = [];
         public string? ExternalEditorConfigCaptureSha256 { get; init; }
@@ -282,6 +283,7 @@ public sealed class LocalCompilerHost
                     facts.GeneratedOutputReceiptSha256, facts.CaptureDirectory, facts.Files)
                 {
                     Trace = facts.Trace,
+                    CompilerJobUsage = facts.CompilerJobUsage,
                     DeclaredInputs = facts.DeclaredInputs,
                     ExternalEditorConfigCaptureBytes = editorConfigBytes,
                     ExternalEditorConfigCaptureSha256 = editorConfigSha256
@@ -289,7 +291,7 @@ public sealed class LocalCompilerHost
             }
             else
             {
-                (exitCode, pid, created) = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
+                (exitCode, pid, created, _) = CscCaptureHost.RunStandardRoslyn(dotnet.Path, compiler.Path, workingDirectory,
                     tempDirectory, _appContainerSid, arguments, () => lease.CheckLive(token), token);
             }
             foreach (var (stream, image) in held)

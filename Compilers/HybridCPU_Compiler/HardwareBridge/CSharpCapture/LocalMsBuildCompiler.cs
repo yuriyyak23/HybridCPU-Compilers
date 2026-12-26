@@ -598,6 +598,7 @@ public static class LocalMsBuildCompiler
                     run.ProcessId, run.CreationFileTimeUtc, run.ExitCode, run.Images,
                     isolation, isolationReceiptSha256 = isolationReceiptSha, deadlineUtc,
                     trace = run.Capture?.Trace, traceProjection, generatorReport,
+                    cscJobUsage = run.Capture?.CompilerJobUsage,
                     attempt.MSBuildProcessId, attempt.MSBuildCreatedUtc, attempt.ProbeProcessId, attempt.ProbeCreatedUtc,
                     msBuildHostImage, runtimeInventorySha256 = runtimeInventorySha,
                     run.Capture!.ResponseSha256, run.Capture.GeneratedOutputReceiptSha256,
