@@ -2441,14 +2441,14 @@ public sealed partial class CoreHlsSnapshotStoreV1 : IDisposable
 
     internal CoreHlsLocalPublicationReceipt ReconcileLiveLocalPublication(
         CoreHlsLocalPublicationRecoveryPin recovery, string stagedWorkspace, ReadOnlyMemory<byte> workspaceManifest,
-        Action verifyLiveRecovery, CancellationToken token)
+        LocalAdmissionContext admission, Action verifyLiveRecovery, CancellationToken token)
     {
         EnterSnapshotGate(token);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             return (_workspace ?? throw new InvalidOperationException("No persistent workspace."))
-                .ReconcileLocalPublication(recovery, token, stagedWorkspace, workspaceManifest, verifyLiveRecovery);
+                .ReconcileLocalPublication(recovery, token, stagedWorkspace, workspaceManifest, verifyLiveRecovery, admission);
         }
         finally { Monitor.Exit(_gate); }
     }
@@ -5997,7 +5997,7 @@ internal sealed class CaptureWorkspace : IDisposable
 
     internal CoreHlsLocalPublicationReceipt ReconcileLocalPublication(CoreHlsLocalPublicationRecoveryPin recovery,
         CancellationToken token, string? stagedWorkspace = null, ReadOnlyMemory<byte> workspaceManifest = default,
-        Action? verifyLiveRecovery = null)
+        Action? verifyLiveRecovery = null, LocalAdmissionContext? admission = null)
     {
         if (recovery.WorkspaceAnchor != Path.GetFileName(anchor) || recovery.AuthoritySlot != (remote?.Slot ?? "") ||
             recovery.Proposal is not { Publication: not null } proposal || !IsSha256(proposal.LedgerSha256) ||
@@ -6021,7 +6021,7 @@ internal sealed class CaptureWorkspace : IDisposable
         Action? verifyInventory = null;
         string? address = null;
         using var snapshot = owned is null ? null :
-            PinLocalSnapshot(owned, stagedWorkspace, token, out address, out verifyInventory);
+            PinLocalSnapshot(owned, stagedWorkspace, token, out address, out verifyInventory, admission);
         if (snapshot is not null && address != proposal.Publication.SnapshotAddress)
             throw new InvalidDataException("Local recovery snapshot address differs from the original publication.");
         token.ThrowIfCancellationRequested();
@@ -6030,6 +6030,8 @@ internal sealed class CaptureWorkspace : IDisposable
             validateRecovery: recovered =>
             {
                 var capture = RequireLocalPublicationCapture(recovered, proposal, token);
+                if (admission is not null && capture.Snapshot != admission.Compilation.LocalSnapshotSha256)
+                    throw new InvalidDataException("Recovered capture snapshot differs from the original admission.");
                 recoveryInputs.Handles.Push(OpenVerifiedBlob(capture, token));
                 if (OpenLocalCheckpointCapture(recovered, proposal.Publication.ScalarCheckpointCaptureSha256, token)
                     is { } checkpoint)

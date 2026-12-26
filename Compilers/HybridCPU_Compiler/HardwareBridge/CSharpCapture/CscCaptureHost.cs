@@ -1543,6 +1543,7 @@ public static class CscCaptureHost
                 throw new InvalidDataException("Unsupported positional Csc input.");
             if (string.IsNullOrWhiteSpace(value) || value.IndexOfAny([';', '*', '?', '"', '\0']) >= 0 ||
                 value.Contains(',') && !(allowAbsolute && kind == "source") &&
+                !(packed && kind == "sourceLink") &&
                 !(packed && kind == "embeddedFile" &&
                     QuotedOperand(sourceLinkResponse!, index, argument, value)))
                 throw new InvalidDataException("Expected one unambiguous compiler input per argument.");

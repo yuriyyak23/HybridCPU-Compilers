@@ -482,7 +482,7 @@ public static class LocalMsBuildCompiler
             if (remaining < TimeSpan.FromMilliseconds(1))
                 throw new OperationCanceledException("Local attempt expired before MSBuild.", live);
             Completion attempt = await RunAsyncCore(host, scope with { Timeout = remaining },
-                compiler with { AllowPackedSourceLink = packedCompanionPin is not null && packedCandidateReader is null },
+                compiler with { AllowPackedSourceLink = packedCompanionPin is not null },
                 build with { CapturePrivateImportLog = true }, live,
                 cscInputProjectionBridge, cscInputProjectionStageRoot).ConfigureAwait(false);
             if (attempt.Compiler.ExitCode != 0 || attempt.PrivateImportLog is not { } log)

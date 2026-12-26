@@ -728,6 +728,7 @@ public sealed class LocalPublicationScope : IDisposable
             publication.ClaimId != ClaimId || publication.IntentSha256 != Origin.RequestSha256 ||
             publication.LeaseId != admitted.LeaseId || publication.LeaseDeadlineUtcTicks != DeadlineUtc.UtcTicks ||
             publication.CaptureSha256 != admitted.CaptureSha256 ||
+            publication.ScalarCheckpointCaptureSha256 != RetainedRun.Compilation.ScalarCheckpointOrigin?.CaptureSha256 ||
             publication.PredecessorManifestSha256 != admitted.PredecessorManifestSha256 ||
             publication.AppliedRunManifestSha256 != authorization.AppliedRunManifest.Sha256 ||
             publication.WorkspaceManifestSha256 != authorization.WorkspaceManifest.Sha256)
@@ -741,7 +742,7 @@ public sealed class LocalPublicationScope : IDisposable
         }
 
         var receipt = _engine.ReconcileLiveLocalPublication(recovery, workspace,
-            authorization.WorkspaceManifest.Bytes.AsMemory(), VerifyLiveRecovery, live);
+            authorization.WorkspaceManifest.Bytes.AsMemory(), authorization.Admission, VerifyLiveRecovery, live);
         lock (_leaseGate)
         {
             if (receipt != recovery.Proposal || !ReferenceEquals(AuthorizedPublication, authorization))

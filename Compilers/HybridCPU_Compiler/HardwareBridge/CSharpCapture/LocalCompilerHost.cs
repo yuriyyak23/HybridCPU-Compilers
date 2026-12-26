@@ -619,7 +619,9 @@ public sealed class LocalCompilerHost
                     int colon = expectedArgument.IndexOf(':');
                     if (colon < 1 || colon == expectedArgument.Length - 1)
                         throw new InvalidDataException("File-bearing option token is ambiguous at its declared response index.");
-                    expectedArgument = expectedArgument[..(colon + 1)] + join.StagedPath;
+                    string stagedOperand = join.Kind == "embeddedFile" && join.StagedPath.IndexOfAny([',', ';']) >= 0
+                        ? "\"" + join.StagedPath + "\"" : join.StagedPath;
+                    expectedArgument = expectedArgument[..(colon + 1)] + stagedOperand;
                 }
             }
             if (!StringComparer.Ordinal.Equals(result.Arguments[index], expectedArgument))
