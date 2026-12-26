@@ -5016,13 +5016,15 @@ internal sealed class CaptureWorkspace : IDisposable
         CoreHlsLocalAdmissionAttempt attempt = recovery.Attempt;
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         LocalRetainedRun retained = scope.RetainedRun;
+        // The serialized capture and uncertain attempt pin the original predecessor.
+        // Taking a checkpoint lease can advance the live ledger before admission.
         if (attempt.InvocationId != scope.Origin.InvocationId || attempt.AttemptId != scope.Origin.AttemptId ||
             attempt.ClaimId != scope.ClaimId || attempt.IntentSha256 != scope.Origin.RequestSha256 ||
-            attempt.HostGeneration != scope.Origin.Generation || attempt.Predecessor != scope.EffectivePredecessor ||
+            attempt.HostGeneration != scope.Origin.Generation || attempt.Predecessor != scope.Predecessor ||
             attempt.DeadlineUtc != scope.DeadlineUtc || attempt.SnapshotSha256 != retained.Compilation.LocalSnapshotSha256)
             throw new InvalidDataException("Uncertain Local admission differs from the original live Host scope.");
         (CoreHlsProjectPinV1 revision, string? predecessorManifestSha256) =
-            ReconcileLocalAdmissionCore(recovery, token);
+            ReconcileLocalAdmissionCore(recovery, token, scope);
         scope.CheckBinding(scope.ClaimId, scope.Origin, token);
         if (predecessorManifestSha256 is { } predecessorManifest && !IsSha256(predecessorManifest))
             throw new InvalidDataException("Reconciled Local predecessor manifest pin is invalid.");
@@ -5030,7 +5032,7 @@ internal sealed class CaptureWorkspace : IDisposable
     }
 
     private (CoreHlsProjectPinV1 Revision, string? PredecessorManifestSha256) ReconcileLocalAdmissionCore(
-        CoreHlsLocalAdmissionRecoveryPin recovery, CancellationToken token)
+        CoreHlsLocalAdmissionRecoveryPin recovery, CancellationToken token, LocalPublicationScope? liveScope = null)
     {
         if (recovery.WorkspaceAnchor != Path.GetFileName(anchor) || recovery.AuthoritySlot != (remote?.Slot ?? "") ||
             !IsSha256(recovery.LedgerSha256) || (remote is null ? recovery.LedgerGeneration is not null : recovery.LedgerGeneration is not > 0) ||
@@ -5042,6 +5044,25 @@ internal sealed class CaptureWorkspace : IDisposable
         ValidateProjectId(admission.Predecessor.ProjectId);
         using AuthorityLock gate = Lock(token);
         using var recoveryInputs = new PublicationDirectories();
+        var transfer = liveScope?.ActivePredecessorReadLease;
+        void RequireLiveTransfer(State recovered)
+        {
+            // Restart readback has no live capability to restore.
+            if (liveScope is null) return;
+            liveScope.CheckBinding(admission.ClaimId, liveScope.Origin, token);
+            var compilation = liveScope.RetainedRun.Compilation;
+            var checkpoint = recovered.LocalPublications?.GetValueOrDefault(admission.Predecessor.ProjectId);
+            if (compilation.VerifiedResumedCompile &&
+                (checkpoint is null || checkpoint != compilation.ScalarCheckpointOrigin))
+                throw new InvalidDataException("Reconciled scalar checkpoint differs from the original publication.");
+            if (compilation.ApprovedScalarSelectionSha256 is not null &&
+                (transfer is null || transfer.Revision != liveScope.EffectivePredecessor ||
+                 !ReferenceEquals(transfer, liveScope.ActivePredecessorReadLease) ||
+                 transfer.Publication != checkpoint ||
+                 recovered.Active.ContainsKey(PredecessorReadLeaseKey(admission.AttemptId, admission.ClaimId))))
+                throw new InvalidDataException("Reconciled scalar admission did not transfer its original checkpoint lease.");
+            RequireLiveLease(recovered, recovered.Active[LocalRunKey(admission.AttemptId)]);
+        }
         State state = Load(token: token, expectedRecovery: new(recovery.LedgerGeneration ?? 0, recovery.LedgerSha256),
             validateRecovery: recovered =>
             {
@@ -5074,10 +5095,19 @@ internal sealed class CaptureWorkspace : IDisposable
                 if (!prefix.AsSpan(0, prefix.Length - 1).SequenceEqual(header.AsSpan(0, header.Length - 1)) ||
                     prefix[^1] != (byte)',')
                     throw new InvalidDataException("Local capture differs from the original recovery identity.");
+                RequireLiveTransfer(recovered);
             });
         var revision = CurrentProjectPin(state, admission.Predecessor.ProjectId);
         RequireLocalHead(revision, token);
         token.ThrowIfCancellationRequested();
+        if (liveScope is not null)
+        {
+            var lease = new Lease(admission.LeaseId, admission.CaptureSha256, admission.DeadlineUtc.UtcTicks);
+            RequireLocalBindingLocked(state, liveScope, liveScope.Origin, admission.ClaimId, revision, lease, token);
+            RequireLiveTransfer(state);
+            if (transfer is not null && liveScope.RetainedRun.Compilation.ApprovedScalarSelectionSha256 is not null)
+                liveScope.CompletePredecessorReadLease(transfer, revision);
+        }
         return (revision, state.LocalPublications?.GetValueOrDefault(admission.Predecessor.ProjectId)?.WorkspaceManifestSha256);
     }
 

@@ -589,6 +589,25 @@ public sealed class LocalCompilerHost
                 throw new InvalidDataException("Projection stage bytes differ from the original Host-pinned input.");
         }
 
+        if (sourceLink && result.Joins.Any(join => join.Kind == "embeddedFile"))
+        {
+            // /embed can precede its source. Resolve membership after validating all
+            // indexed joins, without treating two byte-identical paths as one source.
+            var sources = new Dictionary<string, CscInputProjectionJoinV1>(StringComparer.OrdinalIgnoreCase);
+            foreach (var source in result.Joins)
+                if (source.Kind == "source" && !sources.TryAdd(source.OriginalPath, source))
+                    throw new InvalidDataException("Ambiguous projected source for embedded input.");
+            foreach (var embedded in result.Joins)
+            {
+                if (embedded.Kind != "embeddedFile") continue;
+                token.ThrowIfCancellationRequested();
+                if (!sources.TryGetValue(embedded.OriginalPath, out var source) ||
+                    !StringComparer.Ordinal.Equals(source.StagedPath, embedded.StagedPath) ||
+                    source.StagedLength != embedded.StagedLength || source.StagedSha256 != embedded.StagedSha256)
+                    throw new InvalidDataException("Embedded input must reuse the exact projected source.");
+            }
+        }
+
         for (int index = 0; index < originalArguments.Length; index++)
         {
             string expectedArgument = originalArguments[index];
